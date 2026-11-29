@@ -560,7 +560,8 @@ std::string HelpMessage(HelpMessageMode mode)
         strUsage += HelpMessageOpt("-dollarpooltime=<t>", "Median time from which dollar-token pools are open (regtest-only; 0 = from genesis; default: never)");
         strUsage += HelpMessageOpt("-realclock", "Count Gold B's windows (swap deadlines, cures, 30/90-day highs, ramps) on the real chain clock - 600 s of active time per clock block, from block median times - as public networks do, instead of in blocks (regtest-only test hook; move time with setmocktime)");
         strUsage += HelpMessageOpt("-maxmempoolbytes=<n>", "Keep the transaction memory pool below <n> bytes, overriding -maxmempool (regtest-only test hook)");
-        strUsage += HelpMessageOpt("-testcrashpoint=<name>", "Exit at once, without flushing, right after the named side-DB commit: disconnect-after-<db> or connect-after-<db>, <db> one of sidechain, units, pool, house, bill (regtest-only test hook)");
+        strUsage += HelpMessageOpt("-testcrashpoint=<name>[@<height>]", "Exit at once, without flushing, right after the named side-DB commit: disconnect-after-<db> or connect-after-<db>, <db> one of sidechain, units, pool, house, bill; with @<height>, only at the block of that height, else at the first hit (regtest-only test hook)");
+        strUsage += HelpMessageOpt("-replaylog", "Write FBREJ (each op's verdict), FBDBH (side-DB hashes after each block connect, disconnect and replay), FBEVICT (tip-change evictions) and FBTPL (each template's txids) lines to replay.log in the data directory, for the record/replay harness (regtest-only test hook)");
         strUsage += HelpMessageOpt("-pegbundlewindow=<n>", strprintf("The withdrawal-bundle guard reads the L1 withdrawal events of only the last <n> L1 blocks (regtest-only test hook; default: %d)", PEG_BUNDLE_WINDOW_DEFAULT));
         strUsage += HelpMessageOpt("-dormant=<0|1>", "Run the chain dormant (no block after genesis), as FreeBank mainnet ships (regtest-only)");
         strUsage += HelpMessageOpt("-memberopguard=0", "Let a second member op for a house into the mempool, to test the block rule (regtest-only)");
@@ -650,6 +651,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-minwithdrawal=<n>", strprintf(_("Minimum number of pending withdrawals before this node forms a withdrawal bundle (policy, not consensus; default: %u). Set 1 to bundle a lone withdrawal."), DEFAULT_MIN_WITHDRAWAL_CREATE_BUNDLE));
     strUsage += HelpMessageOpt("-attestcadence=<n>", _("Regtest only: override the house reserve-attestation cadence in blocks (default: 144; integration-gate knob)"));
     strUsage += HelpMessageOpt("-housefailfast", _("Regtest only when disabled: set 0 to bypass the wallet's one-op-per-house fail-fast so ops reach ATMP (integration-gate knob; changes WHICH LAYER refuses, never whether it is refused - consensus is untouched; default: 1)"));
+    strUsage += HelpMessageOpt("-rampperiod=<n>", _("Regtest only: override the escrow ramp period in clock blocks (default: 1 on regtest; integration-gate knob, S1X-65's TOPUP merge)"));
     strUsage += HelpMessageOpt("-stressedwindow=<n>", _("Regtest only: override the Stressed->Insolvent window in blocks (default: 1008; integration-gate knob)"));
     strUsage += HelpMessageOpt("-diskformatversion=<n>", _("Regtest only: write and demand this on-disk undo/coins record format version (default: compiled-in; exists so the format gate itself can be tested)"));
 
@@ -1290,6 +1292,15 @@ bool AppInitParameterInteraction()
             LogPrintf("REGTEST override: attest cadence %u, stressed window %u\n",
                       HOUSE_ATTEST_CADENCE, HOUSE_STRESSED_WINDOW);
     }
+    if (gArgs.IsArgSet("-rampperiod")) {   // S1X-65 (D-2026-11-29-1): a gate's way to a TOPUP merge
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
+            return InitError(_("-rampperiod is a regtest-only test override; on other networks it is fixed by network consensus."));
+        const int64_t nRamp = gArgs.GetArg("-rampperiod", (int64_t)1);
+        if (nRamp < 1 || nRamp > 1000000)
+            return InitError(_("-rampperiod out of range."));
+        UpdateRampPeriodForTest((uint32_t)nRamp);
+        LogPrintf("REGTEST override: ramp period %d clock blocks\n", nRamp);
+    }
 
     // Regtest-only: lets the disk-format gate itself be exercised (bring a chain
     // up under one version, restart demanding another, watch it refuse). NOT a
@@ -1563,11 +1574,35 @@ bool AppInitParameterInteraction()
     if (gArgs.IsArgSet("-testcrashpoint")) {
         if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
             return InitError("-testcrashpoint may only be set on regtest.");
-        const std::string strPoint = gArgs.GetArg("-testcrashpoint", "");
+        const std::string strArg = gArgs.GetArg("-testcrashpoint", "");
+        const size_t nAt = strArg.find('@');
+        const std::string strPoint = strArg.substr(0, nAt);
         if (!IsKnownTestCrashPoint(strPoint))
             return InitError(strprintf("Unknown -testcrashpoint '%s'", strPoint));
+        int nCrashHeight = -1;
+        if (nAt != std::string::npos) {
+            const std::string strHeight = strArg.substr(nAt + 1);
+            int32_t n = 0;
+            if (!ParseInt32(strHeight, &n) || n < 0)
+                return InitError(strprintf("-testcrashpoint height '%s' is not a block height", strHeight));
+            nCrashHeight = n;
+        }
         g_strTestCrashPoint = strPoint;
-        LogPrintf("Test crash point armed: %s (regtest)\n", strPoint);
+        g_nTestCrashHeight = nCrashHeight;
+        if (nCrashHeight >= 0)
+            LogPrintf("Test crash point armed: %s at height %d (regtest)\n", strPoint, nCrashHeight);
+        else
+            LogPrintf("Test crash point armed: %s (regtest)\n", strPoint);
+    }
+    if (gArgs.IsArgSet("-replaylog")) {
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
+            return InitError("-replaylog may only be set on regtest.");
+        g_fReplayLog = gArgs.GetBoolArg("-replaylog", false);
+        if (g_fReplayLog) {
+            if (!ReplayLogOpen())
+                return InitError("-replaylog: cannot open replay.log in the data directory");
+            LogPrintf("Replay log on: FBREJ, FBDBH, FBEVICT, FBTPL lines in replay.log (regtest)\n");
+        }
     }
 
     if (gArgs.IsArgSet("-housepoolheight"))

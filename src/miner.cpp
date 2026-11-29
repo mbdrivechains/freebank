@@ -314,6 +314,13 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
                         vOut.push_back(std::make_pair(mi->GetTx().GetHash(), fNoMempoolTxs ? "template-from-no-pool-txs" : "not-selected"));
                 CBlockIndex* pindexPrevLog = hashPrevBlock.IsNull() ? chainActive.Tip() : mapBlockIndex[hashPrevBlock];
                 InclusionLogTemplate(pindexPrevLog ? pindexPrevLog->nHeight + 1 : 0, vIn, vOut);
+                if (g_fReplayLog) {   // -replaylog (validation.h): every template's txids in block order
+                    std::string strTxids;
+                    for (const uint256& h : vIn)
+                        strTxids += (strTxids.empty() ? "" : ",") + h.GetHex();
+                    ReplayLogLine(strprintf("FBTPL h=%d txids=%s", pindexPrevLog ? pindexPrevLog->nHeight + 1 : 0,
+                                            strTxids.empty() ? std::string("-") : strTxids));
+                }
             }
             return t;
         }

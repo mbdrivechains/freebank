@@ -608,9 +608,23 @@ int64_t MaxMempoolBytes();
 /** Regtest-only test hooks (invariant J: inert on every public network; init refuses them there). */
 extern int64_t g_nMaxMempoolBytesOverride;   // -maxmempoolbytes; 0 = unset
 extern std::string g_strTestCrashPoint;      // -testcrashpoint; empty = unset
-/** The -testcrashpoint names, and the hook: _exit(1) at the named point when it is set (regtest only). */
+extern int g_nTestCrashHeight;               // -testcrashpoint=<name>@<height>; -1 = the first hit at any height
+/** The -testcrashpoint names, and the hook: _exit(1) at the named point when it is set (regtest only), at the block of
+ *  height nHeight when a height was given. */
 bool IsKnownTestCrashPoint(const std::string& strName);
-void TestCrashPoint(const char* pszName);
+void TestCrashPoint(const char* pszName, int nHeight);
+/** -replaylog (regtest only): lines in <datadir>/replay.log for testing's record/replay harness (refactor plan step 0),
+ *  no timestamps, one format each:
+ *    FBREJ txid=<hex> fam=<v> op=<n> origin=mempool|block verdict=accept|reject str=<s> dos=<n>
+ *      (fam = tx version, op = the credit op byte or 0; str "-" when empty; a block refused outside ConnectBlock's
+ *      per-tx loop logs its block hash as txid with fam=- op=-)
+ *    FBDBH conn|disc|roll h=<n> hash=<hex> house=<hex>:<n> pool=... bill=... units=... asset=... sidechain=...
+ *    FBEVICT sweep=<name> txid=<hex> reason=<s>
+ *    FBTPL h=<n> txids=<hex>,<hex>,...
+ *  Logging only: nothing it adds changes a verdict, a write or a flush. */
+extern bool g_fReplayLog;
+bool ReplayLogOpen();                         // init: open <datadir>/replay.log for appending
+void ReplayLogLine(const std::string& strLine);   // one line; a no-op until ReplayLogOpen succeeded
 
 /** Update uncommitted block structures (currently: only the witness nonce). This is safe for submitted blocks. */
 void UpdateUncommittedBlockStructures(CBlock& block, const CBlockIndex* pindexPrev, const Consensus::Params& consensusParams);
@@ -759,7 +773,7 @@ static const int MAIN_BLOCK_CACHE_PIN_MIN_VERSION = 22500;
 //! requires less (v1.2.3 and older, and builds before S5X-2) keeps its
 //! withdrawal-bundle and deposit entries but loses its verified-BMM ones, so
 //! those blocks are checked again.
-static const int BMM_CACHE_S5X2_MIN_VERSION = 1020800;
+static const int BMM_CACHE_S5X2_MIN_VERSION = 1020900;
 
 void DumpMainBlockCache();
 

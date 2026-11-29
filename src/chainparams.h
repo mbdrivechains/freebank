@@ -95,6 +95,7 @@ public:
     void UpdateClockIsHeight(bool fClockIsHeight) { consensus.fClockIsHeight = fClockIsHeight; }
     /** Unit tests only: the creation burn (D-2026-11-04-1, 3b) on every gram step. */
     void UpdateCreateFeeForTest(int64_t nCreateFeeSats);
+    void UpdateRampPeriodForTest(uint32_t nRampPeriodBlocks);
     /** Regtest (-oracleunbonddelay) only: a reporter's withdraw delay on every gram step. */
     /** Regtest (-depositstartheight) only: the L1 height deposits count from. */
     void UpdateDepositStartL1Height(int nHeight);
@@ -159,6 +160,8 @@ void UpdateClockIsHeight(bool fClockIsHeight);
 
 /** Unit tests only: the creation burn (D-2026-11-04-1, 3b) on every gram step. */
 void UpdateCreateFeeForTest(int64_t nCreateFeeSats);
+/** Regtest (-rampperiod) only: the escrow ramp period on every gram step (S1X-65: lets a gate reach a TOPUP merge). */
+void UpdateRampPeriodForTest(uint32_t nRampPeriodBlocks);
 /** Regtest (-oracleunbonddelay) only. */
 
 /** Regtest (-depositstartheight) only: the L1 height deposits count from. */

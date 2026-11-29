@@ -170,7 +170,7 @@ BOOST_AUTO_TEST_CASE(binding_form_per_op)
             [](BillTitleRelease&) {}, "BILL TITLE_RELEASE");   // S1X-29
 
     CheckOp<HouseRegister>(H, HOUSE_OP_REGISTER, 32, [](HouseRegister& p) { p.vPartnerSig.clear(); }, "HOUSE REGISTER");
-    CheckOp<HouseTopup>(H, HOUSE_OP_TOPUP, 10, [](HouseTopup& p) { p.vchSig.clear(); }, "HOUSE TOPUP");
+    CheckOp<HouseTopup>(H, HOUSE_OP_TOPUP, 22, [](HouseTopup& p) { p.vchSig.clear(); }, "HOUSE TOPUP");
     // S1X-16: ADMIT +4 (nExpiryHeight, a bound field: the binding form keeps it)
     CheckOp<HouseAdmit>(H, HOUSE_OP_ADMIT, 20, [](HouseAdmit& p) { p.vchNewSig.clear(); ClearApprovers(p); }, "HOUSE ADMIT");
     CheckOp<HouseExit>(H, HOUSE_OP_EXIT, 18, [](HouseExit& p) { p.vchPartnerSig.clear(); ClearApprovers(p); }, "HOUSE EXIT");
@@ -472,9 +472,9 @@ BOOST_AUTO_TEST_CASE(binding_height_per_network)
     BOOST_CHECK(easynet->GetConsensus().CreditBindingActive(0));
     // ...and credits treasury changes only from its deposit start (L1 2,058 for the v1.2.2 restart; 1,676 at v1.2.0,
     // 1,100 at v1.1.0); every other network from the start. Building the params also checks easynet's genesis hash.
-    BOOST_CHECK_EQUAL(easynet->GetConsensus().nDepositStartL1Height, 4166);   // v1.2.8 restart
-    BOOST_CHECK(easynet->GetConsensus().hashGenesisBlock == uint256S("0x9558468672f8a2806212edc1de78597c1689a16d1ec3b06ee9b3fc7b8eda008b"));
-    BOOST_CHECK_EQUAL(easynet->MessageStart()[3], 0x0e);   // a fresh chain's magic (v1.2.8, D-2026-11-23-1)
+    BOOST_CHECK_EQUAL(easynet->GetConsensus().nDepositStartL1Height, 4303);   // v1.2.9 restart
+    BOOST_CHECK(easynet->GetConsensus().hashGenesisBlock == uint256S("0xdbccb30dfa6c9081ea038e042175b9bf77f7db1ba0dd5c7a95eecb6604e4a529"));
+    BOOST_CHECK_EQUAL(easynet->MessageStart()[3], 0x0f);   // a fresh chain's magic (v1.2.9, D-2026-11-23-1)
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().nDepositStartL1Height, 0);
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().nDepositStartL1Height, 0);
 }

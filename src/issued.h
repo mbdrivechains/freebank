@@ -428,6 +428,10 @@ struct CHouseCapital {
 };
 class CHouse;
 bool HouseCapitalForChecks(const CHouse& house, int nHeight, CAmount amountTillSats, CHouseCapital& cap);
+/** S1X-65 (D-2026-11-29-1): HouseCapitalForChecks' verdict and nTillMg without its tranche walk (the till needs only the
+ *  30-day highest ask) - for the callers that read the till alone (the till cap, GoldParEligible, GoldTillRatioBps, the
+ *  deferral floor). Under the unit tests' override it asks HouseCapitalForChecks, so the two never differ. */
+bool HouseTillMgForChecks(const CHouse& house, int nHeight, CAmount amountTillSats, uint64_t& nTillMgOut);
 /** Stage 0 D/E (d), testing's FB-6 (regtest log only): the cap inputs (rate, ramp tranches, owed parts, till) and the
  *  results HouseCapitalForChecks gives for the house at nHeight, as key=value fields on one line. */
 std::string HouseCapsLogFields(const CHouse& house, int nHeight, CAmount amountTillSats);

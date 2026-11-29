@@ -15,6 +15,7 @@
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <key.h>
+#include <random.h>
 #include <script/standard.h>
 #include <streams.h>
 #include <test/test_bitcoin.h>
@@ -2661,6 +2662,219 @@ BOOST_AUTO_TEST_CASE(s1x_25_recourse_after_op_11_never_pays_the_custody_key)
     const bool fOk = RunOp(s, mtx, state, b, h, f, 100000, nLate);
     BOOST_CHECK_MESSAGE(!fOk, "S1X-25: after op 11 at a failed house, a RECOURSE of the deficiency paying the operator's "
                               "custody key was accepted; the money leaves the noteholders' escrow (FAILED_HOUSE_DESIGN A)");
+}
+
+// ===========================================================================
+// testing (2026-11-29): S1X-65's master-merge condition (security 11-29): freebankd reuses one HouseCapitalForChecks
+// result for both caps at MINT and DISCOUNT. The caps must not move by a single mg. A boundary test that doesn't depend on
+// how the code computes them: on 40 random houses on a real clock (stalls and jumps before the bill's life; mixed tranche
+// starts across up to three partners, one tail; a merged tranche at the weighted start; a paid protest or suspension end;
+// pending swaps and sometimes a live shortfall, so owed > 0; deposits; a reserve-proof till), each cap from an
+// independent model:
+//   capacity = the ramp (each active partner's tranches in order while within its pledge, the rest from registration;
+//              floor(sats x 1000 / A30) mg each, times 2^(clock periods since max(start, protest, suspension end)) up to
+//              10000 / nCapitalMinBps);
+//   capital cap: N + new + D <= max(capacity - owed, 0);   till cap: N + new <= max(till_mg x 10000 / nTillMinBps - owed, 0).
+// N is set so the binding cap leaves exactly P (a valid price) of room; half the houses bind on the till, half on the
+// capital. A MINT and a DISCOUNT of exactly P are accepted; P + 1 is refused with the binding cap's reason
+// (bad-note-mint-over-cap / -under-reserved; bad-bill-discount-capital-cap / -reserve-cap; the capital check comes first,
+// so a tie reads as the capital's). Passes on 99ba92c9 and must pass after the reuse.
+// ===========================================================================
+BOOST_AUTO_TEST_CASE(s1x65_mint_and_discount_bind_at_the_model_caps)
+{
+    const auto fnCapPrev = g_fnCapitalForChecksTestOverride;
+    const uint64_t nRatePrev = g_nHouseRateTestOverride;
+    const bool fClockPrev = g_fClockIsHeightForTests;
+    const bool fParamsClockPrev = Params().GetConsensus().fClockIsHeight;
+    g_fnCapitalForChecksTestOverride = nullptr;
+    g_fClockIsHeightForTests = false;
+    UpdateClockIsHeight(false);
+
+    FastRandomContext rng(uint256S("51650003"));
+    // The clock: stalls and jumps before the bill's life, exactly one clock block a block over it (H - 300 on), so the
+    // bill's tenor and maturity read as the scene's.
+    std::vector<int64_t> vActive(H + 1, 0);
+    {
+        int64_t t = 3000000;
+        for (int h = 1; h <= H; h++) {
+            const uint32_t r = rng.randrange(100);
+            t += h >= H - 300 ? 600 : r < 10 ? 0 : r < 20 ? 300 : r < 80 ? 600 : r < 95 ? 1800 : 600 * (int64_t)(10 + rng.randrange(400));
+            vActive[h] = t;
+        }
+    }
+    auto clk = [&](int64_t h) -> int64_t { return h <= 1 ? 0 : vActive[h - 1] / 600; };
+    const Consensus::GramParams& gp = Params().GetConsensus().GramAt(H);
+    const uint64_t nMaxMultiple = std::max<uint64_t>(1, 10000 / std::max<uint32_t>(1, gp.nCapitalMinBps));
+    const int64_t nLapse = (int64_t)gp.nShortfallLapseSecs / 600;
+    int nTillBound = 0, nCapitalBound = 0, nDraws = 0;
+    for (int k = 0; k < 40; k++) {
+        BOOST_REQUIRE_MESSAGE(++nDraws < 2000, "S1X-65 caps: too many redraws (no house with room)");
+        Scene sc = MakeScene();
+        const uint64_t nAsk = 50000 + rng.randrange(150000);
+        g_nHouseRateTestOverride = nAsk;
+        CHouse& house = sc.house;
+        house.nRegisteredHeight = 1 + (uint32_t)rng.randrange(3000);
+        house.nProtestHeight = rng.randrange(3) == 0 ? house.nRegisteredHeight + (uint32_t)rng.randrange(H - 400 - house.nRegisteredHeight) : 0;
+        house.nDeferEndedHeight = rng.randrange(4) == 0 ? house.nRegisteredHeight + (uint32_t)rng.randrange(H - 400 - house.nRegisteredHeight) : 0;
+        house.vPartner.clear();
+        house.vEscrowTranche.clear();
+        const int nPartners = 1 + (int)rng.randrange(3);
+        for (int i = 0; i < nPartners; i++) {
+            HousePartner p;
+            if (i == 0) p.vchPubKey = Pub(sc.partner);   // the approver MakeDiscount signs as (index 0)
+            else { CKey kk; kk.MakeNewKey(true); p.vchPubKey = Pub(kk); }
+            p.status = (i == 2 && rng.randrange(2)) ? HOUSE_PARTNER_TAIL : HOUSE_PARTNER_ACTIVE;
+            CAmount sum = 0;
+            const int nTr = 1 + (int)rng.randrange(4);
+            for (int t = 0; t < nTr; t++) {
+                const CAmount a = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(20 * COIN);
+                house.vEscrowTranche.emplace_back((uint32_t)i, a, house.nRegisteredHeight + (uint32_t)rng.randrange(H - 1 - house.nRegisteredHeight));
+                sum += a;
+            }
+            if (i == 0) {   // a merged tranche: two parts under a period apart, at the weighted start rounded up
+                const CAmount a1 = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(10 * COIN), a2 = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(10 * COIN);
+                const uint32_t s1 = house.nRegisteredHeight + (uint32_t)rng.randrange(H - 600 - house.nRegisteredHeight);
+                uint32_t s2 = s1 + 1 + (uint32_t)rng.randrange(400);
+                while (s2 > s1 + 1 && clk(s2) - clk(s1) >= (int64_t)gp.nRampPeriodBlocks) s2--;
+                const unsigned __int128 num = (unsigned __int128)(uint64_t)a1 * s1 + (unsigned __int128)(uint64_t)a2 * s2;
+                const unsigned __int128 den = (unsigned __int128)(uint64_t)(a1 + a2);
+                house.vEscrowTranche.emplace_back(0u, a1 + a2, (uint32_t)((num + den - 1) / den));
+                sum += a1 + a2;
+            }
+            p.amountPledge = sum + (rng.randrange(2) ? (CAmount)rng.randrange(5 * COIN) : 0);
+            house.vPartner.push_back(p);
+        }
+        for (size_t t = house.vEscrowTranche.size(); t > 1; t--)
+            std::swap(house.vEscrowTranche[t - 1], house.vEscrowTranche[rng.randrange(t)]);
+        const uint64_t D = rng.randrange(2) ? rng.randrange(10000000) : 0;
+        const uint64_t nPending = 1 + rng.randrange(5000000);
+        const uint64_t nShortfall = rng.randrange(2) ? 1 + rng.randrange(5000000) : 0;
+
+        // The model's capacity, owed and capital room.
+        auto fnMg = [&](CAmount sats) -> uint64_t {
+            if (sats <= 0) return 0;
+            const unsigned __int128 v = (unsigned __int128)(uint64_t)sats * 1000 / nAsk;
+            return v > (unsigned __int128)MAX_MONEY ? (uint64_t)MAX_MONEY : (uint64_t)v;
+        };
+        auto fnM = [&](uint32_t nStart) -> uint64_t {
+            const int64_t c = std::max<int64_t>(nStart, std::max<int64_t>(house.nProtestHeight, house.nDeferEndedHeight));
+            const int64_t nSince = H > c ? std::max<int64_t>(0, clk(H) - clk(c)) : 0;
+            const int64_t p = gp.nRampPeriodBlocks ? nSince / gp.nRampPeriodBlocks : 63;
+            uint64_t m = 1;
+            for (int64_t j = 0; j < p && m < nMaxMultiple; j++) m *= 2;
+            return std::min(m, nMaxMultiple);
+        };
+        unsigned __int128 nCap = 0;
+        for (size_t i = 0; i < house.vPartner.size(); i++) {
+            if (house.vPartner[i].status != HOUSE_PARTNER_ACTIVE) continue;
+            CAmount counted = 0;
+            for (const CEscrowTranche& tr : house.vEscrowTranche) {
+                if (tr.nPartner != i || counted + tr.amount > house.vPartner[i].amountPledge) continue;
+                counted += tr.amount;
+                nCap += (unsigned __int128)fnMg(tr.amount) * fnM(tr.nStartHeight);
+            }
+            if (house.vPartner[i].amountPledge > counted)
+                nCap += (unsigned __int128)fnMg(house.vPartner[i].amountPledge - counted) * fnM(house.nRegisteredHeight);
+        }
+        const unsigned __int128 nOwed = (unsigned __int128)nPending + nShortfall;
+        const unsigned __int128 nCapRoomAll = nCap > nOwed ? nCap - nOwed : 0;   // N + new + D may reach this
+        if (nCapRoomAll <= (unsigned __int128)D + 2) { k--; continue; }   // no room: draw again
+        const uint64_t Lc = (uint64_t)(nCapRoomAll - D);                      // N + new may reach this (capital)
+        // The till: below the capital's room (till binds) or well above it (capital binds).
+        const bool fTillBinds = (k % 2) == 0;
+        const uint64_t nTargetLt = fTillBinds ? Lc - 1 - rng.randrange(Lc / 2) : Lc + 1000000 + rng.randrange(Lc);
+        const unsigned __int128 nTillMgWant = ((unsigned __int128)nTargetLt + nOwed) * gp.nTillMinBps / 10000 + 1;
+        const CAmount nTillSats = (CAmount)std::min<unsigned __int128>(nTillMgWant * nAsk / 1000 + nAsk, (unsigned __int128)MAX_MONEY / 2);
+        const unsigned __int128 nTillCapAll = (unsigned __int128)fnMg(nTillSats) * 10000 / gp.nTillMinBps;
+        const uint64_t Lt = (uint64_t)(nTillCapAll > nOwed ? nTillCapAll - nOwed : 0);   // N + new may reach this (till)
+        const uint64_t L = std::min(Lc, Lt);
+        if (L < 2) { k--; continue; }
+        const bool fCapitalReason = Lc <= Lt;
+        (fCapitalReason ? nCapitalBound : nTillBound)++;
+        const uint64_t P = 1 + rng.randrange(std::min<uint64_t>(L, (uint64_t)FACE - 1));
+        house.nMintedUnits = L - P;
+        house.nDepositUnits = D;
+        if (D)   // long deposits (maturing far ahead), so the DISCOUNT's post-state match funding never binds here
+            house.SetDepositWtMaturity((unsigned __int128)D * (uint64_t)(H + 100000));
+        sc.coinReserve = Coin(CTxOut(nTillSats, GetScriptForDestination(sc.reserve.GetPubKey().GetID())), H - 500, false, false,
+                              false, uint256());
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
+
+        CUnitsView units(nullptr);
+        for (int h = 1; h <= H; h++) {
+            CClockAt at;
+            at.nActive = at.nMono = vActive[h];
+            units.Put(ClockAtKey((uint32_t)h), at);
+        }
+        CChainClock clock;
+        clock.nHeight = (uint32_t)(H - 1);
+        clock.nMonoTime = clock.nActiveTime = vActive[H - 1];
+        units.Put(ChainClockKey(), clock);
+        units.Put(SwapPendingKey(house.nHouseID), nPending);
+        if (nShortfall) {
+            CShortfallLedger led;
+            led.vEntry.push_back(std::make_pair(clk(H) - 1 - (int64_t)rng.randrange(std::min<int64_t>(100, nLapse / 2)), nShortfall));
+            units.Put(ShortfallLedgerKey(house.nHouseID), led);
+        }
+        UnitsCheckScope scope(&units);
+        BOOST_REQUIRE_EQUAL((uint64_t)HouseOwedOutsideNotesMg(house, H), (uint64_t)nOwed);   // the case is what it says
+
+        // DISCOUNT
+        auto fnDiscount = [&](uint64_t nPrice) {
+            BillDiscount d;
+            const CMutableTransaction mtx = MakeDiscount(sc, d, [&](BillDiscount& dd, CMutableTransaction&) {
+                dd.amountPrice = (CAmount)nPrice;
+                dd.vUnits.assign(1, nPrice);
+            });
+            CValidationState state; CBill billOut; CHouse houseOut; bool fChanged = false;
+            return RunOp(sc, mtx, state, billOut, houseOut, fChanged) ? std::string() : state.GetRejectReason();
+        };
+        // MINT
+        const Resolvers r = MakeResolvers(sc);
+        auto fnMint = [&](uint64_t nTotal) {
+            NoteMint mint;
+            mint.nHouseID = HOUSE_ID;
+            mint.vUnits.assign(1, nTotal);
+            mint.nAsOfHeight = ASOF;
+            mint.vReserveProofs.push_back(MakeReserveProof(sc));
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_NOTE_VERSION;
+            mtx.nNoteOp = NOTE_OP_MINT;
+            mtx.vin.push_back(CTxIn(COutPoint(GetRandHash(), 0)));
+            mtx.vout.push_back(CTxOut(NOTE_DUST_VALUE, NoteScriptForPubKey(Pub(sc.seller))));
+            { CDataStream s0(SER_NETWORK, PROTOCOL_VERSION); s0 << mint; mtx.vchNotePayload.assign(s0.begin(), s0.end()); }   // Stage 0 C1
+            std::vector<unsigned char> vchSig;
+            BOOST_REQUIRE(sc.partner.Sign(NoteMintSigHash(CTransaction(mtx), house.houseID), vchSig));
+            mint.vApproverIndex.push_back(0);
+            mint.vApproverSig.push_back(vchSig);
+            { CDataStream s1(SER_NETWORK, PROTOCOL_VERSION); s1 << mint; mtx.vchNotePayload.assign(s1.begin(), s1.end()); }
+            auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+            CValidationState state; CHouse houseOut; bool fChanged = false;
+            return CheckNoteOperation(CTransaction(mtx), state, H, 0, r.getHouse, fnNoCoin, r.getProofCoin, r.getBlockHash,
+                                      houseOut, fChanged) ? std::string() : state.GetRejectReason();
+        };
+        const std::string strCase = strprintf("house %d (%s binds; room %u mg: capital %u, till %u; owed %u; N %u, D %u; A30 %u)",
+                                              k, fCapitalReason ? "capital" : "till", P, Lc, Lt, (uint64_t)nOwed,
+                                              house.nMintedUnits, D, nAsk);
+        std::string got = fnDiscount(P);
+        BOOST_CHECK_MESSAGE(got.empty(), "S1X-65 caps: a DISCOUNT exactly at the model's cap was refused " + got + ": " + strCase);
+        got = fnDiscount(P + 1);
+        BOOST_CHECK_MESSAGE(got == (fCapitalReason ? "bad-bill-discount-capital-cap" : "bad-bill-discount-reserve-cap"),
+                            "S1X-65 caps: a DISCOUNT one mg over the model's cap got '" + got + "': " + strCase);
+        got = fnMint(P);
+        BOOST_CHECK_MESSAGE(got.empty(), "S1X-65 caps: a MINT exactly at the model's cap was refused " + got + ": " + strCase);
+        got = fnMint(P + 1);
+        BOOST_CHECK_MESSAGE(got == (fCapitalReason ? "bad-note-mint-over-cap" : "bad-note-mint-under-reserved"),
+                            "S1X-65 caps: a MINT one mg over the model's cap got '" + got + "': " + strCase);
+    }
+    BOOST_TEST_MESSAGE(strprintf("S1X-65 caps: 40 houses at the model's caps, %d bound by the till, %d by the capital",
+                                 nTillBound, nCapitalBound));
+    BOOST_CHECK(nTillBound >= 10 && nCapitalBound >= 10);
+
+    g_fnCapitalForChecksTestOverride = fnCapPrev;
+    g_nHouseRateTestOverride = nRatePrev;
+    g_fClockIsHeightForTests = fClockPrev;
+    UpdateClockIsHeight(fParamsClockPrev);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

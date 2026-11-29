@@ -105,6 +105,7 @@ BITCOIN_TESTS =\
   test/order_permutation_tests.cpp \
   test/family_a_cost_tests.cpp \
   test/family_a_cost_house_tests.cpp \
+  test/s1x65_capital_walk_tests.cpp \
   test/family_a_cost_nosig_tests.cpp \
   test/pmt_tests.cpp \
   test/policyestimator_tests.cpp \

@@ -2375,5 +2375,106 @@ BOOST_AUTO_TEST_CASE(s1x_5_swap_claim_waits_for_swaps_pending_at_the_failure)
     BOOST_CHECK_EQUAL(verdict((int)t.h1, 2, nUnused), strControl1);
 }
 
-BOOST_AUTO_TEST_SUITE_END()
+// ===========================================================================
+// testing (2026-11-29): S1X-65 (a) (Claude max run 7 #2; security 11-29: Medium, A; D-2026-11-29-1: "check the SWAP
+// signature first"). At a Stressed house a SWAP computes the spread predicate (GoldBrassageAmount -> GoldTillRatioBps ->
+// HouseCapitalForChecks, up to ~7.5 ms at 4,096 tranches; testing/run7-tranche-probe 045d4ab0) before the holder's
+// signature (validation.cpp ~6169 vs ~6171), and refuses it bad-note-swap-spread-owed at DoS 0: a free probe. The holder's
+// signature must come first. S1X-31's house (a thin till, so a spread is owed once it isn't Open):
+//  - Stressed, bad holder signature: refused bad-note-swap-sig. FAILS on master 8f44c298 (bad-note-swap-spread-owed).
+//  - Controls, before and after the fix: Stressed with a good signature is still refused bad-note-swap-spread-owed
+//    (S1X-31 holds); Open with a bad signature is refused bad-note-swap-sig; Open with a good one is accepted.
+// ===========================================================================
+BOOST_AUTO_TEST_CASE(s1x_65_swap_checks_the_holder_signature_before_the_spread)
+{
+    const uint64_t U = 1000000;
+    const int H = 20000;
+    CKey keyHolder; keyHolder.MakeNewKey(true);
+    CKey keyOther; keyOther.MakeNewKey(true);
+    const CPubKey pubHolder = keyHolder.GetPubKey();
+    const std::vector<unsigned char> vchHolder(pubHolder.begin(), pubHolder.end());
+    const std::vector<unsigned char> vchP2PKH = ParseHex("76a914aabbccddeeff0011223344556677889900aabbcc88ac");
 
+    CHouse base;
+    base.nHouseID = 7;
+    base.houseID = uint256S("5a43");
+    base.nTier = HOUSE_TIER_MULTI_PARTNER;
+    base.nThresholdM = 1;
+    base.strClassID = "s1x65";
+    base.nDenomMgGold = 1000;
+    base.status = HOUSE_STATUS_OPEN;
+    base.nRegisteredHeight = 1000;
+    base.nMintedUnits = 10 * U;
+    base.nLastAttestHeight = H - 10;
+    base.amountLastAttestReserves = 1000;
+    HousePartner p;
+    p.vchPubKey = std::vector<unsigned char>(33, 0x02);
+    p.amountPledge = 100 * COIN;
+    p.status = HOUSE_PARTNER_ACTIVE;
+    base.vPartner.push_back(p);
+    CHouse hStressedThin = base;                     // an unpaid protest a few blocks ago: Stressed, its cure running
+    hStressedThin.nProtestOpen = 1;
+    hStressedThin.nProtestHeight = H - 5;
+    hStressedThin.nProtestDemandHeight = H - 50;
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(base, H), HOUSE_STATUS_OPEN);
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(hStressedThin, H), HOUSE_STATUS_STRESSED);
+    BOOST_REQUIRE_MESSAGE(GoldBrassageAmount(hStressedThin, H, U) > 0, "S1X-65 setup: the Stressed house owes no spread");
+
+    CUnitsView units(nullptr);
+    CHouseCharter charter;
+    CCharterToken tok;
+    tok.nChainID = 1;
+    tok.vchContract = std::vector<unsigned char>(20, 0xc0);
+    tok.nDecimals = 18;
+    tok.nGramsNum = 1;
+    tok.nGramsDen = 1;
+    tok.nAddedTime = 1;
+    charter.vToken.push_back(tok);
+    units.Put(HouseCharterKey(7), charter);
+    CChainClock clock;
+    clock.nHeight = (uint32_t)(H - 1);
+    clock.nMonoTime = clock.nActiveTime = (int64_t)H * 600;
+    units.Put(ChainClockKey(), clock);
+    UnitsCheckScope scope(&units);
+
+    auto fnNoBlock = [](uint32_t, uint256&) { return false; };
+    auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+    auto swapReject = [&](const CHouse& h, bool fGoodSig) {
+        NoteSwap sw;
+        sw.nHouseID = 7;
+        sw.nUnits = U;
+        sw.vchHolderPubKey = vchHolder;
+        sw.nChainID = 1;
+        sw.vchContract = tok.vchContract;
+        sw.vchEthAddress = std::vector<unsigned char>(20, 0xe7);
+        sw.hashLock = uint256S("5165");
+        sw.nRateNamed = 0;   // the unit tests' rate override names the bid
+        sw.vchPayoutScript = vchP2PKH;
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_NOTE_VERSION;
+        mtx.nNoteOp = NOTE_OP_SWAP;
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("5a65"), 0)));
+        mtx.vout.push_back(CTxOut(10000, CScript(vchP2PKH.begin(), vchP2PKH.end())));   // fee change
+        const uint256 sighash = NoteSwapSigHash(C1With(mtx, &CMutableTransaction::vchNotePayload, sw));
+        BOOST_REQUIRE((fGoodSig ? keyHolder : keyOther).Sign(sighash, sw.vchHolderSig));   // a valid encoding either way
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << sw;
+        mtx.vchNotePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+        auto fnGetHouse = [&h](uint32_t id, CHouse& out) { if (id != 7) return false; out = h; return true; };
+        CValidationState state; CHouse houseOut; bool fChanged = false;
+        return CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock,
+                                  houseOut, fChanged, true) ? std::string() : state.GetRejectReason();
+    };
+
+    // Controls.
+    BOOST_CHECK_MESSAGE(swapReject(base, true).empty(), "S1X-65 control: a signed SWAP at the Open house was refused: " +
+                                                        swapReject(base, true));
+    BOOST_CHECK_EQUAL(swapReject(base, false), "bad-note-swap-sig");
+    BOOST_CHECK_EQUAL(swapReject(hStressedThin, true), "bad-note-swap-spread-owed");   // S1X-31 still holds
+    // The rule.
+    const std::string r = swapReject(hStressedThin, false);
+    BOOST_CHECK_MESSAGE(r == "bad-note-swap-sig",
+                        "S1X-65: a SWAP with a bad holder signature at a Stressed house was refused " + r +
+                        ", after the spread predicate's capital read: the holder's signature must be checked first");
+}
+
+BOOST_AUTO_TEST_SUITE_END()

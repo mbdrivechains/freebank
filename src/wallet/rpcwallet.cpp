@@ -6665,7 +6665,7 @@ UniValue topuphouse(const JSONRPCRequest& request)
             "\nArguments:\n"
             "1. \"id\"      (numeric, required) the house ID number\n"
             "2. \"partner\" (numeric, required) partner index growing their pledge\n"
-            "3. \"amount\"  (numeric or string, required) amount to add\n"
+            "3. \"amount\"  (numeric or string, required) amount to add, at least 0.1 (the pledge minimum)\n"
             "4. \"fee\"     (numeric or string, optional) default 0.001\n"
             + HelpRequiringPassphrase(pwallet) +
             "\nExamples:\n"

@@ -668,28 +668,74 @@ bool HouseCapitalForChecks(const CHouse& house, int nHeight, CAmount amountTillS
     // protest (every cure starts with one) and the end of its last suspension, so an unclean event resets every tranche
     // to 1x. (Security stage A V1, 2026-11-08: a suspension, up to a year, counted as clean time.)
     unsigned __int128 nCapacity = 0;
+    // S1X-65 (run 7 #2; D-2026-11-29-1): ClockSince(nClean, nHeight) with its two reads shared - the clock at nHeight
+    // read once, and each distinct clean height once per call (up to 64 x 64 tranches each read both before). The same
+    // values, the same missing-record flag: a read happens only where ClockSince would have made it.
+    bool fHaveNow = false;
+    int64_t cNow = 0;
+    std::map<uint32_t, int64_t> mapCleanClock;
+    auto fnClockSince = [&](uint32_t nClean) -> int64_t {
+        if ((int64_t)nHeight <= (int64_t)nClean)
+            return 0;
+        std::map<uint32_t, int64_t>::iterator it = mapCleanClock.find(nClean);
+        if (it == mapCleanClock.end())
+            it = mapCleanClock.emplace(nClean, ClockAtHeight((int)nClean)).first;
+        if (!fHaveNow) {
+            cNow = ClockAtHeight(nHeight);
+            fHaveNow = true;
+        }
+        if (it->second < 0 || cNow < 0)
+            return -1;   // SA-H3, as ClockSince
+        const int64_t n = cNow - it->second;
+        return n > 0 ? n : 0;
+    };
     auto fnAdd = [&](CAmount amount, uint32_t nStart) {
         if (amount <= 0)
             return;
         const uint32_t nClean = std::max({nStart, house.nProtestHeight, house.nDeferEndedHeight});
-        const int64_t nPeriods = gp.nRampPeriodBlocks ? ClockSince(nClean, nHeight) / (int64_t)gp.nRampPeriodBlocks : 63;
+        // A missing clock record (-1) counts as no clean time (1x): with mainnet's period -1 / 25,920 was already 0, and on
+        // a one-block period it shifted by -1 (undefined). The result is discarded on that path anyway (SA-H3).
+        const int64_t nPeriods = gp.nRampPeriodBlocks ? std::max<int64_t>(0, fnClockSince(nClean)) / (int64_t)gp.nRampPeriodBlocks : 63;
         const uint64_t m = nPeriods >= 16 ? nMaxMultiple : std::min<uint64_t>(nMaxMultiple, (uint64_t)1 << nPeriods);
         nCapacity += (unsigned __int128)SatsToMgAt(amount, nAskMax) * m;
     };
+    // S1X-65: one pass over the tranches (it was partners x tranches). Each partner's tranches are still taken in vector
+    // order against its own covered sum, so every partner counts exactly the tranches it did; only the order of the
+    // additions to nCapacity changes, and integer addition doesn't care.
+    std::vector<CAmount> vCovered(house.vPartner.size(), 0);
+    for (const CEscrowTranche& tr : house.vEscrowTranche) {
+        if (tr.nPartner >= house.vPartner.size())
+            continue;
+        const HousePartner& p = house.vPartner[tr.nPartner];
+        if (p.status != HOUSE_PARTNER_ACTIVE || vCovered[tr.nPartner] + tr.amount > p.amountPledge)
+            continue;
+        vCovered[tr.nPartner] += tr.amount;
+        fnAdd(tr.amount, tr.nStartHeight);
+    }
     for (uint32_t i = 0; i < house.vPartner.size(); i++) {
         const HousePartner& p = house.vPartner[i];
         if (p.status != HOUSE_PARTNER_ACTIVE)
             continue;
-        CAmount covered = 0;
-        for (const CEscrowTranche& tr : house.vEscrowTranche) {
-            if (tr.nPartner != i || covered + tr.amount > p.amountPledge)
-                continue;
-            covered += tr.amount;
-            fnAdd(tr.amount, tr.nStartHeight);
-        }
-        fnAdd(p.amountPledge - covered, house.nRegisteredHeight);   // a record from before the tranches: from registration
+        fnAdd(p.amountPledge - vCovered[i], house.nRegisteredHeight);   // a record from before the tranches: from registration
     }
     cap.nCapacityMg = (uint64_t)std::min<unsigned __int128>(nCapacity, std::numeric_limits<uint64_t>::max());
+    return true;
+}
+
+bool HouseTillMgForChecks(const CHouse& house, int nHeight, CAmount amountTillSats, uint64_t& nTillMgOut)
+{
+    nTillMgOut = 0;
+    if (g_fnCapitalForChecksTestOverride) {
+        CHouseCapital cap;
+        if (!HouseCapitalForChecks(house, nHeight, amountTillSats, cap))
+            return false;
+        nTillMgOut = cap.nTillMg;
+        return true;
+    }
+    uint64_t nBidMax = 0, nAskMax = 0;
+    if (!HouseRateMaxForChecks(house.nHouseID, nHeight, 30, nBidMax, nAskMax) || nAskMax == 0)
+        return false;   // HouseCapitalForChecks' own refusal, the same test
+    nTillMgOut = SatsToMgAt(amountTillSats, nAskMax);
     return true;
 }
 
@@ -817,12 +863,12 @@ bool GoldParEligible(const CHouse& house, int nHeight)
 {
     if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
         return false;
-    CHouseCapital cap;
-    if (!HouseCapitalForChecks(house, nHeight, HouseAttestedTillSats(house, nHeight), cap))
+    uint64_t nTillMg = 0;   // S1X-65: the till alone, without the tranche walk
+    if (!HouseTillMgForChecks(house, nHeight, HouseAttestedTillSats(house, nHeight), nTillMg))
         return false;
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
     // S1X-3: owed = notes + pending swaps + live shortfalls.
-    return (unsigned __int128)cap.nTillMg * 10000 >=
+    return (unsigned __int128)nTillMg * 10000 >=
            ((unsigned __int128)house.nMintedUnits + HouseOwedOutsideNotesMg(house, nHeight)) * gp.nTillMinBps;
 }
 
@@ -832,10 +878,10 @@ uint32_t GoldTillRatioBps(const CHouse& house, int nHeight)
     const unsigned __int128 nOwed = (unsigned __int128)house.nMintedUnits + HouseOwedOutsideNotesMg(house, nHeight);
     if (nOwed == 0)
         return 10000;
-    CHouseCapital cap;
-    if (!HouseCapitalForChecks(house, nHeight, HouseAttestedTillSats(house, nHeight), cap))
+    uint64_t nTillMg = 0;   // S1X-65: the till alone, without the tranche walk
+    if (!HouseTillMgForChecks(house, nHeight, HouseAttestedTillSats(house, nHeight), nTillMg))
         return 0;
-    const unsigned __int128 bps = (unsigned __int128)cap.nTillMg * 10000 / nOwed;
+    const unsigned __int128 bps = (unsigned __int128)nTillMg * 10000 / nOwed;
     return bps > 10000 ? 10000 : (uint32_t)bps;
 }
 

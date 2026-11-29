@@ -11055,6 +11055,10 @@ bool CWallet::TopupHouse(std::string& strFail, uint256& txidOut, const uint32_t 
         strFail = "Invalid top-up amount!";
         return false;
     }
+    if (nAmount < HOUSE_MIN_PLEDGE) {   // S1X-65 (D-2026-11-29-1): consensus refuses a smaller top-up (bad-house-topup-vout)
+        strFail = strprintf("Top-up below the pledge minimum (%s)!", FormatMoney(HOUSE_MIN_PLEDGE));
+        return false;
+    }
 
     BlockUntilSyncedToCurrentChain();
 
@@ -11124,6 +11128,15 @@ bool CWallet::TopupHouse(std::string& strFail, uint256& txidOut, const uint32_t 
     HouseTopup topup;
     topup.nHouseID = nHouseID;
     topup.nPartnerIndex = nPartnerIndex;
+    // S1X-65 (D-2026-11-29-1): merge into the partner's newest tranche while it is still young, as consensus requires at
+    // the next block (and refuses after); a new tranche otherwise.
+    {
+        size_t nNewest = 0;
+        if (HouseTopupMergeRequired(house, nPartnerIndex, chainActive.Height() + 1, nNewest)) {
+            topup.amountMergePrior = house.vEscrowTranche[nNewest].amount;
+            topup.nMergePriorStart = house.vEscrowTranche[nNewest].nStartHeight;
+        }
+    }
     // S1X-16: the inputs first - the signature binds them
     for (const auto& coin : setCoins)
         mtx.vin.push_back(CTxIn(coin.outpoint.hash, coin.outpoint.n, CScript()));
@@ -12571,10 +12584,15 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey, CCon
             // otherwise just for transaction history.
             AddToWallet(wtxNew);
 
-            // Notify that old coins are spent
+            // Notify that old coins are spent. A credit op can spend a counterparty's coin (a DEMAND the house
+            // discharges, a claim): the wallet holds no record for it, so skip it rather than insert a blank one
+            // (W-7: a blank was offered to the mempool at every resend and returned by gettransaction).
             for (const CTxIn& txin : wtxNew.tx->vin)
             {
-                CWalletTx &coin = mapWallet[txin.prevout.hash];
+                const auto itCoin = mapWallet.find(txin.prevout.hash);
+                if (itCoin == mapWallet.end())
+                    continue;
+                CWalletTx &coin = itCoin->second;
                 coin.BindWallet(this);
                 NotifyTransactionChanged(this, coin.GetHash(), CT_UPDATED);
             }

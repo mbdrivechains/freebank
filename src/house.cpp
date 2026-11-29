@@ -373,6 +373,42 @@ int64_t ClockSince(uint32_t nStart, int nNow)
     return n > 0 ? n : 0;
 }
 
+bool HouseTopupMergeRequired(const CHouse& house, uint32_t nPartner, int nHeight, size_t& nNewestOut)
+{
+    nNewestOut = house.vEscrowTranche.size();
+    for (size_t t = house.vEscrowTranche.size(); t-- > 0;) {
+        if (house.vEscrowTranche[t].nPartner == nPartner) {
+            nNewestOut = t;
+            break;
+        }
+    }
+    if (nNewestOut == house.vEscrowTranche.size())
+        return false;
+    const uint32_t nPeriod = Params().GetConsensus().GramAt(nHeight).nRampPeriodBlocks;
+    if (nPeriod == 0)
+        return false;   // no ramp: every tranche counts in full at once, so a new one costs no more than a merge
+    // On the tranche's own start, in clock blocks (security 11-29): "under one period" in the ramp's units, whatever the
+    // protest state; the ramp itself still applies max(start, protest, suspension end) afterwards. A missing clock record
+    // (-1) reads as young; g_fClockRecordMissing is set and the caller's result is discarded (SA-H3).
+    return ClockSince(house.vEscrowTranche[nNewestOut].nStartHeight, nHeight) < (int64_t)nPeriod;
+}
+
+bool HouseTopupMergedStart(CAmount amountOld, uint32_t nStartOld, CAmount amountNew, uint32_t nStartNew, uint32_t& nMergedOut)
+{
+    nMergedOut = 0;
+    if (amountOld <= 0 || amountNew <= 0 || nStartOld > nStartNew || !MoneyRange(amountOld) || !MoneyRange(amountNew) ||
+            !MoneyRange(amountOld + amountNew))
+        return false;
+    const unsigned __int128 nSum = (unsigned __int128)(uint64_t)amountOld + (uint64_t)amountNew;
+    const unsigned __int128 nWeighted = (unsigned __int128)(uint64_t)amountOld * nStartOld +
+                                        (unsigned __int128)(uint64_t)amountNew * nStartNew;
+    const unsigned __int128 nMerged = (nWeighted + nSum - 1) / nSum;   // ceil
+    if (nMerged < nStartOld || nMerged > nStartNew)
+        return false;   // can't happen for these inputs; fail closed
+    nMergedOut = (uint32_t)nMerged;
+    return true;
+}
+
 uint32_t ClockDeadlineHeight(uint32_t nStart, uint64_t nSpan, int nNow)
 {
     const int64_t nFrom = nStart;
@@ -836,8 +872,13 @@ bool CheckHouseTransactionShape(const CTransaction& tx, CValidationState& state)
 
         // vout[0] must exist to carry the added pledge; the script is checked
         // contextually (needs the house record for houseID).
-        if (tx.vout.empty() || tx.vout[0].nValue <= 0)
+        // S1X-65 (run 7 #2; D-2026-11-29-1): the pledge minimum REGISTER and ADMIT already have - each TOPUP can add an
+        // escrow tranche that every capital check walks, and dust top-ups made 64 x 64 of them nearly free.
+        if (tx.vout.empty() || tx.vout[0].nValue < HOUSE_MIN_PLEDGE)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-vout");
+        if (topup.amountMergePrior < 0 || topup.amountMergePrior > MAX_MONEY ||
+                (topup.amountMergePrior == 0 && topup.nMergePriorStart != 0))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-merge-prior");
     }
     else
     if (tx.nHouseOp == HOUSE_OP_ADMIT) {

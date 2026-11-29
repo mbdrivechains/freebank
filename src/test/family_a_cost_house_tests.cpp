@@ -55,6 +55,29 @@
 #include <string>
 #include <vector>
 
+// Contextual note-op validator (validation.cpp, external linkage; not in a public header), as note_tests.cpp declares it:
+// run 7 #2's SWAP probe calls it directly.
+bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHeight, uint64_t nNoteUnitsIn,
+                        const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                        const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
+                        const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
+                        const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
+                        CHouse& houseOut, bool& fHouseChanged, bool fMempool);
+bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nHeight,
+                         const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                         const std::function<bool(const uint256&)>& fnHaveHouseHash,
+                         const std::function<bool(const std::string&)>& fnHaveClassID,
+                         const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
+                         const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
+                         CHouse& houseOut, bool fMempool);
+bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHeight, const CAmount& nTxFee,
+                        const std::function<bool(uint32_t, CBill&)>& fnGetBill,
+                        const std::function<bool(const uint256&)>& fnHaveBillHash,
+                        const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                        const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
+                        const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
+                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, bool fMempool);
+
 /** Timing is reported unless FAMILY_A_COST_ENFORCE=1 (testing 11-26, on freebankd's v1.2.7 strict-suite failure under
  *  build load): the 1 ms line is a measurement for security, made on a quiet machine with ENFORCE=1; the shared DEV suite
  *  and GitHub's runners only report it. Refusal reasons and DoS scores stay hard assertions everywhere. */
@@ -249,6 +272,23 @@ struct FamilyACostHouseSetup : public TestChain100Setup {
             for (uint32_t h = 1; h <= nTip; h++)
                 AdvanceChainClock(v, h, 300 * DAY + (int64_t)h * 600, gp);
             BOOST_REQUIRE(GetChainClock(v, clock));
+        }
+        // testing 11-29 (run 7 #2): the setup's 100 blocks connect before the side DBs exist, so only the later blocks
+        // wrote ClockAt records. Fill the missing ones below the first, 600 s apart, so a tranche can start at a real
+        // height and its ClockSince read a real record (a tranche at height 1 reads none: ClockAtHeight(1) is 0).
+        {
+            uint32_t nFirst = 0;
+            CClockAt atFirst;
+            for (uint32_t h = 1; h <= nTip && !nFirst; h++)
+                if (v.Get(ClockAtKey(h), atFirst))
+                    nFirst = h;
+            BOOST_REQUIRE_MESSAGE(nFirst != 0, "setup: no ClockAt record at or below the tip");
+            for (uint32_t h = 1; h < nFirst; h++) {
+                CClockAt at;
+                at.nActive = std::max<int64_t>(0, atFirst.nActive - (int64_t)(nFirst - h) * 600);
+                at.nMono = std::max<int64_t>(0, atFirst.nMono - (int64_t)(nFirst - h) * 600);
+                v.Put(ClockAtKey(h), at);
+            }
         }
         for (uint32_t nHouse : vHouse) {
             std::string strReject;
@@ -489,8 +529,21 @@ BOOST_AUTO_TEST_CASE(family_a_cost_house_exit_capital_before_signature)
     FaRealScope real;
     const std::vector<CKey> vSmall = Keys(3);
     const std::vector<CKey> vBig = Keys(MAX_HOUSE_PARTNERS);
-    const CHouse hSmall = SeedHouse(911, "costexitsmall", vSmall, 2, 1);
-    const CHouse hBig = SeedHouse(912, "costexitbig", vBig, 2, MAX_HOUSE_PLEDGE_OUTPOINTS);
+    CHouse hSmall = SeedHouse(911, "costexitsmall", vSmall, 2, 1);
+    CHouse hBig = SeedHouse(912, "costexitbig", vBig, 2, MAX_HOUSE_PLEDGE_OUTPOINTS);
+    // testing 11-29 (run 7 #2): the tranches start at real heights (2 .. tip - 1, as TOPUPs over many blocks give), so each
+    // ClockSince reads two records; at height 1 (11-26) it read one. The insider case needs notes above the capacity left
+    // after the exit, so it is refused at the cap.
+    {
+        const uint32_t nSpan = (uint32_t)chainActive.Height() - 2;
+        for (CHouse* p : {&hSmall, &hBig}) {
+            for (size_t t = 0; t < p->vEscrowTranche.size(); t++)
+                p->vEscrowTranche[t].nStartHeight = 2 + (uint32_t)(t % nSpan);
+            p->nRegisteredHeight = 2;
+            p->nMintedUnits = 1000000000000ULL;   // 1,000 t: above any capacity here
+            BOOST_REQUIRE(phousetree->WriteHouse(*p));
+        }
+    }
     SeedRealClockAndRates({911, 912});
     auto fnExit = [&](const CHouse& h, const std::vector<CKey>& vKey) {
         return [&](int i) {
@@ -510,6 +563,28 @@ BOOST_AUTO_TEST_CASE(family_a_cost_house_exit_capital_before_signature)
     };
     Time("house EXIT, third party, 3 partners x 1 tranche (real clock)", fnExit(hSmall, vSmall), 7);
     const FaResult r = Time("house EXIT, third party, 64 partners x 64 tranches (real clock)", fnExit(hBig, vBig), 7);
+    // The insider: partner 1's own signature, refused at the cap after the capital read (bad-house-exit-cap, DoS 0).
+    auto fnExitSigned = [&](const CHouse& h, const std::vector<CKey>& vKey) {
+        return [&](int i) {
+            HouseExit ex;
+            ex.nHouseID = h.nHouseID;
+            ex.nPartnerIndex = 1;
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+            mtx.nHouseOp = HOUSE_OP_EXIT;
+            mtx.nLockTime = (uint32_t)i;
+            mtx.vin.push_back(CTxIn(Fund()));
+            mtx.vout.emplace_back(COIN - 100000, FaP2PKH(0xe2));
+            mtx.vchHousePayload = FaSer(ex);   // Stage 0 C1: sign the finished tx
+            ex.vchPartnerSig = FaSign(vKey[1], HouseExitSigHash(CTransaction(mtx), h.houseID));
+            mtx.vchHousePayload = FaSer(ex);
+            return mtx;
+        };
+    };
+    const FaResult rs = Time("house EXIT, insider (partner-signed), 3 x 1 (real clock)", fnExitSigned(hSmall, vSmall), 7, false);
+    const FaResult rb = Time("house EXIT, insider (partner-signed), 64 x 64 at real heights", fnExitSigned(hBig, vBig), 7, false);
+    BOOST_CHECK_EQUAL(rs.strReason, "bad-house-exit-cap");
+    BOOST_CHECK_EQUAL(rb.strReason, "bad-house-exit-cap");
     // The same big house with the unit tests' block clock: the clock reads are what the default hides.
     {
         g_fClockIsHeightForTests = true;
@@ -631,6 +706,389 @@ BOOST_AUTO_TEST_CASE(family_a_cost_house_slot_guard_scans_the_pool)
     Time("slot guard: valid ATTEST, 50,000 other houses' ATTESTs pooled", fnProbe, 7);
     mempool.clear();
     Check();
+}
+
+// ---------------------------------------------------------------------------
+// Run 7 #2 (testing 2026-11-29; Claude max run 7 on s1 v1.2.8). TOPUP takes any vout[0] > 0, so a house can hold
+// 64 partners x 64 pledge outpoints = 4,096 ramp tranches. HouseCapitalForChecks walks partners x tranches and calls
+// ClockSince per counted tranche: two ClockAt units reads each (ClockBlocksForChecks reads the record of h - 1, so a
+// tranche starting at height 1 reads only one; the 11-26 EXIT probe above seeded every tranche there). At a Stressed
+// house a SWAP computes the spread (GoldBrassageAmount -> GoldTillRatioBps -> HouseCapitalForChecks) before the holder's
+// signature (validation.cpp:6169 vs 6171), and a till of 0 refuses it there, bad-note-swap-spread-owed, DoS 0.
+// The clock here is rewritten to N = 4,200 blocks (a ClockAt record per height, 600 s apart) so each tranche can start
+// at its own height, as one TOPUP per block gives; the checks run at height N + 1 on the tip units DB (in memory, as
+// every side DB in this suite: a lower bound for a node's on-disk LevelDB). A measurement for security, not a gate.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
+{
+    LOCK(cs_main);
+    FaRealScope real;
+    static const uint32_t N = 4200;
+    static const int64_t BASE = 300 * 86400;
+    const int nHeight = (int)N + 1;
+    const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
+
+    const std::vector<CKey> vBig = Keys(MAX_HOUSE_PARTNERS);
+    const std::vector<CKey> vSmall = Keys(3);
+    CHouse hSmall = SeedHouse(931, "r7small", vSmall, 2, 1);
+    CHouse h64 = SeedHouse(932, "r7x64", vBig, 2, 1);                                       // 64 partners x 1 tranche
+    CHouse hSame = SeedHouse(933, "r7same", vBig, 2, MAX_HOUSE_PLEDGE_OUTPOINTS);           // 4,096 tranches, one start
+    CHouse hDistinct = SeedHouse(934, "r7distinct", vBig, 2, MAX_HOUSE_PLEDGE_OUTPOINTS);   // 4,096, own starts
+    BOOST_REQUIRE_EQUAL(hDistinct.vEscrowTranche.size(), (size_t)MAX_HOUSE_PARTNERS * MAX_HOUSE_PLEDGE_OUTPOINTS);
+    // S1X-65 commit 2 (f68bd364): a TOPUP merges into a partner's young tranche, so a partner gains at most one tranche per
+    // ramp period (180 days on main). What a house can reach: 64 partners x 3 tranches is about a year of top-ups, x 11
+    // about five; 64 x 64 now takes ~31 years (kept as the old upper bound).
+    CHouse hYear = SeedHouse(935, "r7year", vBig, 2, 3);
+    CHouse hFive = SeedHouse(936, "r7five", vBig, 2, 11);
+    for (CHouse* p : {&hYear, &hFive})
+        for (size_t t = 0; t < p->vEscrowTranche.size(); t++)
+            p->vEscrowTranche[t].nStartHeight = (uint32_t)(2 + t);
+    for (CEscrowTranche& tr : hSmall.vEscrowTranche) tr.nStartHeight = 2;
+    for (CEscrowTranche& tr : h64.vEscrowTranche) tr.nStartHeight = 2;
+    for (CEscrowTranche& tr : hSame.vEscrowTranche) tr.nStartHeight = 2;
+    for (size_t t = 0; t < hDistinct.vEscrowTranche.size(); t++)
+        hDistinct.vEscrowTranche[t].nStartHeight = (uint32_t)(2 + t);   // 2..4,097: a ClockAt key each
+    for (CHouse* p : {&hSmall, &h64, &hSame, &hDistinct, &hYear, &hFive}) {
+        p->nRegisteredHeight = 2;
+        p->nLastAttestHeight = N - 5;
+        BOOST_REQUIRE(phousetree->WriteHouse(*p));
+    }
+
+    // The clock: a record per height 1..N and the chain clock at N; one rate post per house at N - 10.
+    {
+        CUnitsView v(punitsdb.get());
+        for (uint32_t h = 1; h <= N; h++) {
+            CClockAt at;
+            at.nActive = at.nMono = BASE + (int64_t)h * 600;
+            v.Put(ClockAtKey(h), at);
+        }
+        CChainClock clock;
+        clock.nHeight = N;
+        clock.nMonoTime = clock.nActiveTime = BASE + (int64_t)N * 600;
+        v.Put(ChainClockKey(), clock);
+        for (uint32_t nHouse : {931u, 932u, 933u, 934u, 935u, 936u}) {
+            std::string strReject;
+            BOOST_REQUIRE_MESSAGE(ApplyHouseRatePost(v, nHouse, 100000, 101000, N - 10, BASE + (int64_t)(N - 10) * 600, gp,
+                                                     strReject), "setup: rate post refused: " + strReject);
+        }
+        std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
+        v.GetChanges(mapChange, mapBefore);
+        BOOST_REQUIRE(punitsdb->WriteBlock(mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
+    }
+
+    auto fnMedian = [](std::vector<int64_t> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+    auto fnTimeCapital = [&](const std::string& strName, const CHouse& h) {
+        std::vector<int64_t> v;
+        CHouseCapital cap;
+        for (int i = 0; i < 15; i++) {
+            g_fClockRecordMissing = false;
+            const int64_t t0 = GetTimeMicros();
+            const bool fOk = HouseCapitalForChecks(h, nHeight, 0, cap);
+            v.push_back(GetTimeMicros() - t0);
+            BOOST_REQUIRE_MESSAGE(fOk && cap.nCapacityMg > 0, "run 7 #2: HouseCapitalForChecks failed for " + strName);
+            BOOST_REQUIRE_MESSAGE(!g_fClockRecordMissing, "run 7 #2: a clock record was missing for " + strName);
+        }
+        BOOST_TEST_MESSAGE(strprintf("run 7 #2: HouseCapitalForChecks, %-44s %6d us median (%u tranches)", strName,
+                                     fnMedian(v), (unsigned)h.vEscrowTranche.size()));
+        return fnMedian(v);
+    };
+    fnTimeCapital("3 partners x 1 tranche", hSmall);
+    fnTimeCapital("64 partners x 1 tranche", h64);
+    fnTimeCapital("64 x 64, one start height", hSame);
+    fnTimeCapital("64 x 64, a start height each", hDistinct);
+    fnTimeCapital("64 x 3 (a year of top-ups, merged)", hYear);
+    fnTimeCapital("64 x 11 (five years, merged)", hFive);
+    // For scale: the unit tests' block clock (no clock reads), the 4,096-tranche loop alone.
+    {
+        g_fClockIsHeightForTests = true;
+        UpdateClockIsHeight(true);
+        fnTimeCapital("64 x 64, block clock (loop only)", hDistinct);
+        g_fClockIsHeightForTests = false;
+        UpdateClockIsHeight(false);
+    }
+
+    // The SWAP probe at a Stressed house (a live protest at N - 5; till 0, so the spread is owed): CheckNoteOperation
+    // as ATMP calls it (fMempool), timed alone. A plain tx runs none of it, so this is the cost over a plain tx.
+    auto fnSwapProbe = [&](const std::string& strName, CHouse h, bool fGoodSig = true) {
+        h.nMintedUnits = 1000000;
+        h.nProtestOpen = 1;
+        h.nProtestHeight = N - 5;
+        BOOST_REQUIRE_MESSAGE(HouseEffectiveStatus(h, nHeight) == HOUSE_STATUS_STRESSED, "setup: not Stressed: " + strName);
+        CKey keyHolder;
+        keyHolder.MakeNewKey(true);
+        const uint64_t U = 10000;
+        std::vector<int64_t> v;
+        std::string strReason;
+        int nDoS = -1;
+        for (int i = 0; i < 15; i++) {
+            NoteSwap sw;
+            sw.nHouseID = h.nHouseID;
+            sw.nUnits = U;
+            sw.vchHolderPubKey = FaV(keyHolder.GetPubKey());
+            sw.nChainID = 1;
+            sw.vchContract = std::vector<unsigned char>(20, 0xc7);
+            sw.vchEthAddress = std::vector<unsigned char>(20, 0xe7);
+            sw.hashLock = GetRandHash();
+            sw.vchPayoutScript = std::vector<unsigned char>(25, 0x76);
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_NOTE_VERSION;
+            mtx.nNoteOp = NOTE_OP_SWAP;
+            mtx.nLockTime = (uint32_t)i;
+            mtx.vin.push_back(CTxIn(FreshOut()));
+            mtx.vout.push_back(CTxOut(10000, FaP2PKH(0x5b)));
+            mtx.vchNotePayload = FaSer(sw);   // Stage 0 C1: the holder signs the finished tx (its signature field empty)
+            sw.vchHolderSig = fGoodSig ? FaSign(keyHolder, NoteSwapSigHash(CTransaction(mtx))) : FaWrongSig(keyHolder);
+            mtx.vchNotePayload = FaSer(sw);
+            const CTransaction tx(mtx);
+            auto fnGetHouse = [&h](uint32_t id, CHouse& out) { if (id != h.nHouseID) return false; out = h; return true; };
+            auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+            auto fnNoBlock = [](uint32_t, uint256&) { return false; };
+            CValidationState state;
+            CHouse houseOut;
+            bool fChanged = false;
+            g_fClockRecordMissing = false;
+            const int64_t t0 = GetTimeMicros();
+            const bool fOk = CheckNoteOperation(tx, state, nHeight, U, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut,
+                                                fChanged, true);
+            v.push_back(GetTimeMicros() - t0);
+            BOOST_REQUIRE_MESSAGE(!fOk, "run 7 #2: the SWAP probe was accepted (" + strName + ")");
+            BOOST_REQUIRE_MESSAGE(!g_fClockRecordMissing, "run 7 #2: a clock record was missing (" + strName + ")");
+            strReason = state.GetRejectReason();
+            state.IsInvalid(nDoS);
+        }
+        BOOST_TEST_MESSAGE(strprintf("run 7 #2: SWAP probe at a Stressed house, %s signature, %-26s %6d us median, refused %s, DoS %d",
+                                     fGoodSig ? "valid" : "bad", strName, fnMedian(v), strReason, nDoS));
+        // S1X-65 commit 1: the holder's signature first. A bad one is refused before the spread's capital read; a valid one
+        // (the holder's own notes: standing) reaches the spread predicate and is refused there.
+        BOOST_CHECK_EQUAL(strReason, fGoodSig ? "bad-note-swap-spread-owed" : "bad-note-swap-sig");
+        if (fGoodSig)
+            BOOST_CHECK_EQUAL(nDoS, 0);
+        return fnMedian(v);
+    };
+    fnSwapProbe("3 partners x 1 tranche", hSmall);
+    fnSwapProbe("64 x 64 tranches", hDistinct);
+    fnSwapProbe("64 x 3 (a year, merged)", hYear);
+    fnSwapProbe("64 x 11 (five years, merged)", hFive);
+    {
+        const int64_t nBad = fnSwapProbe("64 x 64 tranches", hDistinct, false);
+        BOOST_TEST_MESSAGE(strprintf("run 7 #2: the bad-signature SWAP at the 64 x 64 house is refused in %d us, before any capital read", nBad));
+    }
+
+    // EXIT, the insider (partner 1's own signature), refused at the cap: CheckHouseOperation as ATMP calls it.
+    auto fnExitProbe = [&](const std::string& strName, CHouse h, const std::vector<CKey>& vKey) {
+        h.nMintedUnits = 1000000000000ULL;   // above any capacity here
+        BOOST_REQUIRE_MESSAGE(HouseEffectiveStatus(h, nHeight) == HOUSE_STATUS_OPEN, "setup: not Open: " + strName);
+        std::vector<int64_t> v;
+        std::string strReason;
+        for (int i = 0; i < 15; i++) {
+            HouseExit ex;
+            ex.nHouseID = h.nHouseID;
+            ex.nPartnerIndex = 1;
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+            mtx.nHouseOp = HOUSE_OP_EXIT;
+            mtx.nLockTime = (uint32_t)i;
+            mtx.vin.push_back(CTxIn(FreshOut()));
+            mtx.vout.emplace_back(COIN - 100000, FaP2PKH(0xe3));
+            mtx.vchHousePayload = FaSer(ex);
+            ex.vchPartnerSig = FaSign(vKey[1], HouseExitSigHash(CTransaction(mtx), h.houseID));
+            mtx.vchHousePayload = FaSer(ex);
+            const CTransaction tx(mtx);
+            auto fnGetHouse = [&h](uint32_t id, CHouse& out) { if (id != h.nHouseID) return false; out = h; return true; };
+            auto fnNoHash = [](const uint256&) { return false; };
+            auto fnNoClass = [](const std::string&) { return false; };
+            auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+            auto fnNoBlock = [](uint32_t, uint256&) { return false; };
+            CValidationState state;
+            CHouse houseOut;
+            g_fClockRecordMissing = false;
+            const int64_t t0 = GetTimeMicros();
+            const bool fOk = CheckHouseOperation(tx, state, nHeight, fnGetHouse, fnNoHash, fnNoClass, fnNoCoin, fnNoBlock,
+                                                 houseOut, true);
+            v.push_back(GetTimeMicros() - t0);
+            BOOST_REQUIRE_MESSAGE(!fOk, "run 7 #2: the EXIT probe was accepted (" + strName + ")");
+            BOOST_REQUIRE(!g_fClockRecordMissing);
+            strReason = state.GetRejectReason();
+        }
+        BOOST_TEST_MESSAGE(strprintf("run 7 #2: EXIT probe, insider, %-38s %6d us median, refused %s", strName, fnMedian(v),
+                                     strReason));
+        BOOST_CHECK_EQUAL(strReason, "bad-house-exit-cap");
+    };
+    fnExitProbe("3 partners x 1 tranche", hSmall, vSmall);
+    fnExitProbe("64 x 64 tranches", hDistinct, vBig);
+    fnExitProbe("64 x 3 (a year, merged)", hYear, vBig);
+    fnExitProbe("64 x 11 (five years, merged)", hFive, vBig);
+
+    // MINT with no reserve proofs, the approvers' (M = 2) signatures valid: the capital cap passes, the till cap (a second
+    // capital read) refuses it, bad-note-mint-under-reserved (DoS 0 on the mempool path, UF4-1).
+    auto fnMintProbe = [&](const std::string& strName, const CHouse& h, const std::vector<CKey>& vKey) {
+        BOOST_REQUIRE_MESSAGE(HouseEffectiveStatus(h, nHeight) == HOUSE_STATUS_OPEN, "setup: not Open: " + strName);
+        CKey keyHolder;
+        keyHolder.MakeNewKey(true);
+        std::vector<int64_t> v;
+        std::string strReason;
+        for (int i = 0; i < 15; i++) {
+            NoteMint mint;
+            mint.nHouseID = h.nHouseID;
+            mint.vUnits.push_back(1000);
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_NOTE_VERSION;
+            mtx.nNoteOp = NOTE_OP_MINT;
+            mtx.nLockTime = (uint32_t)i;
+            mtx.vin.push_back(CTxIn(FreshOut()));
+            mtx.vout.push_back(CTxOut(NOTE_DUST_VALUE, NoteScriptForPubKey(FaV(keyHolder.GetPubKey()))));
+            mtx.vchNotePayload = FaSer(mint);   // Stage 0 C1: the approvers sign the finished tx
+            const uint256 sighash = NoteMintSigHash(CTransaction(mtx), h.houseID);
+            for (uint32_t a = 0; a < h.nThresholdM; a++) {
+                mint.vApproverIndex.push_back(a);
+                mint.vApproverSig.push_back(FaSign(vKey[a], sighash));
+            }
+            mtx.vchNotePayload = FaSer(mint);
+            const CTransaction tx(mtx);
+            auto fnGetHouse = [&h](uint32_t id, CHouse& out) { if (id != h.nHouseID) return false; out = h; return true; };
+            auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+            auto fnNoBlock = [](uint32_t, uint256&) { return false; };
+            CValidationState state;
+            CHouse houseOut;
+            bool fChanged = false;
+            g_fClockRecordMissing = false;
+            const int64_t t0 = GetTimeMicros();
+            const bool fOk = CheckNoteOperation(tx, state, nHeight, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut,
+                                                fChanged, true);
+            v.push_back(GetTimeMicros() - t0);
+            BOOST_REQUIRE_MESSAGE(!fOk, "run 7 #2: the MINT probe was accepted (" + strName + ")");
+            BOOST_REQUIRE(!g_fClockRecordMissing);
+            strReason = state.GetRejectReason();
+        }
+        BOOST_TEST_MESSAGE(strprintf("run 7 #2: MINT probe, approvers valid, %-32s %6d us median, refused %s", strName,
+                                     fnMedian(v), strReason));
+        BOOST_CHECK_EQUAL(strReason, "bad-note-mint-under-reserved");
+    };
+    // DISCOUNT (testing 11-29, S1X-65's master-merge condition): the seller's and the approvers' (M = 2) signatures
+    // valid, no reserve proofs: the capital cap passes, the till cap (a second capital read today) refuses it,
+    // bad-bill-discount-reserve-cap. CheckBillOperation as ATMP calls it.
+    auto fnDiscountProbe = [&](const std::string& strName, const CHouse& h, const std::vector<CKey>& vKey) {
+        BOOST_REQUIRE_MESSAGE(HouseEffectiveStatus(h, nHeight) == HOUSE_STATUS_OPEN, "setup: not Open: " + strName);
+        CKey keySeller, keyDrawer, keyAcceptor;
+        keySeller.MakeNewKey(true); keyDrawer.MakeNewKey(true); keyAcceptor.MakeNewKey(true);
+        CBill bill;
+        bill.nBillID = 77;
+        bill.billID = GetRandHash();
+        bill.amount = 40000000;
+        bill.amountEscrow = 8000000;
+        bill.nIssuedHeight = (uint32_t)nHeight - 10;
+        bill.nMaturityHeight = (uint32_t)nHeight + 300;   // the term plus grace within regtest's collect window (600)
+        bill.nGraceBlocks = 50;
+        bill.vchDrawerPubKey = FaV(keyDrawer.GetPubKey());
+        bill.vchAcceptorPubKey = FaV(keyAcceptor.GetPubKey());
+        bill.vchHolderPubKey = FaV(keySeller.GetPubKey());
+        bill.status = BILL_STATUS_ACTIVE;
+        bill.nOwnerHouseID = 0;
+        std::vector<int64_t> v;
+        std::string strReason;
+        for (int i = 0; i < 15; i++) {
+            BillDiscount d;
+            d.nBillID = bill.nBillID;
+            d.nHouseID = h.nHouseID;
+            d.amountPrice = 1000;
+            d.amountFace = bill.amount;
+            d.nBillMaturityHeight = bill.nMaturityHeight;
+            d.nNoteOutputs = 1;
+            d.vUnits.push_back(1000);
+            d.vchCustodyPubKey = h.vchRedemptionDestPK;
+            d.nExpiryHeight = (uint32_t)nHeight + 100;
+            d.nPrevMintedUnits = h.nMintedUnits;
+            d.nPrevLoanBookFace = h.nLoanBookFace;
+            d.nPrevLoanWtMatHi = h.nLoanWtMatHi;
+            d.nPrevLoanWtMatLo = h.nLoanWtMatLo;
+            d.endorsement.vchFrom = bill.vchHolderPubKey;
+            d.endorsement.vchTo = h.vchRedemptionDestPK;
+            d.endorsement.nAtHeight = (uint32_t)nHeight;
+            d.endorsement.vchSig = FaSign(keySeller, BillEndorseSigHash(bill.billID, d.endorsement.vchFrom, d.endorsement.vchTo,
+                                                                        d.endorsement.nAtHeight, (uint32_t)bill.vEndorsement.size()));
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_BILL_VERSION;
+            mtx.nBillOp = BILL_OP_DISCOUNT;
+            mtx.nLockTime = (uint32_t)i;
+            mtx.vin.push_back(CTxIn(FreshOut()));   // the title coin
+            mtx.vin.push_back(CTxIn(FreshOut()));   // plain funding
+            mtx.vout.push_back(CTxOut(BILL_TITLE_VALUE, BillScriptForPubKey(h.vchRedemptionDestPK)));
+            mtx.vout.push_back(CTxOut(NOTE_DUST_VALUE, BillScriptForPubKey(bill.vchHolderPubKey)));
+            mtx.vchBillPayload = FaSer(d);   // Stage 0 C1: both authorities sign the finished tx
+            const uint256 sighash = BillDiscountSigHash(CTransaction(mtx), bill.billID, h.houseID);
+            d.vchSellerSig = FaSign(keySeller, sighash);
+            for (uint32_t a = 0; a < h.nThresholdM; a++) {
+                d.vApproverIndex.push_back(a);
+                d.vApproverSig.push_back(FaSign(vKey[a], sighash));
+            }
+            mtx.vchBillPayload = FaSer(d);
+            const CTransaction tx(mtx);
+            auto fnGetBill = [&bill](uint32_t id, CBill& out) { if (id != bill.nBillID) return false; out = bill; return true; };
+            auto fnNoBillHash = [](const uint256&) { return false; };
+            auto fnGetHouse = [&h](uint32_t id, CHouse& out) { if (id != h.nHouseID) return false; out = h; return true; };
+            auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+            auto fnNoBlock = [](uint32_t, uint256&) { return false; };
+            CValidationState state;
+            CBill billOut;
+            CHouse houseOut;
+            bool fChanged = false;
+            g_fClockRecordMissing = false;
+            const int64_t t0 = GetTimeMicros();
+            const bool fOk = CheckBillOperation(tx, state, nHeight, 100000, fnGetBill, fnNoBillHash, fnGetHouse, fnNoCoin,
+                                                fnNoBlock, billOut, houseOut, fChanged, true);
+            v.push_back(GetTimeMicros() - t0);
+            BOOST_REQUIRE_MESSAGE(!fOk, "run 7 #2: the DISCOUNT probe was accepted (" + strName + ")");
+            BOOST_REQUIRE(!g_fClockRecordMissing);
+            strReason = state.GetRejectReason();
+        }
+        BOOST_TEST_MESSAGE(strprintf("run 7 #2: DISCOUNT probe, approvers valid, %-28s %6d us median, refused %s", strName,
+                                     fnMedian(v), strReason));
+        BOOST_CHECK_EQUAL(strReason, "bad-bill-discount-reserve-cap");
+    };
+    fnDiscountProbe("3 partners x 1 tranche", hSmall, vSmall);
+    fnDiscountProbe("64 x 64 tranches", hDistinct, vBig);
+    fnDiscountProbe("64 x 3 (a year, merged)", hYear, vBig);
+    fnDiscountProbe("64 x 11 (five years, merged)", hFive, vBig);
+
+    fnMintProbe("3 partners x 1 tranche", hSmall, vSmall);
+    fnMintProbe("64 x 64 tranches", hDistinct, vBig);
+    fnMintProbe("64 x 3 (a year, merged)", hYear, vBig);
+    fnMintProbe("64 x 11 (five years, merged)", hFive, vBig);
+
+    // NET: after every house's approvers, CheckSettleNetOperation runs GoldParEligible per house (validation.cpp ~8445):
+    // one capital read each. Timed per house here (not a whole signed round); a round over k such houses pays k times this.
+    auto fnNetPerHouse = [&](const std::string& strName, const CHouse& h) {
+        std::vector<int64_t> v;
+        for (int i = 0; i < 15; i++) {
+            g_fClockRecordMissing = false;
+            const int64_t t0 = GetTimeMicros();
+            (void)GoldParEligible(h, nHeight);
+            v.push_back(GetTimeMicros() - t0);
+            BOOST_REQUIRE(!g_fClockRecordMissing);
+        }
+        BOOST_TEST_MESSAGE(strprintf("run 7 #2: NET, GoldParEligible per house, %-30s %6d us median", strName, fnMedian(v)));
+    };
+    fnNetPerHouse("3 partners x 1 tranche", hSmall);
+    fnNetPerHouse("64 x 64 tranches", hDistinct);
+    fnNetPerHouse("64 x 3 (a year, merged)", hYear);
+    fnNetPerHouse("64 x 11 (five years, merged)", hFive);
+
+    // GoldTillRatioBps alone at the Stressed 64 x 64 house (what the SWAP's spread predicate reaches).
+    {
+        CHouse h = hDistinct;
+        h.nMintedUnits = 1000000;
+        h.nProtestOpen = 1;
+        h.nProtestHeight = N - 5;
+        std::vector<int64_t> v;
+        for (int i = 0; i < 15; i++) {
+            const int64_t t0 = GetTimeMicros();
+            (void)GoldTillRatioBps(h, nHeight);
+            v.push_back(GetTimeMicros() - t0);
+        }
+        BOOST_TEST_MESSAGE(strprintf("run 7 #2: GoldTillRatioBps at the Stressed 64 x 64 house: %d us median", fnMedian(v)));
+    }
+    // The plain baseline for the record (ATMP on a plain v2 tx of the probe's size, refused at its unowned input).
+    Baseline(200);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -432,8 +432,11 @@ struct BillDiscount {
  * subrogation. Payment is base coin to P2PKH(holder) - no title spend and no
  * holder signature, which is the uncooperative-holder answer.
  *
- * Legal ONLY on a bill that is not house-held, so it mutates NO house record,
- * takes NO house slot and carries NO house priors. That restriction is what
+ * Legal ONLY on a bill that is not house-held, so it carries NO house priors.
+ * The one house effect is R5-2's: on a bill op 8 defaulted, the first recourse
+ * names the op-8 house, takes its slot, and (escrow form, while that house is
+ * Deferred or Insolvent) adds its coin to the house's vOutReserveLock. The
+ * not-house-held restriction is what
  * stops a single custody key from paying itself and walking an asset out of the
  * house's loan book, bypassing HCLAIM's quorum - and it puts the cure in the
  * historical cascade order: drawee, then escrow, then the endorser chain. */

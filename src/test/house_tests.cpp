@@ -16,6 +16,7 @@
 #include <note.h>
 #include <token.h>           // TokenClaimSigHash (UR-ext-13)
 #include <pool.h>            // Pool*SigHash (UR-ext-13 case 3)
+#include <random.h>
 #include <script/standard.h>
 #include <settle.h>          // SettleExchange, MAX_SETTLE_PAYLOAD (UR1-3: the EXCHANGE carries both approver sets)
 #include <streams.h>
@@ -29,7 +30,9 @@
 #include <validation.h>        // HouseOverdueBills, pbilltree
 #include <version.h>
 
+#include <algorithm>
 #include <functional>
+#include <limits>
 
 #include <boost/test/unit_test.hpp>
 
@@ -4415,6 +4418,719 @@ BOOST_AUTO_TEST_CASE(r5_13_house_cache_is_bounded_and_rereads_evicted_records)
     BOOST_CHECK_EQUAL(r.vOutEscrowChange.size(), 25000U);
     BOOST_CHECK(r.houseID == ArithToUint256(arith_uint256(0x513000 + 1)));
     BOOST_CHECK(r.vOutEscrowChange[24999] == COutPoint(ArithToUint256(arith_uint256((1ULL << 32) + 25000)), 24999 % 4));
+}
+
+// ===========================================================================
+// testing (2026-11-29): S1X-64 (Claude max run 7 #9; security 11-29: Medium, the S1X-3 / S1X-6 / S2X-6 class;
+// D-2026-11-29-1). A tail RECLAIM checks the capital only when N + D != 0 (validation.cpp ~5703), and EXIT compares N + D
+// with CapitalCapUnits, which subtracts what the house owes outside its notes (pending swaps, live shortfalls) and clamps
+// at 0 (~5297). So once every note is swapped (N = D = 0) a partner leaves while capacity is below what is still owed.
+// The fix (security): N + D + owed against the unclamped capacity at EXIT and RECLAIM. Capacity here is the test hook's,
+// 60,000 mg per ACTIVE partner (the hook sees the house after the exit, for EXIT). N = D = 0 throughout.
+// RECLAIM (the guard house: one active partner, the tail partner unlocked): owed 50,000 passes the cap (control); 100,000
+// pending in swaps, or a live 100,000 mg shortfall paid the block before, is refused bad-house-reclaim-cap.
+// EXIT by partner 1 of 2 (capacity after: 60,000): owed 50,000 passes (control); 100,000 pending or a live 100,000
+// shortfall is refused bad-house-exit-cap; with 3 active partners (120,000 after the exit) 100,000 pending passes.
+// The refused cases FAIL on master 8f44c298 (accepted); the controls pass before and after the fix.
+// ===========================================================================
+BOOST_AUTO_TEST_CASE(s1x_64_reclaim_and_exit_count_what_is_owed_with_no_notes_out)
+{
+    const int H = 20000;
+    const int64_t nLapse = (int64_t)Params().GetConsensus().GramAt(H).nShortfallLapseSecs / 600;
+    BOOST_REQUIRE(nLapse > 0);
+    const auto fnPrev = g_fnCapitalForChecksTestOverride;
+    g_fnCapitalForChecksTestOverride = [](const CHouse& h, int, CHouseCapital& cap) {
+        cap.nEscrowMg = cap.nCapacityMg = 60000 * (uint64_t)h.ActivePartnerCount();
+        cap.nTillMg = 100 * cap.nCapacityMg;
+    };
+    struct Case { const char* name; uint64_t nPending; uint64_t nShortfall; bool fRefuse; int nActive; };
+    auto fnUnits = [&](CUnitsView& units, uint32_t nHouseID, const Case& c) {
+        if (c.nPending)
+            units.Put(SwapPendingKey(nHouseID), c.nPending);
+        if (c.nShortfall) {
+            CShortfallLedger led;
+            led.vEntry.push_back(std::make_pair(ClockAtHeight(H - 1), c.nShortfall));
+            units.Put(ShortfallLedgerKey(nHouseID), led);
+        }
+    };
+
+    // RECLAIM
+    const Case reclaimCases[] = {{"control, 50,000 pending (under capacity)", 50000, 0, false, 1},
+                                 {"100,000 pending in swaps, capacity 60,000", 100000, 0, true, 1},
+                                 {"a live 100,000 mg shortfall, capacity 60,000", 0, 100000, true, 1}};
+    for (const Case& c : reclaimCases) {
+        CHouse house = MakeGuardHouse();
+        house.nLastAttestHeight = H;                                     // fresh: effectively Open at H
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
+        BOOST_REQUIRE_EQUAL(house.nMintedUnits, 0u);
+        BOOST_REQUIRE_EQUAL(house.nDepositUnits, 0u);
+        BOOST_REQUIRE_EQUAL(house.ActivePartnerCount(), 1);
+        CUnitsView units(nullptr);
+        fnUnits(units, house.nHouseID, c);
+        UnitsCheckScope scope(&units);
+        BOOST_REQUIRE_EQUAL((uint64_t)HouseOwedOutsideNotesMg(house, H), c.nPending + c.nShortfall);   // the case is what it says
+
+        auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
+        auto fnGetCoin = [&](const COutPoint& o, Coin& coin) {
+            if (o == COutPoint(uint256S("a1"), 0)) { coin = GuardEscrowCoin(house.nHouseID, HOUSE_MIN_PLEDGE); return true; }
+            return false;
+        };
+        CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0), &house.houseID);
+        CValidationState state; CHouse houseOut;
+        const bool fOk = CheckHouseOperation(CTransaction(mtx), state, H, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin,
+                                             GuardNoBlock, houseOut);
+        const std::string strReason = state.GetRejectReason();
+        if (c.fRefuse)
+            BOOST_CHECK_MESSAGE(!fOk && strReason == "bad-house-reclaim-cap",
+                                std::string("S1X-64 RECLAIM (") + c.name + "): a tail partner took its pledge back from a "
+                                "house with no notes out whose capacity is below what it still owes (got: " +
+                                (fOk ? std::string("accepted") : strReason) + ")");
+        else
+            BOOST_CHECK_MESSAGE(fOk, std::string("S1X-64 RECLAIM control (") + c.name + "): refused " + strReason);
+    }
+
+    // EXIT
+    const Case exitCases[] = {{"control, 50,000 pending, capacity after the exit 60,000", 50000, 0, false, 2},
+                              {"100,000 pending, capacity after the exit 60,000", 100000, 0, true, 2},
+                              {"a live 100,000 mg shortfall, capacity after the exit 60,000", 0, 100000, true, 2},
+                              {"control, 100,000 pending, 3 partners (capacity after the exit 120,000)", 100000, 0, false, 3}};
+    for (const Case& c : exitCases) {
+        CHouse house = MakeGuardHouse();
+        house.nLastAttestHeight = H;
+        house.vPartner.clear();
+        std::vector<CKey> keys(c.nActive);
+        for (int i = 0; i < c.nActive; i++) {
+            keys[i].MakeNewKey(true);
+            const CPubKey pub = keys[i].GetPubKey();
+            HousePartner p;
+            p.vchPubKey.assign(pub.begin(), pub.end());
+            p.amountPledge = HOUSE_MIN_PLEDGE;
+            p.vOutPledge.push_back(COutPoint(uint256S(strprintf("c%d", i)), 0));
+            p.status = HOUSE_PARTNER_ACTIVE;
+            house.vPartner.push_back(p);
+        }
+        house.nThresholdM = 1;
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
+        CUnitsView units(nullptr);
+        fnUnits(units, house.nHouseID, c);
+        UnitsCheckScope scope(&units);
+        BOOST_REQUIRE_EQUAL((uint64_t)HouseOwedOutsideNotesMg(house, H), c.nPending + c.nShortfall);
+
+        CMutableTransaction mtx = MakeHouseOpTx(HOUSE_OP_EXIT, CDataStream(SER_NETWORK, PROTOCOL_VERSION));
+        HouseExit ex;
+        ex.nHouseID = house.nHouseID;
+        ex.nPartnerIndex = 1;
+        { CDataStream s0(SER_NETWORK, PROTOCOL_VERSION); s0 << ex; mtx.vchHousePayload.assign(s0.begin(), s0.end()); }   // Stage 0 C1
+        BOOST_REQUIRE(keys[1].Sign(HouseExitSigHash(CTransaction(mtx), house.houseID), ex.vchPartnerSig));
+        { CDataStream s1(SER_NETWORK, PROTOCOL_VERSION); s1 << ex; mtx.vchHousePayload.assign(s1.begin(), s1.end()); }
+        auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
+        auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+        CValidationState state; CHouse houseOut;
+        const bool fOk = CheckHouseOperation(CTransaction(mtx), state, H, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin,
+                                             GuardNoBlock, houseOut);
+        const std::string strReason = state.GetRejectReason();
+        if (c.fRefuse)
+            BOOST_CHECK_MESSAGE(!fOk && strReason == "bad-house-exit-cap",
+                                std::string("S1X-64 EXIT (") + c.name + "): an active partner left a house with no notes out "
+                                "whose capacity after the exit is below what it still owes (got: " +
+                                (fOk ? std::string("accepted") : strReason) + ")");
+        else
+            BOOST_CHECK_MESSAGE(fOk, std::string("S1X-64 EXIT control (") + c.name + "): refused " + strReason);
+    }
+    g_fnCapitalForChecksTestOverride = fnPrev;
+}
+
+// ===========================================================================
+// testing (2026-11-29): S1X-65 (b) (Claude max run 7 #2; security 11-29: Medium, A; D-2026-11-29-1: "give TOPUP the same
+// 0.1 ECX minimum REGISTER and ADMIT already have"). TOPUP takes any vout[0] > 0 (house.cpp ~839), which lets a house build
+// 64 x 64 = 4,096 dust tranches. Fix-agnostic about where the minimum lands: a TOPUP below HOUSE_MIN_PLEDGE must be
+// refused by CheckTransaction or by the contextual check; one at exactly HOUSE_MIN_PLEDGE must pass both.
+// The below-minimum cases FAIL on master 8f44c298 (accepted by both).
+// ===========================================================================
+BOOST_AUTO_TEST_CASE(s1x_65_topup_needs_the_minimum_pledge)
+{
+    const int H = 20000;
+    CKey key; key.MakeNewKey(true);
+    const CPubKey pub = key.GetPubKey();
+    CHouse house = MakeGuardHouse();
+    house.nLastAttestHeight = H;
+    house.vPartner[0].vchPubKey.assign(pub.begin(), pub.end());
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
+    BOOST_REQUIRE(house.vPartner[0].status == HOUSE_PARTNER_ACTIVE);
+    auto fnBuild = [&](CAmount nValue) {
+        HouseTopup topup;
+        topup.nHouseID = house.nHouseID;
+        topup.nPartnerIndex = 0;
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+        mtx.nHouseOp = HOUSE_OP_TOPUP;
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("0f01"), 0)));
+        mtx.vout.push_back(CTxOut(nValue, HouseEscrowScript(house.houseID)));
+        mtx.vout.push_back(CTxOut(1 * COIN, GetScriptForDestination(CKeyID())));
+        { CDataStream s0(SER_NETWORK, PROTOCOL_VERSION); s0 << topup; mtx.vchHousePayload.assign(s0.begin(), s0.end()); }   // Stage 0 C1
+        BOOST_REQUIRE(key.Sign(HouseTopupSigHash(CTransaction(mtx), house.houseID), topup.vchSig));
+        { CDataStream s1(SER_NETWORK, PROTOCOL_VERSION); s1 << topup; mtx.vchHousePayload.assign(s1.begin(), s1.end()); }
+        return CTransaction(mtx);
+    };
+    auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
+    auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+    auto fnReject = [&](const CTransaction& tx) {
+        CValidationState s1;
+        if (!CheckTransaction(tx, s1))
+            return "CheckTransaction: " + s1.GetRejectReason();
+        CValidationState s2; CHouse houseOut;
+        if (!CheckHouseOperation(tx, s2, H, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut))
+            return "contextual: " + s2.GetRejectReason();
+        return std::string();
+    };
+    // Controls: exactly the minimum, and well above it.
+    for (const CAmount v : {HOUSE_MIN_PLEDGE, 5 * HOUSE_MIN_PLEDGE}) {
+        const std::string r = fnReject(fnBuild(v));
+        BOOST_CHECK_MESSAGE(r.empty(), strprintf("S1X-65 TOPUP control (%d sats): refused %s", v, r));
+    }
+    // The rule: below the minimum is refused (dust, and one sat short).
+    for (const CAmount v : {(CAmount)1, (CAmount)1000, HOUSE_MIN_PLEDGE - 1}) {
+        const std::string r = fnReject(fnBuild(v));
+        BOOST_CHECK_MESSAGE(!r.empty(), strprintf("S1X-65: a TOPUP of %d sats (below HOUSE_MIN_PLEDGE %d) was accepted: "
+                                                  "dust top-ups build the 4,096 tranches every capital check walks", v,
+                                                  HOUSE_MIN_PLEDGE));
+    }
+}
+
+// ===========================================================================
+// testing (2026-11-29): S1X-65 (c), same results. The fix makes the capital check cheaper (one pass over the tranches,
+// the clock reads hoisted); it must not change a single result. An independent model of the ramp, written from GOLD_B §5
+// and the code's stated rule, against HouseCapitalForChecks on 400 random houses on a real clock (a ClockAt record per
+// height with stalls and jumps, so clock blocks differ from heights; the main ramp period of 25,920 clock blocks):
+//  - each ACTIVE partner's tranches count in order while their running sum stays within the partner's pledge; a
+//    tranche that would pass it is skipped; what the counted tranches leave of the pledge counts from registration;
+//  - a counted amount is floor(sats x 1000 / A30) mg (A30 = the house's highest ask, here the rate hook, random), times
+//    m = 2^p up to the floor's limit (10000 / nCapitalMinBps), p = whole ramp periods of clock blocks since the latest of
+//    the tranche's start, the house's last protest and the end of its last suspension (0 if that is not before the check);
+//  - the clock of height h is the active time recorded for h - 1, in 600 s blocks (0 at heights 0 and 1);
+//  - escrow = floor(active pledges x 1000 / A30); till = floor(till x 1000 / A30).
+// Passes on master 8f44c298 and must pass after the fix.
+// ===========================================================================
+BOOST_AUTO_TEST_CASE(s1x_65_capital_check_matches_an_independent_ramp_model)
+{
+    // The real clock and ramp: no capital hook, no block clock (test_bitcoin.cpp sets both for every unit test).
+    const auto fnCapPrev = g_fnCapitalForChecksTestOverride;
+    const uint64_t nRatePrev = g_nHouseRateTestOverride;
+    const bool fClockPrev = g_fClockIsHeightForTests;
+    const bool fParamsClockPrev = Params().GetConsensus().fClockIsHeight;
+    g_fnCapitalForChecksTestOverride = nullptr;
+    g_fClockIsHeightForTests = false;
+    UpdateClockIsHeight(false);
+
+    FastRandomContext rng(uint256S("5165"));
+    const int nTop = 70000;
+    // The clock: active seconds per block mostly 600, with stalls (0), fast blocks and jumps.
+    std::vector<int64_t> vActive(nTop + 1, 0);   // vActive[h] = the active time recorded for height h
+    {
+        int64_t t = 1000000;
+        for (int h = 1; h <= nTop; h++) {
+            const uint32_t r = rng.randrange(100);
+            t += r < 10 ? 0 : r < 20 ? 300 : r < 80 ? 600 : r < 95 ? 1800 : 600 * (int64_t)(10 + rng.randrange(200));
+            vActive[h] = t;
+        }
+    }
+    CUnitsView units(nullptr);
+    for (int h = 1; h <= nTop; h++) {
+        CClockAt at;
+        at.nActive = at.nMono = vActive[h];
+        units.Put(ClockAtKey((uint32_t)h), at);
+    }
+    CChainClock clock;
+    clock.nHeight = (uint32_t)nTop;
+    clock.nMonoTime = clock.nActiveTime = vActive[nTop];
+    units.Put(ChainClockKey(), clock);
+    UnitsCheckScope scope(&units);
+
+    auto fnClock = [&](int64_t h) -> int64_t { return h <= 1 ? 0 : vActive[h - 1] / 600; };   // the model's own reading
+    int nChecked = 0, nMultiples[5] = {0, 0, 0, 0, 0};
+    for (int k = 0; k < 400; k++) {
+        const int nHeight = 1000 + (int)rng.randrange(nTop - 1000);   // the check's height (records exist below it)
+        const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
+        const uint64_t nMaxMultiple = std::max<uint64_t>(1, 10000 / std::max<uint32_t>(1, gp.nCapitalMinBps));
+        const uint64_t nAsk = 1000 + rng.randrange(400000);
+        g_nHouseRateTestOverride = nAsk;
+
+        CHouse h;
+        h.nHouseID = 100 + k;
+        h.houseID = GetRandHash();
+        h.nTier = HOUSE_TIER_MULTI_PARTNER;
+        h.status = HOUSE_STATUS_OPEN;
+        h.nRegisteredHeight = 1 + (uint32_t)rng.randrange(nHeight / 2);
+        auto fnRandHeight = [&]() { return h.nRegisteredHeight + (uint32_t)rng.randrange(nHeight - h.nRegisteredHeight + 2); };   // up to nHeight + 1
+        const uint32_t r1 = rng.randrange(3), r2 = rng.randrange(3);
+        h.nProtestHeight = r1 == 0 ? 0 : fnRandHeight();
+        h.nDeferEndedHeight = r2 == 0 ? 0 : fnRandHeight();
+        const int nPartners = 1 + (int)rng.randrange(8);
+        for (int i = 0; i < nPartners; i++) {
+            HousePartner p;
+            p.vchPubKey = std::vector<unsigned char>(33, 0x02);
+            p.status = rng.randrange(4) == 0 ? HOUSE_PARTNER_TAIL : HOUSE_PARTNER_ACTIVE;
+            const int nTr = (int)rng.randrange(12);
+            CAmount sum = 0;
+            for (int t = 0; t < nTr; t++) {
+                const CAmount a = rng.randrange(8) == 0 ? (CAmount)(1 + rng.randrange(100000)) : HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(5 * COIN);
+                h.vEscrowTranche.emplace_back((uint32_t)i, a, fnRandHeight());
+                sum += a;
+            }
+            // The pledge: the tranches' sum, more (an old record's part from registration) or less (the skip rule).
+            const uint32_t r3 = rng.randrange(3);
+            p.amountPledge = r3 == 0 ? sum : r3 == 1 ? sum + (CAmount)rng.randrange(3 * COIN) : (CAmount)rng.randrange(sum + 1);
+            h.vPartner.push_back(p);
+        }
+        // Tranches arrive in any order across partners (as TOPUPs interleave).
+        for (size_t t = h.vEscrowTranche.size(); t > 1; t--)
+            std::swap(h.vEscrowTranche[t - 1], h.vEscrowTranche[rng.randrange(t)]);
+        const CAmount nTill = rng.randrange(2) ? 0 : (CAmount)rng.randrange(500 * COIN);
+
+        // The model.
+        auto fnMg = [&](CAmount sats) -> uint64_t {
+            if (sats <= 0) return 0;
+            const unsigned __int128 v = (unsigned __int128)(uint64_t)sats * 1000 / nAsk;
+            return v > (unsigned __int128)MAX_MONEY ? (uint64_t)MAX_MONEY : (uint64_t)v;
+        };
+        auto fnMultiple = [&](uint32_t nSince) -> uint64_t {
+            const uint32_t nClean = std::max(nSince, std::max(h.nProtestHeight, h.nDeferEndedHeight));
+            int64_t nClockBlocks = 0;
+            if ((int64_t)nHeight > (int64_t)nClean)
+                nClockBlocks = std::max<int64_t>(0, fnClock(nHeight) - fnClock(nClean));
+            const int64_t p = gp.nRampPeriodBlocks ? nClockBlocks / gp.nRampPeriodBlocks : 63;
+            uint64_t m = 1;
+            for (int64_t j = 0; j < p && m < nMaxMultiple; j++)
+                m *= 2;
+            const uint64_t mOut = std::min(m, nMaxMultiple);
+            nMultiples[mOut >= 10 ? 4 : mOut >= 8 ? 3 : mOut >= 4 ? 2 : mOut >= 2 ? 1 : 0]++;
+            return mOut;
+        };
+        unsigned __int128 nModelCap = 0;
+        CAmount nModelActive = 0;
+        for (size_t i = 0; i < h.vPartner.size(); i++) {
+            if (h.vPartner[i].status != HOUSE_PARTNER_ACTIVE)
+                continue;
+            nModelActive += h.vPartner[i].amountPledge;
+            CAmount counted = 0;
+            for (const CEscrowTranche& tr : h.vEscrowTranche) {
+                if (tr.nPartner != i)
+                    continue;
+                if (counted + tr.amount > h.vPartner[i].amountPledge)
+                    continue;   // past the pledge: skipped
+                counted += tr.amount;
+                if (tr.amount > 0)
+                    nModelCap += (unsigned __int128)fnMg(tr.amount) * fnMultiple(tr.nStartHeight);
+            }
+            if (h.vPartner[i].amountPledge - counted > 0)
+                nModelCap += (unsigned __int128)fnMg(h.vPartner[i].amountPledge - counted) * fnMultiple(h.nRegisteredHeight);
+        }
+        const uint64_t nModelCapacity = (uint64_t)std::min<unsigned __int128>(nModelCap, std::numeric_limits<uint64_t>::max());
+
+        CHouseCapital cap;
+        g_fClockRecordMissing = false;
+        BOOST_REQUIRE(HouseCapitalForChecks(h, nHeight, nTill, cap));
+        BOOST_REQUIRE(!g_fClockRecordMissing);
+        BOOST_CHECK_MESSAGE(cap.nCapacityMg == nModelCapacity,
+                            strprintf("S1X-65 same results, house %d at height %d: HouseCapitalForChecks capacity %u mg, the "
+                                      "model %u mg (%u partners, %u tranches, protest %u, suspension end %u, A30 %u)",
+                                      k, nHeight, cap.nCapacityMg, nModelCapacity, (unsigned)h.vPartner.size(),
+                                      (unsigned)h.vEscrowTranche.size(), h.nProtestHeight, h.nDeferEndedHeight, nAsk));
+        BOOST_CHECK_EQUAL(cap.nEscrowMg, fnMg(nModelActive));
+        BOOST_CHECK_EQUAL(cap.nTillMg, fnMg(nTill));
+        nChecked++;
+    }
+    BOOST_TEST_MESSAGE(strprintf("S1X-65 same results: %d houses; counted amounts by multiple 1x %d, 2x %d, 4x %d, 8x %d, 10x %d",
+                                 nChecked, nMultiples[0], nMultiples[1], nMultiples[2], nMultiples[3], nMultiples[4]));
+    // The model must have seen every multiple, or it tests less than it says.
+    for (int j = 0; j < 5; j++)
+        BOOST_CHECK_MESSAGE(nMultiples[j] > 0, strprintf("S1X-65 same results: no counted amount at multiple class %d", j));
+
+    g_fnCapitalForChecksTestOverride = fnCapPrev;
+    g_nHouseRateTestOverride = nRatePrev;
+    g_fClockIsHeightForTests = fClockPrev;
+    UpdateClockIsHeight(fParamsClockPrev);
+}
+
+// ===========================================================================
+// testing (2026-11-29): S1X-65 commit 2 (f68bd364; D-2026-11-29-1; security 11-29), the TOPUP merge. While a partner's
+// newest tranche is under one ramp period old (clock blocks since its own start), a TOPUP must merge into it at the
+// amount-weighted start rounded up; once it is a period old a merge is refused and the TOPUP adds a tranche.
+// An independent model (its own clock reading, newest-tranche lookup and weighted start; no node helper) replays random
+// TOPUP sequences on 60 houses on a real clock (stalls, jumps; the main ramp period). Each TOPUP is built with the priors
+// the model chooses and connected through CheckHouseOperation; after every op the node's tranches must equal the model's,
+// the opposite choice must be refused with its reason (merge-required / merge-not-young), and a wrong prior refused
+// merge-prior. At the end HouseCapitalForChecks must equal the model's capacity at later heights, with protests and a
+// suspension end resetting the ramp.
+// The bounds (security accepted the loosening 11-29; m(s) = the multiple at a later height H of a tranche starting at s,
+// with nClean = max(s, the house's last protest or suspension end), up to the floor's cap), for every merge, chained ones
+// included, at many later heights (random, and either side of each part's period boundaries):
+//   1. s_old <= s_w <= s_new, so (a_old + a_new) m(s_new) <= (a_old + a_new) m(s_w) <= (a_old + a_new) m(s_old);
+//   2. (a_old + a_new) m(s_w) <= a_old m(s_old) + 2 a_new m(s_new)   (m(s_old) <= 2 m(s_new): under a period apart).
+// In sats, so mg rounding can't trip them. "A merge never raises capacity" (a_old m(s_old) + a_new m(s_new)) is false for
+// a step multiple; how often it breaks is counted and printed, not asserted.
+// ===========================================================================
+BOOST_AUTO_TEST_CASE(s1x65_topup_merge_replay_matches_an_independent_model)
+{
+    const auto fnCapPrev = g_fnCapitalForChecksTestOverride;
+    const uint64_t nRatePrev = g_nHouseRateTestOverride;
+    const bool fClockPrev = g_fClockIsHeightForTests;
+    const bool fParamsClockPrev = Params().GetConsensus().fClockIsHeight;
+    g_fnCapitalForChecksTestOverride = nullptr;
+    g_fClockIsHeightForTests = false;
+    UpdateClockIsHeight(false);
+
+    FastRandomContext rng(uint256S("51650002"));
+    const int nTop = 120000;
+    std::vector<int64_t> vActive(nTop + 1, 0);
+    {
+        int64_t t = 2000000;
+        for (int h = 1; h <= nTop; h++) {
+            const uint32_t r = rng.randrange(100);
+            t += r < 10 ? 0 : r < 20 ? 300 : r < 80 ? 600 : r < 95 ? 1800 : 600 * (int64_t)(10 + rng.randrange(200));
+            vActive[h] = t;
+        }
+    }
+    CUnitsView units(nullptr);
+    for (int h = 1; h <= nTop; h++) {
+        CClockAt at;
+        at.nActive = at.nMono = vActive[h];
+        units.Put(ClockAtKey((uint32_t)h), at);
+    }
+    CChainClock clock;
+    clock.nHeight = (uint32_t)nTop;
+    clock.nMonoTime = clock.nActiveTime = vActive[nTop];
+    units.Put(ChainClockKey(), clock);
+    UnitsCheckScope scope(&units);
+
+    // The model's clock: block h is read at the active time recorded for h - 1, in 600 s clock blocks (0 at heights 0, 1).
+    auto clk = [&](int64_t h) -> int64_t { return h <= 1 ? 0 : vActive[h - 1] / 600; };
+    auto since = [&](int64_t nFrom, int64_t nTo) -> int64_t { return nTo > nFrom ? std::max<int64_t>(0, clk(nTo) - clk(nFrom)) : 0; };
+    auto firstAtLeast = [&](int64_t nClockTarget) -> int64_t {   // the lowest height whose clock reaches the target
+        int64_t lo = 1, hi = nTop;
+        if (clk(hi) < nClockTarget) return nTop + 1;
+        while (lo < hi) { const int64_t mid = (lo + hi) / 2; if (clk(mid) >= nClockTarget) hi = mid; else lo = mid + 1; }
+        return lo;
+    };
+    auto multiple = [&](int64_t s, int64_t X, int64_t H) -> uint64_t {
+        const Consensus::GramParams& g = Params().GetConsensus().GramAt((int)H);
+        const uint64_t nMax = std::max<uint64_t>(1, 10000 / std::max<uint32_t>(1, g.nCapitalMinBps));
+        const int64_t p = g.nRampPeriodBlocks ? since(std::max(s, X), H) / g.nRampPeriodBlocks : 63;
+        uint64_t m = 1;
+        for (int64_t j = 0; j < p && m < nMax; j++) m *= 2;
+        return std::min(m, nMax);
+    };
+
+    struct MTranche { uint32_t nPartner; CAmount amount; uint32_t nStart; };
+    struct Merge { CAmount aOld; uint32_t sOld; CAmount aNew; uint32_t sNew; uint32_t sW; };
+    std::vector<Merge> vMerge;
+    int nNew = 0, nChained = 0, nRefusals = 0;
+    for (int k = 0; k < 60; k++) {
+        const uint64_t nAsk = 1000 + rng.randrange(400000);
+        g_nHouseRateTestOverride = nAsk;
+        const int nPartners = 1 + (int)rng.randrange(4);
+        std::vector<CKey> vKey(nPartners);
+        CHouse house;
+        house.nHouseID = 500 + k;
+        house.houseID = GetRandHash();
+        house.nTier = nPartners > 1 ? HOUSE_TIER_MULTI_PARTNER : HOUSE_TIER_BONDED_SOLO;
+        house.nThresholdM = 1;
+        house.strClassID = strprintf("s1x65m%d", k);
+        house.nDenomMgGold = 1000;
+        house.status = HOUSE_STATUS_OPEN;
+        int h = 2 + (int)rng.randrange(20000);
+        house.nRegisteredHeight = (uint32_t)h;
+        std::vector<MTranche> vModel;
+        for (int i = 0; i < nPartners; i++) {   // REGISTER: one tranche per partner at the registration height
+            vKey[i].MakeNewKey(true);
+            const CPubKey pub = vKey[i].GetPubKey();
+            HousePartner p;
+            p.vchPubKey.assign(pub.begin(), pub.end());
+            p.status = HOUSE_PARTNER_ACTIVE;
+            p.amountPledge = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(3 * COIN);
+            p.vOutPledge.push_back(COutPoint(GetRandHash(), 0));
+            house.vPartner.push_back(p);
+            house.vEscrowTranche.emplace_back((uint32_t)i, p.amountPledge, (uint32_t)h);
+            vModel.push_back({(uint32_t)i, p.amountPledge, (uint32_t)h});
+        }
+        const int nOps = 10 + (int)rng.randrange(30);
+        for (int op = 0; op < nOps; op++) {
+            const uint32_t g = rng.randrange(10);
+            h += g < 6 ? 1 + (int)rng.randrange(200) : g < 8 ? 500 + (int)rng.randrange(3000) : 3000 + (int)rng.randrange(15000);
+            if (h >= nTop - 10) break;
+            house.nLastAttestHeight = (uint32_t)(h - 1);   // attesting: Open throughout
+            if (rng.randrange(8) == 0) house.nProtestHeight = (uint32_t)(h - (int)rng.randrange(5));   // a protest, paid
+            if (rng.randrange(10) == 0) house.nDeferEndedHeight = (uint32_t)(h - (int)rng.randrange(5));   // a suspension, ended
+            const uint32_t pIdx = rng.randrange(nPartners);
+            if (house.vPartner[pIdx].vOutPledge.size() >= MAX_HOUSE_PLEDGE_OUTPOINTS) continue;
+            const CAmount a = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(5 * COIN);
+
+            // The model's choice.
+            int nNewest = -1;
+            for (int t = (int)vModel.size() - 1; t >= 0; t--)
+                if (vModel[t].nPartner == pIdx) { nNewest = t; break; }
+            const uint32_t nPeriod = Params().GetConsensus().GramAt(h).nRampPeriodBlocks;
+            const bool fYoung = nNewest >= 0 && nPeriod != 0 && since(vModel[nNewest].nStart, h) < (int64_t)nPeriod;
+            CAmount priorA = 0; uint32_t priorS = 0, sW = 0;
+            if (fYoung) {
+                priorA = vModel[nNewest].amount; priorS = vModel[nNewest].nStart;
+                const unsigned __int128 num = (unsigned __int128)(uint64_t)priorA * priorS + (unsigned __int128)(uint64_t)a * (uint32_t)h;
+                const unsigned __int128 den = (unsigned __int128)(uint64_t)(priorA + a);
+                sW = (uint32_t)((num + den - 1) / den);
+            }
+
+            auto fnTx = [&](CAmount amountMergePrior, uint32_t nMergePriorStart) {
+                HouseTopup topup;
+                topup.nHouseID = house.nHouseID;
+                topup.nPartnerIndex = pIdx;
+                topup.amountMergePrior = amountMergePrior;
+                topup.nMergePriorStart = nMergePriorStart;
+                CMutableTransaction mtx;
+                mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+                mtx.nHouseOp = HOUSE_OP_TOPUP;
+                mtx.vin.push_back(CTxIn(COutPoint(GetRandHash(), 0)));
+                mtx.vout.push_back(CTxOut(a, HouseEscrowScript(house.houseID)));
+                mtx.vout.push_back(CTxOut(1 * COIN, GetScriptForDestination(CKeyID())));
+                { CDataStream s0(SER_NETWORK, PROTOCOL_VERSION); s0 << topup; mtx.vchHousePayload.assign(s0.begin(), s0.end()); }   // Stage 0 C1
+                BOOST_REQUIRE(vKey[pIdx].Sign(HouseTopupSigHash(CTransaction(mtx), house.houseID), topup.vchSig));
+                { CDataStream s1(SER_NETWORK, PROTOCOL_VERSION); s1 << topup; mtx.vchHousePayload.assign(s1.begin(), s1.end()); }
+                return CTransaction(mtx);
+            };
+            auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
+            auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+            auto fnCheck = [&](const CTransaction& tx, CHouse& houseOut) {
+                CValidationState state;
+                g_fClockRecordMissing = false;
+                const bool fOk = CheckHouseOperation(tx, state, h, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin,
+                                                     GuardNoBlock, houseOut);
+                BOOST_REQUIRE(!g_fClockRecordMissing);
+                return fOk ? std::string() : state.GetRejectReason();
+            };
+
+            // The opposite choice, and a wrong prior, are refused with their reasons.
+            {
+                CHouse hOut;
+                if (fYoung) {
+                    BOOST_CHECK_EQUAL(fnCheck(fnTx(0, 0), hOut), "bad-house-topup-merge-required");
+                    BOOST_CHECK_EQUAL(fnCheck(fnTx(priorA + 1, priorS), hOut), "bad-house-topup-merge-prior");
+                    nRefusals += 2;
+                } else if (nNewest >= 0) {
+                    BOOST_CHECK_EQUAL(fnCheck(fnTx(vModel[nNewest].amount, vModel[nNewest].nStart), hOut),
+                                      "bad-house-topup-merge-not-young");
+                    nRefusals++;
+                }
+            }
+            // The model's choice is accepted, and the node's tranches become the model's.
+            CHouse houseOut;
+            const std::string r = fnCheck(fnTx(priorA, priorS), houseOut);
+            BOOST_REQUIRE_MESSAGE(r.empty(), strprintf("S1X-65 merge replay, house %d op %d at height %d (%s): the model's TOPUP "
+                                                       "was refused %s", k, op, h, fYoung ? "merge" : "new tranche", r));
+            house = houseOut;
+            if (fYoung) {
+                const bool fChain = vMerge.size() && std::any_of(vMerge.begin(), vMerge.end(), [&](const Merge& m) {
+                    return m.sW == priorS && m.aOld + m.aNew == priorA; });
+                if (fChain) nChained++;
+                vMerge.push_back({priorA, priorS, a, (uint32_t)h, sW});
+                vModel[nNewest].amount += a;
+                vModel[nNewest].nStart = sW;
+            } else {
+                vModel.push_back({pIdx, a, (uint32_t)h});
+                nNew++;
+            }
+            BOOST_REQUIRE_EQUAL(house.vEscrowTranche.size(), vModel.size());
+            for (size_t t = 0; t < vModel.size(); t++) {
+                const CEscrowTranche& tr = house.vEscrowTranche[t];
+                BOOST_CHECK_MESSAGE(tr.nPartner == vModel[t].nPartner && tr.amount == vModel[t].amount &&
+                                    tr.nStartHeight == vModel[t].nStart,
+                                    strprintf("S1X-65 merge replay, house %d op %d, tranche %u: node (%u, %d, %u), model (%u, %d, %u)",
+                                              k, op, (unsigned)t, tr.nPartner, tr.amount, tr.nStartHeight, vModel[t].nPartner,
+                                              vModel[t].amount, vModel[t].nStart));
+            }
+        }
+        // Capacity at later heights: the node's walk against the model's (every pledge here is its tranches' sum).
+        for (int j = 0; j < 4; j++) {
+            const int H = std::min(nTop - 1, h + (int)rng.randrange(40000));
+            unsigned __int128 nModelCap = 0;
+            for (const MTranche& t : vModel) {
+                const unsigned __int128 mg = (unsigned __int128)(uint64_t)t.amount * 1000 / nAsk;
+                nModelCap += mg * multiple(t.nStart, std::max<int64_t>(house.nProtestHeight, house.nDeferEndedHeight), H);
+            }
+            CHouseCapital cap;
+            g_fClockRecordMissing = false;
+            BOOST_REQUIRE(HouseCapitalForChecks(house, H, 0, cap));
+            BOOST_REQUIRE(!g_fClockRecordMissing);
+            BOOST_CHECK_MESSAGE((unsigned __int128)cap.nCapacityMg == nModelCap,
+                                strprintf("S1X-65 merge replay, house %d at height %d: node capacity %u mg, model %u mg",
+                                          k, H, cap.nCapacityMg, (uint64_t)nModelCap));
+        }
+    }
+
+    // The bounds, at many later heights per merge.
+    const uint32_t nPeriod = Params().GetConsensus().GramAt(1).nRampPeriodBlocks;
+    int nChecks = 0, nStrict = 0, nCapped = 0;
+    for (const Merge& m : vMerge) {
+        BOOST_CHECK(m.sOld <= m.sW && m.sW <= m.sNew);
+        BOOST_CHECK_MESSAGE(since(m.sOld, m.sNew) < (int64_t)nPeriod, "S1X-65: a merge whose old part was a period old");
+        std::vector<int64_t> vX = {0, (int64_t)m.sNew + (int64_t)rng.randrange(20000)};   // no reset; a later protest or suspension end
+        std::vector<int64_t> vH;
+        for (int j = 0; j < 8; j++) vH.push_back((int64_t)m.sNew + (int64_t)rng.randrange(nTop - m.sNew));
+        for (const int64_t s : {(int64_t)m.sOld, (int64_t)m.sW, (int64_t)m.sNew})
+            for (int kk = 1; kk <= 5; kk++) {
+                const int64_t Hb = firstAtLeast(clk(s) + (int64_t)kk * nPeriod);
+                for (const int64_t H : {Hb - 1, Hb, Hb + 1})
+                    if (H >= (int64_t)m.sNew && H <= nTop) vH.push_back(H);
+            }
+        const unsigned __int128 A = (unsigned __int128)(uint64_t)(m.aOld + m.aNew);
+        for (const int64_t X : vX)
+            for (const int64_t H : vH) {
+                const uint64_t mOld = multiple(m.sOld, X, H), mW = multiple(m.sW, X, H), mNew = multiple(m.sNew, X, H);
+                const unsigned __int128 merged = A * mW;
+                BOOST_CHECK_MESSAGE(A * mNew <= merged && merged <= A * mOld,
+                                    strprintf("S1X-65 bound 1 at height %d: m(s_new) %u <= m(s_w) %u <= m(s_old) %u fails "
+                                              "(starts %u, %u, %u; reset %d)", H, mNew, mW, mOld, m.sNew, m.sW, m.sOld, X));
+                const unsigned __int128 b2 = (unsigned __int128)(uint64_t)m.aOld * mOld + (unsigned __int128)(uint64_t)m.aNew * 2 * mNew;
+                BOOST_CHECK_MESSAGE(merged <= b2, strprintf("S1X-65 bound 2 at height %d: merged above a_old m(s_old) + 2 a_new "
+                                                            "m(s_new) (m %u, %u, %u)", H, mOld, mW, mNew));
+                if (merged > (unsigned __int128)(uint64_t)m.aOld * mOld + (unsigned __int128)(uint64_t)m.aNew * mNew) nStrict++;
+                if (mOld == std::max<uint64_t>(1, 10000 / std::max<uint32_t>(1, Params().GetConsensus().GramAt((int)H).nCapitalMinBps))) nCapped++;
+                nChecks++;
+            }
+    }
+    BOOST_TEST_MESSAGE(strprintf("S1X-65 merge replay: %u merges (%d chained onto a merged start), %d new tranches, %d refusals "
+                                 "checked; bounds checked at %d (merge, height, reset) points, %d at the cap; \"a merge never "
+                                 "raises capacity\" broken at %d of them (security's accepted loosening)",
+                                 (unsigned)vMerge.size(), nChained, nNew, nRefusals, nChecks, nCapped, nStrict));
+    BOOST_CHECK_MESSAGE(vMerge.size() >= 100 && nChained >= 20 && nNew >= 50 && nCapped > 0,
+                        "S1X-65 merge replay: the replay covers too little (merges, chains, new tranches or the cap)");
+
+    g_fnCapitalForChecksTestOverride = fnCapPrev;
+    g_nHouseRateTestOverride = nRatePrev;
+    g_fClockIsHeightForTests = fClockPrev;
+    UpdateClockIsHeight(fParamsClockPrev);
+}
+
+// ===========================================================================
+// testing (2026-11-29): S1X-65's till reader (mb/r7-batch 3a19fc2a, HouseTillMgForChecks) now feeds SWAP's spread and
+// REDEEM's brassage (GoldTillRatioBps) and NET's eligibility (GoldParEligible) without the ramp walk. An independent check
+// on 300 random houses on a real clock: N (sometimes 0), owed outside notes (pending swaps, a live shortfall; sometimes 0),
+// an attested till (sometimes 0, sometimes stale), Open or Stressed (a live protest), the rate hook random or off with no
+// rate posted (HouseCapitalForChecks' verdict false). The model:
+//   till_mg = floor(till x 1000 / A30), the till counted only while the attestation is fresh (clock blocks since it at
+//   most HOUSE_ATTEST_STALENESS);
+//   GoldTillRatioBps = 10000 when N + owed is 0; else 0 when there is no verdict; else min(10000, till_mg x 10000 / (N + owed));
+//   GoldParEligible = Open && verdict && till_mg x 10000 >= (N + owed) x nTillMinBps.
+// Passes on 99ba92c9 and must pass on 3a19fc2a.
+// ===========================================================================
+BOOST_AUTO_TEST_CASE(s1x65_till_ratio_and_par_match_an_independent_model)
+{
+    const auto fnCapPrev = g_fnCapitalForChecksTestOverride;
+    const uint64_t nRatePrev = g_nHouseRateTestOverride;
+    const bool fClockPrev = g_fClockIsHeightForTests;
+    const bool fParamsClockPrev = Params().GetConsensus().fClockIsHeight;
+    g_fnCapitalForChecksTestOverride = nullptr;
+    g_fClockIsHeightForTests = false;
+    UpdateClockIsHeight(false);
+
+    FastRandomContext rng(uint256S("51650004"));
+    const int H = 30000;
+    std::vector<int64_t> vActive(H + 1, 0);
+    {
+        int64_t t = 4000000;
+        for (int h = 1; h <= H; h++) {
+            const uint32_t r = rng.randrange(100);
+            t += r < 10 ? 0 : r < 20 ? 300 : r < 85 ? 600 : r < 97 ? 1800 : 600 * (int64_t)(10 + rng.randrange(100));
+            vActive[h] = t;
+        }
+    }
+    auto clk = [&](int64_t h) -> int64_t { return h <= 1 ? 0 : vActive[h - 1] / 600; };
+    const Consensus::GramParams& gp = Params().GetConsensus().GramAt(H);
+    CUnitsView units(nullptr);   // one clock for every house; each house's swaps and shortfalls under its own id
+    for (int x = 1; x <= H; x++) {
+        CClockAt at;
+        at.nActive = at.nMono = vActive[x];
+        units.Put(ClockAtKey((uint32_t)x), at);
+    }
+    CChainClock clock;
+    clock.nHeight = (uint32_t)(H - 1);
+    clock.nMonoTime = clock.nActiveTime = vActive[H - 1];
+    units.Put(ChainClockKey(), clock);
+    UnitsCheckScope scope(&units);
+    int nCases[6] = {0, 0, 0, 0, 0, 0};   // nothing owed, no verdict, stale till, ratio < 10000, par true, par false
+    for (int k = 0; k < 300; k++) {
+        const bool fNoRate = rng.randrange(6) == 0;
+        const uint64_t nAsk = 50000 + rng.randrange(150000);
+        g_nHouseRateTestOverride = fNoRate ? 0 : nAsk;   // off, with no rate posted: HouseCapitalForChecks fails
+
+        CHouse h;
+        h.nHouseID = 900 + k;
+        h.houseID = GetRandHash();
+        h.nTier = HOUSE_TIER_MULTI_PARTNER;
+        h.nThresholdM = 1;
+        h.status = HOUSE_STATUS_OPEN;
+        h.nRegisteredHeight = 1 + (uint32_t)rng.randrange(10000);
+        HousePartner p;
+        p.vchPubKey = std::vector<unsigned char>(33, 0x02);
+        p.status = HOUSE_PARTNER_ACTIVE;
+        p.amountPledge = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(50 * COIN);
+        h.vPartner.push_back(p);
+        h.vEscrowTranche.emplace_back(0u, p.amountPledge, h.nRegisteredHeight);
+        h.nMintedUnits = rng.randrange(4) == 0 ? 0 : rng.randrange(200000000);
+        const bool fStale = rng.randrange(5) == 0;
+        h.nLastAttestHeight = fStale ? (uint32_t)(H - 2000 - (int)rng.randrange(5000)) : (uint32_t)(H - 1 - (int)rng.randrange(5));
+        h.amountLastAttestReserves = rng.randrange(5) == 0 ? 0 : (CAmount)rng.randrange(20 * COIN);
+        const bool fStressed = rng.randrange(4) == 0;
+        if (fStressed) { h.nProtestOpen = 1; h.nProtestHeight = (uint32_t)(H - 3); h.nProtestDemandHeight = (uint32_t)(H - 40); }
+        const uint64_t nPending = rng.randrange(3) == 0 ? 0 : rng.randrange(10000000);
+        const uint64_t nShortfall = rng.randrange(3) == 0 ? rng.randrange(10000000) : 0;
+
+        if (nPending) units.Put(SwapPendingKey(h.nHouseID), nPending);
+        if (nShortfall) {
+            CShortfallLedger led;
+            led.vEntry.push_back(std::make_pair(clk(H) - 1, nShortfall));
+            units.Put(ShortfallLedgerKey(h.nHouseID), led);
+        }
+        const char chEff = HouseEffectiveStatus(h, H);
+        BOOST_REQUIRE(chEff == (fStressed ? HOUSE_STATUS_STRESSED : HOUSE_STATUS_OPEN));
+
+        // The model.
+        const unsigned __int128 nOwed = (unsigned __int128)h.nMintedUnits + nPending + nShortfall;
+        const bool fFresh = h.nLastAttestHeight != 0 && H > (int)h.nLastAttestHeight &&
+                            std::max<int64_t>(0, clk(H) - clk(h.nLastAttestHeight)) <= (int64_t)HOUSE_ATTEST_STALENESS;
+        const CAmount nTillSats = fFresh ? h.amountLastAttestReserves : 0;
+        const bool fVerdict = !fNoRate;
+        const uint64_t nTillMg = fVerdict && nTillSats > 0 ? (uint64_t)std::min<unsigned __int128>(
+                                     (unsigned __int128)(uint64_t)nTillSats * 1000 / nAsk, (unsigned __int128)MAX_MONEY) : 0;
+        uint32_t nWantRatio;
+        if (nOwed == 0) nWantRatio = 10000;
+        else if (!fVerdict) nWantRatio = 0;
+        else nWantRatio = (uint32_t)std::min<unsigned __int128>(10000, (unsigned __int128)nTillMg * 10000 / nOwed);
+        const bool fWantPar = !fStressed && fVerdict && (unsigned __int128)nTillMg * 10000 >= nOwed * gp.nTillMinBps;
+
+        const uint32_t nRatio = GoldTillRatioBps(h, H);
+        const bool fPar = GoldParEligible(h, H);
+        const std::string strCase = strprintf("house %d: N %u, owed outside %u, till %d sats (%s), A30 %s, %s", k,
+                                              h.nMintedUnits, nPending + nShortfall, h.amountLastAttestReserves,
+                                              fFresh ? "fresh" : "stale", fNoRate ? "none" : std::to_string(nAsk),
+                                              fStressed ? "Stressed" : "Open");
+        BOOST_CHECK_MESSAGE(nRatio == nWantRatio, strprintf("S1X-65 till: GoldTillRatioBps %u, the model %u: %s", nRatio,
+                                                            nWantRatio, strCase));
+        BOOST_CHECK_MESSAGE(fPar == fWantPar, strprintf("S1X-65 till: GoldParEligible %d, the model %d: %s", fPar, fWantPar,
+                                                        strCase));
+        if (nOwed == 0) nCases[0]++;
+        else if (!fVerdict) nCases[1]++;
+        if (!fFresh && h.amountLastAttestReserves > 0) nCases[2]++;
+        if (nWantRatio < 10000) nCases[3]++;
+        (fWantPar ? nCases[4] : nCases[5])++;
+    }
+    BOOST_TEST_MESSAGE(strprintf("S1X-65 till: 300 houses; nothing owed %d, no verdict %d, stale till %d, ratio below 10000 %d, "
+                                 "par eligible %d, not %d", nCases[0], nCases[1], nCases[2], nCases[3], nCases[4], nCases[5]));
+    for (int j = 0; j < 6; j++)
+        BOOST_CHECK_MESSAGE(nCases[j] > 0, strprintf("S1X-65 till: case class %d never drawn", j));
+
+    g_fnCapitalForChecksTestOverride = fnCapPrev;
+    g_nHouseRateTestOverride = nRatePrev;
+    g_fClockIsHeightForTests = fClockPrev;
+    UpdateClockIsHeight(fParamsClockPrev);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

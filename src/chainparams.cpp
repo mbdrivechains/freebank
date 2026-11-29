@@ -77,6 +77,12 @@ void CChainParams::UpdateCreateFeeForTest(int64_t nCreateFeeSats)
         step.p.nCreateFeeSats = nCreateFeeSats;
 }
 
+void CChainParams::UpdateRampPeriodForTest(uint32_t nRampPeriodBlocks)
+{
+    for (Consensus::GramStep& step : consensus.vGramSchedule)
+        step.p.nRampPeriodBlocks = nRampPeriodBlocks;
+}
+
 /**
  * Main network
  */
@@ -351,23 +357,23 @@ public:
         pchMessageStart[0] = 0xfb;
         pchMessageStart[1] = 0x4b;
         pchMessageStart[2] = 0xea;
-        pchMessageStart[3] = 0x0e;   // v1.2.8 (D-2026-11-23-1): a fresh chain for the review fixes (0d: v1.2.7)
+        pchMessageStart[3] = 0x0f;   // v1.2.9 (D-2026-11-23-1): a fresh chain for the run 7 fixes (0e: v1.2.8)
         nDefaultPort = 28455;
 
-        genesis = CreateGenesisBlock("FreeBank easynet genesis 11: v1.2.8 review fixes, easynet slot 130, 2026-11-27",
+        genesis = CreateGenesisBlock("FreeBank easynet genesis 12: v1.2.9 run 7 fixes, easynet slot 130, 2026-11-28",
                                      CScript() << OP_RETURN,
-                                     1795759200, 1, 0);   // 2026-11-27 06:00Z: before every L1 block it will use
+                                     1795888800, 1, 0);   // 2026-11-28 18:00Z: before every L1 block it will use
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0x9558468672f8a2806212edc1de78597c1689a16d1ec3b06ee9b3fc7b8eda008b"));
+        assert(consensus.hashGenesisBlock == uint256S("0xdbccb30dfa6c9081ea038e042175b9bf77f7db1ba0dd5c7a95eecb6604e4a529"));
         // The fresh chain binds credit signatures from genesis.
         consensus.nCreditBindingHeight = 0;
-        // ...and credits only treasury changes from L1 block 4,166 (v1.2.8 restart; the L1 tip + 1 when this was cut): the
-        // 423.29792050 ECX in the treasury at L1 4,165 (CTIP 6103d505..:0, sequence 15; the last slot-130 event the
-        // deposit at 4,110; no bundle pending or in vote; easynet's miner2, 2026-11-27 11:02Z) stays the old chains'.
-        // Each later deposit credits what it added (DEPOSITS_664_SPEC). (v1.2.7's chain: 3,975; v1.2.6's: 3,896; v1.2.5,
-        // never released: 3,795; v1.2.4's chain: 3,573; the s1/s2 chain: 2,935; S5X-2 + RQ-1's: 2,730; v1.2.2's: 2,058;
-        // v1.2.0's: 1,676; v1.1.0's: 1,100.)
-        consensus.nDepositStartL1Height = 4166;
+        // ...and credits only treasury changes from L1 block 4,303 (v1.2.9 restart; the L1 tip + 1 when this was cut): the
+        // 474.29792050 ECX in the treasury at L1 4,302 (CTIP 441f9869..:0, sequence 17; the last slot-130 event the
+        // deposit at 4,280; no bundle pending or in vote; easynet's miner2, 2026-11-29 03:38Z) stays the old chains'.
+        // Each later deposit credits what it added (DEPOSITS_664_SPEC). (v1.2.8's chain: 4,166; v1.2.7's: 3,975; v1.2.6's:
+        // 3,896; v1.2.5, never released: 3,795; v1.2.4's chain: 3,573; the s1/s2 chain: 2,935; S5X-2 + RQ-1's: 2,730;
+        // v1.2.2's: 2,058; v1.2.0's: 1,676; v1.1.0's: 1,100.)
+        consensus.nDepositStartL1Height = 4303;
         consensus.defaultAssumeValid = consensus.hashGenesisBlock;
         // No forks (D-2026-11-05-3): easynet switches the later rules on days after the release that carries them, so
         // they can be seen working before mainnet's date. EASYNET_LATER_RULES_TIME: set at that release.
@@ -552,6 +558,11 @@ void UpdateClockIsHeight(bool fClockIsHeight)
 void UpdateCreateFeeForTest(int64_t nCreateFeeSats)
 {
     globalChainParams->UpdateCreateFeeForTest(nCreateFeeSats);
+}
+
+void UpdateRampPeriodForTest(uint32_t nRampPeriodBlocks)
+{
+    globalChainParams->UpdateRampPeriodForTest(nRampPeriodBlocks);
 }
 
 void UpdateChainDormantForTest(bool fDormant)

@@ -752,9 +752,14 @@ struct HouseRegister {
 struct HouseTopup {
     uint32_t nHouseID;
     uint32_t nPartnerIndex;
-    std::vector<unsigned char> vchSig;   // over HouseTopupSigHash (binds outputs)
+    // S1X-65 (D-2026-11-29-1): a merge into the partner's newest tranche (required while it is young, refused after: see
+    // HouseTopupMergeRequired) names that tranche as it stands, its amount and start height, so the disconnect restores
+    // it exactly; 0, 0 adds a new tranche.
+    CAmount amountMergePrior;
+    uint32_t nMergePriorStart;
+    std::vector<unsigned char> vchSig;   // over HouseTopupSigHash (binds outputs and the merge priors)
 
-    HouseTopup() : nHouseID(0), nPartnerIndex(0) {}
+    HouseTopup() : nHouseID(0), nPartnerIndex(0), amountMergePrior(0), nMergePriorStart(0) {}
 
     ADD_SERIALIZE_METHODS
 
@@ -762,6 +767,8 @@ struct HouseTopup {
     inline void SerializationOp(Stream& s, Operation ser_action) {
         READWRITE(nHouseID);
         READWRITE(nPartnerIndex);
+        READWRITE(amountMergePrior);
+        READWRITE(nMergePriorStart);
         READWRITE(vchSig);
     }
 };
@@ -1413,6 +1420,16 @@ extern ClockAtFn g_fnClockAt;
 int64_t ClockAtHeight(int nHeight);
 /** Clock blocks from block nStart to block nNow (0 if nNow <= nStart). */
 int64_t ClockSince(uint32_t nStart, int nNow);
+/** S1X-65 (run 7 #2; security 11-29; D-2026-11-29-1): nNewestOut = the index of the partner's newest escrow tranche (its
+ *  last in vEscrowTranche), or vEscrowTranche.size() if it has none. True when a TOPUP must merge into it: it started
+ *  less than one ramp period ago (so it still counts at 1x). A partner gains at most one tranche per ramp period. */
+bool HouseTopupMergeRequired(const CHouse& house, uint32_t nPartner, int nHeight, size_t& nNewestOut);
+/** S1X-65 (security 11-29): the merged tranche's start - the amount-weighted mean of the two starts, rounded up (toward
+ *  the newer, the conservative side). False unless 0 < amounts, nStartOld <= nStartNew and the sum is a money amount;
+ *  then nStartOld <= nMergedOut <= nStartNew. Taking the newer height outright would keep anyone who tops up more often
+ *  than once a period at 1x forever; the weighted start ages the merged lump, and since a merge needs the old part under
+ *  one period old, the new money is at most one doubling ahead of its own age. */
+bool HouseTopupMergedStart(CAmount amountOld, uint32_t nStartOld, CAmount amountNew, uint32_t nStartNew, uint32_t& nMergedOut);
 /** The first height at which nSpan clock blocks have run since block nStart: searched in [nStart, nNow] when they have
  *  run by nNow; otherwise an estimate, nNow plus the clock blocks still to run (exact when the clock is the height).
  *  nNow < nStart estimates from nStart. Saturated at UINT32_MAX. "Reached at nHeight" == nHeight >= the result. */
