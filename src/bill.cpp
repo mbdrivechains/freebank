@@ -2,17 +2,17 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <crypto/common.h>   // ReadLE32 (S1X-10)
+#include <crypto/common.h>   // ReadLE32
 #include <bill.h>
-#include <issued.h>   // Stage 0 C1: CreditTxSigHash
-#include <house.h>   // HashNetworkTag (UR-ext-13)
+#include <issued.h>   // CreditTxSigHash
+#include <house.h>   // HashNetworkTag
 
 #include <coins.h>            // Coin, for the shared payload-pure output tagger
 #include <consensus/validation.h>
 #include <crypto/sha256.h>
 #include <hash.h>
 #include <note.h>             // NOTE_DUST_VALUE / MAX_NOTE_OUTPUTS / SumNoteUnits
-#include <pool.h>             // IsPoolEscrowScript (S1X-29)
+#include <pool.h>             // IsPoolEscrowScript (TITLE_RELEASE's stray-escrow rule)
 #include <pubkey.h>
 #include <script/standard.h>
 #include <streams.h>
@@ -31,7 +31,7 @@ uint256 BillIssueSigHash(const uint256& billID, const CAmount& amount, const CAm
 {
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankBill/issue");
-    HashNetworkTag(ss);   // UR-ext-13
+    HashNetworkTag(ss);   // the network: signed on one chain, never valid on another
     ss << billID;
     ss << amount;
     ss << amountEscrow;   // binds the posted bond -> no token-escrow replay
@@ -40,8 +40,8 @@ uint256 BillIssueSigHash(const uint256& billID, const CAmount& amount, const CAm
     ss << vchDrawerPubKey;
     ss << vchAcceptorPubKey;
     ss << vchHolderPubKey;
-    ss << nRefHouseID;   // Gold B: the reference house is part of the acceptance
-    // R5-3 (D-2026-11-27-2 (1)): and its permanent id, so a reorg that renumbers houses can't repoint the bill's price.
+    ss << nRefHouseID;   // the reference house is part of the acceptance
+    // D-2026-11-27-2 (1): and its permanent id, so a reorg that renumbers houses can't repoint the bill's price.
     ss << refHouseCanonical;
     return ss.GetHash();
 }
@@ -51,12 +51,12 @@ uint256 BillEndorseSigHash(const uint256& billID, const std::vector<unsigned cha
 {
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankBill/endorse");
-    HashNetworkTag(ss);   // UR-ext-13
+    HashNetworkTag(ss);   // the network: signed on one chain, never valid on another
     ss << billID;
-    ss << vchFrom;      // S1X-34
+    ss << vchFrom;      // the endorser
     ss << vchTo;
     ss << nAtHeight;
-    ss << nLinkIndex;   // S1X-34: this link's place in the chain; recourse appends none, so a replay lands elsewhere
+    ss << nLinkIndex;   // this link's place in the chain; recourse appends none, so a replay lands elsewhere
     return ss.GetHash();
 }
 
@@ -70,9 +70,9 @@ uint256 BillHashOutputs(const CTransaction& tx)
 
 uint256 BillTxBindingHash(const CTransaction& tx)
 {
-    // S1X-17 (security: Low; Michael 11-25 yes): every input (prevout and nSequence) and nLockTime. An escrow-only bill
-    // op has no input signature (the escrow is OP_TRUE), so with outputs alone signed a relayer could change nLockTime
-    // or add an input and relay a new txid with the same effects, orphaning any child of the original.
+    // Every input (prevout and nSequence) and nLockTime. An escrow-only bill op has no input signature (the escrow
+    // is OP_TRUE), so with outputs alone signed a relayer could change nLockTime or add an input and relay a new txid
+    // with the same effects, orphaning any child of the original.
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankBill/txbind");
     for (const CTxIn& in : tx.vin) {
@@ -85,12 +85,12 @@ uint256 BillTxBindingHash(const CTransaction& tx)
 
 uint256 BillRetireSigHash(const CTransaction& tx, const uint256& billID, bool fHouseHeld)
 {
-    // Stage 0 rule C1 (closes UR1-6 / S1X-17 structurally): the whole transaction except the signatures, and the bill's
-    // canonical id. Op 7 (house-held) keeps its own domain, so an op 3 signature never verifies as op 7's or back.
+    // The whole transaction except the signatures (CreditTxSigHash), and the bill's canonical id. Op 7 (house-held)
+    // keeps its own domain, so an op 3 signature never verifies as op 7's or back.
     return CreditTxSigHash(tx, fHouseHeld ? "FreeBankBill/hretire" : "FreeBankBill/retire", billID);
 }
 
-/** R5-15 (D-2026-11-27-2 (1)): one id binding a bill and the house acting on it by their permanent ids. */
+/** D-2026-11-27-2 (1): one id binding a bill and the house acting on it by their permanent ids. */
 static uint256 BillHouseBindID(const uint256& billID, const uint256& houseID)
 {
     CHashWriter ss(SER_GETHASH, 0);
@@ -100,7 +100,7 @@ static uint256 BillHouseBindID(const uint256& billID, const uint256& houseID)
 
 uint256 BillClaimSigHash(const CTransaction& tx, const uint256& billID, bool fHouseHeld, const uint256& houseID)
 {
-    // Stage 0 rule C1: op 8 vs op 4 by domain. R5-15: op 8's approvers also bind the holding house's permanent id.
+    // Op 8 vs op 4 by domain. Op 8's approvers also bind the holding house's permanent id.
     return CreditTxSigHash(tx, fHouseHeld ? "FreeBankBill/hclaim" : "FreeBankBill/claim",
                            fHouseHeld ? BillHouseBindID(billID, houseID) : billID);
 }
@@ -115,25 +115,25 @@ uint256 BillHashPrevouts(const CTransaction& tx)
 
 uint256 BillDiscountSigHash(const CTransaction& tx, const uint256& billID, const uint256& houseID)
 {
-    // Stage 0 rule C1: the seller and the house's approvers sign the whole transaction. The reserve proofs carry their
+    // The seller and the house's approvers sign the whole transaction (CreditTxSigHash). The reserve proofs carry their
     // own per-coin challenge signatures, and the endorsement link carries its standing BillEndorseSigHash; the binding
     // form strips their signature fields and the link's height (bound by the link's own signature), nothing else.
-    return CreditTxSigHash(tx, "FreeBankBill/discount", BillHouseBindID(billID, houseID));   // R5-15: the house too
+    return CreditTxSigHash(tx, "FreeBankBill/discount", BillHouseBindID(billID, houseID));   // the house too
 }
 
 uint256 BillRecourseSigHash(const CTransaction& tx, const uint256& billID)
 {
-    return CreditTxSigHash(tx, "FreeBankBill/recourse", billID);   // Stage 0 rule C1
+    return CreditTxSigHash(tx, "FreeBankBill/recourse", billID);
 }
 
 uint256 BillHRetireNotesSigHash(const CTransaction& tx, const uint256& billID)
 {
-    return CreditTxSigHash(tx, "FreeBankBill/hretire-notes", billID);   // Stage 0 rule C1
+    return CreditTxSigHash(tx, "FreeBankBill/hretire-notes", billID);
 }
 
 uint256 BillHRetireEscrowSigHash(const CTransaction& tx, const uint256& billID)
 {
-    return CreditTxSigHash(tx, "FreeBankBill/hretire-escrow", billID);   // Stage 0 rule C1: op 10's own domain
+    return CreditTxSigHash(tx, "FreeBankBill/hretire-escrow", billID);   // op 10's own domain
 }
 
 CScript BillEscrowScript(const uint256& billID)
@@ -178,6 +178,7 @@ template bool DecodeBillPayload<BillHRetire>(const std::vector<unsigned char>&, 
 template bool DecodeBillPayload<BillHRetireNotes>(const std::vector<unsigned char>&, BillHRetireNotes&);
 template bool DecodeBillPayload<BillHClaimEscrow>(const std::vector<unsigned char>&, BillHClaimEscrow&);
 template bool DecodeBillPayload<BillHClaim>(const std::vector<unsigned char>&, BillHClaim&);
+template bool DecodeBillPayload<BillTitleRelease>(const std::vector<unsigned char>&, BillTitleRelease&);
 
 void ApplyBillCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, BillTagCache* pCache)
 {
@@ -196,7 +197,7 @@ void ApplyBillCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, BillTagCa
         return;
     }
     if (tx.nBillOp == BILL_OP_TITLE_RELEASE)
-        return;   // S1X-29: the released value is plain
+        return;   // the released value is plain
     if (tx.nBillOp == BILL_OP_DISCOUNT) {
         // vout[0] = the title moving into house custody; vout[1..nNoteOutputs]
         // = the house's OWN notes, minted in this transaction as the
@@ -207,7 +208,7 @@ void ApplyBillCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, BillTagCa
             coin.SetBill(false, 0);
             return;
         }
-        // MM-2: decoded once per transaction when the caller passes a cache (AddCoins tags every output).
+        // Decoded once per transaction when the caller passes a cache (AddCoins tags every output).
         BillDiscount dLocal;
         const BillDiscount* d = &dLocal;
         if (pCache) {
@@ -225,7 +226,7 @@ void ApplyBillCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, BillTagCa
             coin.SetNote(d->nHouseID, d->vUnits[n - 1], 0);
         return;
     }
-    // v0.2.28: ops 10/11 put the money into the owning HOUSE's escrow at vout[0] (consensus pins the exact script and
+    // Ops 10/11 put the money into the owning HOUSE's escrow at vout[0] (consensus pins the exact script and
     // value) - tagged here from the payload alone (bytes 4..8 = the house id), like every other tagger.
     if (tx.nBillOp == BILL_OP_HRETIRE_ESCROW || tx.nBillOp == BILL_OP_HCLAIM_ESCROW) {
         if (n == 0 && tx.vchBillPayload.size() >= 8) {
@@ -236,7 +237,7 @@ void ApplyBillCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, BillTagCa
         }
         return;
     }
-    // R5-2: a RECOURSE's escrow form pays the op-8 house's escrow at vout[0] (consensus pins script and value; the plain
+    // A RECOURSE's escrow form pays the op-8 house's escrow at vout[0] (consensus pins script and value; the plain
     // form may hold no escrow-shaped output at all), tagged from the payload alone like ops 10/11: bytes 4..8 = the
     // house id, and the script is the house-escrow shape.
     if (tx.nBillOp == BILL_OP_RECOURSE) {
@@ -269,11 +270,11 @@ static bool IsBillNoteP2PKH(const CScript& script)
            script[2] == 0x14 && script[23] == OP_EQUALVERIFY && script[24] == OP_CHECKSIG;
 }
 
-/** Every B1 payload signature is born canonical: strict minimal DER (raw, no
- * sighash byte) AND low-S. The shipped ops 1-4 get the same treatment when A5's
- * VerifyStrict swap lands; ops 5-8 never have a malleable window at all, so a
- * relayed discount can never be re-encoded into a different txid and orphan a
- * child transaction built on it.
+/** Every payload signature of ops 5-10 is born canonical: strict minimal DER
+ * (raw, no sighash byte) AND low-S, checked here before any verify, so a relayed
+ * discount can never be re-encoded into a different txid and orphan a child
+ * transaction built on it. Ops 1-4 get the same encoding checks at their verify
+ * (FbVerifyStrict, contextual).
  *
  * This runs in the context-free path, which the ISSUE branch below deliberately
  * keeps ECDSA-free - so it is worth being explicit about why it is not the same
@@ -316,10 +317,10 @@ bool CheckBillTransactionShape(const CTransaction& tx, CValidationState& state)
     if (tx.nBillOp < BILL_OP_ISSUE || tx.nBillOp > BILL_OP_TITLE_RELEASE)
         return state.DoS(100, false, REJECT_INVALID, "bad-bill-op");
 
-    // Per-op payload ceilings. Ops 1-4 keep the shipped bound exactly (an ISSUE
-    // carries the encrypted body); a DISCOUNT is the only op that can carry a
-    // full approver set AND a full reserve-proof set, and the three small B1 ops
-    // carry neither, so they get the tightest cap of the three.
+    // Per-op payload ceilings. Ops 1-4 take the body bound (an ISSUE carries the
+    // encrypted body); a DISCOUNT is the only op that can carry a full approver
+    // set AND a full reserve-proof set, and ops 6-12 carry neither, so they get
+    // the tightest cap of the three.
     const size_t nPayloadCap =
             tx.nBillOp == BILL_OP_DISCOUNT ? MAX_BILL_DISCOUNT_PAYLOAD :
             (tx.nBillOp > BILL_OP_DISCOUNT ? MAX_BILL_OP_PAYLOAD : MAX_BILL_BODY_BYTES + 1024);
@@ -442,7 +443,7 @@ bool CheckBillTransactionShape(const CTransaction& tx, CValidationState& state)
         if (!CheckBillApproverShape(d.vApproverIndex, d.vApproverSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-approver-shape");
 
-        // Gold B (GOLD_B.md §5): the reserve proof set (R-i7) is the till this discount proves (none: a till of 0);
+        // GOLD_B.md §5: the reserve proof set is the till this discount proves (none: a till of 0);
         // every proof must be well formed.
         if (d.vReserveProofs.size() > MAX_ATTEST_PROOFS)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-proofs-shape");
@@ -549,8 +550,8 @@ bool CheckBillTransactionShape(const CTransaction& tx, CValidationState& state)
     }
     else
     if (tx.nBillOp == BILL_OP_TITLE_RELEASE) {
-        // S1X-29: the bill id, and plain outputs only - no escrow shape, which would enter the UTXO set untagged and
-        // spendable by anyone (security's addition (b), the stray-escrow rule).
+        // The bill id, and plain outputs only - no escrow shape, which would enter the UTXO set untagged and
+        // spendable by anyone (the stray-escrow rule).
         BillTitleRelease r;
         if (!DecodeBillPayload(tx.vchBillPayload, r) || r.nBillID == 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-titlerelease-payload");

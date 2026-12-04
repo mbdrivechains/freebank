@@ -256,20 +256,9 @@ BOOST_AUTO_TEST_CASE(chouse_v9_reads_v8_and_rewrites_byte_identical)
     BOOST_REQUIRE(v8.size() >= 112);
     v8.resize(v8.size() - 112);          // drop the v15 episode counters + end height (14 bytes), the v14 no-cure height, empty tranche list and cure left (9 bytes), the v13 gram fields (20 bytes), the v12 claim totals (48 bytes), the v11
                                          // token u64, the v10 flags byte and the three v9 uint32s
+    // RF-6: every record from before v16 is refused (-reindex); no migration path remains (disk format 6).
     CHouse fromV8;
-    BOOST_REQUIRE(Deser(v8, fromV8));
-    BOOST_CHECK_EQUAL(fromV8.nProtestOpen, 0u);
-    BOOST_CHECK_EQUAL(fromV8.nProtestHeight, 0u);
-    BOOST_CHECK_EQUAL(fromV8.nProtestDemandHeight, 0u);
-    // everything the v8 record DID carry survives untouched
-    BOOST_CHECK_EQUAL(fromV8.nHouseID, h.nHouseID);
-    BOOST_CHECK_EQUAL(fromV8.nMintedUnits, h.nMintedUnits);
-    BOOST_CHECK_EQUAL(fromV8.nLoanBookFace, h.nLoanBookFace);
-    BOOST_CHECK_EQUAL(fromV8.nLoanWtMatLo, h.nLoanWtMatLo);
-    BOOST_CHECK_EQUAL(fromV8.vPartner.size(), 1u);
-    // and a v8 record re-serializes AS V9 with the defaults appended - the
-    // upgrade is one-way and lossless, never a silent truncation.
-    BOOST_CHECK(Ser(fromV8) == v9);
+    BOOST_CHECK(!Deser(v8, fromV8));
 }
 
 BOOST_AUTO_TEST_CASE(chouse_v9_protest_state_roundtrips)

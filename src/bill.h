@@ -6,7 +6,7 @@
 #define BITCOIN_BILL_H
 
 #include <amount.h>
-#include <house.h>            // AttestProof (the rho-at-mint reserve proof, R-i7)
+#include <house.h>            // AttestProof (the reserve proof a DISCOUNT carries)
 #include <pubkey.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
@@ -20,7 +20,7 @@ class CValidationState;
 class Coin;
 
 //
-// Bills of exchange (Phase 3.3).
+// Bills of exchange.
 //
 // A bill is a unique, stateful credit instrument: identity is
 // bill_id = sha256(encrypted_body) (consensus never decrypts the body), the
@@ -29,7 +29,7 @@ class Coin;
 // (drawee pays face to the current holder) or Defaulted (maturity + grace
 // elapsed; the escrow pays out to the current holder).
 //
-// All constants are PROVISIONAL (B-1) - revisit at M1-package time.
+// All constants are PROVISIONAL.
 //
 
 // Bill operations carried by TRANSACTION_BILL_VERSION transactions
@@ -37,8 +37,8 @@ static const uint8_t BILL_OP_ISSUE   = 1;
 static const uint8_t BILL_OP_ENDORSE = 2;
 static const uint8_t BILL_OP_RETIRE  = 3;
 static const uint8_t BILL_OP_CLAIM   = 4;
-// Phase 3.9 (B1) - discounting. Spec: docs-local/PHASE3_9_DISCOUNT.md
-// (operator-signed 2026-08-02). DISCOUNT is an endorsement FOR VALUE: it appends
+// Discounting. Spec: docs-local/PHASE3_9_DISCOUNT.md. DISCOUNT is an
+// endorsement FOR VALUE: it appends
 // a real endorsement link and binds the consideration - the buying house's own
 // notes, minted in the op - to the title transfer atomically, which is the one
 // thing BILL_OP_ENDORSE lacks. HRETIRE/HCLAIM are the house-held twins of
@@ -50,12 +50,12 @@ static const uint8_t BILL_OP_DISCOUNT = 5;
 static const uint8_t BILL_OP_RECOURSE = 6;
 static const uint8_t BILL_OP_HRETIRE  = 7;
 static const uint8_t BILL_OP_HCLAIM   = 8;
-// v0.2.27 repay in kind (gateway/docs/freebank/REPAY_IN_KIND_DESIGN.md, signed
-// off 2026-10-16): op 7's twin that pays some or all of the face in the owning
-// house's OWN notes, burned at par (1 unit = 1 sat). The notes a house minted to
+// Repay in kind (gateway/docs/freebank/REPAY_IN_KIND_DESIGN.md): op 7's twin
+// that pays some or all of the face in the owning house's OWN notes, burned at
+// par (1 unit = 1 mg of face). The notes a house minted to
 // buy the bill come home as the loan is repaid - the law of reflux.
 static const uint8_t BILL_OP_HRETIRE_NOTES = 9;
-// v0.2.28 (gateway/docs/freebank/FAILED_HOUSE_DESIGN.md A, signed off 2026-10-16): once the owning house is Deferred
+// gateway/docs/freebank/FAILED_HOUSE_DESIGN.md A: once the owning house is Deferred
 // or Insolvent, a house-held bill's money goes into the house's ESCROW, where the holders it stopped paying can reach
 // it - never to the operator's custody key. Ops 7/8/9 refuse there; these two take their place.
 //   10 HRETIRE_ESCROW: the drawee retires it, face into escrow (optionally part in the house's own notes, burned);
@@ -63,23 +63,23 @@ static const uint8_t BILL_OP_HRETIRE_NOTES = 9;
 //   11 HCLAIM_ESCROW:  after maturity + grace, ANYONE moves its bond into escrow - no quorum, the destination is fixed.
 static const uint8_t BILL_OP_HRETIRE_ESCROW = 10;
 static const uint8_t BILL_OP_HCLAIM_ESCROW  = 11;
-// S1X-29 (security: Low; Michael 11-25 yes): 12 TITLE_RELEASE: spends the 10,000-sat title coin of a bill that is no
-//                      longer ACTIVE, to plain outputs. Only ENDORSE and DISCOUNT spend a title and both need an ACTIVE
-//                      bill, so a title was stranded once its bill ended. The title's own script authorises it (P2PKH of
-//                      whoever it sits with, the old holder after a RECOURSE too); no bill or house state changes.
+//   12 TITLE_RELEASE:  spends the 10,000-sat title coin of a bill that is no longer ACTIVE, to plain outputs. Only
+//                      ENDORSE and DISCOUNT spend a title and both need an ACTIVE bill, so without it a title would be
+//                      stranded once its bill ended. The title's own script authorises it (P2PKH of whoever it sits
+//                      with, the old holder after a RECOURSE too); no bill or house state changes.
 static const uint8_t BILL_OP_TITLE_RELEASE  = 12;
 
 // On-chain bill status (Issued / Endorsed collapse to active)
 static const char BILL_STATUS_ACTIVE    = 'a';
 static const char BILL_STATUS_RETIRED   = 'r';
 static const char BILL_STATUS_DEFAULTED = 'd';
-// Reserved for the dispute module - not reachable in v1. PROVISIONAL (B-1 / D3)
+// Reserved for a dispute module - no op reaches it. PROVISIONAL
 static const char BILL_STATUS_DISPUTED  = 'x';
 
-// Encrypted body size cap. PROVISIONAL (B-1)
+// Encrypted body size cap. PROVISIONAL
 static const size_t MAX_BILL_BODY_BYTES = 4096;
 
-// Grace period: default and cap. PROVISIONAL (B-1, Tx-5)
+// Grace period: default and cap. PROVISIONAL
 static const uint32_t DEFAULT_BILL_GRACE_BLOCKS = 1008;
 static const uint32_t MAX_BILL_GRACE_BLOCKS = 52560;
 
@@ -87,32 +87,32 @@ static const uint32_t MAX_BILL_GRACE_BLOCKS = 52560;
 // 10-min blocks). Bounds the tenor to a sane range and — with the grace cap —
 // keeps maturity_height + grace_blocks far below uint32 overflow. Consensus
 // only enforces this outer bound; the ≤12-month real-bills discipline is
-// app-layer. PROVISIONAL (B-1)
+// app-layer. PROVISIONAL
 static const uint32_t MAX_BILL_TENOR_BLOCKS = 525600;
 
 // Endorsement-chain DoS rule: fee doubles per endorsement past the soft cap,
-// no hard cap. PROVISIONAL (B-1, Tx-4)
+// no hard cap. PROVISIONAL
 static const size_t BILL_ENDORSE_SOFT_CAP = 16;
 static const CAmount BILL_ENDORSE_BASE_FEE = 10000;
 
-// Value carried by the title (ownership) output - above dust. PROVISIONAL (B-1)
+// Value carried by the title (ownership) output - above dust. PROVISIONAL
 static const CAmount BILL_TITLE_VALUE = 10000;
 
 // Endorsement record atHeight must be within this many blocks below the
 // height it connects at (records stay accurate, txs survive small reorgs
-// and mempool delay). PROVISIONAL (B-1)
+// and mempool delay). PROVISIONAL
 static const uint32_t BILL_ENDORSE_HEIGHT_SLACK = 64;
 
 // DISCOUNT payload ceiling: the M-of-N approver set plus up to MAX_ATTEST_PROOFS
-// rho-at-mint reserve proofs. The house-payload cap precedent. PROVISIONAL (B-1)
+// reserve proofs (the till it proves). As the house payload cap. PROVISIONAL
 static const size_t MAX_BILL_DISCOUNT_PAYLOAD = 16384;
 
-// Ceiling for the ops 6-9 payloads (no proof sets, no approver-scale vectors
-// beyond one quorum). PROVISIONAL (B-1)
+// Ceiling for the ops 6-12 payloads (no proof sets, no approver-scale vectors
+// beyond one quorum). PROVISIONAL
 static const size_t MAX_BILL_OP_PAYLOAD = 4096;
 
 // A co-signed discount offer must expire, and may not be dated arbitrarily far
-// ahead: a dangling co-signed authorization is a live grenade. PROVISIONAL (B-1)
+// ahead: a dangling co-signed authorization is a live grenade. PROVISIONAL
 static const uint32_t BILL_DISCOUNT_MAX_EXPIRY_AHEAD = 1008;
 
 // Loan-book magnitude ceiling: a book cannot exceed the money supply at face.
@@ -120,22 +120,23 @@ static const uint32_t BILL_DISCOUNT_MAX_EXPIRY_AHEAD = 1008;
 // the match-funding cross-multiplication inside u128 (house.h).
 static const uint64_t LOAN_BOOK_MAX_FACE = (uint64_t)MAX_MONEY;
 
-// CBill serialization discriminator (B1 OD-6). CBill has no version prefix and
-// its first field is nBillID, a dense id assigned from 1 - so a sentinel value
-// no live record can hold buys in-band versioning with NO disk-format bump and
-// NO reindex.
+// CBill serialization discriminator. CBill has no version prefix and its first
+// field is nBillID, a dense id assigned from 1 - so a sentinel value no live
+// record can hold buys in-band versioning with NO disk-format bump and NO
+// reindex.
 //
-// The encoding is CANONICAL-MINIMAL and that is load-bearing: a record whose
-// nOwnerHouseID is 0 - every pre-B1 bill, and every bill not currently held by a
-// house - is written in the EXACT legacy byte layout, so upgraded, reorged and
-// fresh-synced nodes hold byte-identical records and the deep-reorg gate stays a
-// STRICT byte compare (which is what catches u128 accumulator drift). Only a
-// house-held bill takes the versioned layout.
+// The encoding is CANONICAL-MINIMAL and that is load-bearing: a record with no
+// post-legacy state (nOwnerHouseID, nRefHouseID, nEscrowHouseID, hclaimHouseID
+// and nHClaimRecourses all zero) is written in the EXACT legacy byte layout, so
+// upgraded, reorged and fresh-synced nodes hold byte-identical records and a
+// deep-reorg check can stay a STRICT byte compare (which is what catches u128
+// accumulator drift). Any other record takes the versioned layout.
 static const uint32_t BILL_SER_SENTINEL = 0xFFFFFFFFU;
-static const uint8_t BILL_SER_VERSION = 5;   // 3 = Gold B: nRefHouseID; 4 = S1X-25: nEscrowHouseID; 5 = R5-2: hclaimHouseID
+static const uint8_t BILL_SER_VERSION = 5;   // 2: nOwnerHouseID; 3: nRefHouseID; 4: nEscrowHouseID;
+                                             // 5: hclaimHouseID and nHClaimRecourses
 
-/** One link of the endorsement chain (ARCH §4): signed over
- * (bill_id, to_pk, at_height) with a domain tag. */
+/** One link of the endorsement chain: signed over (bill_id, from_pk, to_pk,
+ * at_height, link index) with a domain tag (BillEndorseSigHash). */
 struct BillEndorsement {
     std::vector<unsigned char> vchFrom;   // 33-byte compressed pubkey
     std::vector<unsigned char> vchTo;
@@ -160,38 +161,39 @@ struct CBill {
     uint32_t nBillID;                             // dense id (BitAsset nID pattern); coin tags carry this
     uint256 billID;                               // sha256(encrypted_body) - canonical identity
     std::vector<unsigned char> vchEncryptedBody;  // opaque to consensus
-    CAmount amount;                               // face, mg of gold (gram notes, v1.1.0; was base-coin sats, D2)
+    CAmount amount;                               // face, mg of gold
     CAmount amountEscrow;                         // bond actually posted (issue vout[1] value)
     uint32_t nIssuedHeight;
     uint32_t nMaturityHeight;
     uint32_t nGraceBlocks;
     std::vector<unsigned char> vchDrawerPubKey;
-    std::vector<unsigned char> vchAcceptorPubKey; // drawee; added to the Tx-9 set per D1
+    std::vector<unsigned char> vchAcceptorPubKey; // drawee
     std::vector<unsigned char> vchHolderPubKey;   // current holder
     std::vector<BillEndorsement> vEndorsement;
     char status;
     uint256 txidIssue;
-    COutPoint outEscrow;                          // escrow_lock_ref, sidechain-native (D1)
+    COutPoint outEscrow;                          // escrow_lock_ref, sidechain-native
     COutPoint outTitle;                           // current title (ownership) UTXO
-    // Phase 3.9 (B1): 0 = not house-held; else the house holding this bill for
-    // its own account. Written by BILL_OP_DISCOUNT, cleared by HRETIRE/HCLAIM.
-    // While nonzero the bill is in exactly one house's loan book and the plain
-    // ops 2/3/4 refuse to touch it, so a single custody key can move nothing.
+    // 0 = not house-held; else the house holding this bill for its own
+    // account. Written by BILL_OP_DISCOUNT, cleared by the house-held terminal
+    // ops 7-11. While nonzero the bill is in exactly one house's loan book and
+    // the plain ops 2/3/4 and RECOURSE refuse to touch it, so a single custody
+    // key can move nothing.
     uint32_t nOwnerHouseID;
-    // Gold B (D-2026-11-07-1; GOLD_B.md §3): the reference house named at ISSUE. The drawee repays in sECX at this
-    // house's highest ask of the last 30 days, whoever holds the bill (D-2026-11-20-1, S1X-1: ops 3, 7, 9 and 10 alike;
-    // S1X-39 corrected this comment).
+    // D-2026-11-07-1 (GOLD_B.md §3): the reference house named at ISSUE. The drawee repays in sECX at this
+    // house's highest ask of the last 30 days, whoever holds the bill (D-2026-11-20-1: ops 3, 7, 9 and 10 alike), and
+    // RECOURSE values the face at it.
     uint32_t nRefHouseID;
-    // S1X-25 (security: Medium; Michael 11-25 yes): the failed house whose escrow took this bill's money (ops 10 and
+    // The failed house whose escrow took this bill's money (ops 10 and
     // 11 set it, their undo clears it). RECOURSE refuses such a bill: after op 11 the holder is still the house's
     // custody key, and a liable party's payment must never reach the operator's key (FAILED_HOUSE_DESIGN A). What that
     // gives up: an endorser's liability on such a bill can be settled only off chain.
     uint32_t nEscrowHouseID;
-    // R5-2 (D-2026-11-27-3): the permanent id of the house whose quorum defaulted this bill by op 8 (HCLAIM), which left
+    // D-2026-11-27-3: the permanent id of the house whose quorum defaulted this bill by op 8 (HCLAIM), which left
     // its custody key as the holder. While that house is Deferred or Insolvent a RECOURSE pays its escrow, and once it
     // is closed RECOURSE and TITLE_RELEASE are refused. Zero otherwise.
     uint256 hclaimHouseID;
-    // R5-2 (security 11-27): recourses taken on it since op 8. The escrow form applies only before the first (while the
+    // Recourses taken on it since op 8. The escrow form applies only before the first (while the
     // op-8 custody key still holds it); after that the payer is the holder, and later recourses pay them.
     uint32_t nHClaimRecourses;
 
@@ -203,7 +205,7 @@ struct CBill {
 
     template <typename Stream, typename Operation>
     inline void SerializationOp(Stream& s, Operation ser_action) {
-        // Canonical-minimal versioning (B1 OD-6) - see BILL_SER_SENTINEL. This
+        // Canonical-minimal versioning - see BILL_SER_SENTINEL. This
         // is the ONE choke-point; no caller cooperation is required, and no
         // stream rewind is needed (on read we peek the first u32 and, when it is
         // not the sentinel, that value IS nBillID).
@@ -285,7 +287,7 @@ struct BillIssue {
     std::vector<unsigned char> vchHolderPubKey;
     std::vector<unsigned char> vchDrawerSig;      // over BillIssueSigHash
     std::vector<unsigned char> vchAcceptorSig;    // over BillIssueSigHash - this IS acceptance
-    uint32_t nRefHouseID;                         // Gold B: the reference house (see CBill::nRefHouseID)
+    uint32_t nRefHouseID;                         // the reference house (see CBill::nRefHouseID)
 
     BillIssue() : amount(0), nMaturityHeight(0), nGraceBlocks(0), nRefHouseID(0) {}
 
@@ -325,9 +327,9 @@ struct BillRetire {
     uint32_t nBillID;
     std::vector<unsigned char> vchAcceptorSig;    // over BillRetireSigHash
 
-    // Gram-notes release: the height whose payout price values the sECX paid (the face is mg; at most
-    // nPriceBackBlocks back; 0 when nothing is paid in sECX).
-    uint64_t nRateNamed = 0;   // Gold B: the house rate it accepts (sats per gram)
+    // The reference house's 30-day highest ask the sECX paid is valued at (sats per gram; the face is mg), or a
+    // higher one: naming more only pays more (BoundHouseRate).
+    uint64_t nRateNamed = 0;   // sats per gram
 
     BillRetire() : nBillID(0) {}
 
@@ -357,22 +359,19 @@ struct BillClaim {
 };
 
 //
-// Phase 3.9 (B1) payloads. Every one of them LEADS with nBillID, and the three
-// that mutate house state carry the owning house id in bytes 4..8, so
-// GetHouseSlotIDs stays a pure memcpy (the settle/oracle leading-8 contract).
+// Ops 5-12 payloads. Every one of them LEADS with nBillID, and every op that
+// takes a house slot (5-11; RECOURSE only when it names the op-8 house) carries
+// that house's id in bytes 4..8, so GetHouseSlotIDs stays a pure memcpy (the op
+// table, consensus_ops.cpp).
 //
 
 /** DISCOUNT: a house purchases the bill from its current holder, paying in its
  * own notes minted by this transaction.
  *
  * amountFace / nBillMaturityHeight are the two bill facts every house delta is
- * computed from. They are payload-carried AND byte-exact-pinned to the record at
- * connect, which is what makes the crash-replay arm and the disconnect inverse
- * derivable from the payload ALONE - no DB read, no dependence on any mutable
- * field. (The first cut computed the delta "from the priors and the payload",
- * which was false once the book was valued at face: neither quantity was in the
- * payload at all.) Binding amountFace into the digest also means both parties
- * sign the face they believe they are trading. */
+ * computed from. They are payload-carried AND pinned to the record at connect,
+ * and bound into the digest, so both parties sign the face and maturity they
+ * believe they are trading. */
 struct BillDiscount {
     uint32_t nBillID;                                     // LEADING
     uint32_t nHouseID;                                    // buying house (slot key)
@@ -383,9 +382,9 @@ struct BillDiscount {
     std::vector<uint64_t> vUnits;                         // parallel; sum == amountPrice
     std::vector<unsigned char> vchCustodyPubKey;          // 33B; == house.vchRedemptionDestPK
     uint32_t nExpiryHeight;                               // mandatory nonzero, bounded ahead
-    uint32_t nAsOfHeight;                                 // rho-at-mint liveness (R-i7 / DR-1)
-    std::vector<AttestProof> vReserveProofs;              // <= MAX_ATTEST_PROOFS: the till this discount proves (Gold B)
-    uint64_t nPrevMintedUnits;                            // undo priors, one per mutated field
+    uint32_t nAsOfHeight;                                 // the reserve proofs' height (VerifyReserveProofs)
+    std::vector<AttestProof> vReserveProofs;              // <= MAX_ATTEST_PROOFS: the till this discount proves
+    uint64_t nPrevMintedUnits;                            // priors, one per mutated field: must equal the record
     uint64_t nPrevLoanBookFace;
     uint64_t nPrevLoanWtMatHi;
     uint64_t nPrevLoanWtMatLo;
@@ -433,26 +432,27 @@ struct BillDiscount {
  * holder signature, which is the uncooperative-holder answer.
  *
  * Legal ONLY on a bill that is not house-held, so it carries NO house priors.
- * The one house effect is R5-2's: on a bill op 8 defaulted, the first recourse
+ * The one house effect: on a bill op 8 defaulted, the first recourse
  * names the op-8 house, takes its slot, and (escrow form, while that house is
- * Deferred or Insolvent) adds its coin to the house's vOutReserveLock. The
+ * Deferred or Insolvent) adds its coin to the house's reserve lock list. The
  * not-house-held restriction is what
  * stops a single custody key from paying itself and walking an asset out of the
  * house's loan book, bypassing HCLAIM's quorum - and it puts the cure in the
  * historical cascade order: drawee, then escrow, then the endorser chain. */
 struct BillRecourse {
     uint32_t nBillID;                                     // LEADING
-    // R5-2 (D-2026-11-27-3): the dense id of the op-8 house, named by the FIRST recourse on a bill op 8 defaulted (its
-    // escrow form is forced while that house is Deferred or Insolvent); 0 on any other recourse. Bytes 4..8, so GetHouseSlotIDs reads it like the
-    // other house-held ops' (the escrow form takes that house's slot). Signed (Stage 0 C1).
+    // D-2026-11-27-3: the dense id of the op-8 house, named by the FIRST recourse on a bill op 8 defaulted (its
+    // escrow form is forced while that house is Deferred or Insolvent); 0 on any other recourse. Bytes 4..8, so
+    // GetHouseSlotIDs reads it like the other house-held ops' (the escrow form takes that house's slot). Signed
+    // (CreditTxSigHash).
     uint32_t nEscrowHouseID = 0;
     std::vector<unsigned char> vchPayerPubKey;            // in the liable set, != holder
     std::vector<unsigned char> vchPrevHolderPubKey;       // prior; == bill.vchHolderPubKey
     std::vector<unsigned char> vchPayerSig;               // over BillRecourseSigHash
 
-    // Gram-notes release: the height whose payout price values the sECX paid (the face is mg; at most
-    // nPriceBackBlocks back; 0 when nothing is paid in sECX).
-    uint64_t nRateNamed = 0;   // Gold B: the house rate it accepts (sats per gram)
+    // The reference house's 30-day highest ask the sECX paid is valued at (sats per gram; the face is mg), or a
+    // higher one: naming more only pays more (BoundHouseRate).
+    uint64_t nRateNamed = 0;   // sats per gram
 
     BillRecourse() : nBillID(0) {}
 
@@ -469,24 +469,25 @@ struct BillRecourse {
     }
 };
 
-/** HRETIRE: the drawee retires a HOUSE-HELD bill. The digest is the shipped
- * BillRetireSigHash - cross-op replay is dead because op 3 rejects house-held
- * bills and op 7 requires them, and the bound hashOutputs must pay the pinned
- * custody key. Valid at EVERY owner-house status, including effective-Insolvent:
- * the drawee must always be able to discharge its debt. */
+/** HRETIRE: the drawee retires a HOUSE-HELD bill. The digest is
+ * BillRetireSigHash under op 7's own domain, so an op 3 signature never
+ * verifies here; op 3 also rejects house-held bills and op 7 requires them, and
+ * the signed outputs must pay the pinned custody key. Valid while the owner
+ * house is Open or Stressed; at Deferred or Insolvent op 10 takes its place, so
+ * the drawee can always discharge its debt. */
 struct BillHRetire {
     uint32_t nBillID;                                     // LEADING
     uint32_t nOwnerHouseID;                               // == bill.nOwnerHouseID (slot key)
     CAmount amountFace;                                   // == bill.amount (book delta)
     uint32_t nBillMaturityHeight;                         // == bill.nMaturityHeight
-    uint64_t nPrevLoanBookFace;                           // undo priors
+    uint64_t nPrevLoanBookFace;                           // priors: must equal the record
     uint64_t nPrevLoanWtMatHi;
     uint64_t nPrevLoanWtMatLo;
     std::vector<unsigned char> vchAcceptorSig;            // over BillRetireSigHash
 
-    // Gram-notes release: the height whose payout price values the sECX paid (the face is mg; at most
-    // nPriceBackBlocks back; 0 when nothing is paid in sECX).
-    uint64_t nRateNamed = 0;   // Gold B: the house rate it accepts (sats per gram)
+    // The reference house's 30-day highest ask the sECX paid is valued at (sats per gram; the face is mg), or a
+    // higher one: naming more only pays more (BoundHouseRate).
+    uint64_t nRateNamed = 0;   // sats per gram
 
     BillHRetire() : nBillID(0), nOwnerHouseID(0), amountFace(0), nBillMaturityHeight(0),
                     nPrevLoanBookFace(0), nPrevLoanWtMatHi(0), nPrevLoanWtMatLo(0) {}
@@ -507,30 +508,33 @@ struct BillHRetire {
     }
 };
 
-/** HRETIRE_NOTES (op 9, v0.2.27): op 7 paid partly or wholly in the owning
- * house's own notes. The note coins (plain: undemanded, no other tag, all of
- * nOwnerHouseID) are inputs and are burned - a bill transaction makes no note
- * outputs; the input layer pins their unit sum to nUnitsBurned. Valid at EVERY
- * owner-house status, like op 7 (the spec's s0.4: at Insolvent the burn can only
- * raise or leave unchanged what the other holders claim). nUnitsBurned plus the
- * value paid to the custody key must reach face; nUnitsBurned may not exceed it.
- * The acceptor signs its own digest (all value fields + hashPrevouts +
- * hashOutputs), so an op 7 signature can never be replayed as op 9. */
+/** HRETIRE_NOTES (op 9): op 7 paid partly or wholly in the owning house's own
+ * notes. The note coins (plain: undemanded, no other tag, all of nOwnerHouseID)
+ * are inputs and are burned - a bill transaction makes no note outputs; the
+ * input layer pins their unit sum to nUnitsBurned, at most face. The notes count
+ * at par (one unit for 1 mg of face); the rest of face is owed to the custody key
+ * in sECX at the bill's reference-house price, never less than that part's share
+ * of the bond (BillRepaymentOwed). Valid while the owner house is Open or
+ * Stressed, like op 7. At Deferred op 10 takes its place with the same par burn;
+ * at Insolvent op 10 takes no notes (they are worth less than par there) and
+ * pays the whole face in sECX, never less than the bond. The acceptor signs
+ * its own digest (BillHRetireNotesSigHash: the whole transaction under op 9's
+ * domain), so an op 7 signature can never be replayed as op 9. */
 struct BillHRetireNotes {
     uint32_t nBillID;                                     // LEADING
     uint32_t nOwnerHouseID;                               // == bill.nOwnerHouseID (slot key, bytes 4..8)
     CAmount amountFace;                                   // == bill.amount (book delta)
     uint32_t nBillMaturityHeight;                         // == bill.nMaturityHeight
     uint64_t nUnitsBurned;                                // 1..amountFace; == the note inputs' unit sum
-    uint64_t nPrevMintedUnits;                            // undo prior
-    uint64_t nPrevLoanBookFace;                           // undo priors
+    uint64_t nPrevMintedUnits;                            // prior: must equal the record
+    uint64_t nPrevLoanBookFace;                           // priors: must equal the record
     uint64_t nPrevLoanWtMatHi;
     uint64_t nPrevLoanWtMatLo;
     std::vector<unsigned char> vchAcceptorSig;            // over BillHRetireNotesSigHash
 
-    // Gram-notes release: the height whose payout price values the sECX paid (the face is mg; at most
-    // nPriceBackBlocks back; 0 when nothing is paid in sECX).
-    uint64_t nRateNamed = 0;   // Gold B: the house rate it accepts (sats per gram)
+    // The reference house's 30-day highest ask the sECX paid is valued at (sats per gram; the face is mg), or a
+    // higher one: naming more only pays more (BoundHouseRate). Unread when notes cover the whole face.
+    uint64_t nRateNamed = 0;   // sats per gram
 
     BillHRetireNotes() : nBillID(0), nOwnerHouseID(0), amountFace(0), nBillMaturityHeight(0), nUnitsBurned(0),
                          nPrevMintedUnits(0), nPrevLoanBookFace(0), nPrevLoanWtMatHi(0), nPrevLoanWtMatLo(0) {}
@@ -553,10 +557,10 @@ struct BillHRetireNotes {
     }
 };
 
-/** TITLE_RELEASE (op 12, S1X-29): the bill whose title the transaction spends. */
+/** TITLE_RELEASE (op 12): the bill whose title the transaction spends. */
 struct BillTitleRelease {
     uint32_t nBillID;
-    // R5-2 (security's condition 4): on a bill op 8 defaulted, the op-8 house's dense id (its status is read; refused
+    // On a bill op 8 defaulted, the op-8 house's dense id (its status is read; refused
     // while that house is Deferred, Insolvent or closed); 0 otherwise.
     uint32_t nHClaimHouseID;
 
@@ -571,7 +575,7 @@ struct BillTitleRelease {
     }
 };
 
-/** HCLAIM_ESCROW (op 11, v0.2.28): op 8's fields without approvers - at a Deferred/Insolvent house anyone may move a
+/** HCLAIM_ESCROW (op 11): op 8's fields without approvers - at a Deferred/Insolvent house anyone may move a
  * defaulted bill's bond into the house's escrow (vout[0], pinned; the fee comes from the submitter's own coins). */
 struct BillHClaimEscrow {
     uint32_t nBillID;                                     // LEADING
@@ -632,10 +636,10 @@ struct BillHClaim {
     }
 };
 
-/** Round-1 blob of the discount ceremony (T-d7): the SELLER's offer, carried
+/** Round-1 blob of the discount ceremony: the SELLER's offer, carried
  * out-of-band to the buying house. UNSIGNED and advisory, exactly like
- * SettleProposalV1 - and for the same reason. The shared digest binds
- * hashPrevouts and hashOutputs, so no party can sign until the transaction is
+ * SettleProposalV1 - and for the same reason. The shared digest
+ * (CreditTxSigHash) binds the whole transaction, so no party can sign until it is
  * complete, and the house is the only side able to complete it. The seller's
  * protection is therefore not in this blob at all: it is that round 3
  * re-verifies every term against the chain before it signs anything.
@@ -669,7 +673,7 @@ struct DiscountProposalV1 {
     }
 };
 
-/** bill_id = single sha256 of the encrypted body (ARCH §4). */
+/** bill_id = single sha256 of the encrypted body. */
 uint256 BillIDFromBody(const std::vector<unsigned char>& vchBody);
 
 //
@@ -678,43 +682,43 @@ uint256 BillIDFromBody(const std::vector<unsigned char>& vchBody);
 // bound by one of these payload-level signatures.
 //
 uint256 BillIssueSigHash(const uint256& billID, const CAmount& amount, const CAmount& amountEscrow, uint32_t nMaturityHeight, uint32_t nGraceBlocks, const std::vector<unsigned char>& vchDrawerPubKey, const std::vector<unsigned char>& vchAcceptorPubKey, const std::vector<unsigned char>& vchHolderPubKey, uint32_t nRefHouseID, const uint256& refHouseCanonical);
-/** S1X-34 (testing: Medium; security 11-26; Michael 2026-11-26 "Yes, build all 6"): the link also binds its endorser and
- *  its index in the chain (the bill's vEndorsement.size() when it is appended). RECOURSE appends no link, so with
- *  (bill, to, height) alone the endorsee of a link whose endorser later paid recourse could replay that link within
- *  BILL_ENDORSE_HEIGHT_SLACK and take the bill back. The chain stays verifiable from CBill alone: link j's index is j. */
+/** The link also binds its endorser and its index in the chain (the bill's vEndorsement.size() when it is
+ *  appended). RECOURSE appends no link, so with (bill, to, height) alone the endorsee of a link whose endorser later
+ *  paid recourse could replay that link within BILL_ENDORSE_HEIGHT_SLACK and take the bill back. The chain stays
+ *  verifiable from CBill alone: link j's index is j. */
 uint256 BillEndorseSigHash(const uint256& billID, const std::vector<unsigned char>& vchFrom,
                            const std::vector<unsigned char>& vchTo, uint32_t nAtHeight, uint32_t nLinkIndex);
 
 // Retire / claim spend the escrow coin with an EMPTY scriptSig, so nothing
-// else pins the transaction's outputs - these signatures bind hashOutputs
-// (BIP143-style) or a miner could replay them into a transaction paying
-// itself.
+// else pins the transaction's outputs - these signatures bind every output
+// (BillHashOutputs, through CreditTxSigHash) or a miner could replay them into a
+// transaction paying itself.
 uint256 BillHashOutputs(const CTransaction& tx);
-/** UR1-6 (switch-on): nRateNamed is part of the digest ops 3 RETIRE and 7 HRETIRE sign. */
-/** S1X-17: a hash of every input (prevout, nSequence) and nLockTime, so a bill op's payload signature fixes the whole
+/** nRateNamed is part of the digest ops 3 RETIRE and 7 HRETIRE sign. */
+/** A hash of every input (prevout, nSequence) and nLockTime, so a bill op's payload signature fixes the whole
  *  transaction even when no input carries a signature (an escrow-only CLAIM, HCLAIM, HRETIRE or HRETIRE_ESCROW). */
 uint256 BillTxBindingHash(const CTransaction& tx);
-uint256 BillRetireSigHash(const CTransaction& tx, const uint256& billID, bool fHouseHeld);   // Stage 0 C1
-/** R5-15: op 8 (fHouseHeld) binds the holding house's permanent id with the bill's; op 4 names none. */
+uint256 BillRetireSigHash(const CTransaction& tx, const uint256& billID, bool fHouseHeld);   // CreditTxSigHash
+/** Op 8 (fHouseHeld) binds the holding house's permanent id with the bill's; op 4 names none. */
 uint256 BillClaimSigHash(const CTransaction& tx, const uint256& billID, bool fHouseHeld,
-                         const uint256& houseID = uint256());    // Stage 0 C1
+                         const uint256& houseID = uint256());    // CreditTxSigHash
 
-/** SHA256d over every input outpoint of tx - bound into the B1 digests (the R-i6
- * rule: bind prevouts wherever a payload signature authorizes a spend). */
+/** SHA256d over every input outpoint of tx. No bill digest calls it:
+ * CreditTxSigHash binds every prevout itself (BillTxBindingHash). */
 uint256 BillHashPrevouts(const CTransaction& tx);
 
 //
-// B1 digests. Both serialize every VALUE field of their payload in declaration
-// order (sig and approver-index fields excluded, so signatures can land after
-// transaction assembly), then hashPrevouts, then hashOutputs. One shared digest
-// per op carries every authority: for DISCOUNT the seller AND the house quorum
-// sign the same bytes, so neither side can alter any term after the other signs.
+// The digests of ops 5, 6, 9 and 10: CreditTxSigHash under each op's own domain - the whole
+// transaction with the payload's signature and approver-index fields stripped,
+// so signatures can land after transaction assembly. One shared digest per op
+// carries every authority: for DISCOUNT the seller AND the house quorum sign the
+// same bytes, so neither side can alter any term after the other signs.
 //
-uint256 BillDiscountSigHash(const CTransaction& tx, const uint256& billID, const uint256& houseID);   // Stage 0 C1; R5-15
-uint256 BillRecourseSigHash(const CTransaction& tx, const uint256& billID);   // Stage 0 C1
-uint256 BillHRetireNotesSigHash(const CTransaction& tx, const uint256& billID);   // Stage 0 C1
+uint256 BillDiscountSigHash(const CTransaction& tx, const uint256& billID, const uint256& houseID);   // + the house
+uint256 BillRecourseSigHash(const CTransaction& tx, const uint256& billID);   // CreditTxSigHash
+uint256 BillHRetireNotesSigHash(const CTransaction& tx, const uint256& billID);   // CreditTxSigHash
 /** Op 10's digest: op 9's fields under its own tag, so neither op's signature verifies as the other's. */
-uint256 BillHRetireEscrowSigHash(const CTransaction& tx, const uint256& billID);   // Stage 0 C1
+uint256 BillHRetireEscrowSigHash(const CTransaction& tx, const uint256& billID);   // CreditTxSigHash
 
 /** The escrow output script: <bill_id> OP_DROP OP_TRUE - open at script
  * layer, locked by the consensus spend rules on fBillEscrow coins. */
@@ -736,12 +740,11 @@ bool DecodeBillPayload(const std::vector<unsigned char>& vch, T& payload);
  *
  * ONE decision point, shared by consensus tagging, the mempool view, the
  * wallet's funding skip and the wallet's note collector - the ApplyPoolCoinTags
- * discipline. Four separate enumerations of "which v11 outputs are tagged" is
- * how a discount's minted notes end up offered as fee coins, which is the fifth
- * recurrence of a class this codebase has already been bitten by four times
- * (wallet.cpp:2305-2313). `bill_coin_tagger_matches_addcoins` pins the tagger
- * against AddCoins for every op and index. */
-/** MM-2 (D-2026-11-11-3): one transaction's decoded DISCOUNT payload, for ApplyBillCoinTags called once per output
+ * discipline. Four separate enumerations of "which v11 outputs are tagged"
+ * would let a discount's minted notes be offered as fee coins.
+ * `bill_coin_tagger_matches_addcoins` pins the tagger against AddCoins for every
+ * op and index. */
+/** D-2026-11-11-3: one transaction's decoded DISCOUNT payload, for ApplyBillCoinTags called once per output
  *  (AddCoins): decoded on the first call and reused, the same result as a fresh decode. One cache, one transaction. */
 struct BillTagCache {
     bool fTried = false;
@@ -758,7 +761,7 @@ bool CheckBillTransactionShape(const CTransaction& tx, CValidationState& state);
 CAmount BillValuePaidTo(const CTransaction& tx, const std::vector<unsigned char>& vchPubKey);
 
 /** The consensus fee floor for an endorsement making the chain nLen long.
- * PROVISIONAL (B-1, Tx-4): base fee doubles per endorsement past the soft cap. */
+ * PROVISIONAL: base fee doubles per endorsement past the soft cap. */
 CAmount BillEndorseFeeFloor(size_t nLen);
 
 #endif // BITCOIN_BILL_H

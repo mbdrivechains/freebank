@@ -55,23 +55,34 @@ bool HouseRateAt(const CUnitsView& units, uint32_t nHouseID, uint32_t nHeight, u
     return true;
 }
 
+/** The day a posting takes effect: its own block's clock day. A post at h counts from h+1, whose checks read block h's
+ *  clock, while nPostTime holds the clock at connect (the parent's), which is days earlier when block h catches up after
+ *  a stall. The posting block's record (ClockAtKey) exists once it has connected; before that (reading in the posting
+ *  block itself) the stored time is all there is. */
+static uint32_t PostEffectiveDay(const CUnitsView& units, uint32_t nPostHeight, int64_t nPostTimeAtConnect)
+{
+    CClockAt at;
+    if (units.Get(ClockAtKey(nPostHeight), at))
+        return RateDayOf(at.nMono);
+    return RateDayOf(nPostTimeAtConnect);
+}
+
 bool HouseRateWindowMax(const CUnitsView& units, uint32_t nHouseID, uint32_t nHeight, int64_t nNow, uint32_t nDays,
                         uint64_t& nMaxBid, uint64_t& nMaxAsk)
 {
     CHouseRate r;
     if (!units.Get(HouseRateKey(nHouseID), r))
         return false;
-    // D-2026-11-20-2 (S1X-4, switch-on): the rate in effect at nHeight counts, as HouseRateAt prices it - a post at
-    // nHeight itself counts from the next block (RS-1), so where a post sits in its block no longer matters to the
+    // D-2026-11-20-2 (switch-on): the rate in effect at nHeight counts, as HouseRateAt prices it - a post at
+    // nHeight itself counts from the next block, so where a post sits in its block doesn't matter to the
     // block's other readers. Every day since it was posted it has been the rate; the day records cover the days
     // before, and a posting enters them only when the next one replaces it (ApplyHouseRatePost).
     nMaxBid = r.nPostHeight >= nHeight ? r.nPrevBid : r.nBid;
     nMaxAsk = r.nPostHeight >= nHeight ? r.nPrevAsk : r.nAsk;
     if (nDays == 0)
         return true;
-    // S1X-22 (testing: Low; security 11-26; Michael 2026-11-26 "Yes, build all 6"): today plus the previous nDays whole
-    // days (nDays + 1 day records), so the window covers at least nDays days. With nToday + 1 - nDays it covered
-    // nDays - 1 to nDays, and a high ask from 29 days and some hours ago dropped out of the "30-day" ASK30.
+    // Today plus the previous nDays whole days (nDays + 1 day records), so the window covers at least nDays days: a
+    // high ask from 29 days and some hours ago stays in the 30-day ASK30.
     const uint32_t nToday = RateDayOf(nNow);
     const uint32_t nFirst = nToday >= nDays ? nToday - nDays : 0;
     for (uint32_t d = nFirst; d <= nToday; d++) {
@@ -81,13 +92,23 @@ bool HouseRateWindowMax(const CUnitsView& units, uint32_t nHouseID, uint32_t nHe
             nMaxAsk = std::max(nMaxAsk, day.nMaxAsk);
         }
     }
+    // The rate the current one replaced stayed in effect through the posting block, to that block's own day; its day
+    // records run only to the day of the post's connect clock (the parent's), and the next post fills the rest
+    // (ApplyHouseRatePost). Until then, a window that reaches a day in between counts it.
+    if (r.nPostHeight < nHeight) {
+        const uint32_t nPostDay = PostEffectiveDay(units, r.nPostHeight, r.nPostTime);
+        if (nPostDay > RateDayOf(r.nPostTime) && nPostDay >= nFirst) {
+            nMaxBid = std::max(nMaxBid, r.nPrevBid);
+            nMaxAsk = std::max(nMaxAsk, r.nPrevAsk);
+        }
+    }
     return true;
 }
 
 bool HouseRateFresh(const CUnitsView& units, uint32_t nHouseID, uint32_t nHeight, int64_t nNow, int64_t nMaxAgeSecs)
 {
-    // D-2026-11-11-3 (RS-1): the posting in effect at nHeight, as HouseRateAt prices it - a POST at nHeight itself
-    // counts from the next block. Rate ops share a block with the house's other ops now, so otherwise a stale house
+    // D-2026-11-11-3: the posting in effect at nHeight, as HouseRateAt prices it - a POST at nHeight itself
+    // counts from the next block. Rate ops share a block with the house's other ops, so otherwise a stale house
     // could POST and MINT in one block and issue at the stale price.
     CHouseRate r;
     if (!units.Get(HouseRateKey(nHouseID), r))
@@ -127,10 +148,10 @@ void ArmHouseRateRestore(CUnitsView& units, uint32_t nHouseID, uint32_t nHeight,
     units.Put(HouseRateKey(nHouseID), r);
 }
 
-/** S1X-19 (security: Low; Michael 11-25 yes): the active time a posting takes effect at - its own block's clock. RS-1:
- * a post at h counts from h+1, whose checks read block h's clock, while nPostActive holds the clock at connect (the
- * parent's). Dating the post from the parent's clock dropped the old bid from a swap's window for the posting block
- * when the parent's active time was the window's start. The posting block's record (ClockAtKey) exists once it has
+/** The active time a posting takes effect at - its own block's clock. A post at h counts from h+1, whose checks read
+ * block h's clock, while nPostActive holds the clock at connect (the parent's). Dated from the parent's clock, the post
+ * would drop the old bid from a swap's window for the posting block when the parent's active time was the window's
+ * start. The posting block's record (ClockAtKey) exists once it has
  * connected; before that (reading in the posting block itself) the stored value is all there is. */
 static int64_t PostEffectiveActive(const CUnitsView& units, uint32_t nPostHeight, int64_t nPostActiveAtConnect)
 {
@@ -161,18 +182,17 @@ bool ApplyHouseRatePost(CUnitsView& units, uint32_t nHouseID, uint64_t nBid, uin
     next.nPostHeight = nHeight;
     next.nPostTime = nNow;
     next.nPostActive = nActiveNow;
-    bool fKeepRestore = false;   // S1X-11: whether a pending SETKEY restore survives this post
+    bool fKeepRestore = false;   // whether a pending SETKEY restore survives this post
     if (fFirst) {
         next.nRiseCurStart = nNow;
         next.nRiseCurMin = nBid;
         next.nRisePrevMin = nBid;
     } else {
-        // UR1-5 (switch-on): the bid may be at most (1 + nRateRiseBps) x the lowest bid in effect over the last
-        // nRateRiseWindowSecs. It used to be measured from the bid in effect when a 24 h window last restarted, so a
-        // house could post +25% just before the restart and +25% again just after: 56% in two blocks. Now the current
-        // and previous windows' minimums both count, and they always cover the last W (a stolen rate key can't post a
-        // huge bid and demand at it). A post after a cut is bounded by the cut (SA-H2); the partners' SETKEY restore
-        // below is the way back up.
+        // Switch-on: the bid may be at most (1 + nRateRiseBps) x the lowest bid in effect over the last
+        // nRateRiseWindowSecs. The current and previous windows' minimums both count, and they always cover the last
+        // W, so a house can't post +25% just before a window restart and +25% again just after (56% in two blocks),
+        // and a stolen rate key can't post a huge bid and demand at it. A post after a cut is bounded by the cut; the
+        // partners' SETKEY restore below is the way back up.
         const int64_t nW = (int64_t)gp.nRateRiseWindowSecs;
         next.nRiseCurStart = r.nRiseCurStart;
         next.nRiseCurMin = std::min(r.nRiseCurMin, r.nBid);
@@ -186,20 +206,20 @@ bool ApplyHouseRatePost(CUnitsView& units, uint32_t nHouseID, uint64_t nBid, uin
         }
         const uint64_t nBase = std::min(next.nRisePrevMin, next.nRiseCurMin);
         const bool fRise = (unsigned __int128)nBid * 10000 > (unsigned __int128)nBase * (10000 + gp.nRateRiseBps);
-        // SA-H2: a pending SETKEY restore lets this first post within W go back up to the recent high, never above it.
+        // A pending SETKEY restore lets this first post within W go back up to the recent high, never above it.
         // Only a post that NEEDS it is a restore (above the normal bound): a re-post of the current bid is not, so it
-        // can't be used to reset the bound (security's switch-on review, SW-1).
+        // can't be used to reset the bound.
         const bool fRestore = fRise && r.nRestoreUntil != 0 && nNow <= r.nRestoreUntil && nBid <= r.nRestoreMax;
         if (fRise && !fRestore) {
             strReject = "bad-house-rate-rise";
             return false;
         }
         if (fRestore) {
-            // The bound runs from the restored bid R, so the thief's cut no longer counts - but for a full W after the
-            // restore nothing above R (SW-1): the previous window's minimum becomes ceil(R / (1 + rise)), so the ceiling is R (+ at most
-            // one unit of rounding). R can be re-posted; a rise above R waits until R has been in effect for W, when a
-            // window restart carries R alone. Repeated SETKEY / restore cycles inside one W never pass the 30-day high,
-            // since restoring never raises it.
+            // The bound runs from the restored bid R, so the thief's cut doesn't count - but for a full W after the
+            // restore nothing above R: the previous window's minimum becomes ceil(R / (1 + rise)), so the ceiling is R
+            // (+ at most one unit of rounding). R can be re-posted; a rise above R waits until R has been in effect for
+            // W, when a window restart carries R alone. Repeated SETKEY / restore cycles inside one W never pass the
+            // 30-day high, since restoring never raises it.
             const uint64_t nFloorMin = (uint64_t)(((unsigned __int128)nBid * 10000 + (10000 + gp.nRateRiseBps) - 1) /
                                                   (10000 + gp.nRateRiseBps));
             // The cap rides in the previous window only; the current one holds R itself, so when this window
@@ -211,32 +231,35 @@ bool ApplyHouseRatePost(CUnitsView& units, uint32_t nHouseID, uint64_t nBid, uin
         } else {
             next.nRiseCurMin = std::min(next.nRiseCurMin, nBid);
         }
-        next.nPrev2Bid = r.nPrevBid;                 // S1X-40: the block-start record's previous posting, kept
-        next.nPrev2PostActive = r.nPrevPostActive;   // (already converted to when it took effect, S1X-19)
+        next.nPrev2Bid = r.nPrevBid;                 // the block-start record's previous posting, kept
+        next.nPrev2PostActive = r.nPrevPostActive;   // (already converted to when it took effect)
         next.nPrevBid = r.nBid;
         next.nPrevAsk = r.nAsk;
-        next.nPrevPostActive = PostEffectiveActive(units, r.nPostHeight, r.nPostActive);   // S1X-19: when it took effect
+        next.nPrevPostActive = PostEffectiveActive(units, r.nPostHeight, r.nPostActive);   // when it took effect
         next.nPrevPostTime = r.nPostTime;
-        // S1X-11 (security's counter, adopted; Michael 11-25 yes): the restore survives a re-post or an in-bound rise
-        // (the partners' routine ticker post right after their SETKEY no longer throws it away), and is cleared when it
-        // is used, when W has ended, or by a post that CUTS the bid. Keeping it through a cut would let the rate key
-        // alone cut and snap back within W after any SETKEY - the cut / pay short / recover lever - for one block's
-        // cost; today that needs a second M-of-N SETKEY.
+        // The restore survives a re-post or an in-bound rise (the partners' routine ticker post right after their
+        // SETKEY keeps it), and is cleared when it is used, when W has ended, or by a post that CUTS the bid. Kept
+        // through a cut, it would let the rate key alone cut and snap back within W after any SETKEY - the cut / pay
+        // short / recover lever - for one block's cost; cleared, that needs a second M-of-N SETKEY.
         fKeepRestore = r.nRestoreUntil != 0 && nNow <= r.nRestoreUntil && !fRestore && nBid >= r.nBid;
     }
     next.nRestoreMax = fKeepRestore ? r.nRestoreMax : 0;
     next.nRestoreUntil = fKeepRestore ? r.nRestoreUntil : 0;
-    // Day records: the old rate stayed in effect on every day from its posting, that day included, to now (bounded: no
-    // rule reads further back than RATE_DAY_FILL_MAX days). D-2026-11-20-2 (S1X-4): the new rate doesn't enter today's
-    // record now - nothing at this height may read it - but when the next post replaces it; until then the window reads
-    // it as the rate in effect, from the next block (HouseRateWindowMax).
+    // Day records: the old rate stayed in effect on every day from the day it took effect (its posting block's own
+    // clock day, PostEffectiveDay), that day included, to now (bounded: no rule reads further back than
+    // RATE_DAY_FILL_MAX days). The rate before it stayed in effect through that posting block, so its records run to
+    // that same day: filled here, since at its replacement only the parent's clock was known (HouseRateWindowMax
+    // counts those days until now). D-2026-11-20-2: the new rate doesn't enter today's record at this post - nothing
+    // at this height may read it - but when the next post replaces it; until then the window reads it as the rate in
+    // effect, from the next block (HouseRateWindowMax).
     const uint32_t nToday = RateDayOf(nNow);
     if (!fFirst) {
-        const uint32_t nOldDay = RateDayOf(r.nPostTime);
-        const uint32_t nFrom = std::max(nOldDay, nToday >= RATE_DAY_FILL_MAX ? nToday - RATE_DAY_FILL_MAX : 0u);
-        for (uint32_t d = nFrom; d < nToday; d++)
+        const uint32_t nFloor = nToday >= RATE_DAY_FILL_MAX ? nToday - RATE_DAY_FILL_MAX : 0u;
+        const uint32_t nOldDay = PostEffectiveDay(units, r.nPostHeight, r.nPostTime);
+        for (uint32_t d = std::max(RateDayOf(r.nPostTime) + 1, nFloor); d <= nOldDay; d++)
+            RaiseDay(units, nHouseID, d, r.nPrevBid, r.nPrevAsk);   // nothing before a first post: no prior rate
+        for (uint32_t d = std::max(nOldDay, nFloor); d <= nToday; d++)
             RaiseDay(units, nHouseID, d, r.nBid, r.nAsk);
-        RaiseDay(units, nHouseID, nToday, r.nBid, r.nAsk);
     }
     units.Put(HouseRateKey(nHouseID), next);
     return true;
@@ -251,7 +274,8 @@ static bool WithChecksView(F fn)
     return fn(view);
 }
 
-/** Stage 0 rule B1: the units as of the block's start (UnitsCheckScope::BlockStart), for W and M. */
+/** The units as of the block's start (UnitsCheckScope::BlockStart). Only the W and M reads use it (pending swaps and
+ *  live shortfalls, HousePendingSwapUnits and HouseLiveShortfallMg), which another tx in the same block could write. */
 template <typename F>
 static bool WithBlockStartView(F fn)
 {
@@ -329,9 +353,9 @@ bool ApplyHouseCharter(CUnitsView& units, const HouseCharter& op, uint32_t nHeig
             return false;
         }
         CCharterToken& t = charter.vToken[op.nIndex];
-        // UR1-1 (switch-on, Michael 2026-11-10): the op names the token too (chain id + contract, in the signed
-        // payload), and it must be the one at nIndex. An ADD renumbers from live entries, so a signed removal or
-        // relabel used to land on whatever token had moved into that index.
+        // Switch-on: the op names the token too (chain id + contract, in the signed payload), and it must be the
+        // one at nIndex. An ADD renumbers from live entries, so by index alone a signed removal or relabel would
+        // land on whatever token had moved into that index.
         if (t.nChainID != op.nChainID || t.vchContract != op.vchContract) {
             strReject = "bad-house-charter-mismatch";
             return false;
@@ -525,7 +549,7 @@ bool SwapRecordForChecks(const uint256& hashLock, CSwapRecord& rec)
 uint64_t HousePendingSwapUnitsForChecks(uint32_t nHouseID)
 {
     uint64_t n = 0;
-    WithBlockStartView([&](const CUnitsView& units) { n = HousePendingSwapUnits(units, nHouseID); return true; });   // Stage 0 B1
+    WithBlockStartView([&](const CUnitsView& units) { n = HousePendingSwapUnits(units, nHouseID); return true; });   // block start
     return n;
 }
 
@@ -560,24 +584,23 @@ static uint64_t BidAtActiveFrom(uint64_t nCurBid, int64_t nCurEffective, uint64_
 uint64_t HouseBidAtActive(const CUnitsView& units, uint32_t nHouseID, int64_t nActive, uint64_t nFallback,
                          int64_t nWindowSecs, uint32_t nHeight)
 {
-    // The HIGHEST bid in effect in the day before nActive (review 2026-11-07: the bid at the instant T_f could be a dip
+    // The HIGHEST bid in effect in the day before nActive (the bid at the instant T_f could be a dip
     // posted just before it and restored just after). The record keeps two postings; when the day could hold an older
     // one too, the fallback (the swap's bid at demand - the holder's side) stands.
     const int64_t WINDOW = nWindowSecs;   // GramParams::nSwapBidWindowSecs (a day on main)
     CHouseRate r;
     if (!units.Get(HouseRateKey(nHouseID), r))
         return nFallback;
-    // D-2026-11-20-2 (S1X-4, switch-on): a post at nHeight counts from the next block for every check, so read at
-    // nHeight the record is the one at the block's start: C was the previous posting, P the one before it. S1X-40: P is
-    // kept (nPrev2*), so the answer is the same whether the POST sits before or after the reader in the block (before,
-    // with P gone, this branch returned the fallback where the block-start record gave C, max(C, P) or P).
+    // D-2026-11-20-2 (switch-on): a post at nHeight counts from the next block for every check, so read at
+    // nHeight the record is the one at the block's start: C was the previous posting, P the one before it. P is
+    // kept (nPrev2*), so the answer is the same whether the POST sits before or after the reader in the block.
     if (r.nPostHeight >= nHeight) {
         if (r.nPrevBid == 0)
             return nFallback;   // no posting was in effect at the block's start
         return BidAtActiveFrom(r.nPrevBid, r.nPrevPostActive, r.nPrev2Bid, r.nPrev2PostActive, nActive, WINDOW,
                                nFallback);
     }
-    // S1X-19: C counts from the active time it took effect at (its own block's clock); nPrevPostActive was converted
+    // C counts from the active time it took effect at (its own block's clock); nPrevPostActive was converted
     // the same way when C was posted.
     const int64_t nCurEffective = PostEffectiveActive(units, r.nPostHeight, r.nPostActive);
     return BidAtActiveFrom(r.nBid, nCurEffective, r.nPrevBid, r.nPrevPostActive, nActive, WINDOW, nFallback);
@@ -606,7 +629,7 @@ uint64_t SwapBidAtDeadlineForChecks(const CSwapRecord& r, uint32_t nHeight)
     return n;
 }
 
-// ---- Gold B clocks in time (GOLD_B.md §6) ----
+// ---- Clocks in time (GOLD_B.md §6) ----
 
 static const int64_t CLOCK_BLOCK_SECS = 600;
 
@@ -616,7 +639,7 @@ int64_t ClockBlocksForChecks(int nHeight)
         return 0;
     if (g_fClockIsHeightForTests || Params().GetConsensus().fClockIsHeight)
         return nHeight;
-    // Block h is judged on its PARENT's clock (review 2026-11-07): the record of h - 1, which the mempool, the template
+    // Block h is judged on its PARENT's clock: the record of h - 1, which the mempool, the template
     // check and connect all have. The chain clock advances after a block's transactions.
     const int nAt = nHeight - 1;
     if (nAt <= 0)
@@ -631,7 +654,7 @@ int64_t ClockBlocksForChecks(int nHeight)
         CChainClock clock;
         if (!GetChainClock(units, clock))
             return false;
-        // SA-H3 (Michael 2026-11-11): a PAST height (at or below the clock's tip) without its record means a damaged units
+        // A PAST height (at or below the clock's tip) without its record means a damaged units
         // DB; a window judged on a made-up clock could come out either way, so fail closed (-1 and the flag the mempool
         // and connect act on). A height past the tip (the mempool's next block, a wallet's payment margin) counts one
         // clock block per block from the tip's clock: a wallet pricing interest at tip + N keeps N clock blocks of margin,
@@ -647,7 +670,7 @@ int64_t ClockBlocksForChecks(int nHeight)
         return true;
     });
     if (nActive == -2)
-        return -1;   // SA-H3: a missing past record
+        return -1;   // a missing past record
     return nActive < 0 ? 0 : nActive / CLOCK_BLOCK_SECS;
 }
 
@@ -657,7 +680,7 @@ struct ClockHookInit {
 } g_clockHookInit;
 } // namespace
 
-// ---- Gold B waterfall (GOLD_B.md §6): pending swaps and shortfalls claim at the noteholders' rank ----
+// ---- The waterfall (GOLD_B.md §6): pending swaps and shortfalls claim at the noteholders' rank ----
 
 void SwapClaim(CUnitsView& units, const uint256& hashLock)
 {
@@ -708,6 +731,6 @@ uint64_t HouseLiveShortfallMg(const CUnitsView& units, uint32_t nHouseID, int64_
 uint64_t HouseLiveShortfallMgForChecks(uint32_t nHouseID, int64_t nClockAt, int64_t nLapseClock)
 {
     uint64_t n = 0;
-    WithBlockStartView([&](const CUnitsView& units) { n = HouseLiveShortfallMg(units, nHouseID, nClockAt, nLapseClock); return true; });   // Stage 0 B1
+    WithBlockStartView([&](const CUnitsView& units) { n = HouseLiveShortfallMg(units, nHouseID, nClockAt, nLapseClock); return true; });   // block start
     return n;
 }

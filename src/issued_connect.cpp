@@ -8,6 +8,8 @@
 
 #include <arith_uint256.h>
 #include <chainparams.h>
+#include <chainparamsbase.h>
+#include <consensus_ops.h>
 #include <hash.h>
 #include <script/standard.h>
 #include <coins.h>
@@ -43,7 +45,7 @@ bool HouseRatePostStillValid(const CTransaction& tx, int nHeight, std::string& s
     CUnitsView units(punitsdb.get());   // scratch: written to, then dropped
     uint64_t nSeq = 0;
     units.Get(HouseRatePostSeqKey(rate.nHouseID), nSeq);
-    if (rate.nPrevSeq != nSeq) {   // R5-6: a newer POST or a SETKEY connected
+    if (rate.nPrevSeq != nSeq) {   // a newer POST or a SETKEY connected
         strReject = "bad-house-rate-stale";
         return false;
     }
@@ -67,7 +69,7 @@ bool HouseRatePostStillValid(const CTransaction& tx, int nHeight, std::string& s
 
 bool HouseRateOpCountStale(const CTransaction& tx, std::string& strReject)
 {
-    // R5-6 (security 11-27): a pooled SETKEY or charter op a newer one has made stale holds its slot until dropped.
+    // A pooled SETKEY or charter op a newer one has made stale would hold its slot until dropped.
     if (tx.nVersion != TRANSACTION_HOUSE_VERSION)
         return false;
     CUnitsView units(punitsdb.get());
@@ -99,7 +101,7 @@ bool HouseRateOpCountStale(const CTransaction& tx, std::string& strReject)
 bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnitsView& units, int nHeight,
                      CValidationState& state, bool fMempool)
 {
-    const MempoolRefusalScoresZero scoreZero(state, fMempool);   // UF4-1: no ban on the mempool path
+    const MempoolRefusalScoresZero scoreZero(state, fMempool);   // no ban on the mempool path
     // Frozen units: what the spent coins carry (the annex's at creation, or a later FREEZE's) must go where this
     // transaction's annex puts them, token by token; the spent coins' FREEZE records go with them.
     // Nothing is written until every check has passed, so a refused transaction leaves `units` as it found it.
@@ -130,14 +132,33 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
         for (const UnitsKey& key : vFrozenErase)
             units.Erase(key);
     };
-    // Gold B (D-2026-11-07-1; houserate.h): HOUSE_OP_RATE. SETKEY's approvers were checked by CheckHouseOperation; here the
+    // Refactor step 3c (gateway docs/freebank/REFACTOR_STEP3C_DESIGN.md 3): the op table's APPLY_RATE and APPLY_UNITS
+    // bits say which ops write units records here. Each per-op branch below that writes them marks itself; at the end a
+    // row and the code that disagree are a bug: a "BUG:" line on every network, and a refusal on regtest only, where the
+    // gates and the replay corpus run (a refusal on a public network would split versions). The branches are chosen as
+    // before, by the op, after the frozen-units flow above, which every transaction runs.
+    bool fUnitsApplied = false;
+    const auto fnAppliedAsDeclared = [&]() {
+        const OpRule& rule = GetOpRule(tx);
+        const bool fDeclared = (rule.apply & (APPLY_RATE | APPLY_UNITS)) != 0;
+        if (fDeclared == fUnitsApplied)
+            return true;
+        LogPrintf("BUG: ConnectIssuedTx: %s (version %d, op %s) %s units records, but its op table row says it %s\n",
+                  tx.GetHash().ToString(), tx.nVersion, rule.pszName, fUnitsApplied ? "wrote" : "wrote no",
+                  fDeclared ? "does" : "doesn't");
+        if (Params().NetworkIDString() == CBaseChainParams::REGTEST)
+            return state.DoS(0, false, REJECT_INVALID, "bad-op-table-apply");
+        return true;
+    };
+    // D-2026-11-07-1 (houserate.h): HOUSE_OP_RATE. SETKEY's approvers were checked by CheckHouseOperation; here the
     // key is written, or a POST's rate-key signature checked and the rate applied (spread, rise cap, day records) at this
     // block's clock. Last of the checks: ApplyHouseRatePost writes only on success, and nothing after it can fail.
     if (tx.nVersion == TRANSACTION_HOUSE_VERSION && tx.nHouseOp == HOUSE_OP_RATE) {
+        fUnitsApplied = true;
         HouseRate rate;
         if (!DecodeHousePayload(tx.vchHousePayload, rate))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-rate-payload");
-        // R5-6 (D-2026-11-27-2 (2)): a SETKEY names the key count, a POST the post count (houserate.h); stale if newer.
+        // D-2026-11-27-2 (2): a SETKEY names the key count, a POST the post count (houserate.h); stale if newer.
         uint64_t nKeySeq = 0, nPostSeq = 0;
         units.Get(HouseRateKeySeqKey(rate.nHouseID), nKeySeq);
         units.Get(HouseRatePostSeqKey(rate.nHouseID), nPostSeq);
@@ -147,7 +168,7 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
             units.Put(RateKeyKey(rate.nHouseID), rate.vchRatePubKey);
             units.Put(HouseRateKeySeqKey(rate.nHouseID), nKeySeq + 1);
             units.Put(HouseRatePostSeqKey(rate.nHouseID), nPostSeq + 1);   // a pending POST under the old key goes stale
-            // SA-H2 (switch-on): the partners' new key may restore the house's recent high once (houserate.h)
+            // Switch-on: the partners' new key may restore the house's recent high once (houserate.h)
             CChainClock clock;
             if (GetChainClock(units, clock))
                 ArmHouseRateRestore(units, rate.nHouseID, (uint32_t)nHeight, clock.nMonoTime, Params().GetConsensus().GramAt(nHeight));
@@ -168,21 +189,24 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
         }
     }
 
-    // Gold B (GOLD_B.md §3; review 2026-11-07): a formal demand fixes the rate at the demand - record the bid in effect
+    // GOLD_B.md §3: a formal demand fixes the rate at the demand - record the bid in effect
     // at its block, which a house-alone discharge must pay at least.
     if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_DEMAND) {
+        fUnitsApplied = true;
         NoteDemand dm;
         if (DecodeNotePayload(tx.vchNotePayload, dm) && dm.nHouseID != 0)
             RecordDemandBid(units, dm.nHouseID, (uint32_t)nHeight);
     }
     if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DEMAND) {
+        fUnitsApplied = true;
         DepositDemand dd;
         if (DecodeDepositPayload(tx.vchDepositPayload, dd) && dd.nHouseID != 0)
             RecordDemandBid(units, dd.nHouseID, (uint32_t)nHeight);
     }
 
-    // Gold B (GOLD_B.md §4): the swap records, after CheckNoteOperation's checks (against this same view).
+    // GOLD_B.md §4: the swap records, after CheckNoteOperation's checks (against this same view).
     if (tx.nVersion == TRANSACTION_NOTE_VERSION && IsNoteSwapOp(tx.nNoteOp)) {
+        fUnitsApplied = true;
         CChainClock clock;
         if (!GetChainClock(units, clock))
             return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-noclock");
@@ -220,7 +244,7 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
             const uint64_t nBidT = SwapBidAtDeadlineForChecks(r, (uint32_t)nHeight);
             if (clock.nActiveTime >= r.nDeadlineActive)
                 SwapFixBidT(units, p.hashLock, (uint32_t)nHeight);
-            // The shortfall counts what was actually paid (review 2026-11-07): a payment built at the bid at demand that
+            // The shortfall counts what was actually paid: a payment built at the bid at demand that
             // confirms just past the deadline owes no shortfall.
             uint64_t nRate = SwapPayRate(r, nBidT, clock.nActiveTime);
             {
@@ -255,12 +279,13 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
         }
     }
 
-    // Gold B (GOLD_B.md §2): HOUSE_OP_CHARTER, its approvers checked by CheckHouseOperation; the rules and the write here.
+    // GOLD_B.md §2: HOUSE_OP_CHARTER, its approvers checked by CheckHouseOperation; the rules and the write here.
     if (tx.nVersion == TRANSACTION_HOUSE_VERSION && tx.nHouseOp == HOUSE_OP_CHARTER) {
+        fUnitsApplied = true;
         HouseCharter ch;
         if (!DecodeHousePayload(tx.vchHousePayload, ch))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-charter-payload");
-        uint64_t nCharterSeq = 0;   // R5-6: the charter-op count it follows
+        uint64_t nCharterSeq = 0;   // the charter-op count it follows
         units.Get(HouseCharterSeqKey(ch.nHouseID), nCharterSeq);
         if (ch.nPrevSeq != nCharterSeq)
             return state.DoS(0, false, REJECT_INVALID, "bad-house-charter-stale");
@@ -275,12 +300,14 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
     }
 
     if (tx.nVersion != TRANSACTION_TOKEN_VERSION) {
+        if (!fnAppliedAsDeclared())
+            return false;
         fnEraseSpentFrozen();
         return true;
     }
 
-    // D-2026-11-04-1 (3b), Gold B (hole 4): creating a token or a pool burns nCreateFeeSats of sECX to CreationBurnScript
-    // outputs: spam can't grow the per-block scans for free. Burned, never paid to a producer (legal GO_NOGO condition 2).
+    // D-2026-11-04-1 (3b): creating a token or a pool burns nCreateFeeSats of sECX to CreationBurnScript
+    // outputs: spam can't grow the per-block scans for free. Burned, never paid to a producer.
     // A fixed amount: no price is needed. A creation carries no withdrawal: its burn could otherwise back the withdrawal
     // too (ClaimWithdrawalBurn takes any OP_RETURN of the amount).
     if (tx.nIssuedOp == ISSUED_OP_CREATE || tx.nIssuedOp == ISSUED_OP_POOL_CREATE) {
@@ -302,6 +329,7 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
 
     switch (tx.nIssuedOp) {
     case ISSUED_OP_CREATE: {
+        fUnitsApplied = true;
         IssuedCreate x;
         DecodeIssuedPayload(tx.vchIssuedPayload, x);   // shape checked
         if (!FbVerifyStrict(CPubKey(x.vchIssuerKey), IssuedSigHash(tx), x.vchIssuerSig))
@@ -323,6 +351,7 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
         break;
     }
     case ISSUED_OP_MINT: {
+        fUnitsApplied = true;
         IssuedMint x;
         DecodeIssuedPayload(tx.vchIssuedPayload, x);
         CIssuedToken token;
@@ -330,7 +359,7 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
             return state.DoS(100, false, REJECT_INVALID, "bad-issued-mint-token");
         if (!FbVerifyStrict(CPubKey(token.vchIssuerKey), IssuedSigHash(tx), x.vchIssuerSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-issued-mint-sig");
-        // Stage 0 rule B (security 11-26): the cap reads the supply as of the block's start, so a same-block BURN (which
+        // The cap reads the supply as of the block's start, so a same-block BURN (which
         // takes no slot) can't change this MINT's verdict; a block holds one MINT of a token (the issuer's slot), so the
         // start's supply is at least the block-so-far's, the stricter read. A token created in this block: the so-far
         // record.
@@ -347,12 +376,13 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
         break;
     }
     case ISSUED_OP_BURN: {
+        fUnitsApplied = true;
         IssuedBurn x;
         DecodeIssuedPayload(tx.vchIssuedPayload, x);
         CIssuedToken token;
         if (!units.Get(IssuedTokenKey(x.tokenID), token))
             return state.DoS(100, false, REJECT_INVALID, "bad-issued-burn-token");
-        // UR2-1 (switch-on, Michael 2026-11-10): a token pool's LP shares are not burnable. The pool counts its own
+        // Switch-on: a token pool's LP shares are not burnable. The pool counts its own
         // LP supply (CTokenPool::nLpSupply), so a BURN would drop the token record's supply but not the pool's, strand
         // the burner's share of the reserves, and desync the two counts. LP shares leave only through the pool's REMOVE.
         if (token.nKind == ISSUED_KIND_POOL_LP)
@@ -367,7 +397,7 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
         burn.nCumUnits = x.nUnits;
         if (token.nBurnSeq > 0) {
             CIssuedBurn prev;
-            // Saturating (review 11-04): a wrapped total would let an issuer mint and burn its way to "nothing owed";
+            // Saturating: a wrapped total would let an issuer mint and burn its way to "nothing owed";
             // saturated, the check fails closed and only the issuer's own token suffers.
             if (units.Get(IssuedBurnKey(x.tokenID, token.nBurnSeq - 1), prev))
                 burn.nCumUnits = prev.nCumUnits > std::numeric_limits<uint64_t>::max() - x.nUnits
@@ -383,6 +413,7 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
         break;
     case ISSUED_OP_FREEZE:
     case ISSUED_OP_UNFREEZE: {
+        fUnitsApplied = true;
         IssuedFreeze x;
         DecodeIssuedPayload(tx.vchIssuedPayload, x);
         CIssuedToken token;
@@ -418,13 +449,14 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
         break;
     }
     case ISSUED_OP_POOL_CREATE: {
+        fUnitsApplied = true;
         IssuedPoolCreate x;
         DecodeIssuedPayload(tx.vchIssuedPayload, x);
         CIssuedToken token;
         if (!units.Get(IssuedTokenKey(x.tokenID), token))
             return state.DoS(100, false, REJECT_INVALID, "bad-issued-pool-token");
-        // Dollar tokens only from nDollarPoolTime (no forks, D-2026-11-05-3; Gold B: no gold kind any more); never a
-        // freeze-keyed token (R1-6).
+        // Dollar tokens only from nDollarPoolTime (no forks, D-2026-11-05-3; there is no gold kind: CREATE refuses it);
+        // never a freeze-keyed token.
         const Consensus::Params& cp = Params().GetConsensus();
         if (token.nKind == ISSUED_KIND_POOL_LP ||
                 (token.nKind == ISSUED_KIND_USD_CENTS && !LaterRuleOn(cp.nDollarPoolTime, nHeight)))
@@ -458,6 +490,7 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
     case ISSUED_OP_POOL_ADD:
     case ISSUED_OP_POOL_REMOVE:
     case ISSUED_OP_POOL_SWAP: {
+        fUnitsApplied = true;
         const uint256 tokenID = IssuedPoolOpToken(tx);
         CTokenPool pool;
         if (!units.Get(TokenPoolKey(tokenID), pool))
@@ -531,13 +564,15 @@ bool ConnectIssuedTx(const CTransaction& tx, const CCoinsViewCache& view, CUnits
     default:
         return state.DoS(100, false, REJECT_INVALID, "bad-issued-op");
     }
+    if (!fnAppliedAsDeclared())
+        return false;
     fnEraseSpentFrozen();
     return true;
 }
 
 // The units view the issuing checks read: ConnectBlock's or the mempool's while a scope is open (UnitsCheckScope).
 static const CUnitsView* g_pUnitsCheckView = nullptr;
-static const CUnitsView* g_pUnitsBlockStartView = nullptr;   // Stage 0 rule B1
+static const CUnitsView* g_pUnitsBlockStartView = nullptr;   // the units as of the block's start
 
 bool g_fClockRecordMissing = false;
 UnitsCheckScope::UnitsCheckScope(const CUnitsView* pView, const CUnitsView* pBlockStart)
@@ -666,11 +701,11 @@ bool HouseCapitalForChecks(const CHouse& house, int nHeight, CAmount amountTillS
     // The ramp (GOLD_B §5): each tranche of an active partner's escrow counts at m = 2^(clean periods), up to the floor's
     // limit; a period is nRampPeriodBlocks clock blocks since the latest of the tranche's arrival, the house's last
     // protest (every cure starts with one) and the end of its last suspension, so an unclean event resets every tranche
-    // to 1x. (Security stage A V1, 2026-11-08: a suspension, up to a year, counted as clean time.)
+    // to 1x (without the suspension's end, a suspension of up to a year would count as clean time).
     unsigned __int128 nCapacity = 0;
-    // S1X-65 (run 7 #2; D-2026-11-29-1): ClockSince(nClean, nHeight) with its two reads shared - the clock at nHeight
-    // read once, and each distinct clean height once per call (up to 64 x 64 tranches each read both before). The same
-    // values, the same missing-record flag: a read happens only where ClockSince would have made it.
+    // D-2026-11-29-1: ClockSince(nClean, nHeight) with its two reads shared - the clock at nHeight read once, and each
+    // distinct clean height once per call, not both per tranche (up to 64 x 64 tranches). The same values, the same
+    // missing-record flag: a read happens only where ClockSince would make it.
     bool fHaveNow = false;
     int64_t cNow = 0;
     std::map<uint32_t, int64_t> mapCleanClock;
@@ -685,7 +720,7 @@ bool HouseCapitalForChecks(const CHouse& house, int nHeight, CAmount amountTillS
             fHaveNow = true;
         }
         if (it->second < 0 || cNow < 0)
-            return -1;   // SA-H3, as ClockSince
+            return -1;   // a missing record, as ClockSince
         const int64_t n = cNow - it->second;
         return n > 0 ? n : 0;
     };
@@ -693,15 +728,15 @@ bool HouseCapitalForChecks(const CHouse& house, int nHeight, CAmount amountTillS
         if (amount <= 0)
             return;
         const uint32_t nClean = std::max({nStart, house.nProtestHeight, house.nDeferEndedHeight});
-        // A missing clock record (-1) counts as no clean time (1x): with mainnet's period -1 / 25,920 was already 0, and on
-        // a one-block period it shifted by -1 (undefined). The result is discarded on that path anyway (SA-H3).
+        // A missing clock record (-1) counts as no clean time (1x): -1 / 25,920 (mainnet's period) would be 0, but on a
+        // one-block period it would shift by -1 (undefined). The result is discarded on that path anyway
+        // (g_fClockRecordMissing fails it closed).
         const int64_t nPeriods = gp.nRampPeriodBlocks ? std::max<int64_t>(0, fnClockSince(nClean)) / (int64_t)gp.nRampPeriodBlocks : 63;
         const uint64_t m = nPeriods >= 16 ? nMaxMultiple : std::min<uint64_t>(nMaxMultiple, (uint64_t)1 << nPeriods);
         nCapacity += (unsigned __int128)SatsToMgAt(amount, nAskMax) * m;
     };
-    // S1X-65: one pass over the tranches (it was partners x tranches). Each partner's tranches are still taken in vector
-    // order against its own covered sum, so every partner counts exactly the tranches it did; only the order of the
-    // additions to nCapacity changes, and integer addition doesn't care.
+    // One pass over the tranches, not partners x tranches. Each partner's tranches are taken in vector order against
+    // its own covered sum; only the order of the additions to nCapacity differs, and integer addition doesn't care.
     std::vector<CAmount> vCovered(house.vPartner.size(), 0);
     for (const CEscrowTranche& tr : house.vEscrowTranche) {
         if (tr.nPartner >= house.vPartner.size())
@@ -741,8 +776,8 @@ bool HouseTillMgForChecks(const CHouse& house, int nHeight, CAmount amountTillSa
 
 std::string HouseCapsLogFields(const CHouse& house, int nHeight, CAmount amountTillSats)
 {
-    // testing's FB-6 recomputes the caps from these inputs with its own model (security 11-26: comparing consensus's cap
-    // with consensus's owed would pass a wrong formula, the S1X-9 class). The inputs below are the ones
+    // A test harness recomputes the caps from these inputs with its own model (comparing consensus's cap with
+    // consensus's owed would pass a wrong formula). The inputs below are the ones
     // HouseCapitalForChecks and HouseOwedOutsideNotesMg read; the results are theirs (and CapitalCapUnits' and
     // TillCapUnits' gross figures), so the two can be compared exactly.
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
@@ -818,10 +853,10 @@ bool HouseEscrowMgForChecks(const CHouse& house, int nHeight, uint64_t& nEscrowM
 
 uint64_t HouseLoanBookExcess(const CHouse& house, int nHeight)
 {
-    // S1X-9 (security Medium; Michael 2026-11-23 "Yes, build it"): the book is in mg (bill.amount since gram notes), so
-    // the permanent capital it is measured against is too. It subtracted ActiveEscrow() in sats, which at any real rate
-    // dwarfed the book: the excess was 0 and match funding never bound. A house with no rate has no capital here (it
-    // can't have issued: issuing needs a fresh rate). Unsigned throughout: never a bare L - E (house.h).
+    // The book is in mg (bill.amount), so the permanent capital it is measured against is too: the active escrow in
+    // mg at the house's highest ask of the last 30 days (escrow in sats would dwarf the book at any real rate, and
+    // match funding would never bind). A house with no rate has no capital here (it can't have issued: issuing needs a
+    // fresh rate). Unsigned throughout: never a bare L - E (house.h).
     uint64_t nEscrowMg = 0;
     HouseEscrowMgForChecks(house, nHeight, nEscrowMg);
     return house.nLoanBookFace > nEscrowMg ? house.nLoanBookFace - nEscrowMg : 0;
@@ -848,10 +883,9 @@ bool HouseMatchFundingOK(const CHouse& house, int nHeight)
 
 
 /** What the house still owes at the noteholders' rank beyond its notes (GOLD_B.md §4): pending swaps (their notes left
- *  circulation, the house still owes them) and S1X-6 (security Medium; Michael 2026-11-23 "Yes, build it") the live
- *  shortfalls of swaps it paid short, within the lapse MaterializeInsolvency counts them over. Both use up issuing room
- *  as the notes they were; a short payment frees nothing until its shortfall lapses. In 128 bits: the ledger is
- *  bounded only by HouseIssueFitsMoneyRange. S1X-3 (security Medium; Michael 2026-11-24 "Yes, build it"): the same
+ *  circulation, the house still owes them) and the live shortfalls of swaps it paid short, within the lapse
+ *  MaterializeInsolvency counts them over. Both use up issuing room as the notes they were; a short payment frees
+ *  nothing until its shortfall lapses. In 128 bits: the ledger is bounded only by HouseIssueFitsMoneyRange. The same
  *  amount joins the minted units in the deferred house's recovery floor, GoldParEligible and GoldTillRatioBps. */
 unsigned __int128 HouseOwedOutsideNotesMg(const CHouse& house, int nHeight)
 {
@@ -863,22 +897,22 @@ bool GoldParEligible(const CHouse& house, int nHeight)
 {
     if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
         return false;
-    uint64_t nTillMg = 0;   // S1X-65: the till alone, without the tranche walk
+    uint64_t nTillMg = 0;   // the till alone, without the tranche walk
     if (!HouseTillMgForChecks(house, nHeight, HouseAttestedTillSats(house, nHeight), nTillMg))
         return false;
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
-    // S1X-3: owed = notes + pending swaps + live shortfalls.
+    // Owed = notes + pending swaps + live shortfalls.
     return (unsigned __int128)nTillMg * 10000 >=
            ((unsigned __int128)house.nMintedUnits + HouseOwedOutsideNotesMg(house, nHeight)) * gp.nTillMinBps;
 }
 
 uint32_t GoldTillRatioBps(const CHouse& house, int nHeight)
 {
-    // S1X-3: the till against everything owed at the noteholders' rank, not the notes alone.
+    // The till against everything owed at the noteholders' rank, not the notes alone.
     const unsigned __int128 nOwed = (unsigned __int128)house.nMintedUnits + HouseOwedOutsideNotesMg(house, nHeight);
     if (nOwed == 0)
         return 10000;
-    uint64_t nTillMg = 0;   // S1X-65: the till alone, without the tranche walk
+    uint64_t nTillMg = 0;   // the till alone, without the tranche walk
     if (!HouseTillMgForChecks(house, nHeight, HouseAttestedTillSats(house, nHeight), nTillMg))
         return 0;
     const unsigned __int128 bps = (unsigned __int128)nTillMg * 10000 / nOwed;
@@ -887,7 +921,7 @@ uint32_t GoldTillRatioBps(const CHouse& house, int nHeight)
 
 CAmount GoldBrassageAmount(const CHouse& house, int nHeight, uint64_t nUnits)
 {
-    // GoldBrassageBps's cases, the amount rounded up once over the exact curve (S1X-8).
+    // GoldBrassageBps's cases, the amount rounded up once over the exact curve.
     if (house.nMintedUnits == 0 || nUnits == 0)
         return 0;
     if (HouseEffectiveStatus(house, nHeight) == HOUSE_STATUS_OPEN)
@@ -900,7 +934,7 @@ uint32_t GoldBrassageBps(const CHouse& house, int nHeight)
 {
     if (house.nMintedUnits == 0)
         return 0;
-    // D-2026-11-05-1 (Michael, option A): an Open house always redeems at par. A thin till only stops issuing, so
+    // D-2026-11-05-1 (option A): an Open house always redeems at par. A thin till only stops issuing, so
     // without this a paying house would charge its holders for keeping a thin till.
     if (HouseEffectiveStatus(house, nHeight) == HOUSE_STATUS_OPEN)
         return 0;

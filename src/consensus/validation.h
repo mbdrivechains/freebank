@@ -35,13 +35,13 @@ private:
     unsigned int chRejectCode;
     bool corruptionPossible;
     std::string strDebugMessage;
-    bool fStateIndependent = false;   // Stage 0 rule A: see DoSStateIndependent
+    bool fStateIndependent = false;   // see DoSStateIndependent
 public:
     CValidationState() : mode(MODE_VALID), nDoS(0), chRejectCode(0), corruptionPossible(false) {}
-    /** Stage 0 rule A (security 2026-11-26): a refusal that doesn't depend on chain state (a bad point, a wrong
-     *  signature over state-free bytes), made after a signature with standing verified, or after the inputs that make a
-     *  probe costly (REGISTER's pledges). It keeps its score on the mempool path too: MempoolRefusalScoresZero (UF4-1,
-     *  which exists for tip differences) leaves it, so a key holder's repeats cost peer connections as in Core. */
+    /** A refusal that doesn't depend on chain state (a bad point, a wrong signature over state-free bytes), made after
+     *  a signature with standing verified, or after the inputs that make a probe costly (REGISTER's pledges). It keeps
+     *  its score on the mempool path too: MempoolRefusalScoresZero (which exists for tip differences) leaves it, so a
+     *  key holder's repeats cost peer connections as in Core. */
     bool DoSStateIndependent(int level, bool ret, unsigned int chRejectCodeIn, const std::string& strRejectReasonIn)
     {
         DoS(level, ret, chRejectCodeIn, strRejectReasonIn);
@@ -101,7 +101,7 @@ public:
     std::string GetDebugMessage() const { return strDebugMessage; }
 };
 
-/** UF4-1 (security Medium, 2026-11-23): a FreeBank op checker on the mempool path refuses without a ban. Its verdicts
+/** A FreeBank op checker on the mempool path refuses without a ban. Its verdicts
  *  read chain state (house and pool records, status, height, caps, clocks, the L1 view), which an honest peer one
  *  block apart sees differently, so a refusal there must not score DoS > 0. Declared first in each checker; when
  *  fActive and the checker leaves the state invalid, the guard re-issues the same code, reason, corruption flag and
@@ -112,7 +112,7 @@ public:
     MempoolRefusalScoresZero(CValidationState& state, bool fActive) : m_state(state), m_fActive(fActive && state.IsValid()) {}
     ~MempoolRefusalScoresZero()
     {
-        if (!m_fActive || !m_state.IsInvalid() || m_state.StateIndependent())   // Stage 0 rule A: kept
+        if (!m_fActive || !m_state.IsInvalid() || m_state.StateIndependent())   // a state-free refusal keeps its score
             return;
         CValidationState zero;
         zero.DoS(0, false, m_state.GetRejectCode(), m_state.GetRejectReason(), m_state.CorruptionPossible(),

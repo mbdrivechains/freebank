@@ -22,6 +22,7 @@
 #include <undo.h>
 #include <test/sidechain_test_util.h>   // SideDBScope (S1X-27 token probe)
 #include <test/test_bitcoin.h>
+#include <test/sidedb_test_access.h>
 #include <txmempool.h>
 #include <txdb.h>       // HouseDB (s1x_27 under Stage 0 rule A: a live insolvent house)
 #include <keystore.h>   // s1x_37 under Stage 0 rule A: the NET signs its first input
@@ -48,8 +49,6 @@ bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nH
                          CHouse& houseOut, bool& fHouseChanged, bool fMempool = false,
                          const std::vector<CPubKey>* pvClaimY = nullptr);   // Stage 0 rule A
 bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state);
-std::vector<COutPoint> EscrowChangeBeforeOp(const CHouse& house, const CTransaction& tx, const CTxUndo* pundo,
-                                            uint32_t nChangeVout);
 
 namespace {
 
@@ -587,35 +586,6 @@ BOOST_AUTO_TEST_CASE(token_collect_pays_a_notes_share)
     BOOST_CHECK_EQUAL(Run(Collect(vPay, COIN - due), f.E + W, f.Get(), r2, nullptr, nullptr, fnGetCoin), "bad-token-collect-collected");
 }
 
-BOOST_AUTO_TEST_CASE(escrow_change_undo_leaves_the_till_alone)
-{
-    // Review H1: an escrow-spending op (note CLAIM, deposit CLAIM, token COLLECT) spends a change coin C and the DEFER
-    // till L, and leaves change at vout[0]. Its undo must give back exactly the list before it: C, not L (L lives in
-    // vOutReserveLock; listing it twice made a reorged node's pot count it twice).
-    CHouse house;
-    HousePartner p;
-    p.vOutPledge = {COutPoint(uint256S("aa"), 0)};
-    house.vPartner.push_back(p);
-    const COutPoint C(uint256S("cc"), 1), L(uint256S("11"), 0), other(uint256S("dd"), 2);
-    house.vOutReserveLock = {L};
-    CMutableTransaction mtx;
-    mtx.vin = {CTxIn(C), CTxIn(L), CTxIn(COutPoint(uint256S("fee"), 0))};
-    mtx.vout = {CTxOut(1000, CScript() << OP_TRUE), CTxOut(5, CScript() << OP_TRUE)};
-    const CTransaction tx(mtx);
-    house.vOutEscrowChange = {COutPoint(tx.GetHash(), 0), other};   // the list after the op
-    CTxUndo undo;
-    for (int i = 0; i < 3; i++) {
-        Coin c;
-        c.out = CTxOut(100, CScript() << OP_TRUE);
-        if (i < 2)
-            c.SetHouseEscrow(7);
-        undo.vprevout.push_back(c);
-    }
-    std::vector<COutPoint> vExpect = {C, other};
-    std::sort(vExpect.begin(), vExpect.end());
-    BOOST_CHECK(EscrowChangeBeforeOp(house, tx, &undo, 0) == vExpect);
-}
-
 // S4X-1 (external review of s4, Qwen 3.8 flash #1, 2026-11-23; security High). A token CLAIM is
 // bounded against the house's CONFIRMED claim total only (validation.cpp, NOTE_OP_TOKEN_CLAIM). ConnectBlock adds the
 // block's claims to the house at the flush and, past UINT64_MAX / 2, stops with state.Error("Token claim totals
@@ -869,7 +839,7 @@ struct TokenPoolSetup : public TestChain100Setup {
         partner.vchPubKey = vchPoint;
         partner.amountPledge = COIN;
         house.vPartner.push_back(partner);
-        BOOST_REQUIRE(phousetree->WriteHouse(house));
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
         BOOST_REQUIRE_MESSAGE(HouseInsolventSince(house, chainActive.Height() + 1) != 0, "S1X-27 setup: house 5 is not insolvent");
         return house;
     }
@@ -1045,7 +1015,7 @@ BOOST_FIXTURE_TEST_CASE(family_a_cost_token_claim_holder_last_dleq_wrong, TokenP
         m.nAmount = vTok.back().amount;
         eff.mapIssued[std::make_pair((uint32_t)5, V(vTok.back().B))] = m;
     }
-    BOOST_REQUIRE(phousetree->WriteBlockEffects({house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+    BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
 
     CKey keyFund;
     keyFund.MakeNewKey(true);

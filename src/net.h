@@ -174,9 +174,9 @@ public:
     bool GetNetworkActive() const { return fNetworkActive; };
     void SetNetworkActive(bool active);
     void OpenNetworkConnection(const CAddress& addrConnect, bool fCountFailure, CSemaphoreGrant *grantOutbound = nullptr, const char *strDest = nullptr, bool fOneShot = false, bool fFeeler = false, bool manual_connection = false);
-    /** Gram-notes release (inbox note 2026-10-27): a peer dropped for announcing a block we hold as invalid is not
-     *  redialled for a while (60 s, doubling per repeat to an hour), by its address and by the name it was dialled
-     *  as. Before, a node that had marked a good block invalid redialled its only seed every 2 s for 11 hours. */
+    /** A peer dropped for announcing a block we hold as invalid is not redialled for a while (60 s, doubling per
+     *  repeat to an hour), by its address and by the name it was dialled as: a node that has marked a good block
+     *  invalid would otherwise redial its only seed every 2 s, for as long as it holds the block invalid. */
     void NoteInvalidHeaderPeer(const CNode* pnode);
     /** The schedule: entry = (redial after, back-off s) from the last time, {0, 0} if none. Returns the new entry. */
     static std::pair<int64_t, int64_t> NextInvalidHeaderBackoff(const std::pair<int64_t, int64_t>& entry, int64_t nNow);
@@ -712,6 +712,9 @@ public:
     // Block and TXN accept times
     std::atomic<int64_t> nLastBlockTime;
     std::atomic<int64_t> nLastTXTime;
+    //! When this peer's headers last made us refresh our L1 list and an anchor stayed off it (CR1-12: such a peer
+    //! refreshes at most once per L1_ANSWER_FRESH_MS while the list is fresh). Milliseconds; 0 = never.
+    std::atomic<int64_t> nLastL1ListRefreshMs{0};
 
     // Ping time measurement:
     // The pong reply we're expecting, or 0 if no pong expected.
@@ -727,6 +730,9 @@ public:
     // Minimum fee rate with which to filter inv's to this node
     CAmount minFeeFilter;
     CCriticalSection cs_feeFilter;
+    // Our mempool was offered to this peer once, on its first feefilter below MAX_MONEY (the value a
+    // node in IBD sends). Guarded by cs_feeFilter.
+    bool fFeeFilterMempoolOffered;
     CAmount lastSentFeeFilter;
     int64_t nextSendTimeFeeFilter;
 

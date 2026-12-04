@@ -9,11 +9,9 @@
 #include <config/bitcoin-config.h>
 #endif //HAVE_CONFIG_H
 
-// FreeBank version identity comes from configure.ac (via bitcoin-config.h)
-// since v0.2.0. (A Phase-0 hard override to 0.1.0.0 lived here while
-// configure.ac still carried the inherited BitAssets version; configure.ac
-// has been authoritative since the S-5 lock.) Wallet FEATURE_* constants are
-// pinned at 10000 (= v0.1.0.0) and must never exceed CLIENT_VERSION.
+// FreeBank version identity comes from configure.ac (via bitcoin-config.h).
+// Wallet FEATURE_* constants are pinned at 10000 (CLIENT_VERSION 0.1.0.0)
+// and must never exceed CLIENT_VERSION.
 
 // Check that required client information is defined
 #if !defined(CLIENT_VERSION_MAJOR) || !defined(CLIENT_VERSION_MINOR) || !defined(CLIENT_VERSION_REVISION) || !defined(CLIENT_VERSION_BUILD) || !defined(CLIENT_VERSION_IS_RELEASE) || !defined(COPYRIGHT_YEAR)

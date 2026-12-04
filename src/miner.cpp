@@ -14,6 +14,7 @@
 #include <chainparams.h>
 #include <coins.h>
 #include <consensus/consensus.h>
+#include <consensus_ops.h>
 #include <consensus/tx_verify.h>
 #include <creditbind.h>
 #include <consensus/merkle.h>
@@ -53,7 +54,7 @@
 #ifdef ENABLE_WALLET
 #include <wallet/wallet.h>
 #endif
-#include <univalue.h>   // used below with or without the wallet (testing 11-11: --disable-wallet failed to build)
+#include <univalue.h>   // used below with or without the wallet (a --disable-wallet build needs it too)
 
 //////////////////////////////////////////////////////////////////////////////
 //
@@ -126,7 +127,7 @@ BlockAssembler::Options BMMTemplateAssemblerOptions()
 std::vector<CTxOut> DepositCoinbaseOutputs(const SidechainDeposit& deposit)
 {
     // The payout, if one is owed: WHETHER and of what shape belongs to GetDepositPayoutOutput and to nothing else -
-    // the validator asks the same function (two independent copies of this rule is what D-2 was). Never for a
+    // the validator asks the same function (two independent copies of this rule could disagree). Never for a
     // withdrawal-bundle change return ("D"): GetDepositPayoutOutput refuses it, so only its record goes in, and it is
     // still added to the database. Then the record itself.
     std::vector<CTxOut> vOut;
@@ -194,7 +195,7 @@ void BlockAssembler::resetBlock()
     nFees = 0;
 }
 
-// The first transaction of a failed template that the block cannot hold (v0.2.19): the shortest prefix of the
+// The first transaction of a failed template that the block cannot hold: the shortest prefix of the
 // block's transactions that fails TestBlockValidity ends with it. The template adds packages ancestors first, so
 // every prefix is a valid order. Each prefix keeps the refund requests and their in-block ancestors (the coinbase pays
 // their refunds) and gets a coinbase that claims exactly its fees, with the witness commitment made again. nullptr if
@@ -285,13 +286,13 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         return nullptr;
     }
 
-    // v0.2.19 (C6 demand-tag-zero-pool-brick): a pooled transaction the block
-    // cannot hold no longer stops block production. Before, the failed template
-    // threw on every attempt until the transaction left the mempool (up to 14
-    // days). Now the transaction at fault is found, dropped from the mempool with
-    // its descendants, and the template is built again; after
-    // MAX_TEMPLATE_EVICTIONS drops, this block is built from no mempool
-    // transactions, and the next template carries on dropping.
+    // A pooled transaction the block cannot hold does not stop block
+    // production (a failed template would otherwise throw on every attempt
+    // until the transaction left the mempool, up to 14 days). The transaction
+    // at fault is found, dropped from the mempool with its descendants, and
+    // the template is built again; after MAX_TEMPLATE_EVICTIONS drops, this
+    // block is built from no mempool transactions, and the next template
+    // carries on dropping.
     LOCK2(cs_main, mempool.cs);
     for (int nTry = 0; ; nTry++) {
         const bool fNoMempoolTxs = nTry >= MAX_TEMPLATE_EVICTIONS;
@@ -300,7 +301,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         std::unique_ptr<CBlockTemplate> t = CreateNewBlockOnce(scriptPubKeyIn, hashPrevBlock, nFeesOut, hashMainTip,
                                                                fCheckBMM, fNoMempoolTxs, fInvalid, state);
         if (!fInvalid) {
-            // The inclusion log (7j): what this template carries, and what it leaves in the pool.
+            // The inclusion log: what this template carries, and what it leaves in the pool.
             if (t) {
                 std::vector<uint256> vIn;
                 std::set<uint256> setIn;
@@ -380,7 +381,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
     pblock->nVersion = ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
     // -regtest only: allow overriding block.nVersion with
     // -blockversion=N to test forking scenarios
-    if (chainparams.NetworkIDString() == CBaseChainParams::REGTEST)   // SA-V2: by network, not MineBlocksOnDemand
+    if (chainparams.NetworkIDString() == CBaseChainParams::REGTEST)   // by network, not MineBlocksOnDemand
         pblock->nVersion = gArgs.GetArg("-blockversion", pblock->nVersion);
 
     pblock->nTime = GetAdjustedTime();
@@ -410,21 +411,20 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
     }
 
     // Get list of deposits from the mainchain: every change to the treasury the
-    // L1 has, oldest first, each with what it credits (v1.0.1,
-    // DEPOSITS_664_SPEC: what a deposit added to the treasury, as the enforcer
-    // measured it; 0 for a withdrawal return).
+    // L1 has, oldest first, each with what it credits (DEPOSITS_664_SPEC: what
+    // a deposit added to the treasury, as the enforcer measured it; 0 for a
+    // withdrawal return).
     SidechainClient clientDeposits;
     std::vector<SidechainDeposit> vDeposit = clientDeposits.UpdateDeposits(uint256(), 0);
 
-    // The new ones: an L1 treasury outpoint not recorded yet (R3). Since L2L
-    // #664 the treasury is a set of outputs merged at the end of each L1 block,
-    // so records no longer chain (R2): each stands alone, and one with a
-    // problem is left out without holding back the rest (v0.2.17 A9's aim).
+    // The new ones: an L1 treasury outpoint not recorded yet (DEPOSITS_664_SPEC
+    // R3). With L2L #664 the treasury is a set of outputs merged at the end of
+    // each L1 block, so records do not chain (R2): each stands alone, and one
+    // with a problem is left out without holding back the rest.
     // Each is asked what the validator asks (CheckDepositWithL1, for an L1
     // block at or before the one this block will be BMM'd in): one it would
-    // refuse, or that the L1 cannot answer for yet, waits outside this block.
-    // Before, such a record went into every template and the node refused
-    // each of its own blocks (review 2026-10-30).
+    // refuse, or that the L1 cannot answer for yet, waits outside this block,
+    // so the node never builds a block it would refuse itself.
     const uint256 hashMainForDeposits = hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip;
     std::vector<SidechainDeposit> vDepositSorted;
     std::set<COutPoint> setNewDepositOutpoints;
@@ -450,7 +450,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
 
     // The sidechain's first deposit: logged per template that carries it (a
     // rebuild before it connects logs again), never on a build without new
-    // deposits (v0.2.15 logged it on every one; v0.2.16 (e))
+    // deposits
     uint256 hashLastDepositID;
     if (!vDepositSorted.empty() && !psidechaintree->GetLastDepositID(hashLastDepositID))
         LogPrintf("%s: first deposit for this sidechain: %s (mainchain txid)\n", __func__, vDepositSorted.front().dtx.GetHash().ToString());
@@ -471,26 +471,26 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
     // things, and then create an output paying the deposit to the destination
     // string if possible. We will also add an OP_RETURN output with the
     // serialization of the SidechainDeposit object.
-    // (DepositCoinbaseOutputs: the payout if owed, then the record; S5X-5's window asks the same function)
+    // (DepositCoinbaseOutputs: the payout if owed, then the record; the peg window's DepositNeverFitsTemplate asks
+    // the same function)
     for (const SidechainDeposit& deposit : vDepositSorted)
         vOutPackages.push_back(DepositCoinbaseOutputs(deposit));
 
 
-    // S5X-1 / S5X-3 (switch-on; Michael 2026-11-19 "Yes, build it"; design 11-19 point 4): deposits are budgeted FIRST,
-    // before the mempool's packages, so a full mempool can't hold them off for good, and a deposit whose outputs don't
-    // fit the block's weight or sigop budget is skipped while the rest still go in (records stand alone, DEPOSITS_664
-    // R2). Before, the coinbase was filled last and one record too big for the block stopped every deposit after it.
+    // Deposits are budgeted FIRST, before the mempool's packages, so a full mempool can't hold them off for good, and
+    // a deposit whose outputs don't fit the block's weight or sigop budget is skipped while the rest still go in
+    // (records stand alone, DEPOSITS_664 R2), so one record too big for the block can't stop every deposit after it.
     std::vector<std::vector<CTxOut>> vDepositPackages;
     uint64_t nDepositWeight = 0;
     int64_t nDepositSigOpsCost = 0;
     for (const auto& v : vOutPackages) {
         uint64_t nWeight;
         int64_t nSigOpsCost;
-        DepositOutputsCost(v, nWeight, nSigOpsCost);   // S5X-5's DepositNeverFitsTemplate counts the same way
+        DepositOutputsCost(v, nWeight, nSigOpsCost);   // the peg window's DepositNeverFitsTemplate counts the same way
         // Deposits' share (DepositCapWeight / DepositCapSigOpsCost, the same on every path), not this assembler's
         // nBlockMaxWeight: get_block_template's -bmmblockmaxweight (300,000) caps its MEMPOOL transactions only
-        // (testing 11-19: refreshbmm recorded a 722,300-weight deposit), and deposits may never take more than half the
-        // room, so cheap deposits can't keep users' transactions out of blocks (security 11-19).
+        // (a single deposit can weigh more, e.g. 722,300), and deposits may never take more than half the
+        // room, so cheap deposits can't keep users' transactions out of blocks.
         if (nDepositWeight + nWeight > DepositCapWeight() || nDepositSigOpsCost + nSigOpsCost > DepositCapSigOpsCost()) {
             LogPrintf("%s: a deposit left out of this block: its outputs (weight %u, sigop cost %d) don't fit\n",
                       __func__, nWeight, nSigOpsCost);
@@ -512,7 +512,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
     int nDescendantsUpdated = 0;
     std::vector<CTxMemPool::txiter> vRefund;
     if (!fNoMempoolTxs) {
-        // S2X-1: the template's issued ops are checked in order against the units state they build, on the tip only
+        // The template's issued ops are checked in order against the units state they build, on the tip only
         // (these views hold the tip's state). Both views live for this pass; the pointers are cleared after it.
         CUnitsView unitsTemplate(punitsdb.get());
         CCoinsViewMemPool viewTemplateBase(pcoinsTip.get(), mempool);
@@ -521,7 +521,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
             pTemplateUnits = &unitsTemplate;
             pTemplateCoins = &viewTemplate;
         }
-        // S1X-4: rate ops (and packages holding one) wait for the last pass, which keeps a little room of its own
+        // Rate ops (and packages holding one) wait for the last pass, which keeps a little room of its own
         ReserveRateWeight();
         fDeferRateOps = true;
         addClockTxs(nPackagesSelected);
@@ -556,12 +556,11 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
     if (psidechaintree->GetWithdrawalBundle(hashCurrentWithdrawalBundle, withdrawalBundle)) {
         if (withdrawalBundle.status == WITHDRAWAL_BUNDLE_CREATED) {
             // Check if the Withdrawal Bundle has been paid out or failed.
-            // v0.2.17: decided exactly as ConnectBlock checks the mark
+            // Decided exactly as ConnectBlock checks the mark
             // (GetBundleOutcomeOnL1), as of the L1 tip this block's bid builds
             // on; the check asks as of the L1 block that carries the bid, its
-            // child. Before, the builder marked "failed" on any failed event
-            // in the whole L1 history, and ConnectBlock could then reject every
-            // block it built.
+            // child. A builder that decided any other way could mark what
+            // ConnectBlock refuses, and every block it built would be rejected.
             const uint256 hashMainForMark = hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip;
             char cOutcome = 0;
             if (GetBundleOutcomeOnL1(withdrawalBundle, pindexPrev, hashMainForMark, cOutcome) == L1Answer::YES) {
@@ -573,11 +572,11 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
         }
     }
 
-    // PG-1 (D-2026-11-13-3): count each L1 payout from slot 130 that is not the pending bundle's own payment
+    // D-2026-11-13-3: count each L1 payout from slot 130 that is not the pending bundle's own payment
     // (IsUnexpectedPayout) into the consensus shortfall. Each (m6id, L1 block) once; ConnectBlock checks each.
     {
         const uint256 hashMainForScan = hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip;
-        // Security's R5: a fixed look-back of 144 L1 blocks, so a payout one builder missed is added by a later one
+        // A fixed look-back of 144 L1 blocks, so a payout one builder missed is added by a later one
         // (HaveShortfall keeps each one counted once)
         static const int SHORTFALL_LOOKBACK = 144;
         uint256 hashScanFrom;
@@ -597,6 +596,12 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
                         psidechaintree->HaveShortfall(ev.m6id, ev.hashMainBlock) ||
                         !setAdded.insert(std::make_pair(ev.m6id, ev.hashMainBlock)).second)
                     continue;
+                // CR2-1: skip what ConnectBlock refuses, with the same floor function: an L1 block below the chain's
+                // start, or not on our list at or below this block's L1 block (the enforcer's window can run ahead of
+                // a stale list). A refused commit would waste the producer's won bid.
+                const int nEventPos = bmmCache.GetMainchainBlockHeight(ev.hashMainBlock);
+                if (L1BlockBelowDepositStart(ev.hashMainBlock) || nEventPos < 0 || nEventPos > nScanTip)
+                    continue;
                 coinbaseTx.vout.push_back(CTxOut(0, GenerateUnexpectedPayoutCommit(ev.m6id, ev.hashMainBlock,
                                                                                   UnexpectedPayoutAmount(ev))));
             }
@@ -605,7 +610,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
 
     // Add previous sidechain block hash & previous mainchain block hash to
     // the coinbase.
-    // v0.2.16: a caller that pinned the mainchain tip T (get_block_template)
+    // A caller that pinned the mainchain tip T (get_block_template)
     // passes it in, so the commit cannot race a cache refresh on another thread.
     CScript scriptPrev = GeneratePrevBlockCommit(hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip,
                                                  pindexPrev->GetBlockHash());
@@ -667,7 +672,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
         }
     }
 
-    // Add the deposits budgeted before the packages (S5X-3: above). The coinbase also carries the commits, any
+    // Add the deposits budgeted before the packages (above). The coinbase also carries the commits, any
     // bundle data and refunds, so check the finished coinbase once more and drop deposits from the end until it fits.
     // nBlockWeight / nBlockSigOpsCost already hold the deposits' reservation (and 4000 / 400 for the coinbase), while
     // the coinbase's own weight and sigops now hold the deposits: count them once.
@@ -746,7 +751,7 @@ void BlockAssembler::onlyUnconfirmed(CTxMemPool::setEntries& testSet)
 bool BlockAssembler::TestPackage(uint64_t packageSize, int64_t packageSigOpsCost) const
 {
     // TODO: switch to weight-based accounting for packages instead of vsize-based accounting.
-    if (nBlockWeight + WITNESS_SCALE_FACTOR * packageSize >= nPackageWeightLimit)   // S5X-5: deposits' share apart
+    if (nBlockWeight + WITNESS_SCALE_FACTOR * packageSize >= nPackageWeightLimit)   // deposits' share apart
         return false;
     if (nBlockSigOpsCost + packageSigOpsCost >= MAX_BLOCK_SIGOPS_COST)
         return false;
@@ -759,14 +764,14 @@ bool BlockAssembler::TestPackage(uint64_t packageSize, int64_t packageSigOpsCost
 //   segwit activation)
 // - the withdrawal poison-row guard (from nWithdrawalGuardHeight)
 // - credit transactions below nCreditBindingHeight
-/** The ops the template's last pass adds (S1X-4, S1X-33): a write some op of the same block reads, by an op that takes no
+/** The ops the template's last pass adds: a write some op of the same block reads, by an op that takes no
  *  slot of that house or whose place in the block ATMP never saw. A rate op (POST, SETKEY) moves the 30-day highest
- *  ask; a SWAP_DONE (S1X-33, testing High; security 11-26) closes a pending swap, which lowers the pending total that a
+ *  ask; a SWAP_DONE closes a pending swap, which lowers the pending total that a
  *  pooled REDEEM's exact spread reads through the block-so-far view (HouseOwedOutsideNotesMg). Every pooled op was
  *  checked against the tip, where none of these had happened, so they go after every reader. DONE is the only op that
  *  changes pending or the live shortfall without a slot (SWAP, PAY and CLAIM take one; EXPIRE only fixes nBidT), and
  *  of their readers only the spread is not monotone in DONE's direction (caps, par eligibility, the recovery floor and
- *  S1X-31's SWAP refusal all loosen as pending falls). */
+ *  the refusal of a new SWAP while a REDEEM would owe the spread all loosen as pending falls). */
 static bool IsLastPassOp(const CTransaction& tx)
 {
     uint32_t nHouse = 0;
@@ -778,7 +783,7 @@ static bool IsLastPassOp(const CTransaction& tx)
 
 bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& package)
 {
-    // Withdrawal poison-row guard (v0.2.13): from nWithdrawalGuardHeight a block
+    // Withdrawal poison-row guard: from nWithdrawalGuardHeight a block
     // holding an unpayable withdrawal is invalid (ConnectBlock
     // bad-withdrawal-unpayable), but ATMP applies the rule only from that height,
     // so one admitted earlier can still be pooled here. Included, the template
@@ -791,7 +796,7 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
     // took. Testing the whole package also drops every descendant, because a
     // descendant's package always carries its unconfirmed withdrawal ancestor.
     const bool fWithdrawalGuard = WithdrawalGuardActive(nHeight, chainparams.GetConsensus().nWithdrawalGuardHeight);
-    // Credit binding (v1.0.2): every credit transaction in the pool is signed over the bound digest, which a block
+    // Credit binding: every credit transaction in the pool is signed over the bound digest, which a block
     // below the binding height rejects. ATMP admits none before that height, but a reorg back across it can leave
     // one pooled; included, it would fail TestBlockValidity and CreateNewBlock would drop it from the pool. Skipped,
     // it waits for the binding height.
@@ -800,7 +805,7 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
     const bool fRateGuard = gArgs.GetBoolArg("-rateopguard", true);   // -rateopguard=0: regtest, the block-rule gate
     std::set<uint256> setPackageTokenSlots;
     for (const CTxMemPool::txiter it : package) {
-        // Stage 0 rule B2: one op per token slot per block (CheckBlockCreditSlots); a package taking a slot the template
+        // One op per token slot per block (CheckBlockCreditSlots); a package taking a slot the template
         // (or the package itself) already holds waits for the next block.
         {
             std::vector<uint256> vSlotKeys;
@@ -809,14 +814,14 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
                 if (setBlockTokenSlots.count(key) || !setPackageTokenSlots.insert(key).second)
                     return false;
         }
-        // S1X-4: in the clock and fee-rate passes a package holding a rate op (as the tx or an ancestor) is left for
+        // In the clock and fee-rate passes a package holding a rate op (as the tx or an ancestor) is left for
         // addRateTxs, which adds only the rate op and its ancestors: its descendants wait for the next block, since
-        // after the post they could read the new rate where ATMP checked them against the tip's. S1X-33: a SWAP_DONE
+        // after the post they could read the new rate where ATMP checked them against the tip's. A SWAP_DONE
         // likewise (IsLastPassOp).
         if (fDeferRateOps && IsLastPassOp(it->GetTx()))
             return false;
-        // D-2026-11-11-3 (R121-R2): one rate op per house per block (bad-house-rate-multiple-ops). The pool holds at
-        // most one per house, but a reorg's re-adds can leave two; then SETKEY goes first (security RS-2), so a POST
+        // D-2026-11-11-3: one rate op per house per block (bad-house-rate-multiple-ops). The pool holds at
+        // most one per house, but a reorg's re-adds can leave two; then SETKEY goes first, so a POST
         // waits while its house has a SETKEY pooled.
         uint32_t nRateHouse = 0;
         bool fRateSetKey = false;
@@ -843,7 +848,7 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
             LogPrintf("%s: skipping unpayable withdrawal %s (%s)\n", __func__, it->GetTx().GetHash().ToString(), strUnpayable);
             return false;
         }
-        // v0.2.18: a withdrawal id already stored, or already created in this
+        // A withdrawal id already stored, or already created in this
         // template, makes the block fail ConnectBlock (bad-withdrawal-not-new)
         // after TestBlockValidity passed it - skip the package instead.
         std::vector<uint256> vWID;
@@ -861,9 +866,9 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
 
 bool BlockAssembler::TestPackageIssued(const std::vector<CTxMemPool::txiter>& sortedEntries)
 {
-    // S2X-1 (plain; external s1/s2, High; security 11-20: "for the class"). ATMP checks an issued op against the
+    // ATMP checks an issued op against the
     // confirmed units state only, so two pooled ops can each be valid and still not both fit one block: two MINTs past
-    // the supply cap, a FREEZE and a spend of its target, two liquidity changes on one pool (C6, UR-ext-8, S2X-1). The
+    // the supply cap, a FREEZE and a spend of its target, two liquidity changes on one pool. The
     // ATMP guards keep each known pair apart; this is the template-side half for the whole family. Each package's
     // issued-version txs run in block order on a copy of the template's units state, which moves on only if every one
     // passes, so a package that can't follow what the template already holds is skipped (its descendants with it),
@@ -879,13 +884,13 @@ bool BlockAssembler::TestPackageIssued(const std::vector<CTxMemPool::txiter>& so
     }
     if (!fIssued)
         return true;
-    // No cap on failures (security 11-20): one would let a class of pair the ATMP guards miss shut every later token op
+    // No cap on failures: one would let a class of pair the ATMP guards miss shut every later token op
     // out of the block. Each failure costs one ConnectIssuedTx under the signature cache - what the stale sweep already
     // spends on every pooled token op at each tip - and the pool bounds how many there are.
-    // Applied in place under a journal and undone if any tx fails (testing 11-20: a copy of the view per package was
+    // Applied in place under a journal and undone if any tx fails (a copy of the view per package would be
     // quadratic in the keys earlier packages wrote, ~1 s for 2,000 pooled BURNs).
     pTemplateUnits->BeginJournal();
-    FbSigCacheScope sigCache;   // UR3-4: the issuer signatures ATMP verified come from the signature cache
+    FbSigCacheScope sigCache;   // the issuer signatures ATMP verified come from the signature cache
     for (const CTxMemPool::txiter it : sortedEntries) {
         const CTransaction& tx = it->GetTx();
         if (tx.nVersion != TRANSACTION_TOKEN_VERSION)
@@ -919,7 +924,7 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     }
     {
         std::vector<uint256> vSlotKeys;
-        TokenSlotKeys(iter->GetTx(), vSlotKeys);   // Stage 0 rule B2
+        TokenSlotKeys(iter->GetTx(), vSlotKeys);   // one op per token slot per block
         setBlockTokenSlots.insert(vSlotKeys.begin(), vSlotKeys.end());
     }
     pblocktemplate->vTxFees.push_back(iter->GetFee());
@@ -999,18 +1004,9 @@ void BlockAssembler::SortForBlock(const CTxMemPool::setEntries& package, CTxMemP
 
 bool IsClockTx(const CTransaction& tx)
 {
-    if (tx.nVersion == TRANSACTION_NOTE_VERSION)
-        return tx.nNoteOp == NOTE_OP_REDEEM || tx.nNoteOp == NOTE_OP_DEMAND ||
-               tx.nNoteOp == NOTE_OP_PROTEST || tx.nNoteOp == NOTE_OP_CLAIM ||
-               tx.nNoteOp == NOTE_OP_TOKEN_CLAIM || tx.nNoteOp == NOTE_OP_TOKEN_COLLECT ||   // v0.2.21: token holders' turn
-               IsNoteSwapOp(tx.nNoteOp);   // Gold B: the swap's deadline, pay window and claim run on the clock
-    if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION)
-        return tx.nDepositOp == DEPOSIT_OP_WITHDRAW || tx.nDepositOp == DEPOSIT_OP_CLAIM ||
-               tx.nDepositOp == DEPOSIT_OP_DEMAND || tx.nDepositOp == DEPOSIT_OP_PROTEST ||   // v0.2.29
-               tx.nDepositOp == DEPOSIT_OP_DISCHARGE;
-    if (tx.nVersion == TRANSACTION_HOUSE_VERSION)
-        return tx.nHouseOp == HOUSE_OP_ATTEST;
-    return false;
+    // The clock lane's ops are the op table's (consensus_ops.cpp): the note and deposit ops that run on a deadline or a
+    // turn, the token holders' turn (CLAIM, COLLECT), every swap op, and ATTEST.
+    return GetOpRule(tx).fClock;
 }
 
 void BlockAssembler::addClockTxs(int &nPackagesSelected)
@@ -1043,7 +1039,7 @@ void BlockAssembler::addClockTxs(int &nPackagesSelected)
         package.insert(iter);
 
         // A refund is only ever added after the fee-rate pass has checked it on its
-        // own (v0.2.17), so a package that carries one waits for that pass.
+        // own, so a package that carries one waits for that pass.
         uint64_t nSize = 0;
         int64_t nSigOps = 0;
         CAmount nPackageFees = 0;
@@ -1065,7 +1061,7 @@ void BlockAssembler::addClockTxs(int &nPackagesSelected)
 
         std::vector<CTxMemPool::txiter> sortedEntries;
         SortForBlock(package, iter, sortedEntries);
-        if (!TestPackageIssued(sortedEntries))   // S2X-1
+        if (!TestPackageIssued(sortedEntries))   // its issued ops must follow the template's
             continue;
         for (CTxMemPool::txiter it : sortedEntries)
             AddToBlock(it);
@@ -1075,10 +1071,10 @@ void BlockAssembler::addClockTxs(int &nPackagesSelected)
 
 void BlockAssembler::ReserveRateWeight()
 {
-    // S1X-4 (security 11-20): without room of its own a house's post never lands once the other passes fill the
+    // Without room of its own a house's post never lands once the other passes fill the
     // block, whatever fee it pays, and the house goes stale - a lever the house can't outbid. Reserve the pooled rate
     // ops' own weight, at most RATE_PASS_MAX_RESERVED_WEIGHT, out of the packages' share.
-    // S1X-33: the pooled SWAP_DONEs share this room (IsLastPassOp).
+    // The pooled SWAP_DONEs share this room (IsLastPassOp).
     uint64_t nWeight = 0;
     for (CTxMemPool::txiter it = mempool.mapTx.begin(); it != mempool.mapTx.end(); ++it) {
         if (IsLastPassOp(it->GetTx()))
@@ -1093,12 +1089,13 @@ void BlockAssembler::ReserveRateWeight()
 
 void BlockAssembler::addRateTxs(int &nPackagesSelected)
 {
-    // S1X-4 (plain; external s1/s2 Gemini retry, High): a rate POST counts in its house's 30-day highest ask at its own
+    // A rate POST counts in its house's 30-day highest ask at its own
     // height, so placed before a same-house ASK30 reader (a bill repaid at exactly the old ask, a MINT or DISCOUNT near
-    // the cap) it made that reader fail, though ATMP had checked it against the tip: eleven such readers emptied every
-    // block and the post itself was never mined. Rate ops (POST and SETKEY, one per house) go last, after every reader,
-    // with their unconfirmed ancestors, highest fee rate first. (D-2026-11-20-2 makes the order irrelevant at switch-on.)
-    // S1X-33: SWAP_DONEs too (IsLastPassOp), after every REDEEM whose spread reads the pending total they lower. The
+    // the cap) it would make that reader fail, though ATMP checked it against the tip, and enough such readers would
+    // empty every block while the post itself was never mined. Rate ops (POST and SETKEY, one per house) go last, after
+    // every reader, with their unconfirmed ancestors, highest fee rate first. (D-2026-11-20-2 makes the order
+    // irrelevant at switch-on.)
+    // SWAP_DONEs too (IsLastPassOp), after every REDEEM whose spread reads the pending total they lower. The
     // rate ops and the DONEs don't read each other's writes (a DONE reads its swap record and the clock), so their
     // order within this pass is the fee rate's.
     std::vector<CTxMemPool::txiter> vRate;
@@ -1140,7 +1137,7 @@ void BlockAssembler::addRateTxs(int &nPackagesSelected)
         }
         if (fRefund)
             continue;
-        // Security 11-20: an unconfirmed credit op under a rate op would land after posts this pass has already
+        // An unconfirmed credit op under a rate op would land after posts this pass has already
         // placed, where it could read another house's new ask; such a rate op waits for the next block.
         if (fCreditAncestor)
             continue;
@@ -1195,8 +1192,8 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
     std::set<uint256> setRefund;
     while (mi != mempool.mapTx.get<ancestor_score>().end() || !mapModifiedTx.empty())
     {
-        // Skip refunds if we don't want to include them. (v0.2.17: mi may be
-        // at the end while mapModifiedTx still has entries: never read it then.)
+        // Skip refunds if we don't want to include them. (mi may be at the end
+        // while mapModifiedTx still has entries: never read it then.)
         const bool fMapTxLeft = mi != mempool.mapTx.get<ancestor_score>().end();
         if (fMapTxLeft && !fIncludeRefunds && mi->IsWithdrawalRefund()) {
             ++mi;
@@ -1323,11 +1320,11 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
         onlyUnconfirmed(ancestors);
         ancestors.insert(iter);
 
-        // v0.2.17: a refund goes into a block only when the loop above has met
+        // A refund goes into a block only when the loop above has met
         // and checked it on its own, and never into a block that creates a
         // bundle. A child's package must not pull one in as an ancestor: in a
         // bundle block the coinbase has no refund payout for it, so the
-        // template failed its own check and no block could be built.
+        // template would fail its own check and no block could be built.
         bool fRefundUnchecked = false;
         for (CTxMemPool::txiter it : ancestors) {
             if (it->IsWithdrawalRefund() && (it != iter || fUsingModified || !fIncludeRefunds)) {
@@ -1356,13 +1353,13 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
         std::vector<CTxMemPool::txiter> sortedEntries;
         SortForBlock(ancestors, iter, sortedEntries);
 
-        // S2X-1: its issued ops must follow the template's
+        // Its issued ops must follow the template's
         if (!TestPackageIssued(sortedEntries)) {
             if (fUsingModified) {
                 mapModifiedTx.get<ancestor_score>().erase(modit);
                 failedTx.insert(iter);
             }
-            ++nConsecutiveFailed;   // security 11-20 (S2X-1b): counted like a package that doesn't fit
+            ++nConsecutiveFailed;   // counted like a package that doesn't fit
             continue;
         }
 
@@ -1444,11 +1441,88 @@ void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned
     pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
 }
 
+// The BMM templates' coinbase key, with upstream's semantics. One key is reserved for the
+// templates (so getnewaddress can't hand it out meanwhile) and reused by every template until a block of ours paying it
+// has been connected; then it is kept and a fresh one reserved. A key handed back to the keypool when each template
+// returns would let getnewaddress hand out the key a pending block's coinbase pays: a "fresh" address collecting
+// coinbase income. Keeping a key per template instead would spend one key per BMM attempt and stop BMM on a locked
+// encrypted wallet once its keypool ran out. "Connected" is read from the template coinbases, since a submitted BMM
+// block's header (time, mainchain hash) differs from its template's while its coinbase doesn't: the wallet holds the
+// coinbase (added when its block connects, kept if the block is later orphaned), or its first output is in the UTXO
+// set. Lock order: cs_main, g_csMiningKey, cs_wallet.
+namespace {
+// A CCriticalSection, so DEBUG_LOCKORDER sees it.
+CCriticalSection g_csMiningKey;
+std::shared_ptr<CReserveScript> g_pMiningScript;
+CWallet* g_pMiningWallet = nullptr;
+// The coinbases of the latest templates that pay g_pMiningScript, newest last. Bounded,
+// so a run of lost BMM bids (which an outbidder can prolong) can't make each template's check under cs_main longer;
+// a template older than this is long replaced, its bid out of date.
+static const size_t MINING_COINBASES_MAX = 64;
+std::deque<uint256> g_dqMiningCoinbases;
+// Set by ReleaseMiningKey at shutdown; no key is reserved after it (the Qt SidechainPage's BMM
+// timer can still call RefreshBMM during Shutdown(), and a key reserved then would outlive its wallet).
+bool g_fMiningKeyReleased = false;
+
+bool MiningKeyPaid()   // cs_main and g_csMiningKey held
+{
+#ifdef ENABLE_WALLET
+    if (!g_pMiningWallet || g_dqMiningCoinbases.empty())
+        return false;
+    LOCK(g_pMiningWallet->cs_wallet);
+    for (const uint256& txid : g_dqMiningCoinbases) {
+        if (g_pMiningWallet->mapWallet.count(txid) || (pcoinsTip && pcoinsTip->HaveCoin(COutPoint(txid, 0))))
+            return true;
+    }
+#endif
+    return false;
+}
+
+std::shared_ptr<CReserveScript> TakeMiningScript(CWallet* pwallet)
+{
+    LOCK2(cs_main, g_csMiningKey);
+    if (g_fMiningKeyReleased)
+        return nullptr;   // shutting down
+    if (g_pMiningScript && (g_pMiningWallet != pwallet || MiningKeyPaid())) {
+        if (g_pMiningWallet == pwallet)
+            g_pMiningScript->KeepScript();   // paid: keep it (another wallet's unpaid key just goes back to its pool)
+        g_pMiningScript.reset();
+        g_dqMiningCoinbases.clear();
+    }
+    if (!g_pMiningScript) {
+        pwallet->GetScriptForMining(g_pMiningScript);
+        g_pMiningWallet = g_pMiningScript ? pwallet : nullptr;
+    }
+    return g_pMiningScript;
+}
+
+void NoteMiningCoinbase(const uint256& txid)
+{
+    LOCK(g_csMiningKey);
+    if (!g_pMiningScript)
+        return;
+    g_dqMiningCoinbases.push_back(txid);
+    if (g_dqMiningCoinbases.size() > MINING_COINBASES_MAX)
+        g_dqMiningCoinbases.pop_front();
+}
+} // namespace
+
+void ReleaseMiningKey()
+{
+    LOCK2(cs_main, g_csMiningKey);
+    if (g_pMiningScript && MiningKeyPaid())
+        g_pMiningScript->KeepScript();
+    g_pMiningScript.reset();   // an unpaid key goes back to the keypool, while its wallet still exists
+    g_dqMiningCoinbases.clear();
+    g_pMiningWallet = nullptr;
+    g_fMiningKeyReleased = true;
+}
+
 bool BlockAssembler::GenerateBMMBlock(CBlock& block, std::string& strError, CAmount* nFeesOut, const std::vector<CMutableTransaction>& vtx, const uint256& hashPrevBlock, const CScript& scriptPubKey, const uint256& hashMainTip)
 {
-    // v0.2.16: the old "replace every tx but the coinbase" path wrote through
-    // this temporary assembler's unset member pblock (undefined behaviour) and
-    // would have left a stale witness commitment. No caller passes txs; refuse.
+    // Replacing a BMM block's transactions is not supported: no caller passes
+    // txs, so refuse them (that path would write through this temporary
+    // assembler's unset member pblock and leave a stale witness commitment).
     if (vtx.size()) {
         strError = "Replacing a BMM block's transactions is not supported!\n";
         return false;
@@ -1457,6 +1531,7 @@ bool BlockAssembler::GenerateBMMBlock(CBlock& block, std::string& strError, CAmo
     // Either generate a new scriptPubKey or use the one that has optionally
     // been passed in
     std::unique_ptr<CBlockTemplate> pblocktemplate;
+    const bool fWalletScript = scriptPubKey.empty();
     if (scriptPubKey.empty()) {
         const std::vector<CWalletRef> wallets = GetWallets();
         if (wallets.empty()) {
@@ -1464,9 +1539,8 @@ bool BlockAssembler::GenerateBMMBlock(CBlock& block, std::string& strError, CAmo
             return false;
         }
 
-        // Create script
-        std::shared_ptr<CReserveScript> coinbaseScript;
-        wallets[0]->GetScriptForMining(coinbaseScript);
+        // Create script (the templates' reserved key, kept once a block paying it has connected)
+        std::shared_ptr<CReserveScript> coinbaseScript = TakeMiningScript(wallets[0]);
 
         if (!coinbaseScript || coinbaseScript->reserveScript.empty()) {
             strError = "Failed to get script for mining!\n";
@@ -1485,7 +1559,7 @@ bool BlockAssembler::GenerateBMMBlock(CBlock& block, std::string& strError, CAmo
     unsigned int nExtraNonce = 0;
     CBlock *pblock = &pblocktemplate->block;
     {
-        // v0.2.16: mapBlockIndex is read under cs_main
+        // mapBlockIndex is read under cs_main
         LOCK(cs_main);
         BlockMap::iterator mi = mapBlockIndex.find(pblock->hashPrevBlock);
         if (mi == mapBlockIndex.end()) {
@@ -1496,11 +1570,13 @@ bool BlockAssembler::GenerateBMMBlock(CBlock& block, std::string& strError, CAmo
     }
 
     block = *pblock;
+    if (fWalletScript)
+        NoteMiningCoinbase(block.vtx[0]->GetHash());   // the final coinbase (the extra nonce is in it)
 
     return true;
 }
 
-// ---- the inclusion log (7j) ------------------------------------------------------------------------------------
+// ---- the inclusion log (GOLD_USD_SCOPE.md 7j) ------------------------------------------------------------------
 
 namespace {
 std::mutex g_inclusionMutex;

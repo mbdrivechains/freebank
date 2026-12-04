@@ -18,8 +18,11 @@ by its developers.
 **Houses and notes.** A note is a claim on the house that issued it, not on FreeBank, its developers or any gold.
 Houses are run by independent operators. To issue new notes, a house must hold sECX in escrow on FreeBank worth at
 least 10% of its notes and deposits, and show that it controls further sECX worth at least 2% of its notes (checked
-at a recent block; it can spend it afterwards), both counted at the highest rate it asked in the last 30 days. It
-can fall below either. If a demand goes unpaid past its deadline, the house has 7 days to pay it or to suspend
+at a recent block; it can spend it afterwards), both counted at the highest rate it asked in the last 30 days.
+Escrow counts for more the longer it stays (the till doesn't): each payment into escrow counts double after about
+every 180 days without a protest, up to ten times, so after about two clean years escrow of 1% is enough. A protest
+sets all escrow back to its face value, and time spent suspended doesn't count. A house can fall below either floor.
+If a demand goes unpaid past its deadline, the house has 7 days to pay it or to suspend
 payment; otherwise it fails. A suspended house owes interest on queued demands, and fails if it hasn't resumed
 within 12 months or stops proving its sECX to the chain on schedule. The 7 days are given once in any 180 days: a
 new unpaid demand within 180 days of the last one, or of the end of a suspension, fails the house at once. FreeBank

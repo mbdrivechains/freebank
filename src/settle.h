@@ -5,23 +5,24 @@
 #ifndef BITCOIN_SETTLE_H
 #define BITCOIN_SETTLE_H
 
-// Phase 3.7 part 2 - SETTLEMENT / PAR-ATTRACTOR (Phase A): SETTLE_EXCHANGE.
-// Design: docs-local/PHASE3_7_SETTLEMENT.md (operator-signed 2026-07-26).
+// SETTLEMENT / PAR-ATTRACTOR: SETTLE_EXCHANGE and SETTLE_OP_NET.
+// Design: docs-local/PHASE3_7_SETTLEMENT.md; netting: gateway/docs/freebank/NETTING_DESIGN.md.
 //
 // Settlement is a TRANSACTION, not an epoch. Two par-eligible houses co-sign
 // one v16 tx: each presents an exact-sum bundle of the OTHER's notes; both
 // bundles burn (REDEEM semantics - the counters only ever move against real
-// spent coins), both nMintedUnits fall, and the net difference is paid in
-// base coin at par +/- SETTLE_PAR_BAND_BPS to the creditor house's declared
-// vchRedemptionDestPK. Par needs no oracle: 1 note-unit face = 1 sat is
-// consensus canon. Nothing here is block-periodic (cadence is an eligibility
+// spent coins), both nMintedUnits fall, and the net difference (mg) is paid in
+// base coin to the creditor house's declared vchRedemptionDestPK, between the
+// lower bid and the higher ask of the two houses' rates in effect (GOLD_B.md §3).
+// Par needs no oracle: the rates are the houses' own posts, read from the chain.
+// Nothing here is block-periodic (cadence is an eligibility
 // comparison against CHouse.nLastSettleHeight, never a sweep) and NO v16
 // consensus path reads, writes or spends pool state - LP neutrality is
 // structural, not policed.
 //
-// Op namespace: EXCHANGE is the only Phase-A op. PRESENT (unilateral
-// presentment) and DRAW (the consensus-drawable response once Phase B escrows
-// reserves) are RESERVED here so the Phase-B rails have their numbers.
+// Op namespace: EXCHANGE (1) and NET (4). PRESENT (unilateral presentment) and
+// DRAW (a consensus-drawable response from escrowed reserves) keep 2 and 3
+// RESERVED.
 
 #include <amount.h>
 #include <serialize.h>
@@ -33,25 +34,25 @@
 
 class CTransaction;
 
-static const uint8_t SETTLE_OP_EXCHANGE = 1;   // bilateral co-signed par-exchange (Phase A)
-// static const uint8_t SETTLE_OP_PRESENT = 2; // RESERVED - Phase B unilateral presentment
-// static const uint8_t SETTLE_OP_DRAW    = 3; // RESERVED - Phase B escrowed-reserve response
-// v0.2.22: multilateral netting, the Edinburgh exchange opt-in (gateway/docs/freebank/NETTING_DESIGN.md, signed off
-// 2026-10-09). Two or more houses, every one signs; only net positions pay. No cap on the number of houses.
+static const uint8_t SETTLE_OP_EXCHANGE = 1;   // bilateral co-signed par-exchange
+// static const uint8_t SETTLE_OP_PRESENT = 2; // RESERVED - unilateral presentment
+// static const uint8_t SETTLE_OP_DRAW    = 3; // RESERVED - escrowed-reserve response
+// Multilateral netting, the Edinburgh exchange opt-in (gateway/docs/freebank/NETTING_DESIGN.md). Two or more
+// houses, every one signs; only net positions pay. No cap on the number of houses.
 static const uint8_t SETTLE_OP_NET = 4;
 
-// The residual band around par, basis points. Par is 1 unit = 1 sat; a mode-1
-// residual must satisfy |dU|*(10^4 - band) <= residual*10^4 <= |dU|*(10^4 + band).
-// PROVISIONAL (P-2, ARCH s8's +/-0.5%): NOT sim-validated - OQ-SIM-SETTLE owns
-// this number before any mainnet parameter lock.
+// A residual band around par, basis points. No consensus check reads it: a
+// mode-1 residual is bounded by the houses' rates (SettleResidualInBand: |dU| at
+// the lower bid <= residual*1000 <= |dU| at the higher ask), and the band's
+// width by SETTLE_MAX_BAND_BPS.
 static const uint32_t SETTLE_PAR_BAND_BPS = 50;
 
-// Minimum mode-1 residual, sats. Below this the pair should equalize to mode 0
-// via note-splitting; +/-0.5% of dust is sub-sat noise. PROVISIONAL (P-2).
-/** UR1-2 (D-2026-11-11-2): the least a mode-1 residual, and each netting receipt, may pay - in sats, the payment, not
- *  the grams: P2PKH dust at DUST_RELAY_TX_FEE (policy.h). (Before: 10000 compared with |dU| in mg, a 10 g floor.) */
+// Minimum mode-1 residual. Below it the pair should equalize to mode 0 via
+// note-splitting.
+/** D-2026-11-11-2: the least a mode-1 residual, and each netting receipt, may pay - in sats, the payment, not
+ *  the grams: P2PKH dust at DUST_RELAY_TX_FEE (policy.h). */
 static const CAmount SETTLE_MIN_RESIDUAL_SATS = 546;
-/** SA-W1 (D-2026-11-11-2): a settlement's band - the highest ask over the lowest bid of its houses - is at most 5%
+/** D-2026-11-11-2: a settlement's band - the highest ask over the lowest bid of its houses - is at most 5%
  *  wide, or the settlement is invalid. Final at switch-on (D-2026-11-05-3). */
 static const uint32_t SETTLE_MAX_BAND_BPS = 500;
 
@@ -61,7 +62,7 @@ static const uint32_t SETTLE_MAX_BAND_BPS = 500;
 // parties may act. Per-network: Consensus::Params::nSettleCadence (main 144,
 // regtest 12). Consensus-critical, deliberately NOT runtime-settable — the
 // HOUSE_ATTEST_CADENCE -attestcadence pattern is a fork hazard; do not copy
-// it. PROVISIONAL sizing (P-2; Scottish twice-weekly ~ 504).
+// it. PROVISIONAL sizing (Scottish twice-weekly ~ 504).
 
 // Max note inputs per presented bundle (bounds per-tx loops; the wallet
 // consolidates to typically one coin per side first). MAX_POOL_LP_INPUTS scale.
@@ -70,16 +71,16 @@ static const size_t SETTLE_MAX_BUNDLE_INPUTS = 100;
 // Payload ceiling (largest realistic op: 2 presenter keys + 2 sigs + 2 full
 // M-of-N approver sets ~ 2.5KB at 15 partners each).
 static const size_t MAX_SETTLE_PAYLOAD = 4096;
-/** S1X-37 (testing: Medium; security 11-26), relay policy only: the most houses a NET round may name to enter the
+/** Relay policy only: the most houses a NET round may name to enter the
  *  mempool. Consensus keeps no cap (NETTING_DESIGN.md); each named house costs every node reads before the round's
- *  quorum is known good, so a free round over thousands of invented houses was a repeatable cost. */
+ *  quorum is known good, so without it a free round over thousands of invented houses would be a repeatable cost. */
 static const size_t MAX_SETTLE_NET_HOUSES_POLICY = 100;
 
 // Magnitude ceiling for presented units - the shared overflow envelope
 // (== POOL_MAX_AMOUNT; equality is static_asserted in settle_tests.cpp).
-// units <= 3*MAX_MONEY < 2^53, so units*(10^4 + band) < 2^67 -> the band
-// arithmetic MUST run u128 (principle 5: every consensus multiplication
-// carries its named ceiling and a max-magnitude test vector).
+// units <= 3*MAX_MONEY < 2^53 and rates are u64, so units*rate < 2^117 -> the
+// band arithmetic MUST run u128 (every consensus multiplication carries its
+// named ceiling and a max-magnitude test vector).
 static const uint64_t SETTLE_MAX_UNITS = (uint64_t)3 * (uint64_t)MAX_MONEY;
 
 /** SETTLE_OP_EXCHANGE payload. Canonical ordering nHouseA < nHouseB
@@ -94,13 +95,12 @@ static const uint64_t SETTLE_MAX_UNITS = (uint64_t)3 * (uint64_t)MAX_MONEY;
  * nMode == (dU != 0): 0 = pure swap, 1 = residual.
  *
  * Prior-state binding (ATTEST pattern): one nPrev* per mutated house field,
- * BOTH houses - connect requires them equal to the DB byte-exact, so
- * DisconnectBlock restores from the payload alone and any replay is
- * structurally invalid.
+ * BOTH houses - connect requires them equal to the house records, so any
+ * replay is structurally invalid.
  *
- * Authorization = four signatures over ONE shared digest (SettleExchangeSigHash,
- * Stage 0 C1: the whole transaction with the sig/index fields stripped from the
- * payload): both houses' M-of-N approver quorums
+ * Authorization = four signatures over ONE shared digest (SettleExchangeSigHash:
+ * the whole transaction with the sig/index fields stripped from the payload,
+ * and both houses' permanent ids): both houses' M-of-N approver quorums
  * (VerifyHouseApprovers - parallel index/sig vectors, the chassis M-of-N form)
  * and both presentment-key holder sigs. Approver indices ride OUTSIDE the
  * digest (chassis form): a sig moved to another index fails ECDSA against that
@@ -128,7 +128,7 @@ struct SettleExchange {
     std::vector<uint32_t> vApproverIndexB;
     std::vector<std::vector<unsigned char>> vApproverSigB;
 
-    // Gold B (D-2026-11-07-1; GOLD_B.md §3): notes are mg; the residual is sECX between the lower bid and the higher ask of
+    // D-2026-11-07-1 (GOLD_B.md §3): notes are mg; the residual is sECX between the lower bid and the higher ask of
     // the two houses' rates in effect (no price field: the band is read from the chain).
 
     SettleExchange() : nHouseA(0), nHouseB(0), nMode(0), nUnitsANotes(0), nUnitsBNotes(0),
@@ -164,23 +164,25 @@ struct SettleExchange {
     }
 };
 
-/** SHA256d over every input outpoint of tx - bound into the settle digest
- * (the R-i6 rule: bind prevouts wherever a payload signature authorizes). */
+/** SHA256d over every input outpoint of tx. The settle digests don't call it:
+ * they sign CreditTxSigHash, which binds every prevout itself. */
 uint256 SettleHashPrevouts(const CTransaction& tx);
 
-/** The ONE shared digest all four signatures cover: domain tag, every value
- * field of the payload in declaration order (sig/index fields excluded),
- * hashPrevouts, hashOutputs. Atomic mutual consent - neither side can alter
- * any term after the other signs. */
-/** R5-15 (D-2026-11-27-2 (1)): one id for a round's houses - their permanent ids, in payload order - bound by its digest. */
+/** D-2026-11-27-2 (1): one id for a round's houses - their permanent ids, in payload order - bound by its digest. */
 uint256 SettleHousesID(const std::vector<uint256>& vHouseCanonical);
-uint256 SettleExchangeSigHash(const CTransaction& tx, const uint256& housesID);   // Stage 0 C1: CreditTxSigHash; R5-15
+/** The ONE shared digest all four signatures cover: CreditTxSigHash (the whole
+ * transaction, sig/index fields stripped from the payload) with SettleHousesID.
+ * Atomic mutual consent - neither side can alter any term after the other
+ * signs. */
+uint256 SettleExchangeSigHash(const CTransaction& tx, const uint256& housesID);
 
-/** Payload-pure residual band check (consensus s4 check 6; NO DB read - par
- * is 1:1 by canon). For dU = nUnitsANotes - nUnitsBNotes:
+/** Residual band check (NO DB read: the caller passes the rates). For dU =
+ * nUnitsANotes - nUnitsBNotes (mg):
  *   mode 0: dU == 0 and amountResidual == 0;
  *   mode 1: residual >= SETTLE_MIN_RESIDUAL_SATS and
- *           |dU|*(10^4 - band) <= amountResidual*10^4 <= |dU|*(10^4 + band).
+ *           |dU|*lo <= amountResidual*1000 <= |dU|*hi, lo the lower bid and
+ *           hi the higher ask (sats per gram). With both rates 0 (the
+ *           context-free shape check) only the structure is checked.
  * All arithmetic u128 under the SETTLE_MAX_UNITS envelope (callers must have
  * shape-checked units <= SETTLE_MAX_UNITS and amountResidual in [0, MAX_MONEY]
  * first; the helper additionally hard-bounds both). */
@@ -208,19 +210,21 @@ struct SettleNetBundle {
     }
 };
 
-/** SETTLE_OP_NET payload (v0.2.22). Every per-house vector is parallel to vHouseID, which is strictly ascending and
+/** SETTLE_OP_NET payload. Every per-house vector is parallel to vHouseID, which is strictly ascending and
  * LEADS the payload, so the slot guards read the house set from its first bytes (SettleSlotHouses).
  *
  * A house's net = units it presents - units of its notes presented. Every bundle burns; each issuer's nMintedUnits
- * falls by what was presented of it. Each net creditor is paid vReceive[i] (par +/- SETTLE_PAR_BAND_BPS of its net,
- * receipt >= SETTLE_MIN_RESIDUAL_SATS) at the front of the outputs, ascending house order, to its vchRedemptionDestPK; every
- * other vReceive is 0. Which debtor's coins fund which creditor is the signers' business, as in the exchange.
+ * falls by what was presented of it. Each net creditor is paid vReceive[i] (its net between the round's lowest bid
+ * and highest ask, receipt >= SETTLE_MIN_RESIDUAL_SATS) at the front of the outputs, ascending house order, to its
+ * vchRedemptionDestPK; every other vReceive is 0. Which debtor's coins fund which creditor is the signers' business,
+ * as in the exchange.
  *
- * Priors as in the exchange (ATTEST pattern): undo restores from the payload alone. A house may join a round only if
+ * Priors as in the exchange: they must equal the house records, so a replay fails. A house may join a round only if
  * it has never settled or has attested since its last settle, so every round starts from freshly proven reserves.
  *
- * One digest (SettleNetSigHash, Stage 0 C1: the whole transaction, the signature lists stripped) is signed by every house's
- * M-of-N approvers and by every presenting house's key. vPresentKey[i] is empty for a house that presents nothing. */
+ * One digest (SettleNetSigHash: the whole transaction, the signature lists stripped, and every house's permanent id) is
+ * signed by every house's M-of-N approvers and by every presenting house's key. vPresentKey[i] is empty for a house
+ * that presents nothing. */
 struct SettleNet {
     std::vector<uint32_t> vHouseID;                                  // LEADING; >= 2, strictly ascending
     std::vector<CAmount> vReceive;                                   // per house: its creditor payment, else 0
@@ -253,9 +257,9 @@ struct SettleNet {
     }
 };
 
-/** The digest every NET signature covers: domain tag, every value field in declaration order (signatures and
- * approver indices excluded), hashPrevouts, hashOutputs. */
-uint256 SettleNetSigHash(const CTransaction& tx, const uint256& housesID);   // Stage 0 C1: CreditTxSigHash; R5-15
+/** The digest every NET signature covers: CreditTxSigHash (the whole transaction, signatures and approver indices
+ * stripped from the payload) with SettleHousesID. */
+uint256 SettleNetSigHash(const CTransaction& tx, const uint256& housesID);
 
 /** Each house's net position and burn (units of its notes presented), parallel to vHouseID. False if a bundle names
  * a house outside the round, or a house's presented or presented-of total leaves SETTLE_MAX_UNITS. */
@@ -280,8 +284,9 @@ class CValidationState;
  * who must turn out to be the DEBTOR, because only the debtor's wallet can
  * fund the residual and finalize the tx skeleton the SIGHASH_ALL scriptSigs
  * bind - assembles the full transaction. Mechanical soundness note: the P2PKH
- * signature hash covers version/vin/vout/locktime but NOT the op trailer, so
- * the initiator's payload signatures can land AFTER the responder's scriptSigs
+ * signature hash covers, from the binding height, the op and the payload's
+ * binding form (CreditBindingHash), but never the payload's signature fields, so the
+ * initiator's payload signatures can land AFTER the responder's scriptSigs
  * without breaking them (and the shared payload digest excludes sig fields for
  * the same reason). */
 struct SettleProposalV1 {
@@ -310,7 +315,7 @@ struct SettleProposalV1 {
     }
 };
 
-/** A netting round as it passes between houses (v0.2.22). WALLET PROTOCOL, NOT CONSENSUS - versioned so it can
+/** A netting round as it passes between houses. WALLET PROTOCOL, NOT CONSENSUS - versioned so it can
  * change. createnetting starts it, each house joins (its bundles), then funds (debtors, and the starter for the fee),
  * then signs; every house builds the identical transaction from this blob and the chain, and the last signature
  * broadcasts it. Bundle and funding coins must be confirmed, so every house reads the same values. */
@@ -362,7 +367,7 @@ struct SettleNetRoundV1 {
     CAmount nFee;
     std::vector<SettleNetRoundPart> vPart;        // ascending house id, one per house that has joined
     std::vector<unsigned char> vchTx;             // the transaction being signed (empty before the first signature)
-    uint64_t nRoundRate;                          // Gold B: the one rate (sats per gram) every house builds with - the
+    uint64_t nRoundRate;                          // the one rate (sats per gram) every house builds with - the
                                                   // midpoint of the round's band when it started
 
     SettleNetRoundV1() : nVersion(1), nStarter(0), nExpiryHeight(0), nFee(0), nRoundRate(0) {}
@@ -389,9 +394,9 @@ bool SettleNetRoundBundles(const SettleNetRoundV1& r, SettleNet& n, std::vector<
 /** Context-free shape rules for v16 settle txs (no DB, no ECDSA - priors,
  * eligibility, cadence, approver ranges and all signature verification run
  * contextually in CheckSettleOperation, DoS pricing). Decode-exact payload,
- * canonical house order, unit/bundle bounds, key/sig well-formedness,
- * mode/band arithmetic (payload-pure - par is 1:1), and the mode-1 residual
- * output pinned at vout[0]. */
+ * canonical house order, unit/bundle bounds, key/sig well-formedness, mode
+ * discipline and the residual's floor (the band itself needs the houses' rates:
+ * contextual), and the mode-1 residual output pinned at vout[0]. */
 bool CheckSettleTransactionShape(const CTransaction& tx, CValidationState& state);
 
 #endif // BITCOIN_SETTLE_H

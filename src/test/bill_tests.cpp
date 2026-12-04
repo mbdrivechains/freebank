@@ -24,6 +24,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <functional>
+#include <limits>
 
 // Contextual bill-op validator (validation.cpp, external linkage; not in a public header) - UR1-6's tests drive it.
 bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHeight, const CAmount& nTxFee,
@@ -2251,6 +2252,217 @@ BOOST_AUTO_TEST_CASE(s1x_34_a_paid_endorser_keeps_the_bill_after_recourse)
     CBill billOnward;
     r = Run4BillOp(Run4EndorseTx(bill.nBillID, link1), billRecoursed, 5000, billOnward);
     BOOST_CHECK_MESSAGE(r.empty(), "S1X-34 control: P's fresh endorsement to Y after the recourse was refused: " + r);
+}
+
+// Mutation batch 2 (testing, 12-03): each shape check below could be removed with the whole unit suite still passing,
+// and no later check refuses the same input. Each case changes one field of a shape-valid tx and wants that check's
+// own reason; the value at the boundary passes.
+static std::string BillShapeReason(const CMutableTransaction& mtx)
+{
+    CValidationState state;
+    if (CheckBillTransactionShape(CTransaction(mtx), state))
+        return "OK";
+    return state.GetRejectReason();
+}
+
+/** `base` carrying `issue`, its title and escrow outputs remade to match, so only the field under test is wrong. */
+static CMutableTransaction IssueWith(const CMutableTransaction& base, const BillIssue& issue)
+{
+    CMutableTransaction mtx = base;
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << issue;
+    mtx.vchBillPayload.assign(ss.begin(), ss.end());
+    if (issue.vchHolderPubKey.size() == CPubKey::COMPRESSED_PUBLIC_KEY_SIZE &&
+            CPubKey(issue.vchHolderPubKey).IsFullyValid())
+        mtx.vout[0].scriptPubKey = BillScriptForPubKey(issue.vchHolderPubKey);
+    mtx.vout[1].scriptPubKey = BillEscrowScript(BillIDFromBody(issue.vchEncryptedBody));
+    return mtx;
+}
+
+/** Three keys an ISSUE or ENDORSE must refuse: a 33-byte string that is no point, an empty one, and a valid key in
+ * uncompressed form. */
+static std::vector<std::vector<unsigned char>> BadBillPubKeys()
+{
+    CKey kU;
+    kU.MakeNewKey(false);
+    const CPubKey pubU = kU.GetPubKey();
+    std::vector<unsigned char> vchNoPoint(33, 0x00);
+    vchNoPoint[0] = 0x05;
+    return {vchNoPoint, std::vector<unsigned char>(), std::vector<unsigned char>(pubU.begin(), pubU.end())};
+}
+
+BOOST_AUTO_TEST_CASE(bill_issue_shape_each_field_refuses_for_its_own_reason)
+{
+    BillIssue issue;
+    CKey kD, kA, kH;
+    const CMutableTransaction good = MakeIssueTx(issue, kD, kA, kH);
+    BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, issue)), "OK");
+
+    // The body: 1 to MAX_BILL_BODY_BYTES bytes. One byte more still fits ISSUE's payload cap, so only this check
+    // refuses it.
+    {
+        BillIssue x = issue;
+        x.vchEncryptedBody.clear();
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "bad-bill-issue-body");
+        x.vchEncryptedBody.assign(1, 0x42);
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "OK");
+        x.vchEncryptedBody.assign(MAX_BILL_BODY_BYTES, 0x42);
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "OK");
+        x.vchEncryptedBody.assign(MAX_BILL_BODY_BYTES + 1, 0x42);
+        const CMutableTransaction m = IssueWith(good, x);
+        BOOST_REQUIRE(m.vchBillPayload.size() <= MAX_BILL_BODY_BYTES + 1024);
+        BOOST_CHECK_EQUAL(BillShapeReason(m), "bad-bill-issue-body");
+    }
+
+    // The face: 1 to MAX_MONEY.
+    for (const CAmount a : {CAmount(0), CAmount(-1), CAmount(-10 * COIN), MAX_MONEY + 1}) {
+        BillIssue x = issue;
+        x.amount = a;
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "bad-bill-issue-amount");
+    }
+    for (const CAmount a : {CAmount(1), MAX_MONEY}) {
+        BillIssue x = issue;
+        x.amount = a;
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "OK");
+    }
+
+    // Grace: at most MAX_BILL_GRACE_BLOCKS (the tenor bound's no-overflow argument rests on it).
+    {
+        BillIssue x = issue;
+        x.nGraceBlocks = MAX_BILL_GRACE_BLOCKS;
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "OK");
+        x.nGraceBlocks = MAX_BILL_GRACE_BLOCKS + 1;
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "bad-bill-issue-grace");
+        x.nGraceBlocks = std::numeric_limits<uint32_t>::max();
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "bad-bill-issue-grace");
+    }
+
+    // Each of the three keys must be a valid compressed key. The holder's is never checked again: it only becomes
+    // the title's script.
+    for (const std::vector<unsigned char>& vchBad : BadBillPubKeys()) {
+        BillIssue x = issue;
+        x.vchHolderPubKey = vchBad;
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "bad-bill-issue-pubkey");
+        x = issue;
+        x.vchDrawerPubKey = vchBad;
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "bad-bill-issue-pubkey");
+        x = issue;
+        x.vchAcceptorPubKey = vchBad;
+        BOOST_CHECK_EQUAL(BillShapeReason(IssueWith(good, x)), "bad-bill-issue-pubkey");
+    }
+
+    // Two outputs at least: the shape reads vout[1] right after this check. A one-output ISSUE reaches it through
+    // CheckTransaction (which refuses only an empty vout).
+    {
+        CMutableTransaction m = IssueWith(good, issue);
+        m.vout.resize(1);
+        BOOST_CHECK_EQUAL(BillShapeReason(m), "bad-bill-issue-vout-size");
+        CValidationState state;
+        BOOST_CHECK(!CheckTransaction(CTransaction(m), state));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-issue-vout-size");
+    }
+}
+
+/** A shape-valid ENDORSE: bill 7's title moves from kFrom to kTo. (The signature is checked contextually.) */
+static CMutableTransaction MakeEndorseTx(BillEndorse& eOut, CKey& kFrom, CKey& kTo)
+{
+    kFrom.MakeNewKey(true);
+    kTo.MakeNewKey(true);
+    BillEndorse e;
+    e.nBillID = 7;
+    e.endorsement.vchFrom = PubBytes(kFrom);
+    e.endorsement.vchTo = PubBytes(kTo);
+    e.endorsement.nAtHeight = 100;
+    e.endorsement.vchSig = RealSig(kFrom);
+
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_BILL_VERSION;
+    mtx.nBillOp = BILL_OP_ENDORSE;
+    mtx.vin.push_back(CTxIn(COutPoint(uint256S("01"), 0)));   // the title coin
+    mtx.vout.push_back(CTxOut(BILL_TITLE_VALUE, BillScriptForPubKey(e.endorsement.vchTo)));
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << e;
+    mtx.vchBillPayload.assign(ss.begin(), ss.end());
+    eOut = e;
+    return mtx;
+}
+
+static CMutableTransaction EndorseWith(const CMutableTransaction& base, const BillEndorse& e)
+{
+    CMutableTransaction mtx = base;
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << e;
+    mtx.vchBillPayload.assign(ss.begin(), ss.end());
+    return mtx;
+}
+
+BOOST_AUTO_TEST_CASE(bill_endorse_shape_each_field_refuses_for_its_own_reason)
+{
+    BillEndorse e;
+    CKey kFrom, kTo;
+    const CMutableTransaction good = MakeEndorseTx(e, kFrom, kTo);
+    BOOST_CHECK_EQUAL(BillShapeReason(good), "OK");
+
+    // The endorsee's key is never checked again: the endorsement's signature is the endorser's.
+    for (const std::vector<unsigned char>& vchBad : BadBillPubKeys()) {
+        BillEndorse x = e;
+        x.endorsement.vchTo = vchBad;
+        BOOST_CHECK_EQUAL(BillShapeReason(EndorseWith(good, x)), "bad-bill-endorse-pubkey");
+        x = e;
+        x.endorsement.vchFrom = vchBad;
+        BOOST_CHECK_EQUAL(BillShapeReason(EndorseWith(good, x)), "bad-bill-endorse-pubkey");
+    }
+
+    // The title output: exactly BILL_TITLE_VALUE to the endorsee's key (nothing contextual reads vout[0]).
+    {
+        CMutableTransaction m = good;
+        m.vout[0].nValue = BILL_TITLE_VALUE + 1;
+        BOOST_CHECK_EQUAL(BillShapeReason(m), "bad-bill-endorse-title");
+        m.vout[0].nValue = BILL_TITLE_VALUE - 1;
+        BOOST_CHECK_EQUAL(BillShapeReason(m), "bad-bill-endorse-title");
+        m = good;
+        m.vout[0].scriptPubKey = BillScriptForPubKey(e.endorsement.vchFrom);
+        BOOST_CHECK_EQUAL(BillShapeReason(m), "bad-bill-endorse-title");
+        m = good;
+        m.vout[0].scriptPubKey = GetScriptForDestination(CScriptID(BillScriptForPubKey(e.endorsement.vchTo)));
+        BOOST_CHECK_EQUAL(BillShapeReason(m), "bad-bill-endorse-title");
+    }
+
+    // No outputs: CheckTransaction refuses it first; the shape guards its own vout[0] read anyway.
+    {
+        CMutableTransaction m = good;
+        m.vout.clear();
+        BOOST_CHECK_EQUAL(BillShapeReason(m), "bad-bill-endorse-vout-size");
+        CValidationState state;
+        BOOST_CHECK(!CheckTransaction(CTransaction(m), state));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-vout-empty");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(bill_discount_shape_reserve_proofs_are_bounded)
+{
+    BillDiscount d;
+    DiscountKeys k;
+    CMutableTransaction mtx = MakeDiscountTx(d, k);
+    BOOST_CHECK_EQUAL(BillShapeReason(mtx), "OK");
+
+    // MAX_ATTEST_PROOFS well-formed proofs pass; one more is refused by the count, not by DISCOUNT's payload cap
+    // (each proof is about 140 bytes, so the 16 KiB cap alone would let about 100 through).
+    BillDiscount x = d;
+    x.vReserveProofs.clear();
+    for (uint32_t i = 0; i <= MAX_ATTEST_PROOFS; i++) {
+        AttestProof p;
+        p.outpoint = COutPoint(uint256S("aa"), i);
+        p.vchPubKey = PubBytes(k.proof);
+        p.vchSig = RealSig(k.proof);
+        x.vReserveProofs.push_back(p);
+        if (x.vReserveProofs.size() < MAX_ATTEST_PROOFS)
+            continue;
+        SetDiscountPayload(mtx, x);
+        BOOST_REQUIRE(mtx.vchBillPayload.size() <= MAX_BILL_DISCOUNT_PAYLOAD);
+        BOOST_CHECK_EQUAL(BillShapeReason(mtx),
+                          x.vReserveProofs.size() == MAX_ATTEST_PROOFS ? "OK" : "bad-bill-discount-proofs-shape");
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

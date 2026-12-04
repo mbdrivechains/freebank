@@ -86,8 +86,8 @@ bool IsStandard(const CScript& scriptPubKey, txnouttype& whichType, const bool w
     return whichType != TX_NONSTANDARD && whichType != TX_WITNESS_UNKNOWN;
 }
 
-/** MM-1 (security 11-11): FreeBank's script families - each an OP_TRUE coin whose only protection is the tag consensus
- *  gives it (or, for the mutual fund, a spend rule of its own). */
+/** FreeBank's script families - each an OP_TRUE coin whose only protection is the tag consensus gives it (or, for the
+ *  mutual fund, a spend rule of its own). */
 static bool IsFreeBankFamilyScript(const CScript& script)
 {
     return IsHouseEscrowScript(script) || IsBillEscrowScript(script) || IsNotePreAuthScript(script) ||
@@ -100,7 +100,7 @@ static bool HasFreeBankTag(const Coin& coin)
            coin.fLpShare || coin.fCustody || coin.fIssued;
 }
 
-/** MM-1: the tag consensus would give output i of tx - AddCoins itself, run on a scratch view, so policy and consensus
+/** The tag consensus would give output i of tx - AddCoins itself, run on a scratch view, so policy and consensus
  *  share one decision (no second list to keep in step). Placeholder dense ids stand in for the ones connect assigns. */
 static std::vector<Coin> FreeBankOutputTags(const CTransaction& tx)
 {
@@ -114,7 +114,7 @@ static std::vector<Coin> FreeBankOutputTags(const CTransaction& tx)
     return v;
 }
 
-/** MM-1: a sidechain object output (OP_RETURN AC DC F6 6F <serialization>): a withdrawal's record, at most this big. */
+/** A sidechain object output (OP_RETURN AC DC F6 6F <serialization>): a withdrawal's record, at most this big. */
 static const size_t MAX_STANDARD_SIDECHAIN_OBJECT_SCRIPT = 400;
 static bool IsSidechainObjectScript(const CScript& script)
 {
@@ -159,9 +159,10 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
     }
 
     unsigned int nDataOut = 0;
+    unsigned int nFundOut = 0;   // CLOSE's and the settle's mutual fund output: consensus pins at most one
     txnouttype whichType;
     const bool fFreeBankTx = tx.nVersion >= TRANSACTION_BILL_VERSION && tx.nVersion <= TRANSACTION_TOKEN_VERSION;
-    // MM-1 (R1 cost): bounds the tag step (AreFreeBankOutputsStandard) before it can run.
+    // Bounds the tag step's cost (AreFreeBankOutputsStandard) before it can run.
     if (fFreeBankTx && tx.vout.size() > MAX_STANDARD_FREEBANK_OUTPUTS) {
         reason = "freebank-too-many-outputs";
         return false;
@@ -170,11 +171,11 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
     for (size_t o = 0; o < tx.vout.size(); o++) {
         const CTxOut& txout = tx.vout[o];
 
-        // MM-1: a family-script output is checked against its consensus tag after the inputs are known
-        // (AreFreeBankOutputsStandard, MM1-R1: no per-output tagging for a tx whose inputs don't exist).
+        // A family-script output is checked against its consensus tag after the inputs are known
+        // (AreFreeBankOutputsStandard: no per-output tagging for a tx whose inputs don't exist).
         if (IsFreeBankFamilyScript(txout.scriptPubKey))
             continue;
-        // MM-1: a withdrawal's sidechain object - one per tx, size-capped, counted as a data output beside its burn.
+        // A withdrawal's sidechain object - one per tx, size-capped, counted as a data output beside its burn.
         if (IsSidechainObjectScript(txout.scriptPubKey)) {
             if (++nSidechainObjects > 1 || txout.scriptPubKey.size() > MAX_STANDARD_SIDECHAIN_OBJECT_SCRIPT) {
                 reason = "sidechain-object";
@@ -192,9 +193,13 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
             }
         }
 
-        // v0.2.28: CLOSE's mutual fund output (consensus pins its value and its place after the partner shares)
-        if (tx.nVersion == TRANSACTION_HOUSE_VERSION && tx.nHouseOp == HOUSE_OP_CLOSE &&
-                IsMutualFundScript(txout.scriptPubKey))
+        // The mutual fund output of CLOSE and of the residual settle (RECLAIM): consensus pins its value and its place
+        // after the partner shares, in both (validation_house.cpp). The settle carries one whenever the live escrow
+        // exceeds the residual, which is common (claims floor, the senior reserve rounds up). Only the first: consensus
+        // pins at most one, and a second (a tail RECLAIM's outputs are free) would skip the dust rule too.
+        if (tx.nVersion == TRANSACTION_HOUSE_VERSION &&
+                (tx.nHouseOp == HOUSE_OP_CLOSE || tx.nHouseOp == HOUSE_OP_RECLAIM) &&
+                IsMutualFundScript(txout.scriptPubKey) && nFundOut++ == 0)
             continue;
 
         if (!::IsStandard(txout.scriptPubKey, whichType, witnessEnabled)) {
@@ -208,7 +213,7 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
             reason = "bare-multisig";
             return false;
         } else if (fFreeBankTx) {
-            // MM-1: dust in a FreeBank op is checked after the inputs are known - a consensus-tagged coin (a note's
+            // Dust in a FreeBank op is checked after the inputs are known - a consensus-tagged coin (a note's
             // dust base) has its value fixed by consensus, an untagged one is held to the dust rule.
         } else if (IsDust(txout, ::dustRelayFee)) {
             reason = "dust";
@@ -216,7 +221,7 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
         }
     }
 
-    // MM-1 (security 11-11): one data output - or two, a withdrawal's sidechain object beside its burn.
+    // One data output - or two, a withdrawal's sidechain object beside its burn.
     if (nDataOut > (nSidechainObjects == 1 ? 2u : 1u)) {
         reason = "multi-op-return";
         return false;
@@ -225,7 +230,7 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
     return true;
 }
 
-/** MM1-R2 (security 11-11): each script family takes its own family's tag - a note tag on an escrow script is not escrow.
+/** Each script family takes its own family's tag - a note tag on an escrow script is not escrow.
  *  House, bill and pool escrow share ONE shape (<32-byte push> OP_DROP OP_TRUE; house.cpp, bill.cpp, pool.cpp) and
  *  consensus tells them apart by tag only, never by script: that shape matches any of the three escrow tags. */
 static bool FamilyTagMatches(const CScript& script, const Coin& coin)
@@ -233,7 +238,7 @@ static bool FamilyTagMatches(const CScript& script, const Coin& coin)
     if (IsHouseEscrowScript(script))   // == IsBillEscrowScript == IsPoolEscrowScript
         return coin.fHouseEscrow || coin.fBillEscrow || coin.fPoolEscrow;
     if (IsNotePreAuthScript(script))
-        return coin.fNote || coin.fDeposit;   // demanded notes and receipts both re-issue onto B3 custody
+        return coin.fNote || coin.fDeposit;   // demanded notes and receipts both re-issue onto pre-auth custody
     if (IsTokenPoolScript(script))
         return coin.fCustody;
     return false;
@@ -248,11 +253,11 @@ bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason)
     if (!fHaveFamily && !fFreeBankTx)
         return true;
     const std::vector<Coin> vTag = FreeBankOutputTags(tx);
-    // S1X-50 (security 11-26: Medium; policy only): a house CLOSE and a whole-house residual settle (RECLAIM at an
-    // insolvent house) pay each partner's share at P2PKH and the rest to the mutual fund EXACTLY - consensus pins every
-    // one of those outputs, whatever its size. A 1-sat rounding remainder in the fund, or a share below dust, made the
-    // op non-standard, so stock nodes never relayed or mined it and the partners' whole residual stayed held. Their
-    // P2PKH and fund outputs skip the dust rule (one CLOSE per house; a RECLAIM takes the house's slot).
+    // Policy only: a house CLOSE and a whole-house residual settle (RECLAIM at an insolvent house) pay each partner's
+    // share at P2PKH and the rest to the mutual fund EXACTLY - consensus pins every one of those outputs, whatever its
+    // size. A 1-sat rounding remainder in the fund, or a share below dust, would make the op non-standard, so stock
+    // nodes would never relay or mine it and the partners' whole residual would stay held. Their P2PKH and fund outputs
+    // skip the dust rule (one CLOSE per house; a RECLAIM takes the house's slot).
     const bool fPinnedPayouts = tx.nVersion == TRANSACTION_HOUSE_VERSION &&
                                 (tx.nHouseOp == HOUSE_OP_CLOSE || tx.nHouseOp == HOUSE_OP_RECLAIM);
     for (size_t o = 0; o < tx.vout.size(); o++) {
@@ -268,7 +273,7 @@ bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason)
         if (fPinnedPayouts && (IsMutualFundScript(script) ||
                                (script.size() == 25 && script[0] == OP_DUP && script[1] == OP_HASH160 &&
                                 script[2] == 20 && script[23] == OP_EQUALVERIFY && script[24] == OP_CHECKSIG)))
-            continue;   // S1X-50: a P2PKH share (consensus forces the shares onto P2PKH) or the fund
+            continue;   // a P2PKH share (consensus forces the shares onto P2PKH) or the fund
         if (fFreeBankTx && !script.IsUnspendable() && IsDust(tx.vout[o], ::dustRelayFee) &&
                 (o >= vTag.size() || !HasFreeBankTag(vTag[o]))) {
             reason = "dust";
@@ -303,9 +308,9 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
     {
         const Coin& coin = mapInputs.AccessCoin(tx.vin[i].prevout);
 
-        // MM-1 (security 11-11): a coin consensus tagged with a FreeBank family is spent under consensus's rules for
-        // it, whatever the spending tx's version (a note CLAIM or a SETTLE spending escrow included). An UNTAGGED
-        // family-script coin stays nonstandard to spend. The mutual fund has no tag but a spend rule of its own.
+        // A coin consensus tagged with a FreeBank family is spent under consensus's rules for it, whatever the
+        // spending tx's version (a note CLAIM or a SETTLE spending escrow included). An UNTAGGED family-script coin
+        // stays nonstandard to spend. The mutual fund has no tag but a spend rule of its own.
         if ((IsFreeBankFamilyScript(coin.out.scriptPubKey) && FamilyTagMatches(coin.out.scriptPubKey, coin)) ||
                 IsMutualFundScript(coin.out.scriptPubKey))
             continue;
@@ -319,18 +324,15 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
         if (tx.nVersion == TRANSACTION_HOUSE_VERSION && coin.fHouseEscrow)
             continue;
 
-        // v0.2.29: a demanded deposit receipt in B3 custody (PROTEST / DISCHARGE / CLAIM spend it, scriptSig empty)
+        // A demanded deposit receipt in pre-auth custody (PROTEST / DISCHARGE / CLAIM spend it, scriptSig empty)
         if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && coin.fDeposit && coin.nDemandHeight != 0)
             continue;
 
-        // B3 consensus-custody prevouts (pre-auth demanded notes): spent by
+        // Consensus-custody prevouts (pre-auth demanded notes): spent by
         // PROTEST / discharge / voluntary REDEEM / CLAIM with an empty
         // scriptSig - the note consensus rules govern them (payload sig
-        // against the keyid the script embeds). Same class as the two
-        // carve-outs above. NB (queued observation): v13 CLAIM spending
-        // fHouseEscrow and v16 SETTLE spending escrow have NO carve-out and
-        // relay today only because deployed chains run fRequireStandard=false
-        // - a pre-mainnet policy item, tracked in SIGNOFF_QUEUE.md.
+        // against the keyid the script embeds). Same class as the
+        // carve-outs above.
         if (tx.nVersion == TRANSACTION_NOTE_VERSION && coin.fNote &&
                 NoteDemandIsPreAuth(coin.nDemandHeight))
             continue;

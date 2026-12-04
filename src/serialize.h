@@ -562,10 +562,20 @@ void Serialize(Stream& os, const std::basic_string<C>& str)
 template<typename Stream, typename C>
 void Unserialize(Stream& is, std::basic_string<C>& str)
 {
+    // SEC-12-04-1 / HR6-4 / S1X-61: read in steps, so a bogus size costs what the message holds (at most one 64 KiB
+    // step past it), as vectors take 5 MB steps. Resizing to the claim first allocated up to MAX_SIZE (32 MiB, ~25 ms)
+    // for a few bytes sent, at every std::string a peer's message carries. A string that decodes decodes to the same
+    // bytes; a short one fails with the same exception, from the stream's read.
+    str.clear();
     unsigned int nSize = ReadCompactSize(is);
-    str.resize(nSize);
-    if (nSize != 0)
-        is.read((char*)str.data(), nSize * sizeof(C));
+    unsigned int i = 0;
+    while (i < nSize)
+    {
+        unsigned int blk = std::min(nSize - i, (unsigned int)(1 + 65535 / sizeof(C)));
+        str.resize(i + blk);
+        is.read((char*)&str[i], blk * sizeof(C));
+        i += blk;
+    }
 }
 
 

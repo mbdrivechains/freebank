@@ -862,4 +862,43 @@ BOOST_AUTO_TEST_CASE(s1x_36_net_shape_parse_cost)
     }
 }
 
+// Mutation batch 2 (testing, 12-03): neither check below was noticed when removed. A house that presents nothing names
+// no presentment key and carries no presentment signature (the contextual check skips a house without a key, so
+// bytes there would be accepted unread).
+BOOST_AUTO_TEST_CASE(net_shape_a_house_that_presents_nothing_names_no_key_and_no_signature)
+{
+    NetSetup s;
+    SettleNet n;
+    const CMutableTransaction full = s.Build(n, s.houses, false);
+
+    // House 3 only issues: 1 presents 2's notes (50,000 units) and 2 presents 3's (80,000). Nets +50,000, +30,000,
+    // -80,000.
+    SettleNet x = n;
+    x.vBundle.pop_back();
+    x.vReceive = {50000, 30000, 0};
+    x.vPresentKey[2].clear();
+    x.vPresentSig[2].clear();
+    CMutableTransaction m = full;
+    m.vout[0].nValue = 50000;
+    m.vchSettlePayload = Encode(x);
+    BOOST_CHECK_EQUAL(ShapeReject(m), "OK");
+
+    {
+        SettleNet y = x;
+        y.vPresentSig[2].assign(70, 0x01);
+        m.vchSettlePayload = Encode(y);
+        BOOST_CHECK_EQUAL(ShapeReject(m), "bad-settle-presenter-sig");
+        y.vPresentSig[2].assign(1, 0x00);
+        m.vchSettlePayload = Encode(y);
+        BOOST_CHECK_EQUAL(ShapeReject(m), "bad-settle-presenter-sig");
+    }
+    {
+        SettleNet y = x;
+        y.vPresentKey[2] = PK(s.pres.at(3));
+        y.vPresentSig[2].assign(70, 0x01);
+        m.vchSettlePayload = Encode(y);
+        BOOST_CHECK_EQUAL(ShapeReject(m), "bad-settle-presenter-key");
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

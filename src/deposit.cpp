@@ -5,15 +5,19 @@
 #include <deposit.h>
 
 #include <house.h>   // BLOCKS_PER_YEAR (accrued interest denominator)
-#include <issued.h>  // Stage 0 C1: CreditTxSigHash
-#include <note.h>    // v0.2.29: the B3 custody script and demand tag bits, shared with deposits
+#include <issued.h>  // CreditTxSigHash
+#include <note.h>    // the demand custody script and demand tag bits, shared with deposits
 
+#include <coins.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>
 #include <hash.h>
 #include <pubkey.h>
 #include <script/standard.h>
 #include <streams.h>
 #include <version.h>
+
+#include <algorithm>
 
 CScript DepositScriptForPubKey(const std::vector<unsigned char>& vchPubKey)
 {
@@ -38,25 +42,25 @@ uint256 DepositHashPrevouts(const CTransaction& tx)
 
 uint256 DepositOriginateSigHash(const CTransaction& tx, const uint256& houseID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankDeposit/originate", houseID);   // R5-15
+    // The whole transaction except the signatures (issued.h CreditTxSigHash), and the house's permanent id.
+    return CreditTxSigHash(tx, "FreeBankDeposit/originate", houseID);
 }
 
 uint256 DepositTransferSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankDeposit/transfer");
 }
 
 uint256 DepositWithdrawSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankDeposit/withdraw");
 }
 
 uint256 DepositClaimSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankDeposit/claim");
 }
 
@@ -66,10 +70,10 @@ uint256 DepositPreAuthSigHash(uint32_t nHouseID, uint64_t nPrincipal, uint32_t n
 {
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankDeposit/preauth");
-    HashNetworkTag(ss);   // UR-ext-13
+    HashNetworkTag(ss);   // the network: a pre-auth signed on one chain never verifies on another
     ss << nHouseID << nPrincipal << nRateBps << nMaturityHeight << nOriginationHeight;
     ss << vchPayoutScript;
-    ss << demandId;   // S1X-53 (Stage 0 C3): this one demand, never another receipt's or a replaced DEMAND's
+    ss << demandId;   // this one demand, never another receipt's or a replaced DEMAND's
     return ss.GetHash();
 }
 
@@ -85,7 +89,7 @@ uint256 DepositDemandId(const COutPoint& receipt, const DepositDemand& d)
 
 uint256 DepositProtestSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankDeposit/protest");
 }
 
@@ -144,6 +148,112 @@ template bool DecodeDepositPayload<DepositDemand>(const std::vector<unsigned cha
 template bool DecodeDepositPayload<DepositProtest>(const std::vector<unsigned char>&, DepositProtest&);
 template bool DecodeDepositPayload<DepositDischarge>(const std::vector<unsigned char>&, DepositDischarge&);
 
+namespace {
+
+/** The receipt terms ApplyDepositCoinTags stamps, decoded from tx's payload by its op (false if it doesn't decode). */
+bool DecodeDepositTagTerms(const CTransaction& tx, bool fConnected, uint32_t nHeight, DepositTagCache& c)
+{
+    switch (tx.nDepositOp) {
+    case DEPOSIT_OP_ORIGINATE: {
+        DepositOriginate o;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, o))
+            return false;
+        c.nHouseID = o.nHouseID;
+        c.vPrincipal = o.vPrincipal;
+        c.vRateBps = o.vRateBps;
+        c.vMaturityHeight = o.vMaturityHeight;
+        c.nOriginationHeight = fConnected ? nHeight : 0;   // born at the connect height, unknown in the mempool
+        return true;
+    }
+    case DEPOSIT_OP_TRANSFER: {
+        DepositTransfer x;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, x))
+            return false;
+        c.nHouseID = x.nHouseID;
+        c.vPrincipal = {x.nPrincipal};
+        c.vRateBps = {x.nRateBps};
+        c.vMaturityHeight = {x.nMaturityHeight};
+        c.nOriginationHeight = x.nOriginationHeight;   // the spent receipt's (tx_verify), so it keeps its birth height
+        return true;
+    }
+    case DEPOSIT_OP_DEMAND: {
+        // vout[0] is the receipt, now in custody, with the pre-auth bit; connected, also the demand height.
+        DepositDemand d;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, d))
+            return false;
+        c.nHouseID = d.nHouseID;
+        c.vPrincipal = {d.nPrincipal};
+        c.vRateBps = {d.nRateBps};
+        c.vMaturityHeight = {d.nMaturityHeight};
+        c.nOriginationHeight = d.nOriginationHeight;
+        c.fDemandTag = true;
+        c.nDemandTag = fConnected ? NoteDemandTag(nHeight, NOTE_DEMAND_MODE_PREAUTH) : NOTE_DEMAND_PREAUTH_BIT;
+        return true;
+    }
+    case DEPOSIT_OP_PROTEST: {
+        // The same receipt re-issued with the protested bit on its (payload-pinned) demand tag.
+        DepositProtest pr;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, pr))
+            return false;
+        c.nHouseID = pr.nHouseID;
+        c.vPrincipal = {pr.nPrincipal};
+        c.vRateBps = {pr.nRateBps};
+        c.vMaturityHeight = {pr.nMaturityHeight};
+        c.nOriginationHeight = pr.nOriginationHeight;
+        c.fDemandTag = true;
+        c.nDemandTag = pr.nDemandTag | NOTE_DEMAND_PROTESTED_BIT;
+        return true;
+    }
+    case DEPOSIT_OP_CLAIM: {
+        DepositClaim cl;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, cl))
+            return false;
+        c.nHouseID = cl.nHouseID;
+        c.fEscrowChange = cl.fEscrowChange;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+void ApplyDepositCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, bool fConnected, uint32_t nHeight,
+                          DepositTagCache* pCache)
+{
+    if (tx.nVersion != TRANSACTION_DEPOSIT_VERSION)
+        return;
+    const OpCoinTag coinTag = GetOpRule(tx).coinTag;
+    if (coinTag != OpCoinTag::DEPOSIT_RECEIPTS && coinTag != OpCoinTag::DEPOSIT_VOUT0 &&
+            coinTag != OpCoinTag::DEPOSIT_ESCROW_VOUT1)
+        return;
+    // Only vout[0] can carry a VOUT0 tag and only vout[1] the escrow change: no decode for the other outputs.
+    if ((coinTag == OpCoinTag::DEPOSIT_VOUT0 && n != 0) || (coinTag == OpCoinTag::DEPOSIT_ESCROW_VOUT1 && n != 1))
+        return;
+    DepositTagCache local;
+    DepositTagCache& c = pCache ? *pCache : local;
+    if (!c.fTried) {
+        c.fOk = DecodeDepositTagTerms(tx, fConnected, nHeight, c);
+        c.fTried = true;
+    }
+    if (!c.fOk)
+        return;
+    if (coinTag == OpCoinTag::DEPOSIT_ESCROW_VOUT1) {
+        if (n == 1 && c.fEscrowChange)
+            coin.SetHouseEscrow(fConnected ? c.nHouseID : 0);
+        return;
+    }
+    // DEPOSIT_RECEIPTS: a receipt per originated principal; DEPOSIT_VOUT0: the one receipt at vout[0]. The shape check
+    // has made the three term vectors one length.
+    const size_t nReceipts = coinTag == OpCoinTag::DEPOSIT_RECEIPTS ? c.vPrincipal.size() : std::min<size_t>(1, c.vPrincipal.size());
+    if (n < nReceipts && (!fConnected || c.nHouseID != 0)) {
+        coin.SetDeposit(c.nHouseID, c.vPrincipal[n], c.vRateBps[n], c.vMaturityHeight[n], c.nOriginationHeight);
+        if (fConnected || c.fDemandTag)
+            coin.nDemandHeight = c.nDemandTag;   // connected, 0 except a DEMAND / PROTEST re-issue
+    }
+}
+
 static bool IsValidDepositPubKey(const std::vector<unsigned char>& vch)
 {
     if (vch.size() != CPubKey::COMPRESSED_PUBLIC_KEY_SIZE)
@@ -192,7 +302,7 @@ bool CheckDepositTransactionShape(const CTransaction& tx, CValidationState& stat
         uint64_t total = 0;
         if (!SumDepositPrincipal(org.vPrincipal, total))
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-originate-principal");
-        // D-2026-11-20-1 (S2X-2, switch-on): no receipt above MAX_DEPOSIT_RATE_BPS (100% a year)
+        // D-2026-11-20-1 (switch-on): no receipt above MAX_DEPOSIT_RATE_BPS (100% a year)
         for (const uint32_t nRateBps : org.vRateBps)
             if (nRateBps > MAX_DEPOSIT_RATE_BPS)
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-originate-rate");
@@ -236,7 +346,7 @@ bool CheckDepositTransactionShape(const CTransaction& tx, CValidationState& stat
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-withdraw-sig-shape");
     }
     else if (tx.nDepositOp == DEPOSIT_OP_DEMAND || tx.nDepositOp == DEPOSIT_OP_PROTEST) {
-        // v0.2.29: one receipt re-issued at vout[0], dust-valued and custody-SHAPED (the exact keyid is contextual).
+        // One receipt re-issued at vout[0], dust-valued and custody-SHAPED (the exact keyid is contextual).
         std::vector<unsigned char> vchKey;
         bool fSigOK = false;
         if (tx.nDepositOp == DEPOSIT_OP_DEMAND) {

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <units.h>
+#include <txdb.h>   // SIDEDB_NS_UNITS
 
 #include <util.h>
 
@@ -11,7 +12,9 @@
 #include <memory>
 
 CUnitsDB::CUnitsDB(size_t nCacheSize, bool fMemory, bool fWipe)
-    : CDBWrapper(GetDataDir() / "blocks" / "Units", nCacheSize, fMemory, fWipe) { }
+    : CSideDBView(GetDataDir() / "blocks" / "Units", nCacheSize, fMemory, fWipe) { }
+
+CUnitsDB::CUnitsDB(CDBWrapper& root) : CSideDBView(root, SIDEDB_NS_UNITS) { }
 
 bool CUnitsDB::CheckOrWriteVersion(std::string& strError)
 {
@@ -21,7 +24,9 @@ bool CUnitsDB::CheckOrWriteVersion(std::string& strError)
     if (!GetBestBlock(hashBest) || hashBest.IsNull()) {
         if (fVersion && nVersion == UNITS_DB_VERSION_CURRENT)
             return true;
-        if (!Write(UnitsKey(UNITS_DB_VERSION), UNITS_DB_VERSION_CURRENT, true)) {
+        CDBBatch batch(*this);
+        batch.Write(UnitsKey(UNITS_DB_VERSION), UNITS_DB_VERSION_CURRENT);
+        if (!CommitSideDBOutsideBlock(*this, batch, "CUnitsDB::CheckOrWriteVersion (start-up)", true)) {
             strError = "Could not write the units database's version";
             return false;
         }
@@ -29,15 +34,15 @@ bool CUnitsDB::CheckOrWriteVersion(std::string& strError)
     }
     if (fVersion && nVersion == UNITS_DB_VERSION_CURRENT)
         return true;
-    // From layout 5 (Gold B) on, the transaction wire format is this build's, so -reindex rebuilds the units DB from the
-    // blocks on disk (v1.2.6: layout 6 only grew the house rate record, S1X-40).
+    // From layout 5 on, the transaction wire format is this build's, so -reindex rebuilds the units DB from the
+    // blocks on disk (layout 6 only grew the house rate record).
     if (fVersion && nVersion >= 5) {
         strError = strprintf("The units database (blocks/Units) is layout %u, but this build reads and writes layout %u. "
                              "Restart with -reindex to rebuild it", nVersion, UNITS_DB_VERSION_CURRENT);
         return false;
     }
-    // Gold B also changed the transaction wire format (the vault-move field is gone), so -reindex can't re-read blocks an
-    // older build wrote: the data directory's blocks/ and chainstate/ must be resynced from peers (review 2026-11-07).
+    // Below layout 5 the transaction wire format differs (it had a vault-move field), so -reindex can't re-read blocks
+    // an older build wrote: the data directory's blocks/ and chainstate/ must be resynced from peers.
     strError = strprintf("The units database (blocks/Units) was written by an earlier build (layout %u, this build %u): "
                          "delete the data directory's blocks/ and chainstate/ folders and restart to resync from peers "
                          "(-reindex can't read blocks written before Gold B)", fVersion ? nVersion : 0,
@@ -56,7 +61,7 @@ bool CUnitsDB::GetBestBlock(uint256& hashBlock) const
 }
 
 bool CUnitsDB::WriteBlock(const std::map<UnitsKey, UnitsSlot>& mapChange, const std::map<UnitsKey, UnitsSlot>& mapBefore,
-                          const uint256& hashBlock)
+                          const uint256& hashBlock, const uint256* pHashPrune)
 {
     CDBBatch batch(*this);
     CUnitsBlockUndo undo;
@@ -73,10 +78,51 @@ bool CUnitsDB::WriteBlock(const std::map<UnitsKey, UnitsSlot>& mapChange, const 
             return error("%s: block %s: no before-image for a changed key", __func__, hashBlock.ToString());
         undo.vBefore.emplace_back(p.first, it->second);
     }
-    if (!undo.vBefore.empty())
-        batch.Write(UnitsKey(UNITS_BLOCK_UNDO).Hash(hashBlock), undo);
+    // Every block writes its record, empty if it changed nothing, so a missing record always means damage. (A
+    // connected block always changes the clock keys, so on a chain the record is never empty.)
+    batch.Write(UnitsKey(UNITS_BLOCK_UNDO).Hash(hashBlock), undo);
+    // The record -sidedbundodepth blocks down is erased with the other three DBs' records: kept for good, the units
+    // undo would grow without bound, one record a block for the life of the chain.
+    // A missing record inside that depth is damage, refused up front.
+    if (pHashPrune)
+        batch.Erase(UnitsKey(UNITS_BLOCK_UNDO).Hash(*pHashPrune));
     batch.Write(UnitsKey(UNITS_BEST_BLOCK), hashBlock);
-    return WriteBatch(batch, true);
+    return CommitSideDBOutsideBlock(*this, batch, "CUnitsDB::WriteBlock (tests)", true);
+}
+
+bool CUnitsDB::WriteBlockChanges(const CUnitsBlockUndo& changes, const uint256& hashBlock, const uint256* pHashPrune)
+{
+    std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
+    for (const std::pair<UnitsKey, UnitsSlot>& p : changes.vBefore) {
+        mapChange[p.first] = p.second;
+        UnitsValue value;
+        mapBefore[p.first] = ReadValue(p.first, value) ? UnitsSlot(value) : UnitsSlot();
+    }
+    return WriteBlock(mapChange, mapBefore, hashBlock, pHashPrune);
+}
+
+bool CUnitsDB::StageBlockChanges(WriteSetBatch& batch, const CUnitsBlockUndo& changes, const uint256& hashBlock)
+{
+    batch.SetView(*this);
+    for (const std::pair<UnitsKey, UnitsSlot>& p : changes.vBefore) {
+        if (p.first.v.empty() || p.first.v[0] == UNITS_BEST_BLOCK || p.first.v[0] == UNITS_BLOCK_UNDO)
+            return error("%s: block %s writes a reserved units key", __func__, hashBlock.ToString());
+        if (p.second)
+            batch.Write(p.first, *p.second);
+        else
+            batch.Erase(p.first);
+    }
+    return true;
+}
+
+bool CUnitsDB::HaveBlockUndo(const uint256& hashBlock) const
+{
+    return Exists(UnitsKey(UNITS_BLOCK_UNDO).Hash(hashBlock));
+}
+
+bool CUnitsDB::GetBlockUndo(const uint256& hashBlock, CUnitsBlockUndo& undo) const
+{
+    return Read(UnitsKey(UNITS_BLOCK_UNDO).Hash(hashBlock), undo);
 }
 
 bool CUnitsDB::UndoBlock(const uint256& hashBlock, const uint256& hashPrev)
@@ -86,6 +132,10 @@ bool CUnitsDB::UndoBlock(const uint256& hashBlock, const uint256& hashPrev)
     const bool fHaveUndo = Read(keyUndo, undo);
     if (!fHaveUndo && Exists(keyUndo))
         return error("%s: block %s: unreadable undo record", __func__, hashBlock.ToString());
+    // Every connected block writes a units undo record (AdvanceChainClock changes the clock keys each block), so a
+    // missing one is damage, never "this block changed nothing": read that way, the disconnect would diverge silently.
+    if (!fHaveUndo)
+        return error("%s: block %s: missing undo record", __func__, hashBlock.ToString());
 
     CDBBatch batch(*this);
     for (const std::pair<UnitsKey, UnitsSlot>& p : undo.vBefore) {
@@ -97,7 +147,7 @@ bool CUnitsDB::UndoBlock(const uint256& hashBlock, const uint256& hashPrev)
     if (fHaveUndo)
         batch.Erase(keyUndo);
     batch.Write(UnitsKey(UNITS_BEST_BLOCK), hashPrev);
-    return WriteBatch(batch, true);
+    return CommitSideDBOutsideBlock(*this, batch, "CUnitsDB::UndoBlock (tests)", true);
 }
 
 std::vector<std::pair<UnitsKey, UnitsValue>> CUnitsDB::Scan(const UnitsKey& prefix, const UnitsKey& start, size_t nMax) const

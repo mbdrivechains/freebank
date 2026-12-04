@@ -18,10 +18,10 @@
 #include <assert.h>
 #include <string.h>
 
-// A9: the L1 family observed by the REST identity pin at init (set in
+// The L1 family observed by the REST identity pin at init (set in
 // l1client.cpp). Defined HERE, in the common layer, because this file is linked
 // into every binary (freebank-tx has no server layer) and the decode below reads
-// it. False = signet/testnet family (prefix 111, today's default); true = the
+// it. False = signet/testnet family (prefix 111, the default); true = the
 // mainchain reported chain=main (a forknet such as eCash alphanet, or mainnet).
 bool g_fMainchainMainFamily = false;
 
@@ -34,12 +34,12 @@ bool DecodeBase58(const char* psz, std::vector<unsigned char>& vch)
     // Skip leading spaces.
     while (*psz && isspace(*psz))
         psz++;
-    // S5X-3b: the decode below is quadratic in the length (one 520,000-character deposit destination took ~290 s,
-    // under cs_main, on every template; ConnectBlock decodes recorded deposit destinations too). The cap counts the
-    // base58 core only - up to the first space, where the decode stops - not the trailing spaces it still accepts
-    // (security 11-19: counting them refused a valid address followed by many spaces). A core over 256 characters
-    // decodes to over 180 bytes, more than any payload a caller accepts (21, 33/34 or 74 bytes plus the checksum), so
-    // refusing it changes no outcome, only the time.
+    // The decode below is quadratic in the length (a 520,000-character deposit destination takes ~290 s, under
+    // cs_main, on every template; ConnectBlock decodes recorded deposit destinations too). The cap counts the base58
+    // core only - up to the first space, where the decode stops - not the trailing spaces it still accepts (counting
+    // them would refuse a valid address followed by many spaces). A core over 256 characters decodes to over 180
+    // bytes, more than any payload a caller accepts (21, 33/34 or 74 bytes plus the checksum), so refusing it changes
+    // no outcome, only the time.
     if (strcspn(psz, " \t\n\v\f\r") > MAX_BASE58_DECODE_CHARS)
         return false;
     // Skip and count leading '1's.
@@ -281,8 +281,8 @@ public:
 };
 
 // CONSENSUS-FROZEN for fMainchain=true: withdrawal bundles are built and
-// verified with this decode, and v0.2.13+ stores L1 P2SH / bech32 / taproot
-// withdrawal destinations as "carrier" strings that depend on it exactly
+// verified with this decode, and L1 P2SH / bech32 / taproot withdrawal
+// destinations are stored as "carrier" strings that depend on it exactly
 // (sidechain SCRIPT_ADDRESS prefix, sidechain bech32 HRP, BIP173 checksum).
 // See mainchainaddress.h. Any change here splits the chain.
 CTxDestination DecodeDestination(const std::string& str, const CChainParams& params, bool fMainchain)
@@ -298,7 +298,7 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
         if (fMainchain && fRegtest)
             pubkey_prefix = params.Base58Prefix(CChainParams::MAINCHAIN_REGTEST_PUBKEY_ADDRESS);
         else if (fMainchain && g_fMainchainMainFamily)
-            // A9: the L1 reported chain=main (a forknet such as eCash alphanet,
+            // The L1 reported chain=main (a forknet such as eCash alphanet,
             // or mainnet) - its P2PKH addresses carry prefix 0, not the
             // signet/testnet 111 that MAINCHAIN_PUBKEY_ADDRESS assumes. The
             // family is observed from the L1 at init (l1client.cpp) and is not

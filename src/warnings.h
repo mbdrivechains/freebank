@@ -10,6 +10,8 @@
 #include <string>
 
 void SetMiscWarning(const std::string& strWarning);
+/** Clear the misc warning only while it is still strWarning (another may have replaced it meanwhile). */
+void ClearMiscWarningIf(const std::string& strWarning);
 void SetfLargeWorkForkFound(bool flag);
 bool GetfLargeWorkForkFound();
 void SetfLargeWorkInvalidChainFound(bool flag);

@@ -3,8 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <pool.h>
-#include <issued.h>   // Stage 0 C1: CreditTxSigHash
-#include <house.h>   // HashNetworkTag (UR-ext-13)
+#include <issued.h>   // CreditTxSigHash
+#include <house.h>
 
 #include <coins.h>
 #include <consensus/validation.h>
@@ -53,32 +53,32 @@ uint256 PoolHashPrevouts(const CTransaction& tx)
 
 uint256 PoolCreateSigHash(const CTransaction& tx, const uint256& houseID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankPool/create", houseID);   // R5-15
+    // The whole transaction except the signatures (CreditTxSigHash), and the house's permanent id.
+    return CreditTxSigHash(tx, "FreeBankPool/create", houseID);
 }
 
 uint256 PoolAddLiqSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
+    // The whole transaction except the signatures (CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankPool/add");
 }
 
 uint256 PoolRemoveLiqSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
+    // The whole transaction except the signatures (CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankPool/remove");
 }
 
 uint256 PoolSwapSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
+    // The whole transaction except the signatures (CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankPool/swap");
 }
 
 uint256 PoolRetireSigHash(const CTransaction& tx, const uint256& houseID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankPool/retire", houseID);   // R5-15
+    // The whole transaction except the signatures (CreditTxSigHash), and the house's permanent id.
+    return CreditTxSigHash(tx, "FreeBankPool/retire", houseID);
 }
 
 template <typename T>

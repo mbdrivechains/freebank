@@ -5,11 +5,11 @@
 #ifndef BITCOIN_UNITS_H
 #define BITCOIN_UNITS_H
 
-// The units DB (blocks/Units/), gram-notes release (docs-local/GOLD_USD_SCOPE.md, step 1): the chain state that is
-// neither a coin nor a house record - issued tokens, the oracle's streams and history, token pools, the per-house
-// indexes. One generic undo replaces the per-op priors the older DBs bind into their payloads (which can't serve
-// several swaps against one pool in a block, or chain-wide totals): each block writes the before-image of every key it
-// touched, keyed by its hash, in the same batch as the new values and the best-block marker.
+// The units DB (blocks/Units/; docs-local/GOLD_USD_SCOPE.md): the chain state that is neither a coin nor a house
+// record - issued tokens, token pools, the chain clock, house rates and rate keys, charters, swaps and shortfalls, the
+// per-house indexes. Its undo is generic, so several ops on one record in a block, and chain-wide totals, need no
+// per-op priors: each block writes the before-image of every key it touched, keyed by its hash, in the same batch as
+// the new values and the best-block marker.
 //  - ConnectBlock reads and writes through a CUnitsView over the DB and hands it to WriteBlock at the end. A
 //    template check (fJustCheck) and the mempool use a view and drop it.
 //  - DisconnectBlock (real disconnects only) undoes the block if the marker is at it.
@@ -72,14 +72,15 @@ public:
 typedef std::vector<unsigned char> UnitsValue;   // a serialized record
 typedef boost::optional<UnitsValue> UnitsSlot;   // none = no such key
 
-/** Key prefixes. The DB is new in the gram-notes release; give every record kind its own byte. */
+/** Key prefixes: every record kind has its own byte. */
 static const unsigned char UNITS_BEST_BLOCK = 'Z';
-static const unsigned char UNITS_DB_VERSION = 'v';      // -> uint32 the layout version (review 11-04)
-/** The units DB's layout version. 2 = v1.1.0, 3 = no forks (D-2026-11-05-3). 4 = Gold B (D-2026-11-07-1): the oracle,
- *  vault, bond, exit and reporter records are gone, and the chain clock and house rates are new. A DB with blocks in it
- *  and another (or no) version was written by an earlier build: the node asks for -reindex. */
-static const uint32_t UNITS_DB_VERSION_CURRENT = 6;   // 5: Gold B clock records per height (H), demand bids (B), shortfall ledger (M);
-                                                      // 6: S1X-40's CHouseRate nPrev2Bid/nPrev2PostActive (security 11-26)
+static const unsigned char UNITS_DB_VERSION = 'v';      // -> uint32 the layout version
+/** The units DB's layout version. 3 = no forks (D-2026-11-05-3). 4 (D-2026-11-07-1): the oracle, vault, bond, exit
+ *  and reporter records are gone, and the chain clock and house rates are new. A DB with blocks in it and another (or
+ *  no) version was written by another build and is refused (CheckOrWriteVersion): from layout 5 on a -reindex rebuilds
+ *  it; an older one needs blocks/ and chainstate/ resynced from peers. */
+static const uint32_t UNITS_DB_VERSION_CURRENT = 6;   // 5: clock records per height (H), demand bids (B), shortfall ledger (M);
+                                                      // 6: CHouseRate's nPrev2Bid / nPrev2PostActive
 static const unsigned char UNITS_BLOCK_UNDO = 'u';
 static const unsigned char UNITS_TEST = '~';     // unit tests only
 static const unsigned char UNITS_ISSUED_TOKEN = 'T';    // + token id -> CIssuedToken (issued.h)
@@ -87,9 +88,10 @@ static const unsigned char UNITS_ISSUED_FROZEN = 'F';   // + outpoint -> uint64 
 static const unsigned char UNITS_ISSUED_BURN = 'R';     // + token id + sequence -> CIssuedBurn
 
 static const unsigned char UNITS_TOKEN_POOL = 'L';     // + token id -> CTokenPool (issued.h)
-static const unsigned char UNITS_DEMANDED = 'q';        // + house + demand tag -> uint64 units of demanded notes (3c)
-// Retired with Gold B (never reuse): V A Y P X D G Q E N n b f r k h y w p j.
-// Gold B (D-2026-11-07-1; houserate.h): the chain clock and each house's own rate.
+static const unsigned char UNITS_DEMANDED = 'q';        // + house + demand tag -> uint64 units of demanded notes
+// Retired by D-2026-11-07-1 (never reuse): V A P D G E N n b f r k h y w p j. Q, X and Y, retired then too, are the
+// rate and charter counters below: a DB of any other layout is refused, so no older row can be read as one.
+// D-2026-11-07-1 (houserate.h): the chain clock and each house's own rate.
 static const unsigned char UNITS_CHAIN_CLOCK = 'c';      // -> CChainClock (one record: the last connected block's clock)
 static const unsigned char UNITS_CLOCK_AT = 'H';         // + height -> CClockAt the chain's active and monotone time at that block
 static const unsigned char UNITS_SHORTFALL = 'M';        // + house -> CShortfallLedger (failed-swap shortfalls within the lapse)
@@ -99,9 +101,9 @@ static const unsigned char UNITS_RATE_DAY = 'd';         // + house + day -> CRa
 static const unsigned char UNITS_RATE_KEY = 'K';         // + house -> the rate key's public key (set by the partners)
 static const unsigned char UNITS_CHARTER = 'C';          // + house -> CHouseCharter (the gold tokens it pays in kind)
 static const unsigned char UNITS_SWAP = 'S';             // + hash lock -> CSwapRecord (every swap ever: H is used once)
-static const unsigned char UNITS_RATE_KEY_SEQ = 'Q';      // + house -> uint64 SETKEYs connected (R5-6; a SETKEY binds it)
-static const unsigned char UNITS_RATE_POST_SEQ = 'Y';     // + house -> uint64 POSTs + SETKEYs connected (R5-6; a POST binds it)
-static const unsigned char UNITS_CHARTER_SEQ = 'X';       // + house -> uint64 charter ops connected (R5-6)
+static const unsigned char UNITS_RATE_KEY_SEQ = 'Q';      // + house -> uint64 SETKEYs connected (a SETKEY binds it)
+static const unsigned char UNITS_RATE_POST_SEQ = 'Y';     // + house -> uint64 POSTs + SETKEYs connected (a POST binds it)
+static const unsigned char UNITS_CHARTER_SEQ = 'X';       // + house -> uint64 charter ops connected
 static const unsigned char UNITS_SWAP_PENDING = 'W';     // + house -> uint64 mg of its swaps not yet done or paid
 
 inline UnitsKey IssuedTokenKey(const uint256& tokenID) { return UnitsKey(UNITS_ISSUED_TOKEN).Hash(tokenID); }
@@ -153,28 +155,42 @@ struct CUnitsBlockUndo
 };
 
 /** Access to the units database (blocks/Units/). */
-class CUnitsDB : public CDBWrapper
+class CUnitsDB : public CSideDBView
 {
 public:
     CUnitsDB(size_t nCacheSize, bool fMemory = false, bool fWipe = false);
+    //! Refactor 2: a view on the shared side DB (blocks/sidedb).
+    explicit CUnitsDB(CDBWrapper& root);
 
     bool ReadValue(const UnitsKey& key, UnitsValue& value) const;
     bool GetBestBlock(uint256& hashBlock) const;
     /** At startup: a DB with no blocks yet gets the current version; one with blocks must carry it. */
     bool CheckOrWriteVersion(std::string& strError);
 
-    /** One block's effects in one atomic batch: the new value of every key in mapChange (none erases it), the block's
-     *  undo record (mapBefore: each key's value before the block) and the marker = hashBlock. A block that changed
-     *  nothing writes no undo record; its absence reads as "nothing to undo". */
-    bool WriteBlock(const std::map<UnitsKey, UnitsSlot>& mapChange, const std::map<UnitsKey, UnitsSlot>& mapBefore,
-                    const uint256& hashBlock);
+    /** Refactor 2: a block's final values (each key's new value; none erases it) into batch, the shared block batch, whose
+     *  one undo record covers them; no units record or marker. False, writing nothing more, on a reserved key. */
+    bool StageBlockChanges(WriteSetBatch& batch, const CUnitsBlockUndo& changes, const uint256& hashBlock);
 
-    /** Undo one block in one atomic batch: restore its before-images, erase its record, marker = hashPrev. */
-    bool UndoBlock(const uint256& hashBlock, const uint256& hashPrev);
+    /** Does the block's undo record exist (the up-front depth check, SideDBUndoReachable)? */
+    bool HaveBlockUndo(const uint256& hashBlock) const;
+    /** The block's undo record: every key it changed, with its value before (the coverage log reads the keys). */
+    bool GetBlockUndo(const uint256& hashBlock, CUnitsBlockUndo& undo) const;
 
     /** Up to nMax stored (key, value) pairs with this prefix, from start (inclusive; empty = from the prefix), in key
      *  order. */
     std::vector<std::pair<UnitsKey, UnitsValue>> Scan(const UnitsKey& prefix, const UnitsKey& start, size_t nMax) const;
+
+private:
+    friend struct SideDBTestAccess;
+    /** Test-only (refactor 2: a side DB never commits by itself; SideDBTestAccess reaches these). A block's units as a
+     *  DB of its own wrote them before refactor 2: the new value of every key in mapChange (none erases it), the block's
+     *  undo record (mapBefore: each key's value before), the marker = hashBlock, pHashPrune's record erased, in one
+     *  batch. WriteBlockChanges reads the before-images from this DB. UndoBlock undoes one such block (false, writing
+     *  nothing, if its record is missing or unreadable). */
+    bool WriteBlock(const std::map<UnitsKey, UnitsSlot>& mapChange, const std::map<UnitsKey, UnitsSlot>& mapBefore,
+                    const uint256& hashBlock, const uint256* pHashPrune = nullptr);
+    bool WriteBlockChanges(const CUnitsBlockUndo& changes, const uint256& hashBlock, const uint256* pHashPrune = nullptr);
+    bool UndoBlock(const uint256& hashBlock, const uint256& hashPrev);
 };
 
 /** A block's (or a check's) window on the units state: reads fall through to the DB, writes stay here until Write.
@@ -214,9 +230,10 @@ public:
     /** As CUnitsDB::Scan, over the DB with this view's writes applied. */
     std::vector<std::pair<UnitsKey, UnitsValue>> Scan(const UnitsKey& prefix, const UnitsKey& start, size_t nMax) const;
 
-    /** S2X-1 (testing 11-20): record every write from here, so RollBackJournal can put the view back exactly as it was
+    /** Record every write from here, so RollBackJournal can put the view back exactly as it was
      *  (CommitJournal keeps the writes). The block template's per-package check applies a package in place and undoes it
-     *  on failure; copying the view per package was quadratic in the keys earlier packages wrote (2,000 BURNs: ~1 s). */
+     *  on failure; copying the view per package would be quadratic in the keys earlier packages wrote (2,000 BURNs:
+     *  ~1 s). */
     void BeginJournal() { vJournal.clear(); fJournal = true; }
     void CommitJournal() { vJournal.clear(); fJournal = false; }
     void RollBackJournal();

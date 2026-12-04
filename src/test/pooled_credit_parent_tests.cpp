@@ -33,6 +33,7 @@
 
 #include <test/sidechain_test_util.h>
 #include <test/test_bitcoin.h>
+#include <test/sidedb_test_access.h>
 
 #include <functional>
 #include <map>
@@ -531,9 +532,8 @@ BOOST_AUTO_TEST_CASE(s1x_18_a_release_replaces_a_pooled_opt_out_merge_of_its_coi
     const CScript scriptEscrow = HouseEscrowScript(house.houseID);
     auto escrowCoin = [&](CAmount n) { return TipCoinWith(CTxOut(n, scriptEscrow), [](Coin& c) { c.SetHouseEscrow(OWN); }); };
     const COutPoint R1 = escrowCoin(5 * COIN), R2 = escrowCoin(5 * COIN);
-    house.vOutReserveLock = {R1, R2};
-    std::sort(house.vOutReserveLock.begin(), house.vOutReserveLock.end());
-    BOOST_REQUIRE(phousetree->WriteHouse(house));
+    for (const COutPoint& o : std::vector<COutPoint>{R1, R2}) house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, o);
+    BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
     BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, chainActive.Height() + 1), HOUSE_STATUS_OPEN);
 
     CKey keyFee;
@@ -627,6 +627,88 @@ BOOST_AUTO_TEST_CASE(s1x_18_a_release_replaces_a_pooled_opt_out_merge_of_its_coi
                         "): the permissionless MERGE kept the house's op out");
     BOOST_CHECK_MESSAGE(!mempool.exists(M.GetHash()), "S1X-18 note 1: the MERGE is still pooled beside the RELEASE");
     BOOST_CHECK(mempool.exists(rel.GetHash()) == v.fAccepted);
+}
+
+// MG1-1 (security 12-02, Low; with MG-1, D-2026-12-02-1): ESCROW_MERGE takes no house slot, so an incoming MERGE meets a
+// pooled op on the house's coins only as an input conflict. BIP125 would let it evict a replaceable protective op (a
+// claim, CLOSE, settle or RELEASE) by paying more; it gives way instead. A pooled RELEASE signalling replacement, at a
+// tenth of the MERGE's fee, spends a reserve coin: the MERGE of that coin is refused and the RELEASE stays.
+BOOST_AUTO_TEST_CASE(mg1_1_an_incoming_merge_never_replaces_a_pooled_op)
+{
+    LOCK(cs_main);
+    std::vector<CKey> keys(3);
+    CHouse house;
+    house.nHouseID = OWN;
+    house.houseID = uint256S("5319");
+    house.nTier = HOUSE_TIER_MULTI_PARTNER;
+    house.nThresholdM = 2;
+    house.strClassID = "mg11";
+    house.nDenomMgGold = 1000;
+    house.status = HOUSE_STATUS_OPEN;
+    house.nRegisteredHeight = 1;
+    house.nLastAttestHeight = chainActive.Height();
+    house.amountLastAttestReserves = 100 * COIN;
+    for (int i = 0; i < 3; i++) {
+        keys[i].MakeNewKey(true);
+        const CPubKey pub = keys[i].GetPubKey();
+        HousePartner p;
+        p.vchPubKey.assign(pub.begin(), pub.end());
+        p.amountPledge = HOUSE_MIN_PLEDGE;
+        p.status = HOUSE_PARTNER_ACTIVE;
+        house.vPartner.push_back(p);
+    }
+    const CScript scriptEscrow = HouseEscrowScript(house.houseID);
+    auto escrowCoin = [&](CAmount n) { return TipCoinWith(CTxOut(n, scriptEscrow), [](Coin& c) { c.SetHouseEscrow(OWN); }); };
+    const COutPoint R1 = escrowCoin(5 * COIN), R2 = escrowCoin(5 * COIN);
+    for (const COutPoint& o : std::vector<COutPoint>{R1, R2}) house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, o);
+    BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+
+    CKey keyFee;
+    keyFee.MakeNewKey(true);
+    CBasicKeyStore keystore;
+    keystore.AddKey(keyFee);
+    const CScript scriptFee = GetScriptForDestination(keyFee.GetPubKey().GetID());
+    auto feeCoin = [&]() { return TipCoinWith(CTxOut(COIN, scriptFee)); };
+    const CScript scriptOut = PlainScript(0x32);
+
+    // The pooled RELEASE of R1, signalling BIP125 replacement, fee 0.0001.
+    CMutableTransaction rel;
+    {
+        rel.nVersion = TRANSACTION_HOUSE_VERSION;
+        rel.nHouseOp = HOUSE_OP_RELEASE;
+        const COutPoint F1 = feeCoin();
+        for (const COutPoint& o : {R1, F1})
+            rel.vin.push_back(CTxIn(o, CScript(), 0));   // nSequence 0: replaceable
+        rel.vout.push_back(CTxOut(5 * COIN + COIN - 10000, scriptOut));
+        HouseRelease r;
+        r.nHouseID = OWN;
+        rel.vchHousePayload = Enc(r);
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(rel.GetHash(), entry.Fee(10000).FromTx(rel));
+        BOOST_REQUIRE(mempool.exists(rel.GetHash()));
+    }
+    // The MERGE of R1 and R2 at ten times the fee.
+    CMutableTransaction M;
+    {
+        HouseEscrowMerge m;
+        m.nHouseID = OWN;
+        m.nList = HOUSE_ESCROW_LIST_RESERVE;
+        M.nVersion = TRANSACTION_HOUSE_VERSION;
+        M.nHouseOp = HOUSE_OP_ESCROW_MERGE;
+        M.vchHousePayload = Enc(m);
+        const COutPoint F2 = feeCoin();
+        for (const COutPoint& o : {R1, R2, F2})
+            M.vin.push_back(CTxIn(o, CScript(), 0));
+        M.vout.push_back(CTxOut(10 * COIN, scriptEscrow));
+        M.vout.push_back(CTxOut(COIN - 100000, scriptOut));
+        BOOST_REQUIRE(SignSignature(keystore, scriptFee, M, 2, COIN, SIGHASH_ALL));
+    }
+    const Verdict v = Atmp(M);
+    BOOST_CHECK_MESSAGE(!v.fAccepted && v.strReason == "txn-mempool-conflict-merge-yields",
+                        "MG1-1: a higher-fee MERGE of a pooled RELEASE's coin: want txn-mempool-conflict-merge-yields, got " +
+                        std::string(v.fAccepted ? "accepted" : v.strReason));
+    BOOST_CHECK_MESSAGE(mempool.exists(rel.GetHash()), "MG1-1: the MERGE evicted the pooled RELEASE");
+    BOOST_CHECK(!mempool.exists(M.GetHash()));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

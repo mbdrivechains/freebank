@@ -5,15 +5,15 @@
 #ifndef BITCOIN_HOUSERATE_H
 #define BITCOIN_HOUSERATE_H
 
-/** Gold B (D-2026-11-07-1; docs-local/drafts/GOLD_B.md §1): each house's own binding rate, and the chain clock.
+/** D-2026-11-07-1 (docs-local/drafts/GOLD_B.md §1): each house's own binding rate, and the chain clock.
  *
  *  There is no chain-wide gold price. A house posts a bid and an ask in sats per gram (HOUSE_OP_RATE), signed by a rate
  *  key its partners register; the bid is what its notes pay in sECX, the ask what its bills repay at. The rate takes
  *  effect from the next block. Every record lives in the units DB, so a block's changes undo with it.
  *
- *  The chain clock is a block's time - the header time of the L1 block that carries it (consensus since v0.2.19) - made
+ *  The chain clock is a block's time - the header time of the L1 block that carries it (a consensus rule) - made
  *  monotone, plus an "active" time that leaves out gaps of more than an hour between blocks (the swap deadline runs on
- *  it, so a FreeBank stall can't fail a swap whose gold was delivered: design, 2026-11-07). */
+ *  it, so a FreeBank stall can't fail a swap whose gold was delivered). */
 
 #include <consensus/params.h>
 #include <serialize.h>
@@ -48,7 +48,7 @@ struct CHouseRate {
     int64_t nPostTime;        // chain clock (monotone) at posting
     uint64_t nPrevBid;        // in effect until the block after nPostHeight; 0 = none (first posting)
     uint64_t nPrevAsk;
-    // UR1-5 + SA-H2 (switch-on, Michael 2026-11-10; design agreed with security): the rise bound rolls over two
+    // Switch-on: the rise bound rolls over two
     // back-to-back windows, the current one (started at most W ago) and the previous one (at least W long), which
     // between them always cover the last W; a bid may be at most (1 + rise) x the lowest bid in effect in either.
     int64_t nRiseCurStart;    // chain clock when the current rise window started
@@ -58,14 +58,14 @@ struct CHouseRate {
     // bid in effect over the last RATE_RESTORE_DAYS days, never above it (so repeated SETKEYs can't ratchet). One-shot.
     uint64_t nRestoreMax;
     int64_t nRestoreUntil;    // 0 = no restore pending
-    int64_t nPostActive;      // chain active time at posting (the swap's bid at T_f reads it; design 2026-11-07)
+    int64_t nPostActive;      // chain active time at posting (the swap's bid at T_f reads it)
     int64_t nPrevPostActive;  // the same for the previous posting
-    // D-2026-11-11-3 (security RS-1): the previous posting's clock, so freshness goes with the price - a POST at h
+    // D-2026-11-11-3: the previous posting's clock, so freshness goes with the price - a POST at h
     // refreshes the house from h+1, when its rate takes effect (HouseRateFresh), never inside its own block.
     int64_t nPrevPostTime;
-    // S1X-40 (testing: Low; security 11-26: Medium; Michael 2026-11-26 "Yes, build all 6"): the posting before the
-    // previous one (its bid, and the active time it took effect at), so a read at the height of a POST - which counts
-    // from the next block - sees the record as it stood at the block's start, whatever the order inside the block.
+    // The posting before the previous one (its bid, and the active time it took effect at), so a read at the height
+    // of a POST - which counts from the next block - sees the record as it stood at the block's start, whatever the
+    // order inside the block.
     uint64_t nPrev2Bid;
     int64_t nPrev2PostActive;
 
@@ -90,7 +90,7 @@ struct CHouseRate {
         READWRITE(nPostActive);
         READWRITE(nPrevPostActive);
         READWRITE(nPrevPostTime);
-        READWRITE(nPrev2Bid);          // S1X-40
+        READWRITE(nPrev2Bid);          // units DB layout 6
         READWRITE(nPrev2PostActive);
     }
 };
@@ -115,7 +115,7 @@ static const int64_t RATE_DAY_SECONDS = 86400;
  *  rule reads (the waterfall's 90 days), plus one. */
 static const uint32_t RATE_DAY_FILL_MAX = 91;
 
-/** One gold token in a house's charter (Gold B, GOLD_B.md §2): an ERC-20 on chain nChainID at vchContract, nDecimals
+/** One gold token in a house's charter (GOLD_B.md §2): an ERC-20 on chain nChainID at vchContract, nDecimals
  *  decimals, nGramsNum / nGramsDen grams per token, and the partners' related-issuer declaration (HOUSE_RELATED_*:
  *  undeclared, no, yes; a statement the chain doesn't check). Live from nAddedTime; from nRemoveAt (0 = not being
  *  removed) a demand can't name it. */
@@ -160,7 +160,7 @@ struct CHouseCharter {
     }
 };
 
-/** A swap (Gold B, GOLD_B.md §4; NOTE_OP_SWAP and after), by its hash lock. The units stay the house's liability
+/** A swap (GOLD_B.md §4; NOTE_OP_SWAP and after), by its hash lock. The units stay the house's liability
  *  (pending) until DONE or PAID; a PAID swap below its bid at demand keeps a shortfall in mg, a claim at the holder's rank
  *  if the house becomes insolvent within 90 days of nSettleTime. */
 static const uint8_t SWAP_PENDING = 0;
@@ -258,8 +258,8 @@ inline UnitsKey HouseCharterKey(uint32_t nHouseID) { return UnitsKey(UNITS_CHART
 inline UnitsKey HouseRateKey(uint32_t nHouseID) { return UnitsKey(UNITS_HOUSE_RATE).U32(nHouseID); }
 inline UnitsKey RateDayKey(uint32_t nHouseID, uint32_t nDay) { return UnitsKey(UNITS_RATE_DAY).U32(nHouseID).U32(nDay); }
 inline UnitsKey RateKeyKey(uint32_t nHouseID) { return UnitsKey(UNITS_RATE_KEY).U32(nHouseID); }
-/** R5-6 (D-2026-11-27-2 (2)): op counts a displaced op can't be mined after. A SETKEY names the key count (SETKEYs only), so
- *  only a newer SETKEY makes it stale - the rate key can't make the partners' recovery stale by posting (security 11-27).
+/** D-2026-11-27-2 (2): op counts a displaced op can't be mined after. A SETKEY names the key count (SETKEYs only), so
+ *  only a newer SETKEY makes it stale - the rate key can't make the partners' recovery stale by posting.
  *  A POST names the post count (POSTs and SETKEYs), so a newer POST or a SETKEY makes it stale. Charter ops: their own. */
 inline UnitsKey HouseRateKeySeqKey(uint32_t nHouseID) { return UnitsKey(UNITS_RATE_KEY_SEQ).U32(nHouseID); }
 inline UnitsKey HouseRatePostSeqKey(uint32_t nHouseID) { return UnitsKey(UNITS_RATE_POST_SEQ).U32(nHouseID); }
@@ -287,18 +287,18 @@ bool HouseRateFresh(const CUnitsView& units, uint32_t nHouseID, uint32_t nHeight
 bool HouseRateShapeOK(uint64_t nBid, uint64_t nAsk, uint32_t nSpreadBps);
 /** Apply a posting at block nHeight, clock time nNow. Checks the spread and the bid-rise cap and that the house hasn't
  *  posted in this block; on success writes the rate and the day records. On failure writes nothing. */
-/** UR1-5 + SA-H2: how far back a partners' SETKEY looks for the bid it may restore (the day records). */
+/** How far back a partners' SETKEY looks for the bid it may restore (the day records). */
 static const uint32_t RATE_RESTORE_DAYS = 30;
 
-/** SA-H2 (switch-on): a partners' SETKEY arms a one-shot restore: the house's first post within the rise window may go
+/** Switch-on: a partners' SETKEY arms a one-shot restore: the house's first post within the rise window may go
  *  back up to the highest bid in effect over the last RATE_RESTORE_DAYS days. No rate record yet: nothing to restore. */
 void ArmHouseRateRestore(CUnitsView& units, uint32_t nHouseID, uint32_t nHeight, int64_t nNow, const Consensus::GramParams& gp);
 
 bool ApplyHouseRatePost(CUnitsView& units, uint32_t nHouseID, uint64_t nBid, uint64_t nAsk, uint32_t nHeight,
                         int64_t nNow, const Consensus::GramParams& gp, std::string& strReject, int64_t nActiveNow = -1);
-/** The house's bid in effect at active time nActive (design 2026-11-07, the swap's bid at T_f): the current posting if
- *  it was made at or before nActive, else the previous one if that was; with two postings since, nFallback (the swap
- *  passes its bid at demand, so re-posting twice after T_f gains the house nothing). */
+/** The swap's bid at T_f: the highest bid in effect in the window [nActive - nWindowSecs, nActive], from the current
+ *  posting and the one before it; when the window could hold an older posting, or none was in effect, nFallback (the
+ *  swap passes its bid at demand, so re-posting twice after T_f gains the house nothing). */
 uint64_t HouseBidAtActive(const CUnitsView& units, uint32_t nHouseID, int64_t nActive, uint64_t nFallback,
                          int64_t nWindowSecs, uint32_t nHeight = std::numeric_limits<uint32_t>::max());
 
@@ -342,7 +342,7 @@ bool HouseRateMaxForChecks(uint32_t nHouseID, int nHeight, uint32_t nDays, uint6
 bool ChainClockForChecks(CChainClock& clock);
 /** The house's registered rate key (HOUSE_OP_RATE SETKEY), or false when none is set. */
 bool HouseRateKeyForChecks(uint32_t nHouseID, std::vector<unsigned char>& vchPubKey);
-/** R5-6: the counts at the tip (0 before the first): what a SETKEY / a POST / a charter op names. */
+/** The counts at the tip (0 before the first): what a SETKEY / a POST / a charter op names. */
 uint64_t HouseRateKeySeqForChecks(uint32_t nHouseID);
 uint64_t HouseRatePostSeqForChecks(uint32_t nHouseID);
 uint64_t HouseCharterSeqForChecks(uint32_t nHouseID);

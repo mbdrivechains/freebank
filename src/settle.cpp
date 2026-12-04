@@ -2,9 +2,9 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <crypto/common.h>   // ReadLE32 (S1X-10)
+#include <crypto/common.h>   // ReadLE32
 #include <settle.h>
-#include <issued.h>   // Stage 0 C1: CreditTxSigHash
+#include <issued.h>   // CreditTxSigHash
 
 #include <consensus/validation.h>
 #include <hash.h>
@@ -37,8 +37,8 @@ uint256 SettleHousesID(const std::vector<uint256>& vHouseCanonical)
 
 uint256 SettleExchangeSigHash(const CTransaction& tx, const uint256& housesID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankSettle/exchange", housesID);   // R5-15: both houses' permanent ids
+    // The whole transaction except the signatures (CreditTxSigHash).
+    return CreditTxSigHash(tx, "FreeBankSettle/exchange", housesID);   // both houses' permanent ids
 }
 
 bool SettleResidualInBand(uint64_t nUnitsANotes, uint64_t nUnitsBNotes,
@@ -56,11 +56,11 @@ bool SettleResidualInBand(uint64_t nUnitsANotes, uint64_t nUnitsBNotes,
         return dU == 0 && amountResidual == 0;
     if (nMode != 1 || dU == 0)
         return false;
-    if (amountResidual < SETTLE_MIN_RESIDUAL_SATS)   // UR1-2 (D-2026-11-11-2): the payment, in sats
+    if (amountResidual < SETTLE_MIN_RESIDUAL_SATS)   // D-2026-11-11-2: the payment, in sats
         return false;
 
-    // Gold B (GOLD_B.md §3): dU is mg; the residual is sats, between |dU| at the lower bid and |dU| at the higher ask of
-    // the houses' rates: |dU|*lo <= residual*1000 <= |dU|*hi, all u128 (dU < 2^53, rates < 2^53). Without rates (the
+    // GOLD_B.md §3: dU is mg; the residual is sats, between |dU| at the lower bid and |dU| at the higher ask of
+    // the houses' rates: |dU|*lo <= residual*1000 <= |dU|*hi, all u128 (dU < 2^53, rates u64). Without rates (the
     // context-free shape check: both 0) only the structure above is checked.
     if (nLoSatsPerGram == 0 && nHiSatsPerGram == 0)
         return true;
@@ -80,7 +80,7 @@ static bool IsValidSettlePubKey(const std::vector<unsigned char>& vch)
     return pubkey.IsFullyValid();
 }
 
-/** S1X-36: a compressed key's bytes only (no curve work), for the NET's presenting keys - one per house, with no cap on
+/** A compressed key's bytes only (no curve work), for the NET's presenting keys - one per house, with no cap on
  *  houses in a round. The point is parsed when CheckSettleNetOperation verifies the presenter's signature with it. */
 static bool IsSettlePubKeyShape(const std::vector<unsigned char>& vch)
 {
@@ -121,8 +121,8 @@ static bool CheckSettleApproverShape(const std::vector<uint32_t>& vIndex,
 
 uint256 SettleNetSigHash(const CTransaction& tx, const uint256& housesID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankSettle/net", housesID);   // R5-15: every house's permanent id
+    // The whole transaction except the signatures (CreditTxSigHash).
+    return CreditTxSigHash(tx, "FreeBankSettle/net", housesID);   // every house's permanent id
 }
 
 bool SettleNetPositions(const SettleNet& n, std::vector<int64_t>& vNet, std::vector<uint64_t>& vBurn)
@@ -232,7 +232,7 @@ static bool CheckSettleNetShape(const CTransaction& tx, CValidationState& state)
             if (!n.vPresentSig[i].empty())
                 return state.DoS(100, false, REJECT_INVALID, "bad-settle-presenter-sig");
         } else {
-            if (!IsSettlePubKeyShape(n.vPresentKey[i]))   // S1X-36: parsed at the signature check
+            if (!IsSettlePubKeyShape(n.vPresentKey[i]))   // parsed at the signature check
                 return state.DoS(100, false, REJECT_INVALID, "bad-settle-presenter-key");
             if (!IsSettleSigShape(n.vPresentSig[i]))
                 return state.DoS(100, false, REJECT_INVALID, "bad-settle-presenter-sig");
@@ -309,7 +309,7 @@ bool CheckSettleTransactionShape(const CTransaction& tx, CValidationState& state
 {
     // Context-free only (no DB, no ECDSA): payload decode + structural rules.
     // Priors, eligibility, cadence, approver-set ranges and all signatures run
-    // contextually in CheckSettleOperation (T-s3).
+    // contextually in CheckSettleOperation.
     if (tx.nSettleOp == SETTLE_OP_NET)
         return CheckSettleNetShape(tx, state);
     if (tx.nSettleOp != SETTLE_OP_EXCHANGE)
@@ -349,7 +349,7 @@ bool CheckSettleTransactionShape(const CTransaction& tx, CValidationState& state
             !CheckSettleApproverShape(x.vApproverIndexB, x.vApproverSigB))
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-approvers");
 
-    // Mode discipline + the payload-pure band arithmetic (par is 1:1 - no DB).
+    // Mode discipline + the residual's floor (the band itself needs the houses' rates: contextual, no DB here).
     const uint64_t dU = x.nUnitsANotes >= x.nUnitsBNotes ? x.nUnitsANotes - x.nUnitsBNotes
                                                          : x.nUnitsBNotes - x.nUnitsANotes;
     if (x.nMode > 1 || (x.nMode == 1) != (dU != 0) ||

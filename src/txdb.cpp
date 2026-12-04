@@ -4,7 +4,10 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <txdb.h>
-#include <clientversion.h>   // R5-13: the house cache sizes records
+
+#include <set>
+#include <clientversion.h>
+#include <crypto/sha256.h>   // HouseDB::HashRecordsByMeaning; the house cache sizes records
 
 #include <bill.h>
 #include <house.h>
@@ -19,7 +22,6 @@
 #include <ui_interface.h>
 #include <init.h>
 #include <sync.h>
-#include <validation.h>   // cs_main: the lock every staged undo and its readers hold
 
 #include <stdint.h>
 
@@ -52,14 +54,14 @@ int nDiskFormatVersion = FREEBANK_DISK_FORMAT_VERSION;
 
 static const char DB_LAST_SIDECHAIN_DEPOSIT = 'x';
 static const char DB_LAST_SIDECHAIN_WITHDRAWAL_BUNDLE = 'w';
-// v1.0.1 (DEPOSITS_664_SPEC R3): L1 treasury outpoint -> deposit record ID,
+// L1 treasury outpoint -> deposit record ID (DEPOSITS_664_SPEC R3),
 // rebuilt from the rows at every startup (BuildDepositOutpointIndex)
 static const char DB_SIDECHAIN_DEPOSIT_OUTPOINT = 'o';
-static const char DB_SIDECHAIN_SHORTFALL = 'k';           // PG-1: (m6id, L1 block) of a counted unexpected payout -> sats
-static const char DB_SIDECHAIN_SHORTFALL_TOTAL = 'y';     // PG-1: (sats, events) counted so far
-static const char DB_SIDECHAIN_BUNDLE_PAID_L1 = 'p';      // PG-1 (R3): bundle tx hash -> the L1 block of the 'S' its paid mark recorded
+static const char DB_SIDECHAIN_SHORTFALL = 'k';           // (m6id, L1 block) of a counted unexpected payout -> sats
+static const char DB_SIDECHAIN_SHORTFALL_TOTAL = 'y';     // (sats, events) counted so far
+static const char DB_SIDECHAIN_BUNDLE_PAID_L1 = 'p';      // bundle tx hash -> L1 block of the 'S' behind its paid mark
 
-// v0.2.18: asset records keyed by genesis txid ('A' / 'I' were the counter-era keys).
+// Asset records keyed by genesis txid.
 static const char DB_ASSET_GENESIS = 'G';
 
 static const char DB_BILL = 'B';
@@ -70,23 +72,329 @@ static const char DB_HOUSE = 'D';
 static const char DB_HOUSE_HASH = 'E';
 static const char DB_HOUSE_CLASS = 'G';
 static const char DB_HOUSE_LAST_ID = 'K';
-// v0.2.19 members-only houses (HouseDB): (house id, keyid) -> CHouseMember, and house id -> record count
+// Members-only houses (HouseDB): (house id, keyid) -> CHouseMember, and house id -> record count
 static const char DB_HOUSE_MEMBER = 'Y';
 static const char DB_HOUSE_MEMBER_COUNT = 'U';
-// v0.2.21 token holders' claim (HouseDB, token.h): (house, keyset id) -> CTokenKeyset; (house, B_) -> CTokenMark
+// Token holders' claim (HouseDB, token.h): (house, keyset id) -> CTokenKeyset; (house, B_) -> CTokenMark
 // issued; (house, Y) -> CTokenMark spent; (house, Y) -> CTokenClaim
 static const char DB_TOKEN_KEYSET = 'T';
 static const char DB_TOKEN_ISSUED = 'I';
 static const char DB_TOKEN_SPENT = 'S';
 static const char DB_TOKEN_CLAIM = 'L';
+// One key per listed escrow outpoint, (house id, list, outpoint) -> 1; the house record
+// keeps each list's count, written in the same batch. Sorts after 'L' and before 'S', so the house and token scans'
+// breaks hold.
+static const char DB_HOUSE_ESCROW_LISTED = 'O';
+// House id -> the house's partner and tranche part (SerializeHousePartners), written only when its
+// bytes change, so a third party's touch of the house rewrites only the small 'D' record.
+static const char DB_HOUSE_PARTNERS = 'P';
+bool g_fCheckHousePartnersSkip = false;
+namespace {
+/** Writes the bytes as they are (the 'P' record is serialized once, for the compare). */
+struct RawValue {
+    const std::string& str;
+    template <typename Stream>
+    void Serialize(Stream& s) const { s.write(str.data(), str.size()); }
+};
+std::string SerializedKey(const std::pair<char, uint32_t>& key)
+{
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << key;
+    return std::string(ss.begin(), ss.end());
+}
+} // namespace
+static const uint8_t HOUSE_ESCROW_LISTED_VALUE = 1;
+static std::pair<char, std::pair<std::pair<uint32_t, uint8_t>, COutPoint>> EscrowListedKey(uint32_t nHouseID, uint8_t nList,
+                                                                                           const COutPoint& out)
+{
+    return std::make_pair(DB_HOUSE_ESCROW_LISTED, std::make_pair(std::make_pair(nHouseID, nList), out));
+}
 // Best-block marker for the side DBs (HouseDB + BillDB are separate LevelDB
 // instances, so one char serves both): the last block whose effects are in
-// the DB, written ATOMICALLY with those effects (Phase 3.4 review - ties the
-// side DBs to the chainstate lifecycle; see HouseDB::WriteBlockEffects).
+// the DB, written ATOMICALLY with those effects (this ties the side DBs to
+// the chainstate lifecycle; see HouseDB::WriteBlockEffects).
 static const char DB_SIDE_BEST_BLOCK = 'Z';
-static const char DB_EPISODE_END_UNDO = 'N';   // HouseDB, UR-ext-12 precision 2: block hash -> [(house id, pre-block end height)]
+// HouseDB 'N' is a retired key (an episode-end undo record: block hash -> [(house id, pre-block end height)]); the
+// house record's before-image restores nEpisodeEndHeight. Never reuse it.
+// The snapshot undo: in HouseDB, BillDB and PoolDB, block hash -> SideDBBlockUndo, the value before the
+// block of every key its WriteBlockEffects batch wrote. One per connected block in each of the three DBs (possibly
+// empty), written in that batch and erased by the block's disconnect. Sorts after every record key and the marker.
+static const char DB_SIDE_BLOCK_UNDO = 'u';
+// In BillDB only, block hash -> SideDBBlockRedo, the newest connected block's final writes in house,
+// units and pool (at most one record). Written and erased past the recording, like the undo records.
+static const char DB_SIDE_BLOCK_REDO = 'r';
 
-// HouseDB keys 'g', 'q', 'k' and 'j' held the retired gold oracle (Gold B); never reuse them.
+// A key no block's effects may write in house, bill or pool: the marker, and the undo and redo records.
+static bool IsReservedSideKey(const std::string& strKey)
+{
+    return strKey.empty() || strKey == std::string(1, DB_SIDE_BEST_BLOCK) || strKey[0] == DB_SIDE_BLOCK_UNDO ||
+           strKey[0] == DB_SIDE_BLOCK_REDO;
+}
+
+// The marker's raw key: left out of every undo record (disconnect writes it as the parent's hash).
+static const std::set<std::string>& SideMarkerRawKey()
+{
+    static const std::set<std::string> setKey{std::string(1, DB_SIDE_BEST_BLOCK)};
+    return setKey;
+}
+
+// HouseDB keys 'g', 'q', 'k' and 'j' held the retired gold oracle; never reuse them.
+
+uint32_t g_nSideDBUndoDepth = DEFAULT_SIDEDB_UNDO_DEPTH;
+
+std::string SideDBUndoRecordKey(const uint256& hashBlock)
+{
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock);
+    return std::string(ss.begin(), ss.end());
+}
+
+std::string SideDBMarkerKey()
+{
+    return std::string(1, DB_SIDE_BEST_BLOCK);
+}
+
+std::string SideDBWriteKinds(const std::vector<std::string>& vKeys)
+{
+    std::set<unsigned char> setKinds;
+    for (const std::string& strKey : vKeys)
+        if (!strKey.empty())
+            setKinds.insert((unsigned char)strKey[0]);
+    if (setKinds.empty())
+        return "-";
+    std::string str;
+    for (const unsigned char ch : setKinds) {
+        const bool fPlain = (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+        str += fPlain ? std::string(1, (char)ch) : strprintf("\\x%02x", ch);
+    }
+    return str;
+}
+
+static std::string UnspentWithdrawalIndexKeyRaw(const std::string& strSidechainNS, const std::string& strId)
+{
+    std::string strKey = strSidechainNS;
+    strKey.push_back(DB_SIDECHAIN_UNSPENT_WITHDRAWAL);
+    strKey += strId;
+    return strKey;
+}
+
+void StageUnspentWithdrawalIndexFixup(CDBBatch& batch, const SideDBBlockUndo& undo, const std::string& strSidechainNS)
+{
+    // A withdrawal row's raw key: the namespace, its prefix, then the 32-byte id (a serialized (char, uint256) pair)
+    const size_t nKeySize = strSidechainNS.size() + 1 + 32;
+    CDataStream ssOne(SER_DISK, CLIENT_VERSION);
+    ssOne << (uint8_t)1;
+    const std::string strOne(ssOne.begin(), ssOne.end());
+    for (const SideDBBlockUndo::Before& b : undo.vBefore) {
+        if (b.strKey.size() != nKeySize || b.strKey.compare(0, strSidechainNS.size(), strSidechainNS) != 0 ||
+                b.strKey[strSidechainNS.size()] != DB_SIDECHAIN_WITHDRAWAL_OP)
+            continue;
+        const std::string strIndexKey = UnspentWithdrawalIndexKeyRaw(strSidechainNS, b.strKey.substr(strSidechainNS.size() + 1));
+        bool fUnspent = false;
+        if (b.fPresent) {
+            SidechainWithdrawal wt;
+            try {
+                CDataStream ss(b.strValue.data(), b.strValue.data() + b.strValue.size(), SER_DISK, CLIENT_VERSION);
+                ss >> wt;
+                fUnspent = wt.status == WITHDRAWAL_UNSPENT;
+            } catch (const std::exception& e) {
+                LogPrintf("%s: a restored withdrawal row doesn't decode (%s); its unspent-index entry is removed\n",
+                          __func__, e.what());
+            }
+        }
+        if (fUnspent)
+            batch.WriteSerialized(strIndexKey, strOne);
+        else
+            batch.EraseSerialized(strIndexKey);
+    }
+}
+
+bool RestoreSideDBBlockUndo(CDBWrapper& db, const uint256& hashBlock, const uint256& hashParent, std::string& strError,
+                            const std::string* pstrAlsoErase, const std::vector<std::string>* pvAlsoMarkers,
+                            const std::string* pstrSidechainNS)
+{
+    const std::string strRecordKey = SideDBUndoRecordKey(hashBlock);
+    std::string strRecord;
+    if (!db.ReadSerialized(strRecordKey, strRecord)) {
+        strError = "is missing";
+        return false;
+    }
+    SideDBBlockUndo undo;
+    try {
+        CDataStream ss(strRecord.data(), strRecord.data() + strRecord.size(), SER_DISK, CLIENT_VERSION);
+        ss >> undo;
+        if (!ss.empty())
+            throw std::ios_base::failure("trailing bytes");
+    } catch (const std::exception& e) {
+        strError = strprintf("is unreadable (%s)", e.what());
+        return false;
+    }
+    CDBBatch batch(db);
+    for (const SideDBBlockUndo::Before& b : undo.vBefore) {
+        if (IsReservedSideKey(b.strKey)) {
+            strError = "names a reserved key";
+            return false;
+        }
+        if (b.fPresent)
+            batch.WriteSerialized(b.strKey, b.strValue);
+        else
+            batch.EraseSerialized(b.strKey);
+    }
+    if (pstrSidechainNS)   // GS-C3 part 2: after the before-images, so the derived entry wins
+        StageUnspentWithdrawalIndexFixup(batch, undo, *pstrSidechainNS);
+    batch.EraseSerialized(strRecordKey);
+    if (pstrAlsoErase)
+        batch.EraseSerialized(*pstrAlsoErase);
+    CDataStream ssMarker(SER_DISK, CLIENT_VERSION);
+    ssMarker << hashParent;
+    batch.WriteSerialized(SideDBMarkerKey(), std::string(ssMarker.begin(), ssMarker.end()));
+    if (pvAlsoMarkers)   // refactor 2: each view's marker (raw, relative to db), stepped back with the shared one
+        for (const std::string& strMarker : *pvAlsoMarkers)
+            batch.WriteSerialized(strMarker, std::string(ssMarker.begin(), ssMarker.end()));
+    if (!CommitSideDBBlockWrites(db, batch, true)) {
+        strError = "couldn't be applied (write failed)";
+        return false;
+    }
+    return true;
+}
+
+/** Test-only since refactor 2 (HouseDB/PoolDB::ApplyBlockWrites, private). Write a block's final values (a write set)
+ *  into HouseDB or PoolDB, a DB of its own, the way a connect did before refactor 2: through
+ *  the recording batch (the undo record holds the same before-images as WriteBlockEffects' would), the marker at the
+ *  block, the prune erase, in one synced batch. Nothing is written if a key is reserved. */
+static bool ApplySideDBBlockWrites(CDBWrapper& db, const SideDBBlockUndo& writes, const uint256& hashBlock,
+                                   const uint256* pHashPrune, const char* pszDB)
+{
+    UndoRecordingBatch batch(db);
+    for (const SideDBBlockUndo::Before& w : writes.vBefore) {
+        if (IsReservedSideKey(w.strKey))
+            return error("%s: block %s: its %s write set names a reserved key", __func__, hashBlock.ToString(), pszDB);
+        if (w.fPresent)
+            batch.WriteSerialized(w.strKey, w.strValue);
+        else
+            batch.EraseSerialized(w.strKey);
+    }
+    batch.Write(DB_SIDE_BEST_BLOCK, hashBlock);
+    if (!batch.AddUndoRecord(DB_SIDE_BLOCK_UNDO, hashBlock, SideMarkerRawKey()))
+        return error("%s: block %s writes a reserved %s key", __func__, hashBlock.ToString(), pszDB);
+    if (pHashPrune)
+        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_UNDO, *pHashPrune));
+    return CommitSideDBOutsideBlock(db, batch, "ApplySideDBBlockWrites (tests)", true);
+}
+
+bool StageSideDBWrites(WriteSetBatch& batch, const CDBWrapper& view, const SideDBBlockUndo& writes, const char* pszDB)
+{
+    batch.SetView(view);
+    // WriteSerialized's keys are relative to the batch's own DB: the view's namespace past the batch's goes in front.
+    const std::string strNS = view.Namespace().substr(batch.BaseNamespace().size());
+    for (const SideDBBlockUndo::Before& w : writes.vBefore) {
+        if (IsReservedSideKey(w.strKey))
+            return error("%s: the block's %s write set names a reserved key", __func__, pszDB);
+        if (w.fPresent)
+            batch.WriteSerialized(strNS + w.strKey, w.strValue);
+        else
+            batch.EraseSerialized(strNS + w.strKey);
+    }
+    return true;
+}
+
+std::vector<std::string> SideDBViewMarkerKeys(const std::vector<const CDBWrapper*>& vViews, const CUnitsDB* pUnits)
+{
+    std::vector<std::string> v;
+    for (const CDBWrapper* db : vViews)
+        if (db)
+            v.push_back(db->Namespace() + SideDBMarkerKey());
+    if (pUnits) {
+        CDataStream ss(SER_DISK, CLIENT_VERSION);
+        ss << UnitsKey(UNITS_BEST_BLOCK);
+        v.push_back(pUnits->Namespace() + std::string(ss.begin(), ss.end()));
+    }
+    return v;
+}
+
+std::atomic<bool> g_fTestFailSideDBCommit{false};
+
+bool CommitSharedSideDBBatch(UndoRecordingBatch& batch, CDBWrapper& root, const std::vector<std::string>& vMarkers,
+                             const std::vector<CDBWrapper*>& vViews, const uint256& hashBlock, const uint256* pHashPrune)
+{
+    batch.SetView(root);
+    // No staged key may be a marker (they're written below, past the record): each Stage refuses its DB's reserved keys,
+    // and this refuses a marker however it was staged (security's review 12-04, nit c).
+    const CDBBatch::RawWrites& touched = batch.Touched();
+    if (touched.count(SideDBMarkerKey()))
+        return error("%s: block %s stages the shared side DB marker", __func__, hashBlock.ToString());
+    for (const std::string& strKey : vMarkers)
+        if (touched.count(strKey))
+            return error("%s: block %s stages a side DB view's marker", __func__, hashBlock.ToString());
+    if (!batch.AddUndoRecord(DB_SIDE_BLOCK_UNDO, hashBlock, std::set<std::string>()))
+        return error("%s: block %s writes a reserved side DB key", __func__, hashBlock.ToString());
+    // Past the record, so in no record (a disconnect sets them to the parent): the markers, the prune.
+    CDataStream ssMarker(SER_DISK, CLIENT_VERSION);
+    ssMarker << hashBlock;
+    const std::string strMarker(ssMarker.begin(), ssMarker.end());
+    for (const std::string& strKey : vMarkers)
+        batch.WriteSerialized(strKey, strMarker);
+    batch.WriteSerialized(SideDBMarkerKey(), strMarker);
+    if (pHashPrune)
+        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_UNDO, *pHashPrune));
+    if (g_fTestFailSideDBCommit)
+        return error("%s: the test hook failed the commit of block %s", __func__, hashBlock.ToString());
+    if (!CommitSideDBBlockWrites(root, batch, true))
+        return false;
+    for (CDBWrapper* db : vViews)
+        if (db)
+            db->OnBatchCommitted();
+    return true;
+}
+
+bool CheckSideDBViewMarkers(const CDBWrapper& root, const std::vector<std::string>& vMarkers, std::string& strError)
+{
+    std::string strShared;
+    const bool fShared = root.ReadSerialized(SideDBMarkerKey(), strShared);
+    for (const std::string& strKey : vMarkers) {
+        std::string strView;
+        const bool fView = root.ReadSerialized(strKey, strView);
+        if (fView == fShared && strView == strShared)
+            continue;
+        strError = strprintf("the marker of side DB namespace 0x%02x is %s, the shared marker %s",
+                             strKey.empty() ? 0 : (unsigned)(unsigned char)strKey[0],
+                             fView ? HexStr(strView) : std::string("missing"),
+                             fShared ? HexStr(strShared) : std::string("missing"));
+        return false;
+    }
+    return true;
+}
+
+bool GetSharedSideDBMarker(const CDBWrapper& root, uint256& hashBlock)
+{
+    return root.Read(DB_SIDE_BEST_BLOCK, hashBlock);
+}
+
+bool WriteSharedSideDBMarker(CDBWrapper& root, const uint256& hashBlock)
+{
+    return root.Write(DB_SIDE_BEST_BLOCK, hashBlock, true);
+}
+
+bool ReadSideDBBlockUndo(const CDBWrapper& db, const uint256& hashBlock, SideDBBlockUndo& undo)
+{
+    return db.Read(std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock), undo);
+}
+
+/** A capturing batch's notes as a write set, in key order (moved out, not copied: a house record can
+ *  be ~1 MB). */
+static void WriteSetOf(WriteSetBatch& batch, SideDBBlockUndo& writes)
+{
+    WriteSetBatch::RawWrites mapTouched = batch.TakeTouched();
+    writes.vBefore.clear();
+    writes.vBefore.reserve(mapTouched.size());
+    for (auto& kv : mapTouched) {
+        SideDBBlockUndo::Before w;
+        w.strKey = kv.first;
+        w.fPresent = kv.second.first;
+        w.strValue = std::move(kv.second.second);
+        writes.vBefore.push_back(std::move(w));
+    }
+}
 
 namespace {
 
@@ -376,68 +684,51 @@ bool CBlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, 
 }
 
 CSidechainTreeDB::CSidechainTreeDB(size_t nCacheSize, bool fMemory, bool fWipe)
-    : CDBWrapper(GetDataDir() / "blocks" / "sidechain", nCacheSize, fMemory, fWipe) { }
+    : CSideDBView(GetDataDir() / "blocks" / "sidechain", nCacheSize, fMemory, fWipe) { }
 
-bool CSidechainTreeDB::WriteSidechainIndex(const std::vector<std::pair<uint256, const SidechainObj *> > &list)
-{
-    CDBBatch batch(*this);
-    for (std::vector<std::pair<uint256, const SidechainObj *> >::const_iterator it=list.begin(); it!=list.end(); it++) {
-        const uint256 &objid = it->first;
-        const SidechainObj *obj = it->second;
-        std::pair<char, uint256> key = std::make_pair(obj->sidechainop, objid);
-
-        if (obj->sidechainop == DB_SIDECHAIN_WITHDRAWAL_OP) {
-            const SidechainWithdrawal *ptr = (const SidechainWithdrawal *) obj;
-            batch.Write(key, *ptr);
-        }
-        else
-        if (obj->sidechainop == DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP) {
-            const SidechainWithdrawalBundle *ptr = (const SidechainWithdrawalBundle *) obj;
-            batch.Write(key, *ptr);
-
-            // Also index the WithdrawalBundle by the WithdrawalBundle transaction hash
-            uint256 hashWithdrawalBundle = ptr->tx.GetHash();
-            std::pair<char, uint256> keyTx = std::make_pair(DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP, hashWithdrawalBundle);
-            batch.Write(keyTx, *ptr);
-
-            // Update DB_LAST_SIDECHAIN_WITHDRAWAL_BUNDLE
-            batch.Write(DB_LAST_SIDECHAIN_WITHDRAWAL_BUNDLE, hashWithdrawalBundle);
-
-            LogPrintf("%s: Writing new WithdrawalBundle and updating DB_LAST_SIDECHAIN_WITHDRAWAL_BUNDLE to: %s",
-                    __func__, hashWithdrawalBundle.ToString());
-        }
-        else
-        if (obj->sidechainop == DB_SIDECHAIN_DEPOSIT_OP) {
-            const SidechainDeposit *ptr = (const SidechainDeposit *) obj;
-            batch.Write(key, *ptr);
-
-            // Also index the deposit by the non amount hash
-            uint256 hashNonAmount = ptr->GetID();
-            batch.Write(std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, hashNonAmount), *ptr);
-
-            // Update DB_LAST_SIDECHAIN_DEPOSIT
-            batch.Write(DB_LAST_SIDECHAIN_DEPOSIT, hashNonAmount);
-
-            batch.Write(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, COutPoint(ptr->dtx.GetHash(), ptr->nBurnIndex)), hashNonAmount);
-        }
-    }
-
-    return WriteBatch(batch, true);
-}
+CSidechainTreeDB::CSidechainTreeDB(CDBWrapper& root) : CSideDBView(root, SIDEDB_NS_SIDECHAIN) { }
 
 bool CSidechainTreeDB::WriteBlockEffects(const std::vector<SidechainWithdrawal>& vWithdrawalUpdate,
                                          const std::vector<SidechainWithdrawalBundle>& vBundleMark,
                                          const std::vector<std::pair<uint256, const SidechainObj *> >& vObject,
                                          const uint256& hashBlock,
                                          const std::vector<Shortfall>& vShortfall,
+                                         const std::vector<std::pair<uint256, uint256>>& vPaidL1,
+                                         const uint256* pHashPrune)
+{
+    UndoRecordingBatch batch(*this);   // the block's undo record rides the same batch (refactor 1)
+    if (!StageBlockEffects(batch, vWithdrawalUpdate, vBundleMark, vObject, vShortfall, vPaidL1))
+        return false;
+    batch.Write(DB_SIDE_BEST_BLOCK, hashBlock);
+    if (!batch.AddUndoRecord(DB_SIDE_BLOCK_UNDO, hashBlock, SideMarkerRawKey()))
+        return error("%s: block %s writes a reserved sidechain DB key", __func__, hashBlock.ToString());
+    if (pHashPrune)
+        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_UNDO, *pHashPrune));
+    return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::WriteBlockEffects (tests)", true);
+}
+
+/** GS-C3 part 2: the unspent-index entry of a withdrawal row written into batch (the same batch, beside the row) */
+template <typename Batch>
+static void StageUnspentWithdrawalIndex(Batch& batch, const SidechainWithdrawal& wt)
+{
+    const std::pair<char, uint256> key = std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, wt.GetID());
+    if (wt.status == WITHDRAWAL_UNSPENT)
+        batch.Write(key, (uint8_t)1);
+    else
+        batch.Erase(key);
+}
+
+bool CSidechainTreeDB::StageBlockEffects(WriteSetBatch& batch, const std::vector<SidechainWithdrawal>& vWithdrawalUpdate,
+                                         const std::vector<SidechainWithdrawalBundle>& vBundleMark,
+                                         const std::vector<std::pair<uint256, const SidechainObj *> >& vObject,
+                                         const std::vector<Shortfall>& vShortfall,
                                          const std::vector<std::pair<uint256, uint256>>& vPaidL1)
 {
-    CDBBatch batch(*this);
-
-    for (const auto& paid : vPaidL1)   // PG-1 (R3): where each newly paid bundle was paid
+    batch.SetView(*this);
+    for (const auto& paid : vPaidL1)   // where each newly paid bundle was paid
         batch.Write(std::make_pair(DB_SIDECHAIN_BUNDLE_PAID_L1, paid.first), paid.second);
 
-    // PG-1: the block's counted unexpected payouts, and the running total
+    // The block's counted unexpected payouts, and the running total
     if (!vShortfall.empty()) {
         CAmount total = 0;
         int64_t nEvents = 0;
@@ -450,8 +741,10 @@ bool CSidechainTreeDB::WriteBlockEffects(const std::vector<SidechainWithdrawal>&
         batch.Write(DB_SIDECHAIN_SHORTFALL_TOTAL, std::make_pair((int64_t)total, nEvents));
     }
 
-    for (const SidechainWithdrawal& wt : vWithdrawalUpdate)
+    for (const SidechainWithdrawal& wt : vWithdrawalUpdate) {
         batch.Write(std::make_pair(wt.sidechainop, wt.GetID()), wt);
+        StageUnspentWithdrawalIndex(batch, wt);
+    }
 
     // As WriteWithdrawalBundleUpdate, into this batch
     for (const SidechainWithdrawalBundle& bundle : vBundleMark) {
@@ -470,16 +763,19 @@ bool CSidechainTreeDB::WriteBlockEffects(const std::vector<SidechainWithdrawal>&
             else if (bundle.status == WITHDRAWAL_BUNDLE_CREATED)
                 withdrawal.status = WITHDRAWAL_IN_BUNDLE;
             batch.Write(std::make_pair(withdrawal.sidechainop, withdrawal.GetID()), withdrawal);
+            StageUnspentWithdrawalIndex(batch, withdrawal);
         }
     }
 
-    // As WriteSidechainIndex, into this batch
+    // The block's objects (withdrawals, bundles with their tx-hash index and the last-bundle pointer, deposits with
+    // their non-amount index, the last-deposit pointer and the outpoint index), into this batch
     for (const auto& item : vObject) {
         const uint256& objid = item.first;
         const SidechainObj* obj = item.second;
         const std::pair<char, uint256> key = std::make_pair(obj->sidechainop, objid);
         if (obj->sidechainop == DB_SIDECHAIN_WITHDRAWAL_OP) {
             batch.Write(key, *(const SidechainWithdrawal*)obj);
+            StageUnspentWithdrawalIndex(batch, *(const SidechainWithdrawal*)obj);
         } else if (obj->sidechainop == DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP) {
             const SidechainWithdrawalBundle* ptr = (const SidechainWithdrawalBundle*)obj;
             batch.Write(key, *ptr);
@@ -495,87 +791,7 @@ bool CSidechainTreeDB::WriteBlockEffects(const std::vector<SidechainWithdrawal>&
             batch.Write(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, COutPoint(ptr->dtx.GetHash(), ptr->nBurnIndex)), ptr->GetID());
         }
     }
-
-    batch.Write(DB_SIDE_BEST_BLOCK, hashBlock);
-    return WriteBatch(batch, true);
-}
-
-bool CSidechainTreeDB::WriteBlockUndo(const BlockUndo& undo)
-{
-    CDBBatch batch(*this);
-
-    // Marks back to CREATED, as WriteWithdrawalBundleUpdate
-    for (const SidechainWithdrawalBundle& bundle : undo.vMarkUndo) {
-        batch.Write(std::make_pair(bundle.sidechainop, bundle.GetID()), bundle);
-        batch.Write(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP, bundle.tx.GetHash()), bundle);
-        batch.Erase(std::make_pair(DB_SIDECHAIN_BUNDLE_PAID_L1, bundle.tx.GetHash()));   // PG-1: no longer paid
-        for (const uint256& id : bundle.vWithdrawalID) {
-            SidechainWithdrawal withdrawal;
-            if (!GetWithdrawal(id, withdrawal)) {
-                LogPrintf("%s: Failed to read withdrawal of WithdrawalBundle from LDB!\n", __func__);
-                return false;
-            }
-            withdrawal.status = WITHDRAWAL_IN_BUNDLE;
-            batch.Write(std::make_pair(withdrawal.sidechainop, withdrawal.GetID()), withdrawal);
-        }
-    }
-
-    // Refunds back to UNSPENT
-    for (const SidechainWithdrawal& wt : undo.vRefundUndo)
-        batch.Write(std::make_pair(wt.sidechainop, wt.GetID()), wt);
-
-    // B6: a created bundle, as WriteWithdrawalBundleDisconnect
-    if (undo.fBundleUndo) {
-        for (const SidechainWithdrawal& wt : undo.vBundleWithdrawal)
-            batch.Write(std::make_pair(wt.sidechainop, wt.GetID()), wt);
-        batch.Erase(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP, undo.bundle.GetID()));
-        batch.Erase(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP, undo.bundle.tx.GetHash()));
-        if (undo.hashPrevLastBundle.IsNull())
-            batch.Erase(DB_LAST_SIDECHAIN_WITHDRAWAL_BUNDLE);
-        else
-            batch.Write(DB_LAST_SIDECHAIN_WITHDRAWAL_BUNDLE, undo.hashPrevLastBundle);
-    }
-
-    // D-3: the block's deposits, as WriteDepositDisconnect (never the row the
-    // restored baseline points at)
-    if (undo.fDepositUndo) {
-        if (undo.vDepositOutpointErase.size() != undo.vDepositErase.size()) {
-            LogPrintf("%s: deposit undo has %u rows but %u outpoints\n", __func__,
-                      undo.vDepositErase.size(), undo.vDepositOutpointErase.size());
-            return false;
-        }
-        for (size_t i = 0; i < undo.vDepositErase.size(); i++) {
-            const uint256& id = undo.vDepositErase[i];
-            if (id != undo.hashPrevLastDeposit) {
-                batch.Erase(std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, id));
-                batch.Erase(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, undo.vDepositOutpointErase[i]));
-            }
-        }
-        if (undo.hashPrevLastDeposit.IsNull())
-            batch.Erase(DB_LAST_SIDECHAIN_DEPOSIT);
-        else
-            batch.Write(DB_LAST_SIDECHAIN_DEPOSIT, undo.hashPrevLastDeposit);
-    }
-
-    // PG-1: the block's counted unexpected payouts come off the total
-    if (!undo.vShortfallErase.empty()) {
-        CAmount total = 0;
-        int64_t nEvents = 0;
-        GetShortfallTotal(total, nEvents);
-        for (const Shortfall& sf : undo.vShortfallErase) {
-            batch.Erase(std::make_pair(DB_SIDECHAIN_SHORTFALL, std::make_pair(sf.m6id, sf.hashL1Block)));
-            total -= sf.amount;
-            nEvents = nEvents > 0 ? nEvents - 1 : 0;
-        }
-        batch.Write(DB_SIDECHAIN_SHORTFALL_TOTAL, std::make_pair((int64_t)total, nEvents));
-    }
-
-    // C6-A: the block's new withdrawals
-    for (const uint256& id : undo.vWithdrawalErase)
-        batch.Erase(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, id));
-
-    batch.Write(DB_SIDE_BEST_BLOCK, undo.hashBest);
-    return WriteBatch(batch, true);
+    return true;
 }
 
 bool CSidechainTreeDB::GetBestBlock(uint256& hashBlock)
@@ -585,7 +801,9 @@ bool CSidechainTreeDB::GetBestBlock(uint256& hashBlock)
 
 bool CSidechainTreeDB::WriteBestBlock(const uint256& hashBlock)
 {
-    return Write(DB_SIDE_BEST_BLOCK, hashBlock, true);
+    CDBBatch batch(*this);
+    batch.Write(DB_SIDE_BEST_BLOCK, hashBlock);
+    return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::WriteBestBlock (tests)", true);
 }
 
 bool CSidechainTreeDB::WriteWithdrawalUpdate(const std::vector<SidechainWithdrawal>& vWithdrawal)
@@ -596,9 +814,10 @@ bool CSidechainTreeDB::WriteWithdrawalUpdate(const std::vector<SidechainWithdraw
     {
         std::pair<char, uint256> key = std::make_pair(wt.sidechainop, wt.GetID());
         batch.Write(key, wt);
+        StageUnspentWithdrawalIndex(batch, wt);
     }
 
-    return WriteBatch(batch, true);
+    return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::WriteWithdrawalUpdate (tests)", true);
 }
 
 bool CSidechainTreeDB::WriteWithdrawalBundleUpdate(const SidechainWithdrawalBundle& withdrawalBundle)
@@ -642,12 +861,7 @@ bool CSidechainTreeDB::WriteWithdrawalBundleUpdate(const SidechainWithdrawalBund
         return false;
     }
 
-    return WriteBatch(batch, true);
-}
-
-bool CSidechainTreeDB::WriteLastWithdrawalBundleHash(const uint256& hash)
-{
-    return Write(DB_LAST_SIDECHAIN_WITHDRAWAL_BUNDLE, hash);
+    return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::WriteWithdrawalBundleUpdate (tests)", true);
 }
 
 bool CSidechainTreeDB::GetWithdrawal(const uint256& objid, SidechainWithdrawal& withdrawal)
@@ -677,15 +891,19 @@ bool CSidechainTreeDB::GetDeposit(const uint256& objid, SidechainDeposit& deposi
 std::vector<SidechainWithdrawal> CSidechainTreeDB::GetWithdrawals(const uint8_t& nSidechain)
 {
     const char sidechainop = DB_SIDECHAIN_WITHDRAWAL_OP;
-    std::ostringstream ss;
-    ::Serialize(ss, std::make_pair(std::make_pair(sidechainop, nSidechain), uint256()));
 
     std::vector<SidechainWithdrawal> vWT;
 
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
-    pcursor->Seek(ss.str());
+    // Seek to this op's first row, keyed as the rows are ((prefix, uint256): a string key would sit behind its
+    // length byte, before every letter prefix), and stop at the first key past its last, so a call reads only this
+    // op's rows, never the whole sidechain DB.
+    pcursor->Seek(std::make_pair(sidechainop, uint256()));
     while (pcursor->Valid()) {
         boost::this_thread::interruption_point();
+        char chPrefix;
+        if (!pcursor->GetKey(chPrefix) || chPrefix != sidechainop)
+            break;
 
         std::pair<char, uint256> key;
         SidechainWithdrawal wt;
@@ -700,18 +918,85 @@ std::vector<SidechainWithdrawal> CSidechainTreeDB::GetWithdrawals(const uint8_t&
     return vWT;
 }
 
+std::vector<SidechainWithdrawal> CSidechainTreeDB::GetUnspentWithdrawals()
+{
+    std::vector<SidechainWithdrawal> vWT;
+    std::unique_ptr<CDBIterator> pcursor(NewIterator());
+    pcursor->Seek(std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, uint256()));
+    while (pcursor->Valid()) {
+        boost::this_thread::interruption_point();
+        std::pair<char, uint256> key;
+        if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_UNSPENT_WITHDRAWAL)
+            break;
+        SidechainWithdrawal wt;
+        if (!ReadSidechain(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, key.second), wt)) {
+            // security's condition 3: never read as a default row
+            LogPrintf("%s: unspent-index entry %s has no withdrawal row; skipped\n", __func__, key.second.ToString());
+        } else if (wt.status != WITHDRAWAL_UNSPENT) {
+            LogPrintf("%s: unspent-index entry %s names a row with status %c; skipped\n", __func__,
+                      key.second.ToString(), wt.status);
+        } else {
+            vWT.push_back(wt);
+        }
+        pcursor->Next();
+    }
+    return vWT;
+}
+
+bool CSidechainTreeDB::CheckUnspentWithdrawalIndex()
+{
+    std::set<uint256> setRows;     // the rows' unspent ids, from the whole-row walk
+    for (const SidechainWithdrawal& wt : GetWithdrawals(THIS_SIDECHAIN))
+        if (wt.status == WITHDRAWAL_UNSPENT)
+            setRows.insert(wt.GetID());
+    std::set<uint256> setIndex;
+    {
+        std::unique_ptr<CDBIterator> pcursor(NewIterator());
+        pcursor->Seek(std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, uint256()));
+        while (pcursor->Valid()) {
+            std::pair<char, uint256> key;
+            if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_UNSPENT_WITHDRAWAL)
+                break;
+            setIndex.insert(key.second);
+            pcursor->Next();
+        }
+    }
+    if (setRows == setIndex)
+        return true;
+    size_t nMissing = 0, nExtra = 0;
+    for (const uint256& id : setRows)
+        nMissing += !setIndex.count(id);
+    for (const uint256& id : setIndex)
+        nExtra += !setRows.count(id);
+    LogPrintf("WARNING: %s: the unspent-withdrawal index differs from the withdrawal rows (%u unspent rows, %u index "
+              "entries: %u missing, %u extra); rebuilding it%s\n", __func__, setRows.size(), setIndex.size(), nMissing,
+              nExtra, setIndex.empty() ? " (a datadir from before the index)" : "");
+    CDBBatch batch(*this);
+    for (const uint256& id : setIndex)
+        if (!setRows.count(id))
+            batch.Erase(std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, id));
+    for (const uint256& id : setRows)
+        if (!setIndex.count(id))
+            batch.Write(std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, id), (uint8_t)1);
+    return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::CheckUnspentWithdrawalIndex (start-up)", true);
+}
+
 std::vector<SidechainWithdrawalBundle> CSidechainTreeDB::GetWithdrawalBundles(const uint8_t& nSidechain)
 {
     const char sidechainop = DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP;
-    std::ostringstream ss;
-    ::Serialize(ss, std::make_pair(std::make_pair(sidechainop, nSidechain), uint256()));
 
     std::vector<SidechainWithdrawalBundle> vWithdrawalBundle;
 
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
-    pcursor->Seek(ss.str());
+    // Seek to this op's first row, keyed as the rows are ((prefix, uint256): a string key would sit behind its
+    // length byte, before every letter prefix), and stop at the first key past its last, so a call reads only this
+    // op's rows, never the whole sidechain DB.
+    pcursor->Seek(std::make_pair(sidechainop, uint256()));
     while (pcursor->Valid()) {
         boost::this_thread::interruption_point();
+        char chPrefix;
+        if (!pcursor->GetKey(chPrefix) || chPrefix != sidechainop)
+            break;
 
         std::pair<char, uint256> key;
         SidechainWithdrawalBundle withdrawalBundle;
@@ -731,15 +1016,19 @@ std::vector<SidechainWithdrawalBundle> CSidechainTreeDB::GetWithdrawalBundles(co
 std::vector<SidechainDeposit> CSidechainTreeDB::GetDeposits(const uint8_t& nSidechain)
 {
     const char sidechainop = DB_SIDECHAIN_DEPOSIT_OP;
-    std::ostringstream ss;
-    ::Serialize(ss, std::make_pair(std::make_pair(sidechainop, nSidechain), uint256()));
 
     std::vector<SidechainDeposit> vDeposit;
 
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
-    pcursor->Seek(ss.str());
+    // Seek to this op's first row, keyed as the rows are ((prefix, uint256): a string key would sit behind its
+    // length byte, before every letter prefix), and stop at the first key past its last, so a call reads only this
+    // op's rows, never the whole sidechain DB.
+    pcursor->Seek(std::make_pair(sidechainop, uint256()));
     while (pcursor->Valid()) {
         boost::this_thread::interruption_point();
+        char chPrefix;
+        if (!pcursor->GetKey(chPrefix) || chPrefix != sidechainop)
+            break;
 
         std::pair<char, uint256> key;
         SidechainDeposit deposit;
@@ -758,11 +1047,9 @@ std::vector<SidechainDeposit> CSidechainTreeDB::GetDeposits(const uint8_t& nSide
 bool CSidechainTreeDB::HaveDeposits()
 {
     const char sidechainop = DB_SIDECHAIN_DEPOSIT_OP;
-    std::ostringstream ss;
-    ::Serialize(ss, std::make_pair(std::make_pair(sidechainop, DB_SIDECHAIN_DEPOSIT_OP), uint256()));
 
     boost::scoped_ptr<CDBIterator> pcursor(NewIterator());
-    pcursor->Seek(ss.str());
+    pcursor->Seek(std::make_pair(sidechainop, uint256()));   // the deposit rows' first key
     if (pcursor->Valid()) {
         boost::this_thread::interruption_point();
         std::pair<char, uint256> key;
@@ -824,7 +1111,8 @@ bool CSidechainTreeDB::BuildDepositOutpointIndex()
         nRows++;
     }
     LogPrintf("%s: indexed the L1 outpoints of %u deposit records (%u entries before)\n", __func__, nRows, nErased);
-    return WriteBatch(batch, true);
+    // Refactor 2: a start-up rebuild, outside any block (the rows' index, the same on every node with the same rows).
+    return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::BuildDepositOutpointIndex (start-up)", true);
 }
 
 bool CSidechainTreeDB::GetLastDeposit(SidechainDeposit& deposit, bool* pfPointerSet)
@@ -890,22 +1178,15 @@ bool CSidechainTreeDB::HaveWithdrawalBundle(const uint256& hashWithdrawalBundle)
 }
 
 BitAssetDB::BitAssetDB(size_t nCacheSize, bool fMemory, bool fWipe)
-    : CDBWrapper(GetDataDir() / "blocks" / "BitAssets", nCacheSize, fMemory, fWipe) { }
+    : CSideDBView(GetDataDir() / "blocks" / "BitAssets", nCacheSize, fMemory, fWipe) { }
 
-bool BitAssetDB::WriteBitAssets(const std::vector<BitAsset>& vAsset)
+BitAssetDB::BitAssetDB(CDBWrapper& root) : CSideDBView(root, SIDEDB_NS_ASSET) { }
+
+void BitAssetDB::StageBitAssets(WriteSetBatch& batch, const std::vector<BitAsset>& vAsset)
 {
-    CDBBatch batch(*this);
+    batch.SetView(*this);
     for (const BitAsset& asset : vAsset)
         batch.Write(std::make_pair(DB_ASSET_GENESIS, asset.txid), asset);
-    return WriteBatch(batch, true);
-}
-
-bool BitAssetDB::RemoveBitAssets(const std::vector<uint256>& vTxid)
-{
-    CDBBatch batch(*this);
-    for (const uint256& txid : vTxid)
-        batch.Erase(std::make_pair(DB_ASSET_GENESIS, txid));
-    return WriteBatch(batch, true);
 }
 
 std::vector<BitAsset> BitAssetDB::GetAssets(const uint256& start, size_t nMax)
@@ -933,31 +1214,123 @@ bool BitAssetDB::GetAsset(const uint256& txid, BitAsset& asset)
 
 
 HouseDB::HouseDB(size_t nCacheSize, bool fMemory, bool fWipe)
-    : StagedDBWrapper(GetDataDir() / "blocks" / "Houses", nCacheSize, fMemory, fWipe) { }
+    : CSideDBView(GetDataDir() / "blocks" / "Houses", nCacheSize, fMemory, fWipe) { }
+
+HouseDB::HouseDB(CDBWrapper& root) : CSideDBView(root, SIDEDB_NS_HOUSE) { }
+
+bool HouseDB::WriteHouseRecords(CDBBatch& batch, const CHouse& house) const
+{
+    batch.Write(std::make_pair(DB_HOUSE, house.nHouseID), house);
+    // The partner part only when its bytes differ from the bytes it was read with (those come only from this
+    // database's decode; any other CHouse has none and writes it).
+    const std::string strPartners = SerializeHousePartners(house);
+    if (!house.pPartnersRead || *house.pPartnersRead != strPartners) {
+        batch.Write(std::make_pair(DB_HOUSE_PARTNERS, house.nHouseID), RawValue{strPartners});
+    } else if (g_fCheckHousePartnersSkip) {
+        // Regtest: a skipped write must match LevelDB's bytes.
+        std::string strStored;
+        if (!ReadSerialized(SerializedKey(std::make_pair(DB_HOUSE_PARTNERS, house.nHouseID)), strStored) ||
+                strStored != strPartners) {
+            LogPrintf("ERROR: %s: house %u: the partner record's kept bytes differ from the database's\n", __func__,
+                      house.nHouseID);
+            return false;
+        }
+    }
+    batch.Write(std::make_pair(DB_HOUSE_HASH, house.houseID), house.nHouseID);
+    batch.Write(std::make_pair(DB_HOUSE_CLASS, house.strClassID), house.nHouseID);
+    // The lists' staged changes, one key each, in the record's batch (the counts with them).
+    for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++) {
+        for (const COutPoint& out : house.escrowList[nList].setAdded)
+            batch.Write(EscrowListedKey(house.nHouseID, nList, out), HOUSE_ESCROW_LISTED_VALUE);
+        for (const COutPoint& out : house.escrowList[nList].setRemoved)
+            batch.Erase(EscrowListedKey(house.nHouseID, nList, out));
+    }
+    return true;
+}
+
+bool HouseDB::ReadHousePartners(CHouse& house) const
+{
+    std::string strBytes;
+    if (!ReadSerialized(SerializedKey(std::make_pair(DB_HOUSE_PARTNERS, house.nHouseID)), strBytes) ||
+            !DeserializeHousePartners(strBytes, house)) {
+        LogPrintf("ERROR: %s: house %u: its partner record is missing or unreadable\n", __func__, house.nHouseID);
+        return false;
+    }
+    house.pPartnersRead = std::make_shared<const std::string>(std::move(strBytes));
+    house.pEscrowSource = this;   // the lists are this database's keys
+    return true;
+}
+
+bool HouseDB::IsEscrowListed(uint32_t nHouseID, uint8_t nList, const COutPoint& out) const
+{
+    return Exists(EscrowListedKey(nHouseID, nList, out));
+}
+
+bool HouseDB::ForEachEscrowListed(uint32_t nHouseID, uint8_t nList,
+                                  const std::function<bool(const COutPoint&)>& fn) const
+{
+    std::unique_ptr<CDBIterator> pcursor(const_cast<HouseDB*>(this)->NewIterator());
+    pcursor->Seek(std::make_pair(DB_HOUSE_ESCROW_LISTED, std::make_pair(nHouseID, nList)));
+    for (; pcursor->Valid(); pcursor->Next()) {
+        std::pair<char, std::pair<std::pair<uint32_t, uint8_t>, COutPoint>> key;
+        // The list's keys are contiguous: stop at the first other key.
+        if (!pcursor->GetKey(key) || key.first != DB_HOUSE_ESCROW_LISTED || key.second.first.first != nHouseID ||
+                key.second.first.second != nList)
+            break;
+        if (!fn(key.second.second))
+            return false;
+    }
+    return true;
+}
+
+std::vector<COutPoint> HouseDB::GetEscrowList(uint32_t nHouseID, uint8_t nList) const
+{
+    std::vector<COutPoint> vOut;
+    ForEachEscrowListed(nHouseID, nList, [&vOut](const COutPoint& out) { vOut.push_back(out); return true; });
+    std::sort(vOut.begin(), vOut.end());
+    return vOut;
+}
+
+bool HouseDB::CheckEscrowListCounts(std::string& strError)
+{
+    std::map<std::pair<uint32_t, uint8_t>, uint64_t> mapKeys;
+    {
+        std::unique_ptr<CDBIterator> pcursor(NewIterator());
+        pcursor->Seek(DB_HOUSE_ESCROW_LISTED);
+        for (; pcursor->Valid(); pcursor->Next()) {
+            std::pair<char, std::pair<std::pair<uint32_t, uint8_t>, COutPoint>> key;
+            if (!pcursor->GetKey(key) || key.first != DB_HOUSE_ESCROW_LISTED)
+                break;
+            mapKeys[key.second.first]++;
+        }
+    }
+    for (const CHouse& house : GetHouses()) {
+        for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++) {
+            const auto it = mapKeys.find(std::make_pair(house.nHouseID, nList));
+            const uint64_t nKeys = it == mapKeys.end() ? 0 : it->second;
+            if (nKeys != house.EscrowListCount(nList)) {
+                strError = strprintf("house %u list %u: the record counts %u, the database holds %u keys", house.nHouseID,
+                                     nList, house.EscrowListCount(nList), nKeys);
+                return false;
+            }
+            if (it != mapKeys.end())
+                mapKeys.erase(it);
+        }
+    }
+    if (!mapKeys.empty()) {
+        strError = strprintf("%u listed key(s) of house %u list %u, which has no record", mapKeys.begin()->second,
+                             mapKeys.begin()->first.first, mapKeys.begin()->first.second);
+        return false;
+    }
+    return true;
+}
 
 bool HouseDB::WriteHouse(const CHouse& house)
 {
-    ClearHouseCache();   // R5-13
-    if (Staged()) {   // UR-ext-10: inside a disconnect's stage, committed later with the marker
-        SWrite(std::make_pair(DB_HOUSE, house.nHouseID), house);
-        SWrite(std::make_pair(DB_HOUSE_HASH, house.houseID), house.nHouseID);
-        SWrite(std::make_pair(DB_HOUSE_CLASS, house.strClassID), house.nHouseID);
-        ClearHouseCache();   // R5-13: after the write too (security 11-27)
-        return true;
-    }
+    ClearHouseCache();   // the house cache holds decoded records
     CDBBatch batch(*this);
-    batch.Write(std::make_pair(DB_HOUSE, house.nHouseID), house);
-    batch.Write(std::make_pair(DB_HOUSE_HASH, house.houseID), house.nHouseID);
-    batch.Write(std::make_pair(DB_HOUSE_CLASS, house.strClassID), house.nHouseID);
-    const bool fOk = WriteBatch(batch, true);
-    ClearHouseCache();
-    return fOk;
-}
-
-bool HouseDB::CommitUndoStage(const uint256& hashBestBlock, bool fMarker)
-{
-    ClearHouseCache();   // R5-13
-    const bool fOk = fMarker ? CommitStage(DB_SIDE_BEST_BLOCK, hashBestBlock) : CommitStageNoMarker();
+    const bool fOk = WriteHouseRecords(batch, house) &&
+                     CommitSideDBOutsideBlock(*this, batch, "HouseDB::WriteHouse (tests)", true);
     ClearHouseCache();
     return fOk;
 }
@@ -965,17 +1338,20 @@ bool HouseDB::CommitUndoStage(const uint256& hashBestBlock, bool fMarker)
 bool HouseDB::WriteBlockEffects(const std::vector<CHouse>& vHouse, const uint32_t* pnLastID, const uint256& hashBestBlock,
                                 const HouseMemberEffects* pMembers,
                                 const TokenEffects* pTokens,
-                                const std::vector<std::pair<uint32_t, uint32_t>>* pEpisodeEndUndo)
+                                const uint256* pHashPrune)
 {
-    ClearHouseCache();   // R5-13
-    CDBBatch batch(*this);
-    if (pEpisodeEndUndo)
-        batch.Write(std::make_pair(DB_EPISODE_END_UNDO, hashBestBlock), *pEpisodeEndUndo);
-    for (const CHouse& house : vHouse) {
-        batch.Write(std::make_pair(DB_HOUSE, house.nHouseID), house);
-        batch.Write(std::make_pair(DB_HOUSE_HASH, house.houseID), house.nHouseID);
-        batch.Write(std::make_pair(DB_HOUSE_CLASS, house.strClassID), house.nHouseID);
-    }
+    SideDBBlockUndo writes;
+    return BlockEffectsWrites(vHouse, pnLastID, pMembers, pTokens, writes) &&
+           ApplyBlockWrites(writes, hashBestBlock, pHashPrune);
+}
+
+bool HouseDB::BlockEffectsWrites(const std::vector<CHouse>& vHouse, const uint32_t* pnLastID,
+                                 const HouseMemberEffects* pMembers, const TokenEffects* pTokens, SideDBBlockUndo& writes)
+{
+    WriteSetBatch batch(*this);   // never written: it only notes each key's final value
+    for (const CHouse& house : vHouse)
+        if (!WriteHouseRecords(batch, house))
+            return false;
     if (pnLastID)
         batch.Write(DB_HOUSE_LAST_ID, *pnLastID);
     if (pMembers) {
@@ -1003,67 +1379,53 @@ bool HouseDB::WriteBlockEffects(const std::vector<CHouse>& vHouse, const uint32_
         for (const auto& kv : pTokens->mapClaim)
             batch.Write(std::make_pair(DB_TOKEN_CLAIM, kv.first), kv.second);
     }
-    batch.Write(DB_SIDE_BEST_BLOCK, hashBestBlock);
-    const bool fOk = WriteBatch(batch, true);
-    ClearHouseCache();   // R5-13: after the write too (security 11-27)
+    WriteSetOf(batch, writes);
+    return true;
+}
+
+bool HouseDB::ApplyBlockWrites(const SideDBBlockUndo& writes, const uint256& hashBlock, const uint256* pHashPrune)
+{
+    ClearHouseCache();   // the house cache holds decoded records
+    const bool fOk = ApplySideDBBlockWrites(*this, writes, hashBlock, pHashPrune, "house");
+    ClearHouseCache();   // after the write too
     return fOk;
+}
+
+bool HouseDB::RestoreBlockUndo(const uint256& hashBlock, const uint256& hashParent, std::string& strError)
+{
+    ClearHouseCache();   // the house cache holds decoded records
+    const bool fOk = RestoreSideDBBlockUndo(*this, hashBlock, hashParent, strError);
+    ClearHouseCache();   // after the write too
+    return fOk;
+}
+
+bool HouseDB::GetBlockUndo(const uint256& hashBlock, SideDBBlockUndo& undo) const
+{
+    return Read(std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock), undo);
 }
 
 bool HouseDB::GetTokenKeyset(uint32_t nHouseID, uint64_t nKeysetID, CTokenKeyset& rec)
 {
-    return SRead(std::make_pair(DB_TOKEN_KEYSET, std::make_pair(nHouseID, nKeysetID)), rec);
+    return Read(std::make_pair(DB_TOKEN_KEYSET, std::make_pair(nHouseID, nKeysetID)), rec);
 }
 
 bool HouseDB::GetTokenIssued(uint32_t nHouseID, const std::vector<unsigned char>& vchB, CTokenMark& rec)
 {
-    return SRead(std::make_pair(DB_TOKEN_ISSUED, std::make_pair(nHouseID, vchB)), rec);
+    return Read(std::make_pair(DB_TOKEN_ISSUED, std::make_pair(nHouseID, vchB)), rec);
 }
 
 bool HouseDB::GetTokenSpent(uint32_t nHouseID, const uint256& y, CTokenMark& rec)
 {
-    return SRead(std::make_pair(DB_TOKEN_SPENT, std::make_pair(nHouseID, y)), rec);
+    return Read(std::make_pair(DB_TOKEN_SPENT, std::make_pair(nHouseID, y)), rec);
 }
 
 bool HouseDB::GetTokenClaim(uint32_t nHouseID, const uint256& y, CTokenClaim& rec)
 {
-    return SRead(std::make_pair(DB_TOKEN_CLAIM, std::make_pair(nHouseID, y)), rec);
-}
-
-bool HouseDB::EraseTokenKeyset(uint32_t nHouseID, uint64_t nKeysetID)
-{
-    return SErase(std::make_pair(DB_TOKEN_KEYSET, std::make_pair(nHouseID, nKeysetID)), true);
-}
-
-bool HouseDB::EraseTokenMarks(uint32_t nHouseID, const std::vector<std::vector<unsigned char>>& vB, const std::vector<uint256>& vY)
-{
-    if (Staged()) {
-        for (const std::vector<unsigned char>& b : vB)
-            SErase(std::make_pair(DB_TOKEN_ISSUED, std::make_pair(nHouseID, b)));
-        for (const uint256& y : vY)
-            SErase(std::make_pair(DB_TOKEN_SPENT, std::make_pair(nHouseID, y)));
-        return true;
-    }
-    CDBBatch batch(*this);
-    for (const std::vector<unsigned char>& b : vB)
-        batch.Erase(std::make_pair(DB_TOKEN_ISSUED, std::make_pair(nHouseID, b)));
-    for (const uint256& y : vY)
-        batch.Erase(std::make_pair(DB_TOKEN_SPENT, std::make_pair(nHouseID, y)));
-    return WriteBatch(batch, true);
-}
-
-bool HouseDB::WriteTokenClaim(uint32_t nHouseID, const uint256& y, const CTokenClaim& rec)
-{
-    return SWrite(std::make_pair(DB_TOKEN_CLAIM, std::make_pair(nHouseID, y)), rec, true);
-}
-
-bool HouseDB::EraseTokenClaim(uint32_t nHouseID, const uint256& y)
-{
-    return SErase(std::make_pair(DB_TOKEN_CLAIM, std::make_pair(nHouseID, y)), true);
+    return Read(std::make_pair(DB_TOKEN_CLAIM, std::make_pair(nHouseID, y)), rec);
 }
 
 std::vector<std::pair<uint64_t, CTokenKeyset>> HouseDB::ListTokenKeysets(uint32_t nHouseID)
 {
-    AssertNoStageForCursor();   // a cursor would miss the stage (UR-ext-10 hardening)
     std::vector<std::pair<uint64_t, CTokenKeyset>> v;
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
     pcursor->Seek(std::make_pair(DB_TOKEN_KEYSET, std::make_pair(nHouseID, (uint64_t)0)));
@@ -1081,7 +1443,6 @@ std::vector<std::pair<uint64_t, CTokenKeyset>> HouseDB::ListTokenKeysets(uint32_
 
 std::vector<std::pair<uint256, CTokenClaim>> HouseDB::ListTokenClaims(uint32_t nHouseID, const uint256& start, size_t nMax)
 {
-    AssertNoStageForCursor();   // a cursor would miss the stage (UR-ext-10 hardening)
     std::vector<std::pair<uint256, CTokenClaim>> v;
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
     pcursor->Seek(std::make_pair(DB_TOKEN_CLAIM, std::make_pair(nHouseID, start)));
@@ -1099,31 +1460,18 @@ std::vector<std::pair<uint256, CTokenClaim>> HouseDB::ListTokenClaims(uint32_t n
 
 bool HouseDB::GetHouseMember(uint32_t nHouseID, const uint160& keyid, CHouseMember& rec)
 {
-    return SRead(std::make_pair(DB_HOUSE_MEMBER, std::make_pair(nHouseID, keyid)), rec);
+    return Read(std::make_pair(DB_HOUSE_MEMBER, std::make_pair(nHouseID, keyid)), rec);
 }
 
 uint32_t HouseDB::GetHouseMemberCount(uint32_t nHouseID)
 {
     uint32_t n = 0;
-    SRead(std::make_pair(DB_HOUSE_MEMBER_COUNT, nHouseID), n);
+    Read(std::make_pair(DB_HOUSE_MEMBER_COUNT, nHouseID), n);
     return n;
-}
-
-bool HouseDB::WriteHouseMember(uint32_t nHouseID, const uint160& keyid, const HouseMemberPrior& prior)
-{
-    const auto key = std::make_pair(DB_HOUSE_MEMBER, std::make_pair(nHouseID, keyid));
-    return prior.fPresent ? SWrite(key, prior.rec) : SErase(key);
-}
-
-bool HouseDB::WriteHouseMemberCount(uint32_t nHouseID, uint32_t nCount)
-{
-    const auto key = std::make_pair(DB_HOUSE_MEMBER_COUNT, nHouseID);
-    return nCount ? SWrite(key, nCount) : SErase(key);
 }
 
 std::vector<std::pair<uint160, CHouseMember>> HouseDB::ListHouseMembers(uint32_t nHouseID, const uint160& start, size_t nMax)
 {
-    AssertNoStageForCursor();   // a cursor would miss the stage (UR-ext-10 hardening)
     std::vector<std::pair<uint160, CHouseMember>> v;
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
     pcursor->Seek(std::make_pair(DB_HOUSE_MEMBER, std::make_pair(nHouseID, start)));
@@ -1139,29 +1487,20 @@ std::vector<std::pair<uint160, CHouseMember>> HouseDB::ListHouseMembers(uint32_t
     return v;
 }
 
-bool HouseDB::GetEpisodeEndUndo(const uint256& hashBlock, std::vector<std::pair<uint32_t, uint32_t>>& vUndo)
-{
-    return SRead(std::make_pair(DB_EPISODE_END_UNDO, hashBlock), vUndo);
-}
-
-bool HouseDB::EraseEpisodeEndUndo(const uint256& hashBlock)
-{
-    return SErase(std::make_pair(DB_EPISODE_END_UNDO, hashBlock));
-}
-
 bool HouseDB::GetBestBlock(uint256& hashBlock)
 {
-    return SRead(DB_SIDE_BEST_BLOCK, hashBlock);
+    return Read(DB_SIDE_BEST_BLOCK, hashBlock);
 }
 
 bool HouseDB::WriteBestBlock(const uint256& hashBlock)
 {
-    return SWrite(DB_SIDE_BEST_BLOCK, hashBlock, true);
+    CDBBatch batch(*this);
+    batch.Write(DB_SIDE_BEST_BLOCK, hashBlock);
+    return CommitSideDBOutsideBlock(*this, batch, "HouseDB::WriteBestBlock (tests)", true);
 }
 
 std::vector<CHouse> HouseDB::GetHouses()
 {
-    AssertNoStageForCursor();   // a cursor would miss the stage (UR-ext-10 hardening)
     std::ostringstream ss;
     ::Serialize(ss, std::make_pair(DB_HOUSE, 0));
 
@@ -1174,11 +1513,11 @@ std::vector<CHouse> HouseDB::GetHouses()
 
         std::pair<char, uint32_t> key;
         CHouse house;
-        // The house records are contiguous: stop at the first other key (v0.2.19: member records would otherwise
+        // The house records are contiguous: stop at the first other key (member records would otherwise
         // be walked too, up to MAX_HOUSE_MEMBERS per house)
         if (!pcursor->GetKey(key) || key.first != DB_HOUSE)
             break;
-        if (pcursor->GetValue(house))
+        if (pcursor->GetValue(house) && ReadHousePartners(house))   // the partner part is its own record
             vHouse.push_back(house);
 
         pcursor->Next();
@@ -1188,28 +1527,111 @@ std::vector<CHouse> HouseDB::GetHouses()
 
 bool HouseDB::GetLastHouseID(uint32_t& nID)
 {
-    return SRead(DB_HOUSE_LAST_ID, nID);
+    return Read(DB_HOUSE_LAST_ID, nID);
 }
 
 bool HouseDB::WriteLastHouseID(const uint32_t nID)
 {
-    return SWrite(DB_HOUSE_LAST_ID, nID);
+    CDBBatch batch(*this);
+    batch.Write(DB_HOUSE_LAST_ID, nID);
+    return CommitSideDBOutsideBlock(*this, batch, "HouseDB::WriteLastHouseID (tests)", false);
 }
 
-void HouseDB::AssertStageLock() const
+/** A record's raw bytes as a batch serializes them (before obfuscation), for HashAllRecords' pSkipRecord. */
+template <typename K, typename V>
+static std::pair<std::string, std::string> RawRecord(const K& key, const V& value)
 {
-    AssertLockHeld(cs_main);
+    CDataStream ssKey(SER_DISK, CLIENT_VERSION), ssValue(SER_DISK, CLIENT_VERSION);
+    ssKey << key;
+    ssValue << value;
+    return std::make_pair(std::string(ssKey.begin(), ssKey.end()), std::string(ssValue.begin(), ssValue.end()));
+}
+
+uint256 HouseDB::HashRecordsByMeaning(size_t& nCount, const std::pair<std::string, std::string>* pSkipRecord,
+                                     const std::string& strSkipPrefixes, size_t* pnSkipped)
+{
+    // As CDBWrapper::HashAllRecords, but a house is stored apart ('D' without its lists and partners, 'O' per listed
+    // outpoint, 'P' the partners): each 'D' record is hashed as the whole house's single-record v15 bytes
+    // (SerializeHouseMasterV15), and 'O' and 'P' are among the prefixes left out (getsidedbhashes 4).
+    // 'O' and 'P' show only through the rebuilt 'D', so this fails loudly (throws: the RPC
+    // errors and the replay log stops) on an unreadable house record, a list count that isn't its keys, an 'O' key of no
+    // house or list, or a 'P' record with no 'D'. The replay hashes through here, not getsidedbhashes' own count check.
+    std::string strCountError;
+    if (!CheckEscrowListCounts(strCountError))
+        throw std::runtime_error("RF-7 form 4: " + strCountError);
+    std::set<uint32_t> setRecordID, setPartnerID;
+    nCount = 0;
+    if (pnSkipped)
+        *pnSkipped = 0;
+    CDataStream ssObfuscateKey(SER_DISK, CLIENT_VERSION);
+    ssObfuscateKey << std::string("\000obfuscate_key", 14);   // CDBWrapper::OBFUSCATE_KEY_KEY (private there)
+    const std::string strSkip(ssObfuscateKey.begin(), ssObfuscateKey.end());
+    CSHA256 hasher;
+    std::unique_ptr<CDBIterator> pcursor(NewIterator());
+    for (pcursor->SeekToFirst(); pcursor->Valid(); pcursor->Next()) {
+        std::string strKey, strValue;
+        pcursor->GetRawKeyValue(strKey, strValue);
+        if (strKey == strSkip)
+            continue;
+        if (pSkipRecord && strKey == pSkipRecord->first && strValue == pSkipRecord->second)
+            continue;
+        if (!strKey.empty() && (strKey[0] == DB_HOUSE || strKey[0] == DB_HOUSE_PARTNERS)) {
+            std::pair<char, uint32_t> key;
+            try {
+                CDataStream ssKey(strKey.data(), strKey.data() + strKey.size(), SER_DISK, CLIENT_VERSION);
+                ssKey >> key;
+                if (!ssKey.empty())
+                    throw std::ios_base::failure("trailing key bytes");
+            } catch (const std::exception&) {
+                throw std::runtime_error(strprintf("RF-7 form 4: a house DB key with prefix '%c' doesn't decode", strKey[0]));
+            }
+            if (strKey[0] == DB_HOUSE_PARTNERS) {
+                setPartnerID.insert(key.second);
+            } else {
+                setRecordID.insert(key.second);
+                CHouse house;
+                if (!GetHouse(key.second, house))
+                    throw std::runtime_error(strprintf("RF-7 form 4: house %u's record or partner record is unreadable",
+                                                       key.second));
+                strValue = SerializeHouseMasterV15(house);
+            }
+        }
+        if (!strKey.empty() && strSkipPrefixes.find(strKey[0]) != std::string::npos) {
+            if (pnSkipped)
+                ++*pnSkipped;
+            continue;
+        }
+        const uint64_t nKey = strKey.size(), nValue = strValue.size();
+        hasher.Write((const unsigned char*)&nKey, sizeof(nKey));
+        hasher.Write((const unsigned char*)strKey.data(), strKey.size());
+        hasher.Write((const unsigned char*)&nValue, sizeof(nValue));
+        hasher.Write((const unsigned char*)strValue.data(), strValue.size());
+        nCount++;
+    }
+    for (const uint32_t nID : setPartnerID)
+        if (!setRecordID.count(nID))
+            throw std::runtime_error(strprintf("RF-7 form 4: a partner record of house %u, which has no record", nID));
+    uint256 hash;
+    hasher.Finalize(hash.begin());
+    return hash;
+}
+
+std::pair<std::string, std::string> HouseDB::LastIdZeroRecord()
+{
+    return RawRecord(DB_HOUSE_LAST_ID, uint32_t(0));
 }
 
 bool HouseDB::GetHouse(const uint32_t nID, CHouse& house)
 {
-    // R5-13: decoded records, outside a disconnect stage (whose staged writes the cache can't see).
-    if (!Staged()) {
+    // The cache of decoded records.
+    {
         std::lock_guard<std::mutex> lock(m_cacheMutex);
         const auto it = m_cache.find(nID);
         if (it != m_cache.end()) {
             m_lru.splice(m_lru.begin(), m_lru, it->second.itLru);
             house = it->second.house;
+            house.pEscrowSource = this;   // the lists are this database's keys
+            house.nStageBase = 0;         // a database read is the block-start record (HR1-1's class guard)
             return true;
         }
     }
@@ -1218,24 +1640,22 @@ bool HouseDB::GetHouse(const uint32_t nID, CHouse& house)
         std::lock_guard<std::mutex> lock(m_cacheMutex);
         nGen = m_nCacheGen;
     }
-    if (!SRead(std::make_pair(DB_HOUSE, nID), house))
+    if (!Read(std::make_pair(DB_HOUSE, nID), house) || !ReadHousePartners(house))
         return false;
-    if (!Staged()) {
-        const size_t nBytes = ::GetSerializeSize(house, SER_DISK, CLIENT_VERSION);
-        if (nBytes <= HOUSE_CACHE_MAX_BYTES / 4) {
-            std::lock_guard<std::mutex> lock(m_cacheMutex);
-            // Security 11-27 (hardening): a clear (a write) between our read and here means the record may be stale.
-            if (nGen == m_nCacheGen && !m_cache.count(nID)) {
-                while (!m_lru.empty() && m_nCacheBytes + nBytes > HOUSE_CACHE_MAX_BYTES) {
-                    const auto itOld = m_cache.find(m_lru.back());
-                    m_nCacheBytes -= itOld->second.nBytes;
-                    m_cache.erase(itOld);
-                    m_lru.pop_back();
-                }
-                m_lru.push_front(nID);
-                m_cache.emplace(nID, CacheEntry{house, nBytes, m_lru.begin()});
-                m_nCacheBytes += nBytes;
+    const size_t nBytes = ::GetSerializeSize(house, SER_DISK, CLIENT_VERSION) + house.pPartnersRead->size();
+    if (nBytes <= HOUSE_CACHE_MAX_BYTES / 4) {
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        // A clear (a write) between our read and here means the record may be stale.
+        if (nGen == m_nCacheGen && !m_cache.count(nID)) {
+            while (!m_lru.empty() && m_nCacheBytes + nBytes > HOUSE_CACHE_MAX_BYTES) {
+                const auto itOld = m_cache.find(m_lru.back());
+                m_nCacheBytes -= itOld->second.nBytes;
+                m_cache.erase(itOld);
+                m_lru.pop_back();
             }
+            m_lru.push_front(nID);
+            m_cache.emplace(nID, CacheEntry{house, nBytes, m_lru.begin()});
+            m_nCacheBytes += nBytes;
         }
     }
     return true;
@@ -1248,6 +1668,12 @@ void HouseDB::ClearHouseCache()
     m_cache.clear();
     m_lru.clear();
     m_nCacheBytes = 0;
+}
+
+uint64_t HouseDB::WriteGeneration() const
+{
+    std::lock_guard<std::mutex> lock(m_cacheMutex);
+    return m_nCacheGen;
 }
 
 size_t HouseDB::HouseCacheBytes() const
@@ -1264,49 +1690,28 @@ size_t HouseDB::HouseCacheEntries() const
 
 bool HouseDB::GetHouseIDByHash(const uint256& houseID, uint32_t& nID)
 {
-    return SRead(std::make_pair(DB_HOUSE_HASH, houseID), nID);
+    return Read(std::make_pair(DB_HOUSE_HASH, houseID), nID);
 }
 
 bool HouseDB::HaveHouseHash(const uint256& houseID)
 {
-    return SExists(std::make_pair(DB_HOUSE_HASH, houseID));
+    return Exists(std::make_pair(DB_HOUSE_HASH, houseID));
 }
 
 bool HouseDB::HaveClassID(const std::string& strClassID)
 {
-    return SExists(std::make_pair(DB_HOUSE_CLASS, strClassID));
+    return Exists(std::make_pair(DB_HOUSE_CLASS, strClassID));
 }
 
 bool HouseDB::GetHouseIDByClassID(const std::string& strClassID, uint32_t& nID)
 {
-    return SRead(std::make_pair(DB_HOUSE_CLASS, strClassID), nID);
-}
-
-bool HouseDB::RemoveHouse(const uint32_t nID)
-{
-    CHouse house;
-    if (!GetHouse(nID, house))
-        return false;
-    ClearHouseCache();   // R5-13
-
-    if (Staged()) {
-        SErase(std::make_pair(DB_HOUSE, nID));
-        SErase(std::make_pair(DB_HOUSE_HASH, house.houseID));
-        SErase(std::make_pair(DB_HOUSE_CLASS, house.strClassID));
-        ClearHouseCache();
-        return true;
-    }
-    CDBBatch batch(*this);
-    batch.Erase(std::make_pair(DB_HOUSE, nID));
-    batch.Erase(std::make_pair(DB_HOUSE_HASH, house.houseID));
-    batch.Erase(std::make_pair(DB_HOUSE_CLASS, house.strClassID));
-    const bool fOk = WriteBatch(batch, true);
-    ClearHouseCache();
-    return fOk;
+    return Read(std::make_pair(DB_HOUSE_CLASS, strClassID), nID);
 }
 
 BillDB::BillDB(size_t nCacheSize, bool fMemory, bool fWipe)
-    : CDBWrapper(GetDataDir() / "blocks" / "Bills", nCacheSize, fMemory, fWipe) { }
+    : CSideDBView(GetDataDir() / "blocks" / "Bills", nCacheSize, fMemory, fWipe) { }
+
+BillDB::BillDB(CDBWrapper& root) : CSideDBView(root, SIDEDB_NS_BILL) { }
 
 bool BillDB::WriteBills(const std::vector<CBill>& vBill)
 {
@@ -1315,20 +1720,39 @@ bool BillDB::WriteBills(const std::vector<CBill>& vBill)
         batch.Write(std::make_pair(DB_BILL, bill.nBillID), bill);
         batch.Write(std::make_pair(DB_BILL_HASH, bill.billID), bill.nBillID);
     }
-    return WriteBatch(batch, true);
+    return CommitSideDBOutsideBlock(*this, batch, "BillDB::WriteBills (tests)", true);
 }
 
 bool BillDB::WriteBlockEffects(const std::vector<CBill>& vBill, const std::vector<uint32_t>& vRemove,
-                               const uint32_t* pnLastID, const uint256& hashBestBlock)
+                               const uint32_t* pnLastID, const uint256& hashBestBlock, const uint256* pHashPrune,
+                               const SideDBBlockRedo* pRedo, const uint256* pHashRedoErase)
 {
-    CDBBatch batch(*this);
+    UndoRecordingBatch batch(*this);
+    StageBlockEffects(batch, vBill, vRemove, pnLastID);
+    batch.Write(DB_SIDE_BEST_BLOCK, hashBestBlock);
+    if (!batch.AddUndoRecord(DB_SIDE_BLOCK_UNDO, hashBestBlock, SideMarkerRawKey()))
+        return error("%s: block %s writes a reserved bill key", __func__, hashBestBlock.ToString());
+    if (pHashPrune)
+        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_UNDO, *pHashPrune));
+    if (pHashRedoErase)
+        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_REDO, *pHashRedoErase));
+    if (pRedo)
+        batch.WriteBookkeeping(std::make_pair(DB_SIDE_BLOCK_REDO, hashBestBlock), *pRedo);
+    return CommitSideDBOutsideBlock(*this, batch, "BillDB::WriteBlockEffects (tests)", true);
+}
+
+void BillDB::StageBlockEffects(WriteSetBatch& batch, const std::vector<CBill>& vBill, const std::vector<uint32_t>& vRemove,
+                               const uint32_t* pnLastID)
+{
+    batch.SetView(*this);
     for (const CBill& bill : vBill) {
         batch.Write(std::make_pair(DB_BILL, bill.nBillID), bill);
         batch.Write(std::make_pair(DB_BILL_HASH, bill.billID), bill.nBillID);
     }
     // Removals need the record's hash to erase the index row too, so each one
-    // is read BEFORE the batch is applied. A row that is already gone is not an
-    // error: the undo must stay replayable.
+    // is read BEFORE the batch is applied; a row that is already gone is
+    // skipped. (ConnectBlock passes none: a disconnect restores the bill DB
+    // from the block's undo record.)
     for (const uint32_t nID : vRemove) {
         CBill bill;
         if (!GetBill(nID, bill))
@@ -1338,8 +1762,52 @@ bool BillDB::WriteBlockEffects(const std::vector<CBill>& vBill, const std::vecto
     }
     if (pnLastID)
         batch.Write(DB_BILL_LAST_ID, *pnLastID);
-    batch.Write(DB_SIDE_BEST_BLOCK, hashBestBlock);
-    return WriteBatch(batch, true);
+}
+
+bool BillDB::GetBlockUndo(const uint256& hashBlock, SideDBBlockUndo& undo) const
+{
+    return Read(std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock), undo);
+}
+
+bool BillDB::RestoreBlockUndo(const uint256& hashBlock, const uint256& hashParent, std::string& strError)
+{
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << std::make_pair(DB_SIDE_BLOCK_REDO, hashBlock);
+    const std::string strRedoKey(ss.begin(), ss.end());
+    return RestoreSideDBBlockUndo(*this, hashBlock, hashParent, strError, &strRedoKey);
+}
+
+bool BillDB::EraseBlockRedo(const uint256& hashBlock)
+{
+    CDBBatch batch(*this);
+    batch.Erase(std::make_pair(DB_SIDE_BLOCK_REDO, hashBlock));
+    return CommitSideDBOutsideBlock(*this, batch, "BillDB::EraseBlockRedo (tests)", false);
+}
+
+bool BillDB::EraseAllRedo(size_t& nErased)
+{
+    nErased = 0;
+    CDBBatch batch(*this);
+    std::unique_ptr<CDBIterator> pcursor(NewIterator());
+    for (pcursor->Seek(std::make_pair(DB_SIDE_BLOCK_REDO, uint256())); pcursor->Valid(); pcursor->Next()) {
+        std::pair<char, uint256> key;
+        char chPrefix;
+        if (!pcursor->GetKey(chPrefix) || chPrefix != DB_SIDE_BLOCK_REDO)
+            break;
+        if (pcursor->GetKey(key)) {
+            batch.Erase(key);
+            nErased++;
+        }
+    }
+    return nErased == 0 || CommitSideDBOutsideBlock(*this, batch, "BillDB::EraseAllRedo (tests)", true);
+}
+
+bool BillDB::GetBlockRedo(const uint256& hashBlock, SideDBBlockRedo& redo, bool* pfPresent) const
+{
+    const auto key = std::make_pair(DB_SIDE_BLOCK_REDO, hashBlock);
+    if (pfPresent)
+        *pfPresent = Exists(key);
+    return Read(key, redo);
 }
 
 bool BillDB::GetBestBlock(uint256& hashBlock)
@@ -1349,15 +1817,9 @@ bool BillDB::GetBestBlock(uint256& hashBlock)
 
 bool BillDB::WriteBestBlock(const uint256& hashBlock)
 {
-    return Write(DB_SIDE_BEST_BLOCK, hashBlock, true);
-}
-
-bool BillDB::WriteBill(const CBill& bill)
-{
     CDBBatch batch(*this);
-    batch.Write(std::make_pair(DB_BILL, bill.nBillID), bill);
-    batch.Write(std::make_pair(DB_BILL_HASH, bill.billID), bill.nBillID);
-    return WriteBatch(batch, true);
+    batch.Write(DB_SIDE_BEST_BLOCK, hashBlock);
+    return CommitSideDBOutsideBlock(*this, batch, "BillDB::WriteBestBlock (tests)", true);
 }
 
 std::vector<CBill> BillDB::GetBills()
@@ -1374,10 +1836,12 @@ std::vector<CBill> BillDB::GetBills()
 
         std::pair<char, uint32_t> key;
         CBill bill;
-        if (pcursor->GetKey(key) && key.first == DB_BILL) {
-            if (pcursor->GetValue(bill))
-                vBill.push_back(bill);
-        }
+        // The bill records are one key range; the walk ends at the first key past it,
+        // so the hash index, the marker and the undo records never lengthen a listing.
+        if (!pcursor->GetKey(key) || key.first != DB_BILL)
+            break;
+        if (pcursor->GetValue(bill))
+            vBill.push_back(bill);
 
         pcursor->Next();
     }
@@ -1394,7 +1858,14 @@ bool BillDB::GetLastBillID(uint32_t& nID)
 
 bool BillDB::WriteLastBillID(const uint32_t nID)
 {
-    return Write(DB_BILL_LAST_ID, nID);
+    CDBBatch batch(*this);
+    batch.Write(DB_BILL_LAST_ID, nID);
+    return CommitSideDBOutsideBlock(*this, batch, "BillDB::WriteLastBillID (tests)", false);
+}
+
+std::pair<std::string, std::string> BillDB::LastIdZeroRecord()
+{
+    return RawRecord(DB_BILL_LAST_ID, uint32_t(0));
 }
 
 bool BillDB::GetBill(const uint32_t nID, CBill& bill)
@@ -1412,60 +1883,53 @@ bool BillDB::HaveBillHash(const uint256& billID)
     return Exists(std::make_pair(DB_BILL_HASH, billID));
 }
 
-bool BillDB::RemoveBill(const uint32_t nID)
-{
-    CBill bill;
-    if (!GetBill(nID, bill))
-        return false;
-
-    CDBBatch batch(*this);
-    batch.Erase(std::make_pair(DB_BILL, nID));
-    batch.Erase(std::make_pair(DB_BILL_HASH, bill.billID));
-    return WriteBatch(batch, true);
-}
-
 PoolDB::PoolDB(size_t nCacheSize, bool fMemory, bool fWipe)
-    : StagedDBWrapper(GetDataDir() / "blocks" / "Pools", nCacheSize, fMemory, fWipe) { }
+    : CSideDBView(GetDataDir() / "blocks" / "Pools", nCacheSize, fMemory, fWipe) { }
 
-bool PoolDB::WritePool(const CPool& pool)
+PoolDB::PoolDB(CDBWrapper& root) : CSideDBView(root, SIDEDB_NS_POOL) { }
+
+bool PoolDB::WriteBlockEffects(const std::vector<CPool>& vPool, const std::vector<uint32_t>& vRemove, const uint256& hashBestBlock,
+                               const uint256* pHashPrune)
 {
-    return SWrite(std::make_pair(DB_POOL, pool.nPoolID), pool, true);
+    SideDBBlockUndo writes;
+    BlockEffectsWrites(vPool, vRemove, writes);
+    return ApplyBlockWrites(writes, hashBestBlock, pHashPrune);
 }
 
-bool PoolDB::WriteBlockEffects(const std::vector<CPool>& vPool, const std::vector<uint32_t>& vRemove, const uint256& hashBestBlock)
+void PoolDB::BlockEffectsWrites(const std::vector<CPool>& vPool, const std::vector<uint32_t>& vRemove, SideDBBlockUndo& writes)
 {
-    CDBBatch batch(*this);
+    WriteSetBatch batch(*this);   // never written: it only notes each key's final value
     for (const CPool& pool : vPool)
         batch.Write(std::make_pair(DB_POOL, pool.nPoolID), pool);
     for (const uint32_t nID : vRemove)
         batch.Erase(std::make_pair(DB_POOL, nID));
-    batch.Write(DB_SIDE_BEST_BLOCK, hashBestBlock);
-    return WriteBatch(batch, true);
+    WriteSetOf(batch, writes);
 }
 
-bool PoolDB::CommitUndoStage(const uint256& hashBestBlock, bool fMarker)
+bool PoolDB::ApplyBlockWrites(const SideDBBlockUndo& writes, const uint256& hashBlock, const uint256* pHashPrune)
 {
-    return fMarker ? CommitStage(DB_SIDE_BEST_BLOCK, hashBestBlock) : CommitStageNoMarker();
+    return ApplySideDBBlockWrites(*this, writes, hashBlock, pHashPrune, "pool");
+}
+
+bool PoolDB::GetBlockUndo(const uint256& hashBlock, SideDBBlockUndo& undo) const
+{
+    return Read(std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock), undo);
 }
 
 bool PoolDB::GetBestBlock(uint256& hashBlock)
 {
-    return SRead(DB_SIDE_BEST_BLOCK, hashBlock);
+    return Read(DB_SIDE_BEST_BLOCK, hashBlock);
 }
 
 bool PoolDB::WriteBestBlock(const uint256& hashBlock)
 {
-    return SWrite(DB_SIDE_BEST_BLOCK, hashBlock, true);
-}
-
-void PoolDB::AssertStageLock() const
-{
-    AssertLockHeld(cs_main);
+    CDBBatch batch(*this);
+    batch.Write(DB_SIDE_BEST_BLOCK, hashBlock);
+    return CommitSideDBOutsideBlock(*this, batch, "PoolDB::WriteBestBlock (tests)", true);
 }
 
 std::vector<CPool> PoolDB::GetPools()
 {
-    AssertNoStageForCursor();   // a cursor would miss the stage (UR-ext-10 hardening)
     std::ostringstream ss;
     ::Serialize(ss, std::make_pair(DB_POOL, 0));
 
@@ -1478,10 +1942,11 @@ std::vector<CPool> PoolDB::GetPools()
 
         std::pair<char, uint32_t> key;
         CPool pool;
-        if (pcursor->GetKey(key) && key.first == DB_POOL) {
-            if (pcursor->GetValue(pool))
-                vPool.push_back(pool);
-        }
+        // As BillDB::GetBills, the walk ends at the first key past the pool records.
+        if (!pcursor->GetKey(key) || key.first != DB_POOL)
+            break;
+        if (pcursor->GetValue(pool))
+            vPool.push_back(pool);
 
         pcursor->Next();
     }
@@ -1490,17 +1955,12 @@ std::vector<CPool> PoolDB::GetPools()
 
 bool PoolDB::GetPool(const uint32_t nID, CPool& pool)
 {
-    return SRead(std::make_pair(DB_POOL, nID), pool);
+    return Read(std::make_pair(DB_POOL, nID), pool);
 }
 
 bool PoolDB::HavePool(const uint32_t nID)
 {
-    return SExists(std::make_pair(DB_POOL, nID));
-}
-
-bool PoolDB::RemovePool(const uint32_t nID)
-{
-    return SErase(std::make_pair(DB_POOL, nID), true);
+    return Exists(std::make_pair(DB_POOL, nID));
 }
 
 namespace {

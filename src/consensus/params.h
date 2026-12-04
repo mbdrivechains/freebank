@@ -14,35 +14,33 @@
 
 namespace Consensus {
 
-/** No forks (D-2026-11-05-3): 31 Oct 2027 00:00 UTC, the end of Michael's bidding (doc/PRODUCER_POLICY.md). */
+/** No forks (D-2026-11-05-3): 31 Oct 2027 00:00 UTC, the end of the sole producer's bidding. */
 static constexpr int64_t LATER_RULES_TIME_MAIN = 1824940800;
 /** A later rule that never switches on (regtest's default). */
 static constexpr int64_t LATER_RULE_NEVER = std::numeric_limits<int64_t>::max();
 
-/** One step of the suspension-interest rate schedule (v0.2.18, operator sign-off
- *  2026-10-02, Q1-Q3): from block nHeight onward, demanded notes accrue at nBps
- *  basis points per year (simple, per block). */
+/** One step of the suspension-interest rate schedule: from block nHeight
+ *  onward, demanded notes accrue at nBps basis points per year (simple, per
+ *  block). */
 struct DeferInterestStep {
     uint32_t nHeight;
     uint32_t nBps;
 };
 
-/** Gram-notes release (docs-local/GOLD_USD_SCOPE.md; design draft 9): the figures of the gram-notes rules. Fixed in
- *  consensus at switch-on; a later release changes a figure only from an announced height (legal condition 6), as a
- *  new entry of Params::vGramSchedule, never as a CLI knob. Fields are added step by step as the rules that read them
- *  land. */
+/** The figures of the gram-notes rules (docs-local/GOLD_USD_SCOPE.md). Fixed in consensus at switch-on; a later
+ *  release changes a figure only from an announced height, as a new entry of Params::vGramSchedule, never as a CLI
+ *  knob. */
 struct GramParams {
-    int64_t nCreateFeeSats = 10000000;    // Gold B (GOLD_B.md §7; closes hole 4): creating a token or a pool burns this much
-                                          //   sECX (0.1 ECX; placeholder until the switch-on figures are set). D-2026-11-04-1 (3b)
-                                          //   made it 1 g at the payout price, which needed a price.
+    int64_t nCreateFeeSats = 10000000;    // creating a token or a pool burns this much sECX (GOLD_B.md §7): 0.1 ECX,
+                                          //   a fixed sats figure, since a gram figure would need a price.
     // The floors (D-2026-11-06-2, counted as D-2026-11-07-1 says: sECX in mg at the house's 30-day highest ask).
     uint32_t nCapitalMinBps = 1000;       // issuing needs owners' capital (the sECX escrow) >= 10% of notes and deposits
     uint32_t nTillMinBps = 200;           // ... and a till (attested sECX) >= 2% of notes
-    uint32_t nBillOverdueBlocks = 432;    // a bill unpaid this long past maturity is defaulted (R3-1; D-2026-11-07-2)
-    // Gold B (D-2026-11-07-1; GOLD_B.md §1, §4, §9): each house's own rate and the chain clock.
+    uint32_t nBillOverdueBlocks = 432;    // a bill unpaid this long past maturity is defaulted (D-2026-11-07-2)
+    // Each house's own rate and the chain clock (D-2026-11-07-1; GOLD_B.md §1, §4, §9).
     uint32_t nRateSpreadBps = 200;          // ask <= bid x (1 + 2%)
     uint32_t nRateRiseBps = 2500;           // the bid may rise at most 25% ...
-    uint32_t nRateRiseWindowSecs = 86400;   // ... over the lowest bid in effect in the last 24 h (UR1-5); no fall cap
+    uint32_t nRateRiseWindowSecs = 86400;   // ... over the lowest bid in effect in the last 24 h; no fall cap
     uint32_t nRateRefreshSecs = 86400;      // to issue, a house must have posted its rate within 24 h
     uint32_t nActiveGapCapSecs = 3600;      // active time leaves out gaps over 1 h between blocks (the swap deadline)
     uint32_t nCharterRemovalSecs = 2592000; // removing a charter token takes effect 30 days after it is posted
@@ -116,46 +114,45 @@ struct Params {
      *  override would fork the chain, so this lives here and ONLY here —
      *  no CLI/conf knob may ever set it. */
     uint32_t nSettleCadence;
-    /** B3 bearer par-redemption: blocks a PRE-AUTHORISED demand may sit
-     *  undischarged before its holder may PROTEST (Phase 3.5b, D-ii signed
-     *  2026-08-04). Consensus-critical, and it lives HERE and only here for the
-     *  same reason nSettleCadence does — settle.h:54 warns that the
-     *  HOUSE_ATTEST_CADENCE/-attestcadence extern-plus-CLI pattern is a fork
-     *  hazard; do not copy it. No CLI/conf knob may ever set this.
+    /** Bearer par-redemption: blocks a PRE-AUTHORISED demand may sit
+     *  undischarged before its holder may PROTEST. Consensus-critical, and it
+     *  lives HERE and only here for the same reason nSettleCadence does —
+     *  settle.h warns that the HOUSE_ATTEST_CADENCE/-attestcadence
+     *  extern-plus-CLI pattern is a fork hazard; do not copy it. No CLI/conf
+     *  knob may ever set this.
      *
      *  It prices ONE thing: how long an honest house may be offline before a
      *  holder can put it on the stress cascade. Too small punishes honest
      *  downtime; too large lets a stonewaller idle. */
     uint32_t nDemandWindow;
-    /** Suspension interest (v0.2.18, operator sign-off 2026-10-02, Q1-Q3): the
-     *  rate demanded notes earn, as a HEIGHT SCHEDULE so a later release can
-     *  change it from a future height without rewriting history. Entries are
-     *  sorted by nHeight, the first is at height 0; block b accrues at the rate
-     *  of the last entry with nHeight <= b. ONE schedule serves both clocks:
-     *  the suspension queue (from the demand) and lapsed B3 pre-auth demands
-     *  (from window lapse). Same never-a-CLI-knob rule as nSettleCadence. */
+    /** Suspension interest: the rate demanded notes earn, as a HEIGHT SCHEDULE
+     *  so a later release can change it from a future height without rewriting
+     *  history. Entries are sorted by nHeight, the first is at height 0; block
+     *  b accrues at the rate of the last entry with nHeight <= b. ONE schedule
+     *  serves both clocks: the suspension queue (from the demand) and lapsed
+     *  pre-auth demands (from window lapse). Same never-a-CLI-knob rule as
+     *  nSettleCadence. */
     std::vector<DeferInterestStep> vDeferInterestSchedule;
-    /** Silence clock of a SUSPENDED house (v0.2.18, Q5): once it has missed
+    /** Silence clock of a SUSPENDED house: once it has missed
      *  HOUSE_ATTEST_MISS_N attestation cadences, it has this many more blocks
      *  to attest again before it is (lazily) Insolvent. ~4 weeks on mainnet.
      *  Open/stressed houses keep HOUSE_STRESSED_WINDOW. Never a CLI knob. */
     uint32_t nDeferSilenceWindow;
-    /** v0.2.21: the token holders' claim window at a failed house, in blocks from E (TOKEN_CLAIM_DESIGN.md). */
+    /** The token holders' claim window at a failed house, in blocks from E (TOKEN_CLAIM_DESIGN.md). */
     uint32_t nTokenClaimWindow;
-    /** v0.2.28 (gateway/docs/freebank/FAILED_HOUSE_DESIGN.md, signed off 2026-10-16), all in blocks:
+    /** The failed-house windows (gateway/docs/freebank/FAILED_HOUSE_DESIGN.md), all in blocks:
      *  nSuspensionCap - a suspension ends in insolvency this long after DEFER (12 months);
      *  nCollectWindow - DISCOUNT refuses a bill maturing (plus grace) further ahead than this (6 months), so a failed
      *                   house's book can run off within it;
-     *  nCollectBackstop - TG-2 (D-2026-11-27-1): payouts at an insolvent house wait until its loan book is empty, or at
-     *                   most nCollectWindow + this long after E (3 months), so a book that can't empty never strands
-     *                   the claims;
+     *  nCollectBackstop - payouts at an insolvent house wait until its loan book is empty, or at most
+     *                   nCollectWindow + this long after E (3 months), so a book that can't empty never strands the
+     *                   claims (D-2026-11-27-1);
      *  nInsolventClaimWindow - claims close this long after E (2 years); then anyone may CLOSE the house. */
     uint32_t nSuspensionCap;
     uint32_t nCollectWindow;
     uint32_t nCollectBackstop;
     uint32_t nInsolventClaimWindow;
-    /** Withdrawal poison-row guard (v0.2.13, operator sign-off 2026-09-24:
-     *  0 on main and regtest).
+    /** Withdrawal poison-row guard (0 on every network).
      *  From this sidechain height: (a) a withdrawal object is valid only if its
      *  destination yields a standard, non-dust L1 payout under a decode that does
      *  not depend on the L1 family (CheckWithdrawalPayable) - mempool and block
@@ -168,15 +165,14 @@ struct Params {
      *  never-a-CLI-knob rule as nSettleCadence; unit tests move it through a
      *  const_cast on Params().GetConsensus(). */
     int nWithdrawalGuardHeight;
-    /** v1.0.2 (NEXT 40, docs-local/CREDIT_SIGHASH_SPEC.md): from this height both input digests of a credit
-     *  transaction (v11-17) bind its op and payload minus the payload's signature fields
-     *  (SCRIPT_VERIFY_CREDIT_BINDING). Genesis on every network (easynet bound from 600 until its v1.1.0 restart as a
-     *  fresh chain). Below it, a node takes no credit transaction into its mempool or its templates (signers always
-     *  sign the bound form). Never a CLI knob. */
+    /** docs-local/CREDIT_SIGHASH_SPEC.md: from this height both input digests of a credit transaction (v11-17) bind its
+     *  op and payload minus the payload's signature fields (SCRIPT_VERIFY_CREDIT_BINDING). Genesis (0) on every
+     *  network. Below it, a node takes no credit transaction into its mempool or its templates (signers always sign the
+     *  bound form). Never a CLI knob. */
     int nCreditBindingHeight;
     bool CreditBindingActive(int nHeight) const { return nHeight >= nCreditBindingHeight; }
-    /** Gram-notes release: the figures as a height schedule (sorted, the first at 0); a block uses the last entry at
-     *  or below its height. */
+    /** The gram-notes figures as a height schedule (sorted, the first at 0); a block uses the last entry at or below
+     *  its height. */
     std::vector<GramStep> vGramSchedule;
     const GramParams& GramAt(int nHeight) const
     {
@@ -187,24 +183,24 @@ struct Params {
         return p->p;
     }
     /** No forks (D-2026-11-05-3): the rules that waited on the sole-producer period switch on by themselves at one
-     *  time, the end of Michael's bidding (31 Oct 2027 00:00 UTC = LATER_RULES_TIME_MAIN on main), judged by the median
-     *  time past of a block's parent (LaterRuleOn, validation.h). No later release sets or moves them. Equal on every
-     *  public network, so regtest can switch each alone (-housepooltime, -dollarpooltime). LATER_RULE_NEVER = never;
-     *  0 = from genesis. (Gold B dropped nFullForfeitTime with the forfeits and reporter pay it switched on.)
+     *  time, the end of the sole producer's bidding (31 Oct 2027 00:00 UTC = LATER_RULES_TIME_MAIN on main), judged by
+     *  the median time past of a block's parent (LaterRuleOn, validation.h). No later release sets or moves them. Equal
+     *  on every public network, so regtest can switch each alone (-housepooltime, -dollarpooltime). LATER_RULE_NEVER =
+     *  never; 0 = from genesis.
      *  - nDollarPoolTime: dollar-token pools (D-2026-11-01-6 item 1).
      *  - nNotePoolTime: house note pools, tx version TRANSACTION_POOL_VERSION, every op (D-2026-10-31-8 item 9). */
     int64_t nDollarPoolTime;
     int64_t nNotePoolTime;
-    /** Gold B clocks in time (GOLD_B.md §6): the credit layer's windows count "clock blocks", 600 s each of chain active
+    /** Clocks in time (GOLD_B.md §6): the credit layer's windows count "clock blocks", 600 s each of chain active
      *  time (CChainClock), so sparse blocks don't stretch them. Regtest counts plain heights instead (true), so gates
      *  that mine N blocks keep working; the time path is covered by unit tests. */
     bool fClockIsHeight = false;
-    /** Gram-notes release (scope 7h): a chain started fresh on an L1 whose slot-130 treasury already has a history
+    /** A chain started fresh on an L1 whose slot-130 treasury already has a history
      *  credits only treasury changes in L1 blocks at or above this L1 height; the older ones belong to the chain that
-     *  ran before (a fresh chain would credit every deposit again after its withdrawals were paid). 0 = all; set on
-     *  easynet's restart on v1.1.0 (regtest: -depositstartheight). */
+     *  ran before (a fresh chain would credit every deposit again after its withdrawals were paid). 0 = all; easynet
+     *  sets it (regtest: -depositstartheight). */
     int nDepositStartL1Height;
-    /** v0.2.19 (genesis M1, Michael 2026-10-04, option A): while set, no block
+    /** While set, no block
      *  after genesis is valid and none is produced. Mainnet ships dormant so its
      *  M1 can name a real release; a later release clears it ("switches it on"),
      *  and its first blocks credit every deposit made in the meantime, in order. */

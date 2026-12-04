@@ -18,37 +18,38 @@ class CValidationState;
 class Coin;
 
 //
-// Note<->BTX liquidity pools (Phase 3.7 part 1) - the AMM core of clearing.
+// Note<->BTX liquidity pools - the AMM core of clearing.
 //
 // A pool is a constant-product (x*y=k) venue holding a house's note-units on
 // one side and base sats on the other. It is the market that prices note and
-// deposit-receipt early exits (ARCH s5A.2/s8) and carries NO FreeBank-specific
-// economics - the par-attractor / settlement layer is a separate, CM-3-gated,
-// multi-house-era increment.
+// deposit-receipt early exits and carries NO FreeBank-specific economics -
+// settlement between houses is a separate layer (settle.h).
 //
-// v1 invariants:
+// Invariants:
 // - ONE pool per house, and nPoolID == nHouseID. The id is known pre-connect,
 //   so every payload is self-contained and AddCoins self-tags (note model -
 //   never thread an id through ConnectBlock).
 // - CREATE_POOL is house-approved (M-of-N) and requires effective-Open; every
 //   other pool op is house-status-UNGATED (the pool is the secondary market -
 //   the legitimate exit from a suspended house is selling at a discount).
-// - ONE pool op per pool per block: each op binds the pool's PRIOR state
-//   byte-exact in its payload, giving deterministic payload-only undo and
-//   structurally eliminating intra-block sandwiching.
+// - ONE pool op per pool per block: ConnectBlock refuses a second op on the
+//   pool (setPoolTouched, bad-pool-multiple-ops), so there is no intra-block
+//   sandwiching. Each op also binds the pool's PRIOR state exactly in its
+//   payload, so a replayed or displaced op fails; the priors alone would not
+//   stop a second op that binds the first one's result.
 // - Custody = exactly TWO canonical pool-escrow coins after every op, at
 //   fixed vout[0] (note side, dual-tagged fNote+fPoolEscrow) and vout[1]
 //   (BTX side, fPoolEscrow). CPool records both outpoints.
 // - Pool ops NEVER mint or burn note-units (sum in == sum out), so
-//   nMintedUnits / the lambda-cap / winddown / the insolvency snapshot are
+//   nMintedUnits / the issuing cap / winddown / the insolvency snapshot are
 //   all untouched by pooling. The ONE documented exception is the terminal
 //   POOL_OP_RETIRE, which burns the residual locked-floor note-units (X) from
 //   nMintedUnits as it deletes the pool record - the teardown that lets a
 //   house that ever chartered a pool bring its liabilities to 0 and reach
-//   WINDDOWN / the whole-house final settle (design-item-28, decision 1).
+//   WINDDOWN / the whole-house final settle.
 // - Only UNDEMANDED notes (nDemandHeight == 0) may enter a pool.
 //
-// All constants PROVISIONAL (P-1) - revisit before real value.
+// All constants PROVISIONAL - revisit before real value.
 //
 
 // Pool operations carried by TRANSACTION_POOL_VERSION transactions
@@ -68,7 +69,7 @@ static const CAmount POOL_DUST_VALUE = 1000;
 static const uint64_t POOL_MIN_LIQUIDITY = 1000;
 
 // Swap fee bounds; the fee is fixed per pool at CREATE and accrues to the
-// reserves (LPs). PROVISIONAL (P-1).
+// reserves (LPs). PROVISIONAL.
 static const uint32_t POOL_FEE_BPS_MIN = 1;
 static const uint32_t POOL_FEE_BPS_MAX = 100;
 static const uint32_t POOL_FEE_BPS_DEFAULT = 30;
@@ -77,8 +78,9 @@ static const uint32_t POOL_FEE_BPS_DEFAULT = 30;
 static const size_t MAX_POOL_LP_INPUTS = 100;
 
 // Magnitude ceiling for every pool quantity (note units, sats, LP units).
-// Note units per house are bounded by the lambda cap at 3*MAX_MONEY; sats by
-// MAX_MONEY; the initial LP supply is sqrt(note*btx) < 3*MAX_MONEY. Bounding
+// Note units per house stay within MAX_MONEY (MINT and DISCOUNT check
+// HouseIssueFitsMoneyRange); sats by MAX_MONEY; the initial LP supply is
+// sqrt(note*btx) < 3*MAX_MONEY. Bounding
 // all inputs here makes the unsigned __int128 helper arithmetic provably
 // overflow-free: 3*MAX_MONEY < 2^53, so in*(10^4)*reserve < 2^(53+14+53) =
 // 2^120 < 2^128.
@@ -91,13 +93,13 @@ static const uint8_t POOL_SER_VERSION = 1;
 static const size_t MAX_POOL_PAYLOAD = 4096;
 
 /** The pool record (PoolDB, blocks/Pools/). Reserves mirror the two canonical
- * escrow coins byte-exact; every op's payload binds the prior (nNoteReserve,
- * amountBtxReserve, nLpSupply) so DisconnectBlock restores the record from the
- * payload alone (ATTEST pattern) and a second same-block op cannot connect. */
+ * escrow coins exactly; every op's payload binds the prior (nNoteReserve,
+ * amountBtxReserve, nLpSupply), so a replayed or displaced op fails. A second
+ * op on the pool in one block is refused by ConnectBlock (setPoolTouched). */
 class CPool
 {
 public:
-    uint32_t nPoolID;          // == nHouseID (v1: one pool per house)
+    uint32_t nPoolID;          // == nHouseID (one pool per house)
     uint32_t nFeeBps;          // fixed at CREATE, bounds [POOL_FEE_BPS_MIN, POOL_FEE_BPS_MAX]
     uint64_t nNoteReserve;     // X: note-units held (the fNote+fPoolEscrow coin at outNote)
     CAmount amountBtxReserve;  // Y: base sats held (the fPoolEscrow coin at outBtx)
@@ -149,9 +151,9 @@ public:
 // (NoteTransfer's vUnits precedent) so AddCoins self-tags from the payload
 // alone - in particular SWAP carries nAmountOut because the fee lives in the
 // CPool record, not the payload, so the output units could not be recomputed
-// payload-pure. ADD/REMOVE/SWAP bind the pool's PRIOR (X, Y, S) byte-exact:
-// the contextual check rejects on any mismatch, which is what makes one op
-// per pool per block self-enforcing and the undo payload-only.
+// payload-pure. ADD/REMOVE/SWAP bind the pool's PRIOR (X, Y, S) exactly:
+// the contextual check rejects on any mismatch, so a replayed or displaced op
+// fails. One op per pool per block is ConnectBlock's setPoolTouched.
 //
 
 /** CREATE: the house charters its venue (M-of-N approval, effective-Open) and
@@ -194,7 +196,7 @@ struct PoolCreate {
  * formula), optional vout[3] = note change. */
 struct PoolAddLiq {
     uint32_t nPoolID;
-    uint64_t nPriorNoteReserve;                           // X - must equal CPool byte-exact
+    uint64_t nPriorNoteReserve;                           // X - must equal CPool
     int64_t amountPriorBtxReserve;                        // Y
     uint64_t nPriorLpSupply;                              // S
     uint64_t nAddNoteUnits;
@@ -312,8 +314,8 @@ struct PoolSwap {
  * exception to "pool ops never burn units"), force-pays the floor BTX Y to
  * vout[0]=P2PKH(house.vchRedemptionDestPK), and deletes the CPool record. No
  * output is tagged (nothing re-issued). The payload carries the FULL prior
- * record (incl. nFeeBps + nCreateHeight) so DisconnectBlock rebuilds it
- * payload-only. Hybrid auth, EXACTLY ONE path populated (HouseExit dual-auth
+ * record (incl. nFeeBps + nCreateHeight), and every field must equal the CPool
+ * record, so a replayed or displaced RETIRE fails. Hybrid auth, EXACTLY ONE path populated (HouseExit dual-auth
  * precedent, but mutually exclusive - the paths carry different status
  * conditions, resolved contextually):
  *   - single-partner (insolvency liveness): nTriggerPartnerIndex + vchTriggerSig,
@@ -323,11 +325,11 @@ struct PoolSwap {
  *     vchTriggerSig empty and nTriggerPartnerIndex pinned to 0. */
 struct PoolRetire {
     uint32_t nPoolID;                                     // LEADING (== nHouseID)
-    uint64_t nPriorNoteReserve;                           // X - must equal CPool byte-exact
+    uint64_t nPriorNoteReserve;                           // X - must equal CPool
     int64_t amountPriorBtxReserve;                        // Y
     uint64_t nPriorLpSupply;                              // S - must == POOL_MIN_LIQUIDITY
-    uint32_t nFeeBps;                                     // full prior record (undo byte-exactness)
-    int32_t nCreateHeight;                                // full prior record (undo byte-exactness)
+    uint32_t nFeeBps;                                     // full prior record: must equal CPool
+    int32_t nCreateHeight;                                // full prior record: must equal CPool
     uint32_t nTriggerPartnerIndex;                        // single-partner path; 0 on the M-of-N path
     std::vector<unsigned char> vchTriggerSig;             // empty <=> M-of-N path
     std::vector<uint32_t> vApproverIndex;                 // empty <=> single-partner path; strictly ascending
@@ -407,15 +409,15 @@ bool PoolLpRedeemAmounts(uint64_t nBurnLp,
 bool PoolSwapOut(uint64_t nAmountIn, uint64_t nReserveIn, uint64_t nReserveOut,
                  uint32_t nFeeBps, uint64_t& nAmountOut);
 
-/** SHA256d over every input outpoint of tx - bound into EVERY pool sighash
- * (R-i6: bind prevouts wherever a payload signature is an authorization). */
+/** SHA256d over every input outpoint of tx. The pool sighashes don't call it:
+ * they sign CreditTxSigHash, which binds every prevout itself. */
 uint256 PoolHashPrevouts(const CTransaction& tx);
 
-uint256 PoolCreateSigHash(const CTransaction& tx, const uint256& houseID);   // Stage 0 C1: CreditTxSigHash; R5-15
-uint256 PoolAddLiqSigHash(const CTransaction& tx);   // Stage 0 C1: CreditTxSigHash
-uint256 PoolRemoveLiqSigHash(const CTransaction& tx);   // Stage 0 C1: CreditTxSigHash
-uint256 PoolSwapSigHash(const CTransaction& tx);   // Stage 0 C1: CreditTxSigHash
-uint256 PoolRetireSigHash(const CTransaction& tx, const uint256& houseID);   // Stage 0 C1: CreditTxSigHash; R5-15
+uint256 PoolCreateSigHash(const CTransaction& tx, const uint256& houseID);   // CreditTxSigHash, with the house id
+uint256 PoolAddLiqSigHash(const CTransaction& tx);   // CreditTxSigHash
+uint256 PoolRemoveLiqSigHash(const CTransaction& tx);   // CreditTxSigHash
+uint256 PoolSwapSigHash(const CTransaction& tx);   // CreditTxSigHash
+uint256 PoolRetireSigHash(const CTransaction& tx, const uint256& houseID);   // CreditTxSigHash, with the house id
 
 template <typename T>
 bool DecodePoolPayload(const std::vector<unsigned char>& vch, T& payload);

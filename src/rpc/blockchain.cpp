@@ -5,7 +5,10 @@
 
 #include <rpc/blockchain.h>
 
-#include <house.h>   // ClockAtHeight (Gold B clocks in time)
+#include <bmmcache.h>
+#include <l1sync.h>
+
+#include <house.h>   // ClockAtHeight (clocks in time, GOLD_B.md §6)
 
 #include <amount.h>
 #include <chain.h>
@@ -1235,6 +1238,21 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
             "  \"mediantime\": xxxxxx,         (numeric) median time for the current best block\n"
             "  \"verificationprogress\": xxxx, (numeric) estimate of verification progress [0..1]\n"
             "  \"initialblockdownload\": xxxx, (bool) (debug information) estimate of whether this node is in Initial Block Download mode.\n"
+            "  \"l1_synced\": true|false|null,   (bool or null) the chain-work sync test against the L1, now (not latched):\n"
+            "                                    true = no FreeBank block exists that this node lacks; false = blocks exist\n"
+            "                                    that it lacks, or one is on its way; null = it can't tell (the L1 list is\n"
+            "                                    stale, the L1 did not answer, or a block was bid for long ago and nobody\n"
+            "                                    has shown it, or the tip changed and the test is being redone: under a\n"
+            "                                    second). Never made true by anything a peer says.\n"
+            "  \"l1_sync_reason\": \"...\",        (string) why, in a few words\n"
+            "  \"l1_blocks_behind\": n,          (numeric) blocks a valid branch holds above our tip, plus bids the L1\n"
+            "                                    shows for headers we hold above it\n"
+            "  \"l1_bids_pending\": n,           (numeric) bids in the last 6 L1 blocks for blocks nobody has shown us\n"
+            "                                    yet (a block on its way)\n"
+            "  \"l1_unknown_old\": n,            (numeric) such bids older than 6 L1 blocks\n"
+            "  \"l1_unknown_oldest_depth\": n,   (numeric, if any) how many L1 blocks ago the oldest of them was\n"
+            "  \"tip_anchor_age\": n,            (numeric) seconds since our tip's L1 block (no new FreeBank block for that long)\n"
+            "  \"tip_anchor_depth\": n,          (numeric, if known) L1 blocks after our tip's L1 block\n"
             "  \"size_on_disk\": xxxxxx,       (numeric) the estimated size of the block and undo files on disk\n"
             "  \"pruned\": xx,                 (boolean) if the blocks are subject to pruning\n"
             "  \"pruneheight\": xxxxxx,        (numeric) lowest-height complete block stored (only present if pruning is enabled)\n"
@@ -1277,8 +1295,8 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("chain",                 Params().NetworkIDString());
     obj.pushKV("dormant",               Params().GetConsensus().fChainDormant);
-    // Gram-notes release: notes, bills, deposits and gold tokens count milligrams of gold, from genesis on every
-    // network this build runs (older builds: absent, and their notes count sats of sECX).
+    // Notes, bills, deposits and gold tokens count milligrams of gold, from genesis on every network this build runs
+    // (older builds: absent, and their notes count sats of sECX).
     obj.pushKV("note_unit",             "mg");
     // House note pools (createpool, swapnote, ...) are closed while one producer is the only one (D-2026-10-31-8 item
     // 9); token pools are open. No forks (D-2026-11-05-3): the later rules switch on by themselves at one time,
@@ -1300,6 +1318,30 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
     obj.pushKV("mediantime",            (int64_t)chainActive.Tip()->GetMedianTimePast());
     obj.pushKV("verificationprogress",  GuessVerificationProgress(Params().TxData(), chainActive.Tip()));
     obj.pushKV("initialblockdownload",  IsInitialBlockDownload());
+    {
+        L1SyncResult r;
+        const bool fHave = GetL1SyncResult(r);
+        const CBlockIndex* tip = chainActive.Tip();
+        // A result for another tip (the tip moved, the thread not yet back: under 250 ms) shows null, never that
+        // tip's answer (security 12-04)
+        const bool fForTip = fHave && r.hashTip == tip->GetBlockHash();
+        if (fForTip && r.state != L1SyncState::CANT_TELL)
+            obj.pushKV("l1_synced", r.state == L1SyncState::SYNCED);
+        else
+            obj.pushKV("l1_synced", NullUniValue);
+        obj.pushKV("l1_sync_reason", !fHave ? std::string("not checked yet") :
+                                     !fForTip ? std::string("the tip changed; checking again") : r.strReason);
+        obj.pushKV("l1_blocks_behind", fHave ? r.counts.nBlocksBehind : 0);
+        obj.pushKV("l1_bids_pending", fHave ? r.counts.nBidsPending : 0);
+        obj.pushKV("l1_unknown_old", fHave ? r.counts.nUnknownOld : 0);
+        if (fHave && r.counts.nOldestUnknownPos >= 0) {
+            const int nListTipPos = bmmCache.GetCachedBlockCount() - 1;
+            obj.pushKV("l1_unknown_oldest_depth", std::max<int64_t>(0, nListTipPos - r.counts.nOldestUnknownPos));
+        }
+        obj.pushKV("tip_anchor_age", std::max<int64_t>(0, GetTime() - tip->GetBlockTime()));
+        if (fForTip && r.nTipAnchorDepth >= 0)
+            obj.pushKV("tip_anchor_depth", r.nTipAnchorDepth);
+    }
     obj.pushKV("size_on_disk",          CalculateCurrentUsage());
     obj.pushKV("pruned",                fPruneMode);
     if (fPruneMode) {
@@ -1504,9 +1546,9 @@ UniValue preciousblock(const JSONRPCRequest& request)
     if (request.fHelp || request.params.size() != 1)
         throw std::runtime_error(
             "preciousblock \"blockhash\"\n"
-            "\nTreats a block as if it were received before others with the same work.\n"
-            "\nA later preciousblock call can override the effect of an earlier one.\n"
-            "\nThe effects of preciousblock are not retained across restarts.\n"
+            "\nKept for compatibility; it changes nothing on FreeBank (CR1-28). FreeBank ranks chains by height, then by\n"
+            "which was received first, so there is no equal-work tie for it to break: it only runs the usual\n"
+            "best-chain step again. To change which chain the node follows, use invalidateblock and reconsiderblock.\n"
             "\nArguments:\n"
             "1. \"blockhash\"   (string, required) the hash of the block to mark as precious\n"
             "\nResult:\n"
@@ -1862,8 +1904,8 @@ UniValue getblockstats(const JSONRPCRequest& request)
         pindex = it->second;
         // A stale block (not in the active chain) is served when its data and
         // undo are on disk, as Core v22 does: the undo of a disconnected block
-        // stays on disk, and the explorer indexes stale blocks. (M5 spec §1;
-        // v0.17's "Block is not in chain" check is deliberately not ported.)
+        // stays on disk, and the explorer indexes stale blocks. (Core v0.17's
+        // "Block is not in chain" check is deliberately not ported.)
     }
 
     assert(pindex != nullptr);

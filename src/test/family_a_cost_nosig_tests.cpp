@@ -43,6 +43,7 @@
 #include <script/standard.h>
 #include <test/sidechain_test_util.h>
 #include <test/test_bitcoin.h>
+#include <test/sidedb_test_access.h>
 #include <txdb.h>
 #include <txmempool.h>
 #include <util.h>
@@ -248,8 +249,8 @@ BOOST_AUTO_TEST_CASE(family_a_cost_nosig_bill_claim_escrow_only)
     const COutPoint escrow = NewOutPoint();
     bill.outEscrow = escrow;
     bill.outTitle = NewOutPoint();
-    BOOST_REQUIRE(pbilltree->WriteBills({bill}));
-    BOOST_REQUIRE(pbilltree->WriteLastBillID(1));
+    BOOST_REQUIRE(SideDBTestAccess::WriteBills(*pbilltree, {bill}));
+    BOOST_REQUIRE(SideDBTestAccess::WriteLastBillID(*pbilltree, 1));
     Coin c(CTxOut(bill.amountEscrow, BillEscrowScript(bill.billID)), 1, false, false, false, uint256());
     c.SetBill(true, bill.nBillID);
     pcoinsTip->AddCoin(escrow, std::move(c), false);
@@ -337,7 +338,7 @@ BOOST_AUTO_TEST_CASE(family_a_cost_nosig_preauth_discharge_custody_only)
     partner.amountPledge = COIN;
     partner.status = HOUSE_PARTNER_ACTIVE;
     house.vPartner.push_back(partner);
-    BOOST_REQUIRE(phousetree->WriteHouse(house));
+    BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
 
     const CScript scriptPayout = NsP2PKH(0x77);
     const std::vector<unsigned char> vchPayout(scriptPayout.begin(), scriptPayout.end());

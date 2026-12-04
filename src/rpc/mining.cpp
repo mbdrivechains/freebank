@@ -124,6 +124,41 @@ protected:
     }
 };
 
+// Upstream's submitheader (Core 0.18). The header goes through ProcessNewBlockHeaders as a peer's would, so the BMM
+// header checks apply; it is held without its block (the chain-work gates use it to hold a withheld block's header).
+UniValue submitheader(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() != 1)
+        throw std::runtime_error(
+            "submitheader \"hexdata\"\n"
+            "\nDecode the given hexdata as a header and submit it as a candidate chain tip if valid.\n"
+            "Throws when the header is invalid.\n"
+            "\nArguments:\n"
+            "1. \"hexdata\"        (string, required) the hex-encoded block header data\n"
+            "\nResult:\n"
+            "None\n"
+            "\nExamples:\n"
+            + HelpExampleCli("submitheader", "\"aabbcc\"")
+            + HelpExampleRpc("submitheader", "\"aabbcc\"")
+        );
+
+    CBlockHeader h;
+    if (!DecodeHexBlockHeader(h, request.params[0].get_str()))
+        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Block header decode failed");
+    {
+        LOCK(cs_main);
+        if (!mapBlockIndex.count(h.hashPrevBlock))
+            throw JSONRPCError(RPC_VERIFY_ERROR, "Must submit previous header (" + h.hashPrevBlock.GetHex() + ") first");
+    }
+
+    CValidationState state;
+    ProcessNewBlockHeaders({h}, state, Params());
+    if (state.IsValid()) return NullUniValue;
+    if (state.IsError())
+        throw JSONRPCError(RPC_VERIFY_ERROR, FormatStateMessage(state));
+    throw JSONRPCError(RPC_VERIFY_ERROR, state.GetRejectReason());
+}
+
 UniValue estimatefee(const JSONRPCRequest& request)
 {
     throw JSONRPCError(RPC_METHOD_DEPRECATED, "estimatefee was removed in v0.17.\n"
@@ -312,6 +347,7 @@ static const CRPCCommand commands[] =
     { "mining",             "getmininginfo",          &getmininginfo,          {} },
     { "mining",             "getinclusionlog",        &getinclusionlog,        {"count"} },
     { "mining",             "prioritisetransaction",  &prioritisetransaction,  {"txid","dummy","fee_delta"} },
+    { "mining",             "submitheader",           &submitheader,           {"hexdata"} },
 
     { "hidden",             "estimatefee",            &estimatefee,            {} },
     { "util",               "estimatesmartfee",       &estimatesmartfee,       {"conf_target", "estimate_mode"} },

@@ -8,6 +8,8 @@
 #endif
 
 #include <init.h>
+
+#include <l1sync.h>
 #include <notices.h>
 
 #include <addrman.h>
@@ -75,10 +77,10 @@
 bool fFeeEstimatesInitialized = false;
 bool fMainchainIdentityMismatch = false;
 
-/** v0.2.17 D5: the enforcer was not verified at startup (unreachable or still
+/** The enforcer was not verified at startup (unreachable or still
  *  syncing). MaybeVerifyEnforcer checks it on first contact. */
 static std::atomic<bool> g_fEnforcerUnverified{false};
-/** v0.2.19: the enforcer's identity is pinned (enforcer transport, checked at
+/** The enforcer's identity is pinned (enforcer transport, checked at
  *  startup), so MaybeVerifyEnforcer re-checks it while running. */
 static std::atomic<bool> g_fEnforcerPinned{false};
 
@@ -91,10 +93,10 @@ static void RefuseEnforcer(const std::string& strWhy)
     StartShutdown();
 }
 
-/** v0.2.25: the identity check MaybeVerifyEnforcer repeats. With no REST
+/** The identity check MaybeVerifyEnforcer repeats. With no REST
  *  endpoint the enforcer is checked against the pin by itself
  *  (ProbeMainchainEnforcerOnly); with one, against the REST node
- *  (ProbeEnforcerIdentity), as before. */
+ *  (ProbeEnforcerIdentity). */
 static EnforcerIdentity CheckEnforcerIdentity(std::string& strDetail)
 {
     if (gArgs.GetArg("-mainchainrest", DEFAULT_MAINCHAIN_REST).empty()) {
@@ -106,10 +108,10 @@ static EnforcerIdentity CheckEnforcerIdentity(std::string& strDetail)
     return ProbeEnforcerIdentity(strDetail);
 }
 
-/** v0.2.17 D5 (every 30 s): verify an enforcer that could not be verified at
- *  startup, as startup would have: its identity (a mismatch must persist, as
- *  over startup's 60 s window), then its settings (D2). Before, a node started
- *  while its enforcer was down never checked it. */
+/** Every 30 s: verify an enforcer that could not be verified at startup, as
+ *  startup would have: its identity (a mismatch must persist, as over
+ *  startup's 60 s window), then its BIP300 settings, so a node started while
+ *  its enforcer was down still checks it. */
 static void MaybeVerifyEnforcer()
 {
     static int nMismatch = 0;
@@ -117,7 +119,7 @@ static void MaybeVerifyEnforcer()
     if (!g_fEnforcerUnverified) {
         if (!g_fEnforcerPinned)
             return;
-        // v0.2.19 (C6 a7-pin-fails-open-and-is-boot-only): a verified enforcer
+        // A verified enforcer
         // is checked again every 10 minutes (20 ticks), so a later swap to an
         // enforcer on another L1 is caught. While it disagrees: every tick, its
         // answers held (SetL1AnswersHeld), and 12 in a row (6 min) shut the node
@@ -286,6 +288,7 @@ void Shutdown()
     StopREST();
     StopRPC();
     StopHTTPServer();
+    ReleaseMiningKey();   // while the wallets (and the chainstate it reads) still exist
 #ifdef ENABLE_WALLET
     FlushWallets();
 #endif
@@ -311,6 +314,7 @@ void Shutdown()
 
     // Write the BMM cache to disk
     DumpBMMCache();
+    DumpBMMBids();
 
     // Write the users WithdrawalID cache to disk
     DumpWithdrawalIDCache();
@@ -360,6 +364,7 @@ void Shutdown()
         phousetree.reset();
         ppooltree.reset();
         punitsdb.reset();
+        psidedbroot.reset();   // after its views
     }
 #ifdef ENABLE_WALLET
     StopWallets();
@@ -458,6 +463,7 @@ std::string HelpMessage(HelpMessageMode mode)
     if (showDebug) {
         strUsage += HelpMessageOpt("-dbbatchsize", strprintf("Maximum database write batch size in bytes (default: %u)", nDefaultDbBatchSize));
     }
+    strUsage += HelpMessageOpt("-sidedbundodepth=<n>", strprintf("Keep the house, bill and pool undo records of the last <n> blocks; a reorg deeper than that is refused (-reindex recovers). 0 keeps all (default: %u)", DEFAULT_SIDEDB_UNDO_DEPTH));
     strUsage += HelpMessageOpt("-dbcache=<n>", strprintf(_("Set database cache size in megabytes (%d to %d, default: %d)"), nMinDbCache, nMaxDbCache, nDefaultDbCache));
     strUsage += HelpMessageOpt("-debuglogfile=<file>", strprintf(_("Specify location of debug log file. Relative paths will be prefixed by a net-specific datadir location. (default: %s)"), DEFAULT_DEBUGLOGFILE));
     if (showDebug)
@@ -560,8 +566,9 @@ std::string HelpMessage(HelpMessageMode mode)
         strUsage += HelpMessageOpt("-dollarpooltime=<t>", "Median time from which dollar-token pools are open (regtest-only; 0 = from genesis; default: never)");
         strUsage += HelpMessageOpt("-realclock", "Count Gold B's windows (swap deadlines, cures, 30/90-day highs, ramps) on the real chain clock - 600 s of active time per clock block, from block median times - as public networks do, instead of in blocks (regtest-only test hook; move time with setmocktime)");
         strUsage += HelpMessageOpt("-maxmempoolbytes=<n>", "Keep the transaction memory pool below <n> bytes, overriding -maxmempool (regtest-only test hook)");
-        strUsage += HelpMessageOpt("-testcrashpoint=<name>[@<height>]", "Exit at once, without flushing, right after the named side-DB commit: disconnect-after-<db> or connect-after-<db>, <db> one of sidechain, units, pool, house, bill; with @<height>, only at the block of that height, else at the first hit (regtest-only test hook)");
+        strUsage += HelpMessageOpt("-testcrashpoint=<name>[@<height>]", "Exit at once, without flushing, at the named side-DB point: connect-before-sidedb (the block's side-DB batch staged, not committed), connect-after-sidedb or disconnect-after-sidedb (right after the one side-DB commit or restore). The per-DB names from before refactor 2, connect-after-<db> (<db> one of sidechain, bill, redo, house, units, pool) and disconnect-after-<db> (sidechain, units, pool, house, bill), are aliases of the point after the one commit or restore. connect-sidedb-throw and disconnect-sidedb-throw do not exit: the one side-DB commit or restore throws, as a disk error does (CR1-7). With @<height>, only at the block of that height, else at the first hit (regtest-only test hook)");
         strUsage += HelpMessageOpt("-replaylog", "Write FBREJ (each op's verdict), FBDBH (side-DB hashes after each block connect, disconnect and replay), FBEVICT (tip-change evictions) and FBTPL (each template's txids) lines to replay.log in the data directory, for the record/replay harness (regtest-only test hook)");
+        strUsage += HelpMessageOpt("-replaylogbymeaning=<n>", "With -replaylog, the form of FBDBH's hashes and counts, as getsidedbhashes <n> gives them: 1 (or the bare switch) leaves out the bill and house last-id record while it holds 0; 2 also leaves out the bookkeeping records refactor step 3 changes (house N and u, bill u and r, pool u); 4 (RF-6) as 2, with each house record as master's v15 bytes and house O and P left out; 0 byte for byte (regtest-only test hook)");
         strUsage += HelpMessageOpt("-pegbundlewindow=<n>", strprintf("The withdrawal-bundle guard reads the L1 withdrawal events of only the last <n> L1 blocks (regtest-only test hook; default: %d)", PEG_BUNDLE_WINDOW_DEFAULT));
         strUsage += HelpMessageOpt("-dormant=<0|1>", "Run the chain dormant (no block after genesis), as FreeBank mainnet ships (regtest-only)");
         strUsage += HelpMessageOpt("-memberopguard=0", "Let a second member op for a house into the mempool, to test the block rule (regtest-only)");
@@ -651,7 +658,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-minwithdrawal=<n>", strprintf(_("Minimum number of pending withdrawals before this node forms a withdrawal bundle (policy, not consensus; default: %u). Set 1 to bundle a lone withdrawal."), DEFAULT_MIN_WITHDRAWAL_CREATE_BUNDLE));
     strUsage += HelpMessageOpt("-attestcadence=<n>", _("Regtest only: override the house reserve-attestation cadence in blocks (default: 144; integration-gate knob)"));
     strUsage += HelpMessageOpt("-housefailfast", _("Regtest only when disabled: set 0 to bypass the wallet's one-op-per-house fail-fast so ops reach ATMP (integration-gate knob; changes WHICH LAYER refuses, never whether it is refused - consensus is untouched; default: 1)"));
-    strUsage += HelpMessageOpt("-rampperiod=<n>", _("Regtest only: override the escrow ramp period in clock blocks (default: 1 on regtest; integration-gate knob, S1X-65's TOPUP merge)"));
+    strUsage += HelpMessageOpt("-rampperiod=<n>", _("Regtest only: override the escrow ramp period in clock blocks (default: 1 on regtest; integration-gate knob for a TOPUP merging into a young tranche)"));
     strUsage += HelpMessageOpt("-stressedwindow=<n>", _("Regtest only: override the Stressed->Insolvent window in blocks (default: 1008; integration-gate knob)"));
     strUsage += HelpMessageOpt("-diskformatversion=<n>", _("Regtest only: write and demand this on-disk undo/coins record format version (default: compiled-in; exists so the format gate itself can be tested)"));
 
@@ -783,6 +790,14 @@ void ThreadImport(std::vector<fs::path> vImportFiles)
                 break; // This error is logged in OpenBlockFile
             LogPrintf("Reindexing block file blk%05u.dat...\n", (unsigned int)nFile);
             LoadExternalBlockFile(chainparams, file, &pos);
+            // CR1-10: an import the L1 stopped (its AbortNode) or a user stop leaves the reindex flag set, so the next
+            // start continues it (skipping the blocks it has). Clearing it here ended the import "finished" with the
+            // chain cut short and the rest of the blk files never indexed. Upstream 0.17's shape.
+            if (ShutdownRequested()) {
+                LogPrintf("Reindexing stopped before the end (at blk%05u.dat): a shutdown was requested. The next start "
+                          "continues it.\n", (unsigned int)nFile);
+                return;
+            }
             nFile++;
         }
         pblocktree->WriteReindexing(false);
@@ -800,6 +815,13 @@ void ThreadImport(std::vector<fs::path> vImportFiles)
             fs::path pathBootstrapOld = GetDataDir() / "bootstrap.dat.old";
             LogPrintf("Importing bootstrap.dat...\n");
             LoadExternalBlockFile(chainparams, file);
+            // CR1-10 (security 12-04 nit): an import the L1 or a user stopped keeps bootstrap.dat, so the next start
+            // imports it again (the blocks it has are skipped)
+            if (ShutdownRequested()) {
+                LogPrintf("Importing bootstrap.dat stopped before the end: a shutdown was requested. The next start "
+                          "imports it again.\n");
+                return;
+            }
             RenameOver(pathBootstrap, pathBootstrapOld);
         } else {
             LogPrintf("Warning: Could not open bootstrap file %s\n", pathBootstrap.string());
@@ -812,6 +834,12 @@ void ThreadImport(std::vector<fs::path> vImportFiles)
         if (file) {
             LogPrintf("Importing blocks file %s...\n", path.string());
             LoadExternalBlockFile(chainparams, file);
+            // CR1-10 (security 12-04 nit): stop between files on a shutdown request, as the reindex does
+            if (ShutdownRequested()) {
+                LogPrintf("Importing blocks file %s stopped before the end: a shutdown was requested. Start again "
+                          "with the same -loadblock to finish it.\n", path.string());
+                return;
+            }
         } else {
             LogPrintf("Warning: Could not open blocks file %s\n", path.string());
         }
@@ -819,13 +847,48 @@ void ThreadImport(std::vector<fs::path> vImportFiles)
 
     // scan for better chains in the block chain database, that are not yet connected in the active best chain
     CValidationState state;
-    if (!ActivateBestChain(state, chainparams)) {
-        // Any error stops the node here. Staying up on an L1 blip (N12) waits
-        // for errors tagged as L1-unknown: ConnectBlock also returns a bare
-        // state.Error for DB-write failures that do not call AbortNode.
-        LogPrintf("Failed to connect best block (%s)\n", FormatStateMessage(state));
-        StartShutdown();
-        return;
+    // After an unclean stop the best block's BMM can sit in an L1
+    // block the L1 has not reached yet (its node lost its last blocks, or has no peers), or the L1 can't answer yet
+    // about a peg event a block carries (l1-unknown, CR2-9: a deposit, bundle mark or shortfall). That is a wait, not a fault:
+    // the node stays up, says so (log and getnetworkinfo/getblockchaininfo "warnings"), and retries, backing off to
+    // 10 s; each try asks the L1 again (the BMM check refreshes the cache). Any other error stops the node:
+    // ConnectBlock also returns a bare state.Error for DB-write failures that do not call AbortNode.
+    // The BMM check's own import wait (g_nImportL1WaitTries x 5 s) runs inside ConnectBlock, under cs_main, so RPC
+    // would hang through it (5 min, then the node stops): here each try asks the L1 once and the waiting happens out
+    // here, outside the lock. Restored on every way out (-reindex and -loadblock above keep their wait).
+    struct ImportL1WaitOnce {
+        const int nSaved;
+        ImportL1WaitOnce() : nSaved(g_nImportL1WaitTries.exchange(1)) {}
+        ~ImportL1WaitOnce() { g_nImportL1WaitTries = nSaved; }
+    } importL1WaitOnce;
+    int64_t nBackoff = 1;
+    bool fWaiting = false;
+    std::string strWaitWarning;
+    while (!ActivateBestChain(state, chainparams)) {
+        if (ShutdownRequested())
+            return;
+        if (!IsL1WaitReason(state.GetRejectReason())) {   // bmm-unknown, or l1-unknown for a peg event (CR2-9)
+            LogPrintf("Failed to connect best block (%s)\n", FormatStateMessage(state));
+            StartShutdown();
+            return;
+        }
+        if (!fWaiting) {
+            fWaiting = true;
+            LogPrintf("Waiting for the L1: %s. The node stays up and retries.\n", state.GetRejectReason());
+            strWaitWarning = strprintf(_("Waiting for the L1 (mainchain) to catch up: %s"), state.GetRejectReason());
+            SetMiscWarning(strWaitWarning);
+        }
+        const int64_t nRetry = GetTime() + nBackoff;
+        while (GetTime() < nRetry && !ShutdownRequested())
+            MilliSleep(200);
+        if (ShutdownRequested())
+            return;
+        nBackoff = std::min<int64_t>(nBackoff * 2, 10);
+        state = CValidationState();
+    }
+    if (fWaiting) {
+        LogPrintf("The L1 caught up: the best block is connected\n");
+        ClearMiscWarningIf(strWaitWarning);
     }
 
     if (gArgs.GetBoolArg("-stopafterblockimport", DEFAULT_STOPAFTERBLOCKIMPORT)) {
@@ -1101,7 +1164,7 @@ bool AppInitParameterInteraction()
     const std::string strMainchainTransport = gArgs.GetArg("-mainchaintransport", DefaultMainchainTransport());
     if (!IsValidL1Transport(strMainchainTransport))
         return InitError(strprintf(_("Unknown -mainchaintransport value '%s' (expected: jsonrpc or enforcer)"), strMainchainTransport));
-    // UR5-11 (Michael 2026-11-11 "yes", security's question): the JSON-RPC transport (BitcoinX's RPCs) is kept, for
+    // The JSON-RPC transport (BitcoinX's RPCs) is kept, for
     // regtest only. On a public network it would be a second, separately built reader of consensus L1 data (deposits,
     // payouts, BMM) beside the enforcer's, and two readers can credit differently and split the chain.
     if (strMainchainTransport == "jsonrpc" && chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
@@ -1109,20 +1172,18 @@ bool AppInitParameterInteraction()
     const std::string strEnforcerTransport = gArgs.GetArg("-enforcertransport", DEFAULT_ENFORCER_TRANSPORT);
     if (!IsValidEnforcerTransport(strEnforcerTransport))
         return InitError(strprintf(_("Unknown -enforcertransport value '%s' (expected: connect or grpcurl)"), strEnforcerTransport));
-    // The enforcer transport verifies deposits over the mainchain REST endpoint,
-    // separately from the enforcer gRPC connection. A node with the gRPC
-    // connection but no working REST follows empty blocks fine, then REJECTS
-    // the first deposit-bearing block (VerifyDeposit fails closed) and silently
-    // forks off the network. Fail loud at startup instead: require the endpoint
-    // to be set AND answering. Probe with retries — orchestrated installs
-    // (BitWindow) start the mainchain node moments before this one, so tolerate
-    // its RPC/REST warm-up.
+    // A mainchain REST endpoint, when set, must answer at startup: it is the
+    // L1 identity pin's source (the enforcer's pin is checked against it), and
+    // the builder reads each deposit's tx from its L1 block over it. Fail loud
+    // at startup instead of running against an unknown L1. Probe with retries —
+    // orchestrated installs (BitWindow) start the mainchain node moments before
+    // this one, so tolerate its RPC/REST warm-up.
     //
-    // v0.2.25: -mainchainrest= (empty) runs with the enforcer alone, no eCash
-    // node (the app's demo light mode). Block checks never needed REST since
-    // v0.2.19: deposits are checked against the enforcer's peg events
-    // (CheckDepositWithL1). The identity checks then ask the enforcer
-    // (ProbeMainchainEnforcerOnly), and this node builds no deposits.
+    // -mainchainrest= (empty) runs with the enforcer alone, no eCash node (the
+    // app's demo light mode). Block checks need no REST: deposits are checked
+    // against the enforcer's peg events (CheckDepositWithL1). The identity
+    // checks then ask the enforcer (ProbeMainchainEnforcerOnly), and this node
+    // builds no deposits.
     if (strMainchainTransport == "enforcer") {
         const std::string strMainchainRest = gArgs.GetArg("-mainchainrest", DEFAULT_MAINCHAIN_REST);
         const bool fNoRest = strMainchainRest.empty();
@@ -1131,8 +1192,8 @@ bool AppInitParameterInteraction()
                       "this node adds no deposits to the blocks it builds\n");
         std::string strProbeError;
         bool fRestUp = false, fWrongL1 = false;
-        // UR5-9 (plain v1.2.2): one 60 s budget for all the retries, so the "after 60s of retries" below is true. Each
-        // probe can itself wait up to 60 s on a black-holed endpoint, so twelve fixed retries could block ~13 min.
+        // One 60 s budget for all the retries, so the "after 60s of retries" below is true. Each probe can itself
+        // wait up to 60 s on a black-holed endpoint, so twelve fixed retries could block ~13 min.
         const int64_t nProbeDeadline = GetTimeMillis() + 60 * 1000;
         for (int i = 0; !fRestUp && !fWrongL1 && (i == 0 || GetTimeMillis() + 5000 < nProbeDeadline); i++) {
             if (i > 0) MilliSleep(5000);
@@ -1149,13 +1210,13 @@ bool AppInitParameterInteraction()
             return InitError(strProbeError);
         if (!fRestUp)
             return InitError(strprintf(_("%s (after 60s of retries). The mainchain node must run with "
-                                         "-rest -txindex, reachable at -mainchainrest=<host:port>. Without "
-                                         "it this node would reject deposit-bearing blocks and fork off the "
-                                         "network."), strProbeError));
+                                         "-rest -txindex, reachable at -mainchainrest=<host:port>: it is where this node "
+                                         "checks which L1 it reads and reads the deposits for the blocks it builds. "
+                                         "To run with the enforcer alone, set -mainchainrest= (empty)."), strProbeError));
 
-        // A7 #4: outside regtest an L1 identity pin is MANDATORY, and the gRPC
+        // Outside regtest an L1 identity pin is MANDATORY, and the gRPC
         // enforcer identity pin below is TRANSITIVE on it. Without one, both
-        // pins degrade to reachability-only - exactly the 2026-07-28 gap. Two
+        // pins degrade to reachability-only: any L1 that answers passes. Two
         // pins exist because two L1 families exist: a signet is identified by
         // its signet_challenge (two custom signets share chain name AND genesis);
         // a mainnet-family L1 (eCash alphanet/beta/mainnet, real Bitcoin) has no
@@ -1172,7 +1233,7 @@ bool AppInitParameterInteraction()
                                "apart - the 2026-07-28 wrong-L1 failure. The gRPC enforcer identity check "
                                "is transitive on this pin."));
 
-        // A7: gRPC ENFORCER identity pin. The REST pin above proves the REST
+        // gRPC ENFORCER identity pin. The REST pin above proves the REST
         // node's identity; this proves the ENFORCER (a separate channel carrying
         // BMM + peg data) indexes the SAME L1, by asserting its chain tip is a
         // block on that REST node's active chain. Debounced across the same
@@ -1223,7 +1284,7 @@ bool AppInitParameterInteraction()
                               "unreachable or still syncing); continuing. It is checked again when "
                               "it first answers, and this node shuts down then if it is wrong."));
 
-            // v0.2.17 D2: the enforcer's BIP300 settings come from its command
+            // The enforcer's BIP300 settings come from its command
             // line; a wrong preset gives other "paid"/"failed" events than
             // everyone else's, and this node would split off.
             std::string strSettings;
@@ -1235,8 +1296,8 @@ bool AppInitParameterInteraction()
                                              "enforcer with this network's --network-preset. Refusing to start."),
                                            strSettings));
             }
-            // v0.2.17 D5: not checked now, checked on first contact; v0.2.19:
-            // its BMM and peg answers held until then
+            // Not checked now, checked on first contact; its BMM and peg
+            // answers held until then
             g_fEnforcerUnverified = settings != EnforcerSettingsCheck::OK;
             SetL1AnswersHeld(g_fEnforcerUnverified);
         }
@@ -1245,7 +1306,7 @@ bool AppInitParameterInteraction()
     if (strMainchainTransport == "enforcer") {
         LogPrintf("Using enforcer transport: %s (-enforceraddr %s)\n", strEnforcerTransport, gArgs.GetArg("-enforceraddr", "127.0.0.1:50051"));
 
-        // v0.2.17 D6: the enforcer and eCash node links have no password and
+        // The enforcer and eCash node links have no password and
         // no encryption: whoever answers there decides what this node believes
         // about eCash. BitAssets allowed its mainchain node on this machine only.
         for (const char* pszArg : {"-enforceraddr", "-mainchainrest"}) {
@@ -1271,9 +1332,9 @@ bool AppInitParameterInteraction()
     if (!gArgs.GetBoolArg("-housefailfast", true) &&
             chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
         return InitError(_("-housefailfast=0 is a regtest-only integration-gate knob."));
-    // v0.2.18: the deferral window is gone (a suspension has no end date), so
-    // its regtest knob is refused loudly rather than silently ignored - a gate
-    // that still passes it is testing a rule that no longer exists.
+    // There is no deferral window (a suspension has no end date), so
+    // -deferwindow is refused loudly rather than silently ignored: a gate
+    // that passes it would be testing a rule that does not exist.
     if (gArgs.IsArgSet("-deferwindow"))
         return InitError(_("-deferwindow is retired (v0.2.18: a suspension can't be extended; a suspended house becomes "
                            "insolvent by silence (nDeferSilenceWindow) or after nSuspensionCap, 12 months)."));
@@ -1292,7 +1353,7 @@ bool AppInitParameterInteraction()
             LogPrintf("REGTEST override: attest cadence %u, stressed window %u\n",
                       HOUSE_ATTEST_CADENCE, HOUSE_STRESSED_WINDOW);
     }
-    if (gArgs.IsArgSet("-rampperiod")) {   // S1X-65 (D-2026-11-29-1): a gate's way to a TOPUP merge
+    if (gArgs.IsArgSet("-rampperiod")) {   // D-2026-11-29-1: a gate's way to a TOPUP merge
         if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
             return InitError(_("-rampperiod is a regtest-only test override; on other networks it is fixed by network consensus."));
         const int64_t nRamp = gArgs.GetArg("-rampperiod", (int64_t)1);
@@ -1319,7 +1380,7 @@ bool AppInitParameterInteraction()
         LogPrintf("REGTEST override: on-disk record format version %d\n", nDiskFormatVersion);
     }
 
-    // v0.2.17 port guard: -rpcallowip without -rpcbind binds RPC on 0.0.0.0/::
+    // Port guard: -rpcallowip without -rpcbind binds RPC on 0.0.0.0/::
     // (httpserver.cpp HTTPBindAddresses). Refuse outside regtest.
     if (gArgs.GetBoolArg("-server", false)) {
         const std::string strExposure = RPCBindExposureError(gArgs.IsArgSet("-rpcallowip"),
@@ -1418,6 +1479,11 @@ bool AppInitParameterInteraction()
     if (nPruneArg < 0) {
         return InitError(_("Prune cannot be configured with a negative value."));
     }
+    // Refactor 2 (security's change 3): the start-up roll-back of the coins to the side DBs' block reads block and undo
+    // files up to -sidedbundodepth blocks back, and a -reindex reads every block: no pruning.
+    if (nPruneArg != 0)
+        return InitError(_("-prune is not supported: the side DBs need every block (their start-up roll-back reads the "
+                           "last -sidedbundodepth blocks' data, and -reindex reads them all)."));
     nPruneTarget = (uint64_t) nPruneArg * 1024 * 1024;
     if (nPruneArg == 1) {  // manual pruning: -prune=1
         LogPrintf("Block pruning enabled.  Use RPC call pruneblockchain(height) to manually prune block and undo files.\n");
@@ -1494,6 +1560,11 @@ bool AppInitParameterInteraction()
         return InitError("unknown rpcserialversion requested.");
 
     nMaxTipAge = gArgs.GetArg("-maxtipage", GetDefaultMaxTipAge(chainparams.NetworkIDString()));
+    // CR1-14: the IBD exit is the chain-work sync test from here on (l1sync.cpp), set before any block loads
+    L1SyncStartTracking();
+    if (gArgs.IsArgSet("-maxtipage"))
+        LogPrintf("-maxtipage is set but no longer decides when initial block download ends (the chain-work sync test "
+                  "against the L1 does); it is ignored\n");
 
     fEnableReplacement = gArgs.GetBoolArg("-mempoolreplacement", DEFAULT_ENABLE_REPLACEMENT);
     if ((!fEnableReplacement) && gArgs.IsArgSet("-mempoolreplacement")) {
@@ -1504,7 +1575,7 @@ bool AppInitParameterInteraction()
         fEnableReplacement = (std::find(vstrReplacementModes.begin(), vstrReplacementModes.end(), "fee") != vstrReplacementModes.end());
     }
 
-    // v0.2.19: -memberopguard=0 lets a second member op for a house into the
+    // -memberopguard=0 lets a second member op for a house into the
     // mempool, so a gate can show the block rule (one per house per block)
     // refuse it. Regtest only.
     if (gArgs.IsArgSet("-memberopguard") && chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
@@ -1513,15 +1584,15 @@ bool AppInitParameterInteraction()
     // show the block rule (bad-house-rate-multiple-ops) refuse it.
     if (gArgs.IsArgSet("-rateopguard") && chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
         return InitError(_("-rateopguard may only be set on regtest."));
-    // Stage 0 rule B2: -tokenslotguard=0 lets a second op in one token slot into the mempool, so a gate can show the
+    // -tokenslotguard=0 lets a second op in one token slot into the mempool, so a gate can show the
     // template skip it (and a block holding both refused, bad-blk-token-slot).
     if (gArgs.IsArgSet("-tokenslotguard") && chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
         return InitError(_("-tokenslotguard may only be set on regtest."));
-    // S2X-1: -mintpendingguard=0 lets MINTs past a token's room pool together, so a gate can show the template skip alone.
+    // -mintpendingguard=0 lets MINTs past a token's room pool together, so a gate can show the template skip alone.
     if (gArgs.IsArgSet("-mintpendingguard") && chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
         return InitError(_("-mintpendingguard may only be set on regtest."));
 
-    // v0.2.19 (genesis M1): -dormant=0|1 is a regtest-only gate knob. On
+    // -dormant=0|1 is a regtest-only gate knob. On
     // mainnet the dormancy is consensus, cleared only by a later release.
     if (gArgs.IsArgSet("-dormant")) {
         if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
@@ -1534,8 +1605,8 @@ bool AppInitParameterInteraction()
                   "switches it on. Deposits to slot %u made meanwhile are credited, in order, once it is.\n", THIS_SIDECHAIN);
 
     if (gArgs.IsArgSet("-depositstartheight")) {
-        // Gram-notes release (scope 7h): the gate for a chain restarted on an L1 whose treasury has a history.
-        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)   // SA-V2: by network
+        // A gate's way to a chain restarted on an L1 whose treasury has a history.
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)   // by network
             return InitError("-depositstartheight may only be set on regtest.");
         const int64_t n = gArgs.GetArg("-depositstartheight", (int64_t)0);
         if (n < 0 || n > std::numeric_limits<int>::max())
@@ -1544,8 +1615,8 @@ bool AppInitParameterInteraction()
         LogPrintf("Deposits count from L1 height %d (regtest)\n", (int)n);
     }
 
-    // Regtest-only test hooks (invariant J: inert on every public network, refused there).
-    if (gArgs.IsArgSet("-realclock")) {   // SA-H4: run the real active-time code in gates (FB-3)
+    // Regtest-only test hooks (inert on every public network, refused there).
+    if (gArgs.IsArgSet("-realclock")) {   // run the real active-time code in gates
         if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
             return InitError("-realclock may only be set on regtest.");
         if (gArgs.GetBoolArg("-realclock", false)) {
@@ -1604,6 +1675,34 @@ bool AppInitParameterInteraction()
             LogPrintf("Replay log on: FBREJ, FBDBH, FBEVICT, FBTPL lines in replay.log (regtest)\n");
         }
     }
+    if (gArgs.IsArgSet("-replaylogbymeaning")) {
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
+            return InitError("-replaylogbymeaning may only be set on regtest.");
+        // A bare switch is 1; -noreplaylogbymeaning is 0.
+        const std::string strForm = gArgs.GetArg("-replaylogbymeaning", "");
+        if (strForm.empty() || strForm == "1")
+            g_nReplayLogByMeaning = 1;
+        else if (strForm == "0" || strForm == "2" || strForm == "4")
+            g_nReplayLogByMeaning = strForm[0] - '0';
+        else
+            return InitError("-replaylogbymeaning must be 0, 1, 2 or 4.");
+        if (g_nReplayLogByMeaning)
+            LogPrintf("Replay log FBDBH lines: by meaning, form %d (regtest)\n", g_nReplayLogByMeaning);
+    }
+
+    // How many blocks' side-DB undo records to keep. A node setting: 0 keeps all (seeds, explorers); below the
+    // default only on regtest (the gates' boundary tests).
+    {
+        const int64_t nDepth = gArgs.GetArg("-sidedbundodepth", (int64_t)DEFAULT_SIDEDB_UNDO_DEPTH);
+        if (nDepth < 0 || nDepth > std::numeric_limits<int32_t>::max())
+            return InitError("-sidedbundodepth must be 0 (keep all) or a number of blocks.");
+        if (nDepth != 0 && nDepth < DEFAULT_SIDEDB_UNDO_DEPTH && chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
+            return InitError(strprintf("-sidedbundodepth below %u may only be set on regtest (0 keeps all).",
+                                       DEFAULT_SIDEDB_UNDO_DEPTH));
+        g_nSideDBUndoDepth = (uint32_t)nDepth;
+        if (g_nSideDBUndoDepth != DEFAULT_SIDEDB_UNDO_DEPTH)
+            LogPrintf("Side-DB undo records kept: %s\n", g_nSideDBUndoDepth ? strprintf("%u blocks", g_nSideDBUndoDepth) : "all");
+    }
 
     if (gArgs.IsArgSet("-housepoolheight"))
         return InitError("-housepoolheight is replaced by -housepooltime (no forks: the later rules switch on by time).");
@@ -1612,7 +1711,7 @@ bool AppInitParameterInteraction()
     if (gArgs.IsArgSet("-housepooltime") || gArgs.IsArgSet("-dollarpooltime")) {
         // No forks (D-2026-11-05-3): every public network switches the later rules on at one time. Regtest may set
         // each alone so the gates exercise the code before and after.
-        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)   // SA-V2: by network
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)   // by network
             return InitError("-housepooltime and -dollarpooltime may only be set on regtest.");
         const Consensus::Params& cp = chainparams.GetConsensus();
         int64_t v[2] = {cp.nNotePoolTime, cp.nDollarPoolTime};
@@ -1629,7 +1728,7 @@ bool AppInitParameterInteraction()
 
     if (gArgs.IsArgSet("-vbparams")) {
         // Allow overriding version bits parameters for testing
-        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST) {   // SA-V2: by network
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST) {   // by network
             return InitError("Version bits parameters may only be overridden on regtest.");
         }
         for (const std::string& strDeployment : gArgs.GetArgs("-vbparams")) {
@@ -1729,8 +1828,8 @@ bool AppInitMain()
         LogPrintf("Startup time: %s\n", DateTimeStrFormat("%Y-%m-%d %H:%M:%S", GetTime()));
     LogPrintf("Default data directory %s\n", GetDefaultDataDir().string());
     LogPrintf("Using data directory %s\n", GetDataDir().string());
-    // The user notice, once per data directory (legal's N; freebankd.cpp prints it to the terminal before -daemon
-    // forks). NOTICE.txt marks it shown and keeps a copy beside the data.
+    // The user notice, once per data directory (freebankd.cpp prints it to the terminal before -daemon forks).
+    // NOTICE.txt marks it shown and keeps a copy beside the data.
     {
         const fs::path pathNotice = GetDataDir() / "NOTICE.txt";
         if (!fs::exists(pathNotice)) {
@@ -1914,6 +2013,7 @@ bool AppInitMain()
 
     // Load the BMM cache from disk
     LoadBMMCache();
+    LoadBMMBids();
 
     // Load the users WithdrawalID cache
     LoadWithdrawalIDCache();
@@ -1947,6 +2047,13 @@ bool AppInitMain()
     nTotalCache -= nCoinDBCache;
     nCoinCacheUsage = nTotalCache; // the rest goes to in-memory cache
     int64_t nMempoolSizeMax = MaxMempoolBytes();
+    // Refactor 2: one LevelDB for the six side DBs, with their shares summed (bill, house, pool and units each had
+    // nBillDBCache).
+    const int64_t nSideDBCache = nSidechainTreeDBCache + nBitAssetDBCache + 4 * nBillDBCache;
+    // A datadir with a chainstate but no shared side DB holds side state somewhere else (the old layout, one LevelDB
+    // each) or none: refused below unless -reindex. A new datadir has neither.
+    const bool fHadChainstate = fs::exists(GetDataDir() / "chainstate");
+    const bool fHadSideDB = fs::exists(GetDataDir() / "blocks" / "sidedb");
     LogPrintf("Cache configuration:\n");
     LogPrintf("* Using %.1fMiB for block index database\n", nBlockTreeDBCache * (1.0 / 1024 / 1024));
     LogPrintf("* Using %.1fMiB for chain state database\n", nCoinDBCache * (1.0 / 1024 / 1024));
@@ -1970,17 +2077,54 @@ bool AppInitMain()
                 // fails if it's still open from the previous loop. Close it first:
                 pblocktree.reset();
                 pblocktree.reset(new CBlockTreeDB(nBlockTreeDBCache, false, fReset));
-                psidechaintree.reset(new CSidechainTreeDB(nSidechainTreeDBCache, false, fReset));
-                // v1.0.1: the deposit outpoint index (DEPOSITS_664_SPEC R3), rebuilt from the deposit rows every start
+                // Refactor 2: the six side DBs are views on blocks/sidedb, so a block's side writes can commit in
+                // one batch. -reindex removes the old layout's six directories (their wipe, as before).
+                psidechaintree.reset();
+                passettree.reset();
+                pbilltree.reset();
+                phousetree.reset();
+                ppooltree.reset();
+                punitsdb.reset();
+                psidedbroot.reset();
+                {
+                    static const char* const OLD_SIDE_DIRS[] = {"sidechain", "BitAssets", "Bills", "Houses", "Pools", "Units"};
+                    bool fOldLayout = false;
+                    for (const char* dir : OLD_SIDE_DIRS) {
+                        const fs::path p = GetDataDir() / "blocks" / dir;
+                        if (!fs::exists(p))
+                            continue;
+                        if (fReset)
+                            fs::remove_all(p);
+                        else
+                            fOldLayout = true;
+                    }
+                    if (fOldLayout || (!fReset && fHadChainstate && !fHadSideDB)) {
+                        strLoadError = fOldLayout
+                            ? _("The side DBs are in the old layout (one LevelDB each). Restart with -reindex.")
+                            : _("There is a chainstate but no side DB (blocks/sidedb). Restart with -reindex.");
+                        break;
+                    }
+                }
+                psidedbroot.reset(new CDBWrapper(GetDataDir() / "blocks" / "sidedb", nSideDBCache, false, fReset));
+                psidechaintree.reset(new CSidechainTreeDB(*psidedbroot));
+                // The deposit outpoint index (DEPOSITS_664_SPEC R3), rebuilt from the deposit rows every start
                 if (!psidechaintree->BuildDepositOutpointIndex()) {
                     strLoadError = _("Error building the deposit outpoint index");
                     break;
                 }
-                passettree.reset(new BitAssetDB(nBitAssetDBCache, false, fReset));
-                pbilltree.reset(new BillDB(nBillDBCache, false, fReset));
-                phousetree.reset(new HouseDB(nBillDBCache, false, fReset));
-                ppooltree.reset(new PoolDB(nBillDBCache, false, fReset));
-                punitsdb.reset(new CUnitsDB(nBillDBCache, false, fReset));
+                // GS-C3 part 2: the unspent-withdrawal index against the rows (built on an older datadir; rebuilt,
+                // loudly, on any difference). On the DB as opened: after a -reindex wipe, the wiped one.
+                if (!psidechaintree->CheckUnspentWithdrawalIndex()) {
+                    strLoadError = _("Error checking the unspent-withdrawal index");
+                    break;
+                }
+                passettree.reset(new BitAssetDB(*psidedbroot));
+                pbilltree.reset(new BillDB(*psidedbroot));
+                phousetree.reset(new HouseDB(*psidedbroot));
+                // Regtest checks every skipped house partner record against LevelDB.
+                g_fCheckHousePartnersSkip = Params().NetworkIDString() == CBaseChainParams::REGTEST;
+                ppooltree.reset(new PoolDB(*psidedbroot));
+                punitsdb.reset(new CUnitsDB(*psidedbroot));
                 {
                     std::string strUnitsError;
                     if (!punitsdb->CheckOrWriteVersion(strUnitsError)) {
@@ -1998,15 +2142,15 @@ bool AppInitMain()
 
                 if (fRequestShutdown) break;
 
-                // Disk-format gate, EARLY half (D-3): the block-index entry
+                // Disk-format gate, EARLY half: the block-index entry
                 // format itself can change between format versions (v2 grew
                 // hashLastDeposit), so a stamped-mismatched datadir must be
                 // refused BEFORE LoadBlockIndex tries to deserialize entries
                 // it cannot parse - that failure would surface as a generic
                 // "Error loading block database" instead of naming the remedy.
                 // Unstamped = fresh datadir (nothing to misread) or
-                // pre-versioning (LoadBlockIndex fails with the generic error,
-                // as before); the main gate at the undo/chainstate checks
+                // pre-versioning (LoadBlockIndex fails with the generic
+                // error); the main gate at the undo/chainstate checks
                 // below still covers everything this one cannot see yet.
                 if (!fReset) {
                     int nOnDisk = 0;
@@ -2115,6 +2259,23 @@ bool AppInitMain()
                 // The on-disk coinsdb is now in a good state, create the cache
                 pcoinsTip.reset(new CCoinsViewCache(pcoinscatcher.get()));
 
+                // Refactor 2 (security 12-04): every view's marker must equal the shared one, since one batch writes
+                // them all; a split means a write to one view outside the batch. Checked whatever the coins hold (an
+                // empty coins view too: a crash before the first coins flush must not skip it); a wiped
+                // side DB (-reindex) has no markers and passes.
+                {
+                    std::string strMarkerError;
+                    const std::vector<std::string> vMarkers =
+                        SideDBViewMarkerKeys(std::vector<const CDBWrapper*>{fSidechainIndex ? psidechaintree.get() : nullptr,
+                                             pbilltree.get(), phousetree.get(), ppooltree.get()}, punitsdb.get());
+                    if (!CheckSideDBViewMarkers(*psidedbroot, vMarkers, strMarkerError)) {
+                        LogPrintf("Side DB check: %s\n", strMarkerError);
+                        strLoadError = strprintf(_("The side DBs disagree on their block (%s). Restart with -reindex "
+                                                   "to rebuild the block database."), strMarkerError);
+                        break;
+                    }
+                }
+
                 bool is_coinsview_empty = fReset || fReindexChainState || pcoinsTip->GetBestBlock().IsNull();
                 if (!is_coinsview_empty) {
                     // LoadChainTip sets chainActive based on pcoinsTip's best block
@@ -2124,32 +2285,23 @@ bool AppInitMain()
                     }
                     assert(chainActive.Tip() != nullptr);
 
-                    // SW-3 (security 11-11): every block this release connects writes HouseDB's episode-end record
-                    // ('N', UR-ext-12 precision 2) with the marker, and a disconnect without one fails. A marker block
-                    // with no record was connected by an older release (v14 houses, the old CHouseRate layout): its
-                    // first reorg would stop the node. Say so now, with the remedy.
-                    {
-                        uint256 hashHouseMarker;
-                        std::vector<std::pair<uint32_t, uint32_t>> vEndUndo;
-                        // SW-5 (security 11-11): genesis never runs ConnectBlock's writes, so it has no record; the
-                        // marker sits there after block 1 is disconnected (a competing block 1, invalidateblock, SW-2).
-                        if (phousetree->GetBestBlock(hashHouseMarker) && !hashHouseMarker.IsNull() &&
-                                hashHouseMarker != chainparams.GetConsensus().hashGenesisBlock &&
-                                !phousetree->GetEpisodeEndUndo(hashHouseMarker, vEndUndo)) {
-                            strLoadError = _("This data directory was written by an older FreeBank release, before the "
-                                             "switch-on rules. Restart with -reindex, or start this network's data afresh.");
-                            break;
-                        }
-                    }
+                    // Refactor 2: no connect leaves the side DBs apart (one batch writes them all), so nothing rolls a
+                    // connect forward; the only seam left is the side DB against the coins, finished below.
 
-                    // SW-2: a disconnect a crash interrupted after some side DBs committed (they sit at the tip's
+                    // No startup check that the marker block has an undo record: after a disconnect exactly
+                    // -sidedbundodepth deep that record is pruned legitimately, and such a check would refuse a sound
+                    // datadir. The disk-format gate (above) refuses a datadir of any other format, and a reorg deeper
+                    // than the kept records is refused up front by SideDBUndoReachable with -sidedbundodepth and
+                    // -reindex in its message.
+
+                    // A disconnect a crash interrupted after some side DBs committed (they sit at the tip's
                     // parent) is finished here, so the marker check below sees every DB at the new tip.
                     if (!FinishInterruptedSideDBDisconnect(chainparams)) {
                         strLoadError = _("Unable to finish an interrupted block disconnect. Restart with -reindex to rebuild the block database.");
                         break;
                     }
 
-                    // Side-DB lifecycle (3.4 review): the House/Bill DBs carry
+                    // Side-DB lifecycle: the House/Bill DBs carry
                     // a best-block marker written atomically with each block's
                     // effects. At the tip (normal) or ahead of it on the same
                     // chain (chainstate flush lagged; reconnects will skip) is
@@ -2161,12 +2313,12 @@ bool AppInitMain()
                             return true;   // bootstrap: marker starts with the first flush
                         BlockMap::iterator it = mapBlockIndex.find(hashSideBest);
                         if (it == mapBlockIndex.end()) {
-                            // v0.2.17: a block this node connected whose index
+                            // A block this node connected whose index
                             // entry was not flushed either (a hard kill after
                             // new blocks): not an error yet. ConnectBlock skips
                             // it on the same chain (the marker is known by then)
-                            // and stops with -reindex on any other. This
-                            // refusal forced a full -reindex after every hard
+                            // and stops with -reindex on any other. Refusing
+                            // here would force a full -reindex after every hard
                             // stop that followed new blocks.
                             LogPrintf("House/Bill/Pool database is at block %s, not in the block index yet (an unclean "
                                       "stop); it is checked as blocks reconnect\n", hashSideBest.ToString());
@@ -2190,32 +2342,31 @@ bool AppInitMain()
                         break;
                     }
 
-                    // D-3: the same health question for the deposit DB, which
+                    // The same health question for the deposit DB, which
                     // has no marker - its baseline pointer is the marker, and
                     // the tip's cached hashLastDeposit is what it must equal.
                     // Unlike the sibling check above, ahead-of-tip is NOT
                     // tolerated, because for this DB it is not benign: both
                     // directions are unhealable without a replay.
-                    //   BEHIND (new): a disconnect reverts the deposit DB
+                    //   BEHIND: a disconnect reverts the deposit DB
                     //   synchronously while the chainstate rewind is still in
-                    //   memory, so a SIGKILL before the next flush (the
-                    //   unscoped-pkill class that caused D-4) restarts with the
-                    //   chain at the old tip and the DB a block behind; the
+                    //   memory, so a SIGKILL before the next flush restarts
+                    //   with the chain at the old tip and the DB a block behind; the
                     //   next template re-pays an already-paid deposit, which
-                    //   every fresh sync rejects.
-                    //   AHEAD (pre-existing): ConnectBlock advances the pointer
+                    //   every fresh sync rejects (bad-deposit-duplicate).
+                    //   AHEAD: ConnectBlock advances the pointer
                     //   before the chainstate flush, so the same crash leaves
                     //   the baseline ahead - and re-connecting that block then
-                    //   fails its own CTIP-input check forever. That node was
-                    //   already stuck; this turns a silent invalid-deposit-input
-                    //   loop into a named remedy.
+                    //   fails bad-deposit-duplicate forever (its deposits are
+                    //   already recorded). Such a node is stuck either way; this
+                    //   turns a silent rejection loop into a named remedy.
                     const CBlockIndex* pTipD = chainActive.Tip();
-                    // v0.2.17: with the sidechain DB's own marker ahead of the
+                    // With the sidechain DB's own marker ahead of the
                     // tip (at a descendant, or at a block not in the index yet:
                     // an unclean stop after new blocks), the pointer is ahead
                     // too, and ConnectBlock replays those blocks without
                     // re-applying them; check it only when the marker is at the
-                    // tip (or absent: a DB from before v0.2.17).
+                    // tip (or absent: a DB with no marker).
                     uint256 hashSidechainBest;
                     const bool fSidechainMarker = psidechaintree->GetBestBlock(hashSidechainBest) && !hashSidechainBest.IsNull();
                     bool fSidechainAhead = false;
@@ -2283,6 +2434,7 @@ bool AppInitMain()
                 break;
             }
 
+            NoteSideDBsAheadOfCoins();   // HR2-4: the pledge cache stays off while the side DBs are ahead of the coins
             fLoaded = true;
         } while(false);
 
@@ -2380,16 +2532,16 @@ bool AppInitMain()
         vImportFiles.push_back(strFile);
     }
 
-    // Fill the mainchain block cache BEFORE a block replay (v0.2.16, (c)
-    // option 1). Every replayed block's mainchain-prev commitment is checked
-    // against this cache (bad-mc-prev), and a miss fails the block. The refill
-    // below used to run only after ThreadImport had started, with nothing
-    // ordering the two: on a production-sized L1 (~970 serial batch calls) the
-    // replay won, and a -reindex without a loadable mainblockhash.dat reset
-    // the chain to height 0. The replay cases: -reindex (including one resumed
-    // from the on-disk flag), -reindex-chainstate or an empty chainstate over
-    // an indexed chain (an interrupted one), -loadblock, bootstrap.dat, and
-    // blocks saved past the chainstate by an unclean stop (v0.2.23).
+    // Fill the mainchain block cache BEFORE a block replay. Every replayed
+    // block's mainchain-prev commitment is checked against this cache
+    // (bad-mc-prev), and a miss fails the block. The refill below runs only
+    // after ThreadImport has started, with nothing ordering the two: on a
+    // production-sized L1 (~970 serial batch calls) the replay would win, and
+    // a -reindex without a loadable mainblockhash.dat would reset the chain to
+    // height 0. The replay cases: -reindex (including one resumed from the
+    // on-disk flag), -reindex-chainstate or an empty chainstate over an indexed
+    // chain (an interrupted one), -loadblock, bootstrap.dat, and blocks saved
+    // past the chainstate by an unclean stop.
     // -updatemainblockcache=0 skips this as it skips the refill below.
     bool fUpdateCache = gArgs.GetBoolArg("-updatemainblockcache", true);
     std::string strReplay;
@@ -2404,12 +2556,12 @@ bool AppInitMain()
         else if (fs::exists(GetDataDir() / "bootstrap.dat"))
             strReplay = "bootstrap.dat";
         else if (chainActive.Tip() != nullptr) {
-            // v0.2.23: blocks saved past the chainstate (an unclean stop after
+            // Blocks saved past the chainstate (an unclean stop after
             // the block index was written, but not the chainstate). ThreadImport
             // reconnects them from disk as an import, where an L1 block missing
             // from the cache is a definite bad-mc-prev; without this fill they
-            // met the cache of the last clean stop and were marked invalid for
-            // good (gate crash_flushed_roundtrip).
+            // would meet the cache of the last clean stop and be marked invalid
+            // for good (gate crash_flushed_roundtrip).
             for (const auto& entry : mapBlockIndex) {
                 const CBlockIndex* pindex = entry.second;
                 if ((pindex->nStatus & BLOCK_HAVE_DATA) && pindex->nChainTx && !(pindex->nStatus & BLOCK_FAILED_MASK)
@@ -2422,7 +2574,7 @@ bool AppInitMain()
     }
     bool fReplayCacheFilled = false;
     if (fUpdateCache && !strReplay.empty()) {
-        // v0.2.23 (review): after an unclean stop the L1 node and the enforcer are often still coming back too (one
+        // After an unclean stop the L1 node and the enforcer are often still coming back too (one
         // power cut stops them all): wait for them until shutdown, unless -replaycachewait says otherwise.
         const bool fUnclean = strReplay.find("unclean stop") != std::string::npos;
         const int64_t nWait = gArgs.GetArg("-replaycachewait", fUnclean ? 0 : DEFAULT_REPLAY_CACHE_WAIT);
@@ -2476,14 +2628,17 @@ bool AppInitMain()
         if (UpdateMainBlockHashCache(fReorg, vOrphan))
         {
             LogPrintf("%s: Updated mainchain block hash cache.\n", __func__);
-            if (fReorg) {
+            if (fReorg)
                 LogPrintf("%s: Mainchain reorg detected. Orphans: %u\n", __func__, vOrphan.size());
-                HandleMainchainReorg(vOrphan);
-            }
+            HandleL1ListRefresh(fReorg, vOrphan);   // the reorg, then the flip-back clear (NX-46)
         } else {
             LogPrintf("%s: Failed to update mainchain block hash cache!\n", __func__);
         }
     }
+
+    // The chain-work sync test's thread (l1sync.cpp): its own thread, never the scheduler's (it can reach
+    // ActivateBestChain, which waits on the validation-interface queue the scheduler's thread runs)
+    threadGroup.create_thread(boost::bind(&TraceThread<void (*)()>, "l1sync", &ThreadL1Sync));
 
     // ********************************************************* Step 11: start node
 
@@ -2567,10 +2722,10 @@ bool AppInitMain()
 
     SetRPCWarmupFinished();
     // A failed mainchain check turns network activity off; look every 30 s for the
-    // mainchain to answer again and turn it back on (v0.2.11).
+    // mainchain to answer again and turn it back on.
     scheduler.scheduleEvery(&MaybeRestoreMainchainConnection, 30 * 1000);
     scheduler.scheduleEvery(&MaybeVerifyEnforcer, 30 * 1000);
-    // v0.2.23: a pending withdrawal bundle eCash has not seen is sent again (STUCK_BUNDLE_DESIGN part A)
+    // A pending withdrawal bundle eCash has not seen is sent again (STUCK_BUNDLE_DESIGN part A)
     scheduler.scheduleEvery(&MaybeReproposeWithdrawalBundle, 60 * 1000);
 
     uiInterface.InitMessage(_("Done loading"));

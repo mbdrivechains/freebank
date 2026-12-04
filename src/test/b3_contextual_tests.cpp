@@ -908,7 +908,7 @@ BOOST_AUTO_TEST_CASE(suspended_redeem_demanded_only_at_floor)
         BOOST_CHECK(fChanged);
         BOOST_CHECK_EQUAL(houseOut.nMintedUnits, U);
         BOOST_CHECK_EQUAL(houseOut.nDeferInvokedHeight, S);       // still suspended
-        BOOST_CHECK(houseOut.vOutReserveLock == house.vOutReserveLock);   // the till is untouched
+        BOOST_CHECK(houseOut.EscrowListLoad(HOUSE_ESCROW_LIST_RESERVE) == house.EscrowListLoad(HOUSE_ESCROW_LIST_RESERVE));   // the till is untouched
         BOOST_CHECK_EQUAL(CtxReject(MakePlainRedeemTx(1, U, key, (CAmount)U + I - 1), H, U, house, fnDemanded),
                           "bad-note-redeem-interest-short");
         // Par (the pre-v0.2.18 Open-house habit) is far short.

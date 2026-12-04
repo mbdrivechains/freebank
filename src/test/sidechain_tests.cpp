@@ -38,6 +38,7 @@
 #include "test/sidechain_test_util.h"
 
 #include <boost/test/unit_test.hpp>
+#include <test/sidedb_test_access.h>
 
 void EvictUnpayableWithdrawals();    // validation.cpp (withdrawal poison-row guard sweep)
 
@@ -514,7 +515,7 @@ BOOST_AUTO_TEST_CASE(wt_refund_script)
     wt.status = WITHDRAWAL_UNSPENT;
     wt.hashBlindTx = uint256();
 
-    psidechaintree->WriteWithdrawalUpdate(std::vector<SidechainWithdrawal> { wt });
+    SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, std::vector<SidechainWithdrawal> { wt });
 
     uint256 hashMessage = GetWithdrawalRefundMessageHash(wt.GetID());
 
@@ -595,7 +596,7 @@ BOOST_AUTO_TEST_CASE(wt_refund_script_invalid_address)
     wt.status = WITHDRAWAL_UNSPENT;
     wt.hashBlindTx = uint256();
 
-    psidechaintree->WriteWithdrawalUpdate(std::vector<SidechainWithdrawal> { wt });
+    SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, std::vector<SidechainWithdrawal> { wt });
 
     uint256 hashMessage = GetWithdrawalRefundMessageHash(wt.GetID());
 
@@ -647,7 +648,7 @@ BOOST_AUTO_TEST_CASE(wt_refund_script_invalid_wtid)
     wt.status = WITHDRAWAL_UNSPENT;
     wt.hashBlindTx = uint256();
 
-    psidechaintree->WriteWithdrawalUpdate(std::vector<SidechainWithdrawal> { wt });
+    SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, std::vector<SidechainWithdrawal> { wt });
 
     // Put an invalid WithdrawalID in the message
     uint256 hashMessage = GetWithdrawalRefundMessageHash(GetRandHash());
@@ -994,7 +995,7 @@ BOOST_AUTO_TEST_CASE(withdrawal_bundle_pays_carrier_scripts)
     }
     BOOST_CHECK_EQUAL(vWrite[0].strDestination, L1_P2PKH_REGTEST);
     BOOST_CHECK_EQUAL(vWrite[4].strDestination, "fbkrt1pqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusq4stfpm");
-    BOOST_REQUIRE(psidechaintree->WriteWithdrawalUpdate(vWrite));
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vWrite));
 
     CTransactionRef tx, dtx;
     BOOST_REQUIRE(CreateWithdrawalBundleTx(1, tx, dtx, true /* fReplicationCheck */, false));
@@ -1029,7 +1030,7 @@ BOOST_AUTO_TEST_CASE(withdrawal_bundle_tail_bytes_ignored)
     std::vector<SidechainWithdrawal> vWrite;
     for (int i = 0; i < (int)DEFAULT_MIN_WITHDRAWAL_CREATE_BUNDLE; i++) // the producer's minimum
         vWrite.push_back(MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, 1000, i));
-    BOOST_REQUIRE(psidechaintree->WriteWithdrawalUpdate(vWrite));
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vWrite));
 
     // The producer's path (no replication check)
     CTransactionRef tx, dtx;
@@ -1081,7 +1082,7 @@ BOOST_AUTO_TEST_CASE(withdrawal_bundle_poison_row)
     std::vector<SidechainWithdrawal> vGood;
     for (int i = 0; i < 3; i++)
         vGood.push_back(MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, 1000, i));
-    BOOST_REQUIRE(psidechaintree->WriteWithdrawalUpdate(vGood));
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vGood));
 
     CTransactionRef tx, dtx;
     BOOST_CHECK(CreateWithdrawalBundleTx(1, tx, dtx, true, false));
@@ -1090,7 +1091,7 @@ BOOST_AUTO_TEST_CASE(withdrawal_bundle_poison_row)
         SidechainWithdrawal bad = strPoison == std::string("dust")
             ? MakeWithdrawalRow(L1_P2PKH_REGTEST, 100 /* sats, < 546 */, 5000, 10)
             : MakeWithdrawalRow("garbage", COIN, 5000, 11);
-        BOOST_REQUIRE(psidechaintree->WriteWithdrawalUpdate({bad}));
+        BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, {bad}));
 
         // BEFORE the guard height: the v0.2.12 behaviour - no bundle at all
         guard.Set(100);
@@ -1112,7 +1113,7 @@ BOOST_AUTO_TEST_CASE(withdrawal_bundle_poison_row)
             BOOST_CHECK(w.GetID() != bad.GetID());
 
         bad.status = WITHDRAWAL_SPENT; // tidy for the next case
-        BOOST_REQUIRE(psidechaintree->WriteWithdrawalUpdate({bad}));
+        BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, {bad}));
     }
 }
 

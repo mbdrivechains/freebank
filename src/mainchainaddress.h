@@ -11,7 +11,7 @@
 #include <vector>
 
 /**
- * Mainchain (L1) withdrawal addresses (v0.2.13 item 5).
+ * Mainchain (L1) withdrawal addresses.
  *
  * A withdrawal's L1 destination is stored as a free-form string
  * (SidechainWithdrawal::strDestination). Consensus turns it into the bundle's
@@ -19,11 +19,11 @@
  * when a bundle is built and verified (validation.cpp CreateWithdrawalBundleTx /
  * VerifyWithdrawalBundles). That decoder follows the L1 only for P2PKH; for P2SH
  * it uses the SIDECHAIN prefix 125, for bech32 the SIDECHAIN HRP (fbk / fbkrt),
- * and it knows only the BIP173 checksum. So v0.2.12 rejected every L1 P2SH,
- * P2WPKH, P2WSH and P2TR address.
+ * and it knows only the BIP173 checksum. So it rejects every real L1 P2SH,
+ * P2WPKH, P2WSH and P2TR address string.
  *
- * Fixing the decoder would be a hard fork (a v0.2.12 node would decode the same
- * stored string to nothing and reject the bundle). Instead the wallet/RPC/Qt
+ * Changing the decoder would be a hard fork (a node with this decoder would
+ * decode the same stored string to nothing and reject the bundle). Instead the wallet/RPC/Qt
  * boundary parses the user's real L1 address and stores a CARRIER string that
  * the unchanged decoder maps to exactly the same L1 script:
  *
@@ -33,7 +33,7 @@
  *   L1 P2WSH  bc1q..     -> bech32 "fbk" v0, 32 bytes      (0020<32>)
  *   L1 P2TR   bc1p..     -> bech32 "fbk" v1, 32 bytes, BIP173 checksum (5120<32>)
  *
- * CONSENSUS-FROZEN: stored carriers depend on the exact v0.2.12 decode
+ * CONSENSUS-FROZEN: stored carriers depend on this exact decode
  * (DecodeDestination(fMainchain=true), bech32::Decode, SCRIPT_ADDRESS=125,
  * bech32_hrp fbk/fbkrt). Changing any of them splits the chain. The golden
  * pins in mainchainaddress_tests.cpp fail loudly if they change. A future
@@ -59,13 +59,13 @@ MainchainAddrParams GetMainchainAddrParams();
  *  FreeBank sidechain addresses and addresses of another L1 network. */
 bool ParseMainchainAddress(const std::string& str, CScript& spk, std::string& strError);
 
-/** REF-1 (consensus: a deposit refund's destination). Parse an L1 address of ANY family - main (P2PKH 0, P2SH 5,
+/** (Consensus: a deposit refund's destination.) Parse an L1 address of ANY family - main (P2PKH 0, P2SH 5,
  *  "bc"), test (111, 196, "tb") or regtest (111, 196, "bcrt") - into its scriptPubKey, the same types as
  *  ParseMainchainAddress. Independent of the family this node probed, so every node reads a deposit alike; one hash
  *  gives the same script under each family, so whoever holds the key controls it on any network. */
 bool ParseMainchainAddressAnyFamily(const std::string& str, CScript& spk);
 
-/** REF-1: the string a deposit refund row stores for spk. Like EncodeMainchainCarrier, but P2PKH always carries
+/** The string a deposit refund row stores for spk. Like EncodeMainchainCarrier, but P2PKH always carries
  *  prefix 0, so the string doesn't depend on the probed family either; refund rows are read back (and paid) with
  *  MainchainPayoutScriptAnyFamily. "" if the type is unsupported or the round trip fails (fail closed). */
 std::string MainchainRefundCarrier(const CScript& spk);

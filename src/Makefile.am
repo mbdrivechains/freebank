@@ -97,6 +97,7 @@ BITCOIN_CORE_H = \
   compat/endian.h \
   compat/sanity.h \
   compressor.h \
+  consensus_ops.h \
   consensus/consensus.h \
   consensus/tx_verify.h \
   core_io.h \
@@ -157,6 +158,7 @@ BITCOIN_CORE_H = \
   settle.h \
   enforcerconnect.h \
   l1client.h \
+  l1sync.h \
   sidechain.h \
   sidechainclient.h \
   streams.h \
@@ -179,6 +181,7 @@ BITCOIN_CORE_H = \
   utilmoneystr.h \
   utiltime.h \
   validation.h \
+  validation_credit.h \
   validationinterface.h \
   versionbits.h \
   wallet/coincontrol.h \
@@ -240,6 +243,7 @@ libbitcoin_server_a_SOURCES = \
   script/sigcache.cpp \
   enforcerconnect.cpp \
   l1client.cpp \
+  l1sync.cpp \
   sidechain.cpp \
   sidechainclient.cpp \
   timedata.cpp \
@@ -251,6 +255,14 @@ libbitcoin_server_a_SOURCES = \
   txmempool.cpp \
   ui_interface.cpp \
   validation.cpp \
+  validation_credit.cpp \
+  validation_house.cpp \
+  validation_bill.cpp \
+  validation_note.cpp \
+  validation_token.cpp \
+  validation_deposit.cpp \
+  validation_pool.cpp \
+  validation_settle.cpp \
   validationinterface.cpp \
   versionbits.cpp \
   $(BITCOIN_CORE_H)
@@ -364,6 +376,7 @@ libbitcoin_common_a_SOURCES = \
   settle.cpp \
   chainparams.cpp \
   coins.cpp \
+  consensus_ops.cpp \
   compressor.cpp \
   core_read.cpp \
   core_write.cpp \

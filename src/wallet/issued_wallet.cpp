@@ -2,8 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-// Issued tokens in the wallet (gram-notes release, issued.h, docs-local/GOLD_USD_SCOPE.md step 2): build, sign and
-// send the v18 ops, list the wallet's token coins, and the RPCs over them.
+// Issued tokens in the wallet (issued.h, docs-local/GOLD_USD_SCOPE.md step 2): build, sign and send the v18 ops,
+// list the wallet's token coins, and the RPCs over them.
 
 #include <notices.h>
 #include <wallet/wallet.h>
@@ -90,7 +90,7 @@ bool CWallet::CommitIssuedTx(std::string& strFail, uint256& txidOut, CMutableTra
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs_wallet);
-    if (mtx.nVersion != TRANSACTION_HOUSE_VERSION)   // the gold vault ops are house ops (step 5)
+    if (mtx.nVersion != TRANSACTION_HOUSE_VERSION)   // a house op (CommitHouseOp) keeps its version
         mtx.nVersion = TRANSACTION_TOKEN_VERSION;
 
     // Fund the outputs' values and the fee from plain ECX; the token and escrow inputs bring their own value (a swap
@@ -203,7 +203,7 @@ bool PickTokenCoins(const std::vector<CIssuedWalletCoin>& vCoins, uint64_t nUnit
     return false;
 }
 
-/** D-2026-11-04-1 (3b), Gold B: a token or pool creation burns nCreateFeeSats of sECX. */
+/** A token or pool creation burns nCreateFeeSats of sECX (D-2026-11-04-1 (3b)). */
 bool AddCreationBurn(CMutableTransaction& mtx, std::string& strFail)
 {
     const int nNext = chainActive.Height() + 1;
@@ -317,7 +317,7 @@ bool CWallet::BurnIssued(std::string& strFail, uint256& txidOut, const uint256& 
     AssertLockHeld(cs_main);
     AssertLockHeld(cs_wallet);
     {
-        // UR2-1 (switch-on): consensus refuses a BURN of a token pool's LP shares; say so here, and point at REMOVE.
+        // Switch-on: consensus refuses a BURN of a token pool's LP shares; say so here, and point at REMOVE.
         CIssuedToken token;
         CUnitsView view(punitsdb.get());
         if (view.Get(IssuedTokenKey(tokenID), token) && token.nKind == ISSUED_KIND_POOL_LP) {
@@ -479,7 +479,7 @@ bool CWallet::AddTokenLiquidity(std::string& strFail, uint256& txidOut, const ui
     if (!PoolCustodyTip(tokenID, pool, cToken, cSats, nReserveUnits, strFail))
         return false;
     const CAmount nSats = (CAmount)(((unsigned __int128)nUnits * pool.nSats + pool.nUnits - 1) / pool.nUnits);   // ceil
-    // The app's bound (11-04): the pool's ratio follows its pending transactions, so a buy pushed into the mempool
+    // The caller's bound: the pool's ratio follows its pending transactions, so a buy pushed into the mempool
     // first could raise the sats this add takes. max_sats refuses to build above it.
     if (nMaxSats > 0 && nSats > nMaxSats) {
         strFail = strprintf("The pool's ratio now asks %d sats for these units, above max_sats %d", nSats, nMaxSats);
@@ -579,8 +579,8 @@ bool CWallet::SwapToken(std::string& strFail, uint256& txidOut, const uint256& t
     const bool fOk = fSell ? PoolSwapOut(nAmountIn, pool.nUnits, (uint64_t)pool.nSats, pool.nFeeBps, nOut)
                            : PoolSwapOut(nAmountIn, (uint64_t)pool.nSats, pool.nUnits, pool.nFeeBps, nOut);
     if (!fOk) { strFail = "Swap out of range for the pool"; return false; }
-    // The app's bound (11-04): the exact output follows the pool's pending transactions; min_out refuses to build below
-    // it (the chain then holds the swap to that exact output, decision 14).
+    // The caller's bound: the exact output follows the pool's pending transactions; min_out refuses to build below
+    // it (the chain then holds the swap to that exact output).
     if (nMinOut > 0 && nOut < nMinOut) {
         strFail = strprintf("The pool now gives %u for this swap, below min_out %u", nOut, nMinOut);
         return false;
@@ -637,7 +637,7 @@ static bool HouseApproverKeys(const CWallet& wallet, const CHouse& house, std::v
     return vIdx.size() >= house.nThresholdM;
 }
 
-// ---- Gold B: the house's rate (HOUSE_OP_RATE) and charter (HOUSE_OP_CHARTER) ----
+// ---- The house's rate (HOUSE_OP_RATE) and charter (HOUSE_OP_CHARTER) ----
 
 static bool CommitHouseOp(CWallet* pwallet, std::string& strFail, uint256& txidOut, uint8_t nOp, const CAmount& nFee,
                           const std::function<bool(const CTransaction&, CMutableTransaction&)>& fnSign)
@@ -666,13 +666,13 @@ static bool WalletPostHouseRate(CWallet* pwallet, std::string& strFail, uint256&
     if (!phousetree->GetHouse(nHouseID, house)) { strFail = "Unknown house"; return false; }
     HouseRate rate;
     rate.nHouseID = nHouseID;
-    rate.houseID = house.houseID;   // S1X-26
+    rate.houseID = house.houseID;   // signed for this house, not whichever holds the dense id
     rate.nKind = HOUSE_RATE_POST;
     rate.nBid = nBid;
     rate.nAsk = nAsk;
-    rate.nPrevSeq = HouseRatePostSeqForChecks(nHouseID);   // R5-6: a POST names the post count
+    rate.nPrevSeq = HouseRatePostSeqForChecks(nHouseID);   // a POST names the post count
     return CommitHouseOp(pwallet, strFail, txidOut, HOUSE_OP_RATE, nFee, [&](const CTransaction&, CMutableTransaction& m) {
-        m.vchHousePayload = EncodeIssued(rate);   // Stage 0 C1: the finished transaction
+        m.vchHousePayload = EncodeIssued(rate);   // in place first: the signature covers the whole tx
         if (!key.Sign(HouseRateSigHash(CTransaction(m)), rate.vchRateSig))
             return false;
         m.vchHousePayload = EncodeIssued(rate);
@@ -702,12 +702,12 @@ static bool WalletSetHouseRateKey(CWallet* pwallet, std::string& strFail, uint25
     if (!pubKey.IsCompressed()) { strFail = "The rate key must be a compressed public key"; return false; }
     HouseRate rate;
     rate.nHouseID = nHouseID;
-    rate.houseID = house.houseID;   // S1X-26
+    rate.houseID = house.houseID;   // signed for this house, not whichever holds the dense id
     rate.nKind = HOUSE_RATE_SETKEY;
     rate.vchRatePubKey = std::vector<unsigned char>(pubKey.begin(), pubKey.end());
-    rate.nPrevSeq = HouseRateKeySeqForChecks(nHouseID);   // R5-6: a SETKEY names the key count
+    rate.nPrevSeq = HouseRateKeySeqForChecks(nHouseID);   // a SETKEY names the key count
     return CommitHouseOp(pwallet, strFail, txidOut, HOUSE_OP_RATE, nFee, [&](const CTransaction&, CMutableTransaction& m) {
-        m.vchHousePayload = EncodeIssued(rate);   // Stage 0 C1
+        m.vchHousePayload = EncodeIssued(rate);   // in place first: the signatures cover the whole tx
         const uint256 h = HouseRateSigHash(CTransaction(m));
         rate.vApproverIndex = vIdx;
         rate.vApproverSig.assign(vKey.size(), {});
@@ -725,10 +725,10 @@ static bool WalletHouseCharter(CWallet* pwallet, std::string& strFail, uint256& 
     AssertLockHeld(pwallet->cs_wallet);
     CHouse house;
     if (!phousetree->GetHouse(op.nHouseID, house)) { strFail = "Unknown house"; return false; }
-    op.houseID = house.houseID;   // S1X-26
-    op.nPrevSeq = HouseCharterSeqForChecks(op.nHouseID);   // R5-6
+    op.houseID = house.houseID;   // signed for this house, not whichever holds the dense id
+    op.nPrevSeq = HouseCharterSeqForChecks(op.nHouseID);   // a charter op names the charter op count
     if (op.nKind == HOUSE_CHARTER_REMOVE || op.nKind == HOUSE_CHARTER_RELATED) {
-        // UR1-1 (switch-on): name the token at the index, so the signed op can't land on another one if an ADD
+        // Switch-on: name the token at the index, so the signed op can't land on another one if an ADD
         // renumbers the list first (consensus refuses the mismatch).
         CHouseCharter charter;
         CUnitsView view(punitsdb.get());
@@ -742,7 +742,7 @@ static bool WalletHouseCharter(CWallet* pwallet, std::string& strFail, uint256& 
     std::vector<CKey> vKey;
     if (!WalletHouseApproved(pwallet, strFail, house, vIdx, vKey)) return false;
     return CommitHouseOp(pwallet, strFail, txidOut, HOUSE_OP_CHARTER, nFee, [&](const CTransaction&, CMutableTransaction& m) {
-        m.vchHousePayload = EncodeIssued(op);   // Stage 0 C1
+        m.vchHousePayload = EncodeIssued(op);   // in place first: the signatures cover the whole tx
         const uint256 h = HouseCharterSigHash(CTransaction(m));
         op.vApproverIndex = vIdx;
         op.vApproverSig.assign(vKey.size(), {});
@@ -804,7 +804,7 @@ UniValue TokenToUniv(const CIssuedToken& t)
     UniValue o(UniValue::VOBJ);
     o.pushKV("token_id", t.tokenID.GetHex());
     o.pushKV("kind", t.nKind == ISSUED_KIND_GOLD_MG ? "gold_mg_retired" : t.nKind == ISSUED_KIND_USD_CENTS ? "usd_cents" :
-                     t.nKind == ISSUED_KIND_POOL_LP ? "pool_lp" : "unknown");   // v1.1.1: pool_lp (was "unknown")
+                     t.nKind == ISSUED_KIND_POOL_LP ? "pool_lp" : "unknown");
     o.pushKV("ticker", t.strTicker);
     o.pushKV("issuer_key", HexStr(t.vchIssuerKey));
     o.pushKV("freeze_key", HexStr(t.vchFreezeKey));
@@ -841,8 +841,8 @@ UniValue createissuedtoken(const JSONRPCRequest& request)
             + HelpExampleCli("createissuedtoken", "usd_cents USDA 0xdac17f958d2ee523a2206206994597c13d831ec7 0x1111111111111111111111111111111111111111 tether"));
     IssuedCreate create;
     const std::string strKind = request.params[0].get_str();
-    // FB-2c (plain v1.2.2): consensus refuses a gold_mg token under Gold B, so refuse it here instead of building a tx
-    // the node will reject.
+    // Consensus refuses a gold_mg token (gold is held on Ethereum), so refuse it here instead of building a tx the
+    // node will reject.
     if (strKind == "gold_mg")
         throw JSONRPCError(RPC_INVALID_PARAMETER, "gold_mg tokens are retired under Gold B; kind must be usd_cents");
     else if (strKind == "usd_cents")
@@ -1069,7 +1069,7 @@ UniValue gethousecapital(const JSONRPCRequest& request)
             o.pushKV("rate_posted_time", rate.nPostTime);
             o.pushKV("rate_fresh_until", rate.nPostTime + (int64_t)gp.nRateRefreshSecs);
         }
-        o.pushKV("rate_fresh", HouseRateFreshForChecks(nHouseID, nNext, (int64_t)gp.nRateRefreshSecs));   // for the next block (RS-1)
+        o.pushKV("rate_fresh", HouseRateFreshForChecks(nHouseID, nNext, (int64_t)gp.nRateRefreshSecs));   // for the next block
     }
     o.pushKV("ask_30d_high", HouseRateMaxForChecks(nHouseID, nNext, 30, nUnused, nAsk30) ? UniValue(nAsk30) : NullUniValue);
     o.pushKV("bid_90d_high", HouseRateMaxForChecks(nHouseID, nNext, 90, nBid90, nUnused) ? UniValue(nBid90) : NullUniValue);
@@ -1084,7 +1084,7 @@ UniValue gethousecapital(const JSONRPCRequest& request)
     o.pushKV("deposits_mg", (uint64_t)house.nDepositUnits);
     // Notes still owed by open swaps (units 'W'): the issue checks take them off both caps (GOLD_B §4); the caps shown are gross.
     o.pushKV("pending_swaps_mg", HousePendingSwapUnitsForChecks(nHouseID));
-    // S1X-46: and the live shortfalls of swaps it paid short (S1X-6): the issue checks take pending + live shortfall
+    // And the live shortfalls of swaps it paid short: the issue checks take pending + live shortfall
     // (owed_outside_notes_mg) off both caps.
     {
         const unsigned __int128 nOwed = HouseOwedOutsideNotesMg(house, nNext);
@@ -1111,11 +1111,11 @@ UniValue gethousecapital(const JSONRPCRequest& request)
 }
 
 
-// ---- Gold B RPCs: rate, charter, swap ----
+// ---- House rate, charter and swap RPCs ----
 
 uint8_t ParseRelated(const UniValue& v)
 {
-    // CH-N0: a declaration is yes or no; "undeclared" names only the entries admitted before the field (RelatedName).
+    // A declaration is yes or no; "undeclared" names only the entries admitted before the field (RelatedName).
     const std::string str = v.get_str();
     if (str == "no") return HOUSE_RELATED_NO;
     if (str == "yes") return HOUSE_RELATED_YES;
@@ -1203,7 +1203,7 @@ UniValue addchartertoken(const JSONRPCRequest& request)
         throw std::runtime_error(
             "addchartertoken houseid chain_id \"contract\" decimals grams_num grams_den \"related\" ( fee )\n"
             "\nAdd a gold token (on an Ethereum chain) to the house's charter: the tokens it pays in kind on a swap demand\n"
-            "(GOLD_B.md §2). One token = grams_num / grams_den grams. related: \"yes\" or \"no\" (CH-N0), the\n"
+            "(GOLD_B.md §2). One token = grams_num / grams_den grams. related: \"yes\" or \"no\", the\n"
             "partners' declaration whether the token's issuer is related to them. Approved by the M-of-N in this wallet.\n"
             "The chain checks nothing on Ethereum: the charter is the house's statement.\n");
     HouseCharter op;
@@ -1268,7 +1268,7 @@ UniValue setcharterrelated(const JSONRPCRequest& request)
     if (request.fHelp || request.params.size() < 3 || request.params.size() > 4)
         throw std::runtime_error(
             "setcharterrelated houseid index \"related\" ( fee )\n"
-            "\nRestate the partners' related-issuer declaration (\"yes\" or \"no\"; CH-N0) for the charter entry at\n"
+            "\nRestate the partners' related-issuer declaration (\"yes\" or \"no\") for the charter entry at\n"
             "index. Approved by the M-of-N in this wallet.\n");
     HouseCharter op;
     op.nHouseID = request.params[0].get_int();
@@ -1371,7 +1371,7 @@ UniValue swapnotes(const JSONRPCRequest& request)
     EnsureWalletIsUnlocked(pwallet);
     uint256 txid;
     std::string strFail;
-    // SA-W5: only the holder may know s.
+    // Only the holder may know s.
     if (fMakeLock) {
         if (!pwallet->NewSwapLock(strFail, hashLock))
             throw JSONRPCError(RPC_WALLET_ERROR, strFail);
@@ -1523,7 +1523,7 @@ UniValue swapclaim(const JSONRPCRequest& request)
             "\nResult: {\"txid\", \"paid_sats\"}\n");
     const uint256 hashLock = ParseHashLock(request.params[0]);
     const CAmount nFee = ParseFee(request, 1);
-    const bool fClearBills = request.params.size() <= 2 || request.params[2].isNull() ? true : request.params[2].get_bool();   // TG-2
+    const bool fClearBills = request.params.size() <= 2 || request.params[2].isNull() ? true : request.params[2].get_bool();
     EnsureWalletIsUnlocked(pwallet);
     uint256 txid;
     std::string strFail;
@@ -1693,7 +1693,7 @@ static UniValue TokenPoolToJSON(const CUnitsView& view, const uint256& tokenID, 
     o.pushKV("lp_supply", (uint64_t)pool.nLpSupply);
     o.pushKV("create_height", pool.nCreateHeight);
     o.pushKV("custody_txid", pool.outSats.hash.GetHex());   // vout 0 = token side, vout 1 = sats side
-    // Spot price from the reserves (sats per token unit x 1000): a market, never a price the chain uses (Gold B).
+    // Spot price from the reserves (sats per token unit x 1000): a market, never a price the chain uses.
     if (pool.nUnits > 0)
         o.pushKV("spot_sats_per_1000_units", (int64_t)((unsigned __int128)pool.nSats * 1000 / pool.nUnits));
     return o;
@@ -1772,8 +1772,8 @@ const CRPCCommand issuedCommands[] = {
     { "notes",            "swapclaim",              &swapclaim,              {"hash_lock", "fee", "clearbills"} },
 };
 
-// v1.1.1: the read-only ones never touch a wallet, so they are registered with the node's commands, also under
-// -disablewallet (a seed or an explorer's node runs without one; v1.1.0 answered them "Method not found" there).
+// The read-only ones never touch a wallet, so they are registered with the node's commands, also under
+// -disablewallet (a seed or an explorer's node runs without one).
 const CRPCCommand issuedNodeCommands[] = {
     //  category              name                      actor (function)         argNames
     { "token",            "getissuedtoken",         &getissuedtoken,         {"token_id"} },

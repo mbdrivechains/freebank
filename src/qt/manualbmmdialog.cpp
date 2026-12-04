@@ -43,7 +43,7 @@ void ManualBMMDialog::on_pushButtonCreateBlock_clicked()
     }
 
     std::stringstream ss;
-    ss << "BMM commitment (h*):\n" << BMMCommitment(block).ToString();   // S5X-2: not the merkle root
+    ss << "BMM commitment (h*):\n" << BMMCommitment(block).ToString();   // the bid commits to the header, not to the merkle root
     ss << std::endl;
     ss << std::endl;
     ss << "BMM Block:\n" << block.ToString() << std::endl;
@@ -108,7 +108,7 @@ void ManualBMMDialog::on_pushButtonSubmitBlock_clicked()
     QMessageBox messageBox;
     messageBox.setDefaultButton(QMessageBox::Ok);
 
-    uint256 hashCommitment = uint256S(ui->lineEditBMMHash->text().toStdString());   // h*, BMMCommitment (S5X-2)
+    uint256 hashCommitment = uint256S(ui->lineEditBMMHash->text().toStdString());   // h* = BMMCommitment(header)
     CBlock block;
 
     if (!bmmCache.GetBMMBlock(hashCommitment, block)) {

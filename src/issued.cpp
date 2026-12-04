@@ -164,7 +164,7 @@ bool IssuedSumAnnex(const CTransaction& tx, std::map<uint256, uint64_t>& mapUnit
 
 uint256 IssuedSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
+    // The whole transaction except the signatures (CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBank issued token op v1");
 }
 
@@ -188,8 +188,8 @@ void ApplyIssuedCoinTags(const CTransaction& tx, uint32_t n, Coin& coin)
         coin.SetIssued(p->tokenID, p->nUnits, p->nFrozen);
 }
 
-/** Which transactions may carry issued units. The v18 ops, for now; each credit op that holds or pays tokens is added
- *  here when its own rules learn them (docs-local/GOLD_USD_SCOPE.md steps 4-6). */
+/** Which transactions may carry issued units: the v18 MINT, BURN, TRANSFER and pool ops only. A credit op that would
+ *  hold or pay tokens needs its own rules first (docs-local/GOLD_USD_SCOPE.md steps 4-6). */
 static bool IssuedAnnexAllowed(const CTransaction& tx)
 {
     if (tx.nVersion != TRANSACTION_TOKEN_VERSION)
@@ -229,7 +229,7 @@ bool CheckIssuedShape(const CTransaction& tx, std::string& strReason)
 {
     if (!HasIssuedAnnex(tx.nVersion))
         return true;
-    // Review round 1 (G5): a coinbase never carries an annex - it skips the input-side checks, so it would create units
+    // A coinbase never carries an annex - it skips the input-side checks, so it would create units
     // from nothing.
     if (tx.IsCoinBase()) { strReason = "bad-issued-coinbase"; return false; }
 
@@ -247,8 +247,8 @@ bool CheckIssuedShape(const CTransaction& tx, std::string& strReason)
             // Units leave only by a BURN, never into an unspendable output.
             const CScript& scriptOut = tx.vout[o.nOut].scriptPubKey;
             if (scriptOut.IsUnspendable()) { strReason = "bad-issued-annex-unspendable"; return false; }
-            // Review round 1 (G4): never onto another family's tagged output (a dual-tagged coin is refused by every
-            // later op of that family: 1 mg on a claim's escrow change would lock the pot from all later claims). A
+            // Never onto another family's tagged output (a dual-tagged coin is refused by every later op of that
+            // family: 1 unit on a claim's escrow change would lock the pot from all later claims). A
             // pool's own custody output is the pool op's to place (checked there).
             if (IsGoldUnpayableScript(scriptOut) && !(IsIssuedPoolOp(tx.nIssuedOp) && tx.nVersion == TRANSACTION_TOKEN_VERSION &&
                                                      IsTokenPoolScript(scriptOut))) {
@@ -267,7 +267,7 @@ bool CheckIssuedShape(const CTransaction& tx, std::string& strReason)
     case ISSUED_OP_CREATE: {
         IssuedCreate x;
         if (!DecodeIssuedPayload(tx.vchIssuedPayload, x)) { strReason = "bad-issued-create-payload"; return false; }
-        // Gold B (D-2026-11-07-1): gold tokens live on Ethereum, in each house's own custody; no gold kind on FreeBank.
+        // D-2026-11-07-1: gold tokens live on Ethereum, in each house's own custody; no gold kind on FreeBank.
         if (x.nKind != ISSUED_KIND_USD_CENTS) { strReason = "bad-issued-create-kind"; return false; }
         if (!IsValidAssetTicker(x.strTicker)) { strReason = "bad-issued-create-ticker"; return false; }
         if (!IsCompressedKey(x.vchIssuerKey)) { strReason = "bad-issued-create-issuer-key"; return false; }
@@ -292,8 +292,8 @@ bool CheckIssuedShape(const CTransaction& tx, std::string& strReason)
         if (!DecodeIssuedPayload(tx.vchIssuedPayload, x)) { strReason = "bad-issued-burn-payload"; return false; }
         if (x.tokenID.IsNull() || x.nUnits == 0 || x.nUnits > (uint64_t)MAX_MONEY) { strReason = "bad-issued-burn-units"; return false; }
         if (x.vchEthDest.size() != 20) { strReason = "bad-issued-burn-dest"; return false; }
-        // D-2026-11-04-1 (3d, review 11-04): no burn the issuer can never pay to the zero address, and none so small
-        // that its Ethereum transfer costs more than it pays (a gram, or ten dollars).
+        // D-2026-11-04-1 (3d): no burn the issuer can never pay to the zero address, and none so small
+        // that its Ethereum transfer costs more than it pays (ten dollars).
         if (std::all_of(x.vchEthDest.begin(), x.vchEthDest.end(), [](unsigned char c) { return c == 0; })) {
             strReason = "bad-issued-burn-dest-zero"; return false;
         }
@@ -474,7 +474,7 @@ uint256 CreditTxSigHash(const CTransaction& tx, const std::string& strDomain, co
 
 bool IsGoldUnpayableScript(const CScript& script)
 {
-    // S1X-15 (absorbs S2X-4): the mutual fund's script too - tx_verify refuses any payout to it, so a swap naming it
+    // The mutual fund's script too - tx_verify refuses any payout to it, so a swap naming it
     // could never be paid and units sent there freeze.
     return script.IsUnspendable() || IsHouseEscrowScript(script) || IsBillEscrowScript(script) ||
            IsPoolEscrowScript(script) ||
@@ -483,7 +483,7 @@ bool IsGoldUnpayableScript(const CScript& script)
 
 bool IsHousePayableScript(const CScript& script)
 {
-    // S1X-15 (security High; Michael 2026-11-24 "Yes, build it"): a payout a counterparty names and a house must pay
+    // A payout a counterparty names and a house must pay
     // or face a protest must be one every stock node relays: exactly P2PKH, P2SH, P2WPKH or P2WSH. Anything else (a
     // non-standard script, an unknown witness version) makes every payment non-standard, so the house can't pay it
     // through any stock node and is protested into insolvency.

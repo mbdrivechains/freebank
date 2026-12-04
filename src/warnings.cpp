@@ -20,6 +20,13 @@ void SetMiscWarning(const std::string& strWarning)
     strMiscWarning = strWarning;
 }
 
+void ClearMiscWarningIf(const std::string& strWarning)
+{
+    LOCK(cs_warnings);
+    if (strMiscWarning == strWarning)
+        strMiscWarning.clear();
+}
+
 void SetfLargeWorkForkFound(bool flag)
 {
     LOCK(cs_warnings);

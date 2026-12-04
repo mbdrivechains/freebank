@@ -29,6 +29,7 @@
 #include <script/standard.h>
 #include <test/sidechain_test_util.h>
 #include <test/test_bitcoin.h>
+#include <test/sidedb_test_access.h>
 #include <streams.h>
 #include <txmempool.h>
 #include <units.h>
@@ -148,7 +149,7 @@ void WriteUnitsAtTip(const std::function<void(CUnitsView&)>& fnWrite)
     fnWrite(v);
     std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
     v.GetChanges(mapChange, mapBefore);
-    BOOST_REQUIRE(punitsdb->WriteBlock(mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
+    BOOST_REQUIRE(SideDBTestAccess::WriteBlock(*punitsdb, mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
 }
 
 /** A Stressed house (an unpaid demand protested at nTip: the cure is running) with nMinted mg of notes out and
@@ -345,8 +346,8 @@ BOOST_AUTO_TEST_CASE(order_bill_claim_and_recourse)
     bill.status = BILL_STATUS_ACTIVE;
     bill.outEscrow = escrow;
     bill.outTitle = COutPoint(uint256S("b4f1"), 0);
-    BOOST_REQUIRE(pbilltree->WriteBills({bill}));
-    BOOST_REQUIRE(pbilltree->WriteLastBillID(1));
+    BOOST_REQUIRE(SideDBTestAccess::WriteBills(*pbilltree, {bill}));
+    BOOST_REQUIRE(SideDBTestAccess::WriteLastBillID(*pbilltree, 1));
     {
         LOCK(cs_main);
         Coin c(CTxOut(bill.amountEscrow, BillEscrowScript(bill.billID)), 1, false, false, false, uint256());   // height > 0: undo needs it
@@ -475,8 +476,8 @@ BOOST_AUTO_TEST_CASE(order_swap_done_and_redeem)
     house.nProtestDemandHeight = 1;
     {
         LOCK(cs_main);
-        BOOST_REQUIRE(phousetree->WriteHouse(house));
-        BOOST_REQUIRE(phousetree->WriteLastHouseID(nHouse));
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+        BOOST_REQUIRE(SideDBTestAccess::WriteLastHouseID(*phousetree, nHouse));
     }
 
     // The pending swap of 50 g (opened while the house was Open: S1X-31 admits a swap only where no spread is owed).
@@ -506,7 +507,7 @@ BOOST_AUTO_TEST_CASE(order_swap_done_and_redeem)
         v.Put(SwapPendingKey(nHouse), W);
         std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
         v.GetChanges(mapChange, mapBefore);
-        BOOST_REQUIRE(punitsdb->WriteBlock(mapChange, mapBefore, TipForTest()->GetBlockHash()));   // marker stays at the tip
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlock(*punitsdb, mapChange, mapBefore, TipForTest()->GetBlockHash()));   // marker stays at the tip
     }
 
     // The holder's note coin of 10 g.
@@ -644,8 +645,8 @@ BOOST_AUTO_TEST_CASE(order_swap_pay_and_redeem)
     const CHouse house = StressedHouseForTest(nHouse, uint256S("b2d0"), "orderp2", N, 2167, nTip);
     {
         LOCK(cs_main);
-        BOOST_REQUIRE(phousetree->WriteHouse(house));
-        BOOST_REQUIRE(phousetree->WriteLastHouseID(nHouse));
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+        BOOST_REQUIRE(SideDBTestAccess::WriteLastHouseID(*phousetree, nHouse));
     }
 
     // The swap: 50 g demanded at a bid of 1,200; its deadline is reached (the clock's active time now).
@@ -783,8 +784,8 @@ BOOST_AUTO_TEST_CASE(order_defer_and_demand)
     }
     {
         LOCK(cs_main);
-        BOOST_REQUIRE(phousetree->WriteHouse(house));
-        BOOST_REQUIRE(phousetree->WriteLastHouseID(nHouse));
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+        BOOST_REQUIRE(SideDBTestAccess::WriteLastHouseID(*phousetree, nHouse));
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_STRESSED);
     }
     const COutPoint noteIn = NoteCoinForTest(uint256S("b3a7"), nHouse, U, vchHolder);
@@ -854,7 +855,7 @@ BOOST_AUTO_TEST_CASE(order_defer_and_demand)
         const Coin& coinDemand = pcoinsTip->AccessCoin(COutPoint(txDemand->GetHash(), 0));
         const uint32_t nTag = coinDemand.nDemandHeight;
         return strprintf("house %c (deferred at %u), till locked %s, demand %s", HouseEffectiveStatus(h, H + 1),
-                         h.nDeferInvokedHeight, h.vOutReserveLock.empty() ? "no" : "yes",
+                         h.nDeferInvokedHeight, (h.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE) == 0) ? "no" : "yes",
                          coinDemand.IsSpent() ? std::string("none")
                                               : strprintf("at %u, %s", NoteDemandHeightOf(nTag),
                                                           NoteDemandIsQueue(nTag) ? "queue (mode 2)"
@@ -1036,6 +1037,480 @@ BOOST_AUTO_TEST_CASE(order_freeze_and_spend_of_its_target)
                             ", the other order " + Said(r.second.strVerdict));
     }
     UpdateCreateFeeForTest(Consensus::GramParams().nCreateFeeSats);
+}
+
+// Chain max run 1, #1 = CR1-1 (testing 2026-12-03; security rates it High). ConnectBlock reads
+// withdrawal-bundle FAIL/SPENT marks and unexpected-payout commits only from the coinbase (validation.cpp ~6082-6152);
+// DisconnectBlock reads them from every output of every transaction (~4171, ~4188), and no rule refuses them outside the
+// coinbase. Rule asserted (security's test shape, 12-03): one of them in an ordinary transaction, naming nothing or naming
+// a real record, leaves its block disconnectable, and connect + invalidateblock leaves every side DB byte-equal to before
+// the connect (HashSideDBs(0), as getsidedbhashes 0). Control: a plain OP_RETURN in the same place.
+// FAIL on master: random hash - the disconnect fails; real hash - the disconnect rewrites the record.
+namespace {
+enum class CR1Kind { PLAIN, FAIL, SPENT, PAYOUT };
+
+std::string CR1HashDiff(const std::vector<SideDBHash>& a, const std::vector<SideDBHash>& b)
+{
+    std::string s;
+    for (size_t k = 0; k < a.size() && k < b.size(); k++)
+        if (a[k].fOpen != b[k].fOpen || a[k].hash != b[k].hash || a[k].nRecords != b[k].nRecords)
+            s += strprintf("%s%s (%u -> %u records)", s.empty() ? "" : ", ", a[k].pszName, (unsigned)a[k].nRecords,
+                           (unsigned)b[k].nRecords);
+    if (a.size() != b.size())
+        s += " (DB count differs)";
+    return s;
+}
+
+/** Sets up the record a real-hash case names, mines one ordinary tx carrying the output, invalidates the block. "" = the
+ *  rule holds; else what broke. */
+std::string CR1Case(CR1Kind kind, bool fReal, int nFund)
+{
+    OrderChain chain;
+    OrderTestLog log;
+    BOOST_REQUIRE_MESSAGE(chain.Mine({}).empty(), "CR1-1 setup: empty block 1");
+    uint256 hashNamed = uint256S("c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1");
+    const uint256 hashL1 = uint256S("c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2c1b2");
+    const CAmount amount = 5 * COIN;
+    if (fReal) {
+        LOCK(cs_main);
+        if (kind == CR1Kind::FAIL || kind == CR1Kind::SPENT) {
+            SidechainWithdrawalBundle bundle;
+            bundle.nSidechain = THIS_SIDECHAIN;
+            bundle.tx.vin.push_back(CTxIn(COutPoint(ArithToUint256(arith_uint256(0xc1c1)), 0)));
+            bundle.tx.vout.push_back(CTxOut(COIN, CScript() << OP_TRUE));
+            bundle.nHeight = 1;
+            bundle.status = kind == CR1Kind::FAIL ? WITHDRAWAL_BUNDLE_FAILED : WITHDRAWAL_BUNDLE_SPENT;
+            bundle.nFailHeight = kind == CR1Kind::FAIL ? 1 : 0;
+            BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalBundleUpdate(*psidechaintree, bundle));
+            hashNamed = bundle.tx.GetHash();
+            SidechainWithdrawalBundle check;
+            BOOST_REQUIRE(psidechaintree->GetWithdrawalBundle(hashNamed, check) && check.status == bundle.status);
+        } else if (kind == CR1Kind::PAYOUT) {
+            CSidechainTreeDB::Shortfall sf;
+            sf.m6id = hashNamed;
+            sf.hashL1Block = hashL1;
+            sf.amount = amount;
+            BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*psidechaintree, {}, {}, {}, chainActive.Tip()->GetBlockHash(), {sf}));
+            BOOST_REQUIRE(psidechaintree->HaveShortfall(hashNamed, hashL1));
+        }
+    }
+    std::vector<unsigned char> v{OP_RETURN};
+    if (kind == CR1Kind::FAIL) v.insert(v.end(), {0xFA, 0x86, 0xC6, 0x89});
+    if (kind == CR1Kind::SPENT) v.insert(v.end(), {0xFB, 0x53, 0x45, 0xDE});
+    if (kind == CR1Kind::PAYOUT) v.insert(v.end(), {0xFC, 0x5F, 0x41, 0x4C});
+    if (kind == CR1Kind::PLAIN) v.insert(v.end(), {0x24});   // a 36-byte push: ordinary data
+    v.insert(v.end(), hashNamed.begin(), hashNamed.end());
+    if (kind == CR1Kind::PAYOUT) {
+        v.insert(v.end(), hashL1.begin(), hashL1.end());
+        for (int k = 0; k < 8; k++)
+            v.push_back((unsigned char)(((uint64_t)amount >> (8 * k)) & 0xff));
+    }
+    if (kind == CR1Kind::PLAIN) v.insert(v.end(), {0, 0, 0, 0});
+    const CScript script(v.begin(), v.end());
+    {
+        uint256 h, h2;
+        CAmount n = 0;
+        if (kind == CR1Kind::FAIL) BOOST_REQUIRE(script.IsWithdrawalBundleFailCommit(h) && h == hashNamed);
+        if (kind == CR1Kind::SPENT) BOOST_REQUIRE(script.IsWithdrawalBundleSpentCommit(h) && h == hashNamed);
+        if (kind == CR1Kind::PAYOUT) BOOST_REQUIRE(ParseUnexpectedPayoutCommit(script, h, h2, n) && h == hashNamed);
+        if (kind == CR1Kind::PLAIN) BOOST_REQUIRE(script.IsUnspendable() && !script.IsWithdrawalBundleFailCommit(h));
+    }
+    CMutableTransaction mtx;
+    mtx.vin.push_back(CTxIn(FundCoinForTest(nFund, 1 * COIN)));
+    mtx.vout.push_back(CTxOut(1 * COIN - 20000, CScript() << OP_TRUE));
+    mtx.vout.push_back(CTxOut(0, script));
+    const CTransactionRef tx = MakeTransactionRef(mtx);
+
+    std::vector<SideDBHash> vBefore;
+    {
+        LOCK(cs_main);
+        vBefore = HashSideDBs(0);
+    }
+    BOOST_REQUIRE_MESSAGE(chain.Mine({tx}).empty(), "CR1-1 control: the block with the ordinary tx does not connect");
+    CValidationState state;
+    LOCK(cs_main);
+    CBlockIndex* pindex = chainActive.Tip();
+    const bool fInvalidated = InvalidateBlock(state, Params(), pindex);
+    mempool.clear();
+    if (!fInvalidated || chainActive.Tip() != pindex->pprev)
+        return "the block connected but cannot be disconnected (" + FormatStateMessage(state) + ")";
+    const std::string strDiff = CR1HashDiff(vBefore, HashSideDBs(0));
+    return strDiff.empty() ? std::string() : "connect + disconnect changed side DBs: " + strDiff;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(cr1_1_control_a_plain_op_return_round_trips)
+{
+    const std::string r = CR1Case(CR1Kind::PLAIN, false, 9400);
+    BOOST_CHECK_MESSAGE(r.empty(), "CR1-1 control (plain OP_RETURN): " + r);
+}
+BOOST_AUTO_TEST_CASE(cr1_1_fail_mark_random_hash_in_an_ordinary_tx)
+{
+    const std::string r = CR1Case(CR1Kind::FAIL, false, 9401);
+    BOOST_CHECK_MESSAGE(r.empty(), "CR1-1 FAIL mark, no such bundle: " + r + "; want ignored both ways");
+}
+BOOST_AUTO_TEST_CASE(cr1_1_fail_mark_real_bundle_in_an_ordinary_tx)
+{
+    const std::string r = CR1Case(CR1Kind::FAIL, true, 9402);
+    BOOST_CHECK_MESSAGE(r.empty(), "CR1-1 FAIL mark, a real FAILED bundle: " + r + "; want ignored both ways");
+}
+BOOST_AUTO_TEST_CASE(cr1_1_spent_mark_random_hash_in_an_ordinary_tx)
+{
+    const std::string r = CR1Case(CR1Kind::SPENT, false, 9403);
+    BOOST_CHECK_MESSAGE(r.empty(), "CR1-1 SPENT mark, no such bundle: " + r + "; want ignored both ways");
+}
+BOOST_AUTO_TEST_CASE(cr1_1_spent_mark_real_bundle_in_an_ordinary_tx)
+{
+    const std::string r = CR1Case(CR1Kind::SPENT, true, 9404);
+    BOOST_CHECK_MESSAGE(r.empty(), "CR1-1 SPENT mark, a real SPENT bundle: " + r + "; want ignored both ways");
+}
+BOOST_AUTO_TEST_CASE(cr1_1_payout_commit_random_in_an_ordinary_tx)
+{
+    const std::string r = CR1Case(CR1Kind::PAYOUT, false, 9405);
+    BOOST_CHECK_MESSAGE(r.empty(), "CR1-1 payout commit, never counted: " + r + "; want ignored both ways");
+}
+BOOST_AUTO_TEST_CASE(cr1_1_payout_commit_real_shortfall_in_an_ordinary_tx)
+{
+    const std::string r = CR1Case(CR1Kind::PAYOUT, true, 9406);
+    BOOST_CHECK_MESSAGE(r.empty(), "CR1-1 payout commit, a counted shortfall row: " + r + "; want ignored both ways");
+}
+
+// HR1-1 (houses max run 1 #1; testing 2026-12-03; security: Medium). Rule B (family B): an
+// ESCROW_MERGE and a RECOURSE in escrow form on the same Deferred house in one block. MERGE takes no house slot
+// (D-2026-12-02-1) but ConnectBlock still stages its record (mapHouseUpdate); the RECOURSE takes the slot, builds the
+// house from HouseAtBlockStart (validation_bill.cpp, "As of the block's start") and replaces the staged record.
+//   [MERGE, RECOURSE]: the merge's list edit is lost: the merged coin M is on no list and the two coins it spent stay
+//   listed (a CLOSE refuses M as unlisted, the residual settle hands it to a partner: HR1-2).
+//   [RECOURSE, MERGE]: the MERGE builds on the staged record: the reserve list is {C, M}.
+// MERGE needs no signature, so anyone can pair the two; a producer picks the order. The rule asserted: both orders
+// connect and leave the same reserve list, exactly the house's unspent escrow coins {C, M}.
+// FAILS on master d7ddef53 ([MERGE, RECOURSE] leaves {C, r1, r2}).
+BOOST_AUTO_TEST_CASE(hr1_1_merge_and_escrow_form_recourse_on_one_house)
+{
+    OrderChain chain;
+    OrderTestLog log;
+    BOOST_REQUIRE_MESSAGE(chain.Mine({}).empty(), "HR1-1 setup: empty block 1");
+    const int nTip = TipForTest()->nHeight, H = nTip + 1;   // the pair's block
+    auto pub = [](const CKey& k) { const CPubKey p = k.GetPubKey(); return std::vector<unsigned char>(p.begin(), p.end()); };
+    CKey keyPartner, keyDrawer, keyCustody;
+    keyPartner.MakeNewKey(true); keyDrawer.MakeNewKey(true); keyCustody.MakeNewKey(true);
+
+    // The house: Deferred (the DEFER invoked at the tip), two coins on its reserve lock list.
+    const uint32_t nHouse = 11;
+    CHouse house = StressedHouseForTest(nHouse, uint256S("c1d0"), "orderhr11", 100000, 5000, nTip);
+    house.nDeferInvokedHeight = (uint32_t)nTip;
+    {
+        HousePartner p;
+        p.vchPubKey = pub(keyPartner);
+        p.status = HOUSE_PARTNER_ACTIVE;
+        house.vPartner.push_back(p);
+    }
+    const COutPoint r1(uint256S("c1e1"), 0), r2(uint256S("c1e2"), 0);
+    const CAmount v1 = 5000, v2 = 3000;
+    house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, r1);
+    house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, r2);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+        BOOST_REQUIRE(SideDBTestAccess::WriteLastHouseID(*phousetree, nHouse));
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_DEFERRED);
+        for (const auto& rv : {std::make_pair(r1, v1), std::make_pair(r2, v2)}) {
+            Coin c(CTxOut(rv.second, HouseEscrowScript(house.houseID)), 1, false, false, false, uint256());
+            c.SetHouseEscrow(nHouse);
+            pcoinsTip->AddCoin(rv.first, std::move(c), false);
+        }
+    }
+
+    // The bill: defaulted by op 8 at this house (holder: the house's custody key), no recourse yet.
+    CBill bill;
+    bill.nBillID = 1;
+    bill.billID = uint256S("c1b1");
+    bill.amount = 10000;          // 10 g of face: 10,000 sats at the suite's 1,000 sats a gram
+    bill.amountEscrow = 4000;     // the bond op 8 took: the deficiency (the floor) is 6,000 sats
+    bill.vchDrawerPubKey = pub(keyDrawer);
+    bill.vchAcceptorPubKey = pub(keyPartner);
+    bill.vchHolderPubKey = pub(keyCustody);
+    bill.nRefHouseID = 5;
+    bill.nOwnerHouseID = 0;
+    bill.status = BILL_STATUS_DEFAULTED;
+    bill.hclaimHouseID = house.houseID;
+    bill.nHClaimRecourses = 0;
+    bill.outTitle = COutPoint(uint256S("c1f1"), 0);
+    BOOST_REQUIRE(SideDBTestAccess::WriteBills(*pbilltree, {bill}));
+    BOOST_REQUIRE(SideDBTestAccess::WriteLastBillID(*pbilltree, 1));
+
+    // The MERGE of the reserve list (unsigned: anyone).
+    CMutableTransaction mtxMerge;
+    mtxMerge.nVersion = TRANSACTION_HOUSE_VERSION;
+    mtxMerge.nHouseOp = HOUSE_OP_ESCROW_MERGE;
+    {
+        HouseEscrowMerge m;
+        m.nHouseID = nHouse;
+        m.nList = HOUSE_ESCROW_LIST_RESERVE;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << m;
+        mtxMerge.vchHousePayload.assign(ss.begin(), ss.end());
+    }
+    mtxMerge.vin.push_back(CTxIn(r1));
+    mtxMerge.vin.push_back(CTxIn(r2));
+    mtxMerge.vout.push_back(CTxOut(v1 + v2, HouseEscrowScript(house.houseID)));
+
+    // The drawer's RECOURSE, forced into the escrow form: vout[0] pays the floor into the house's escrow.
+    const COutPoint fund = FundCoinForTest(9111, 1 * COIN);
+    BillRecourse rec;
+    rec.nBillID = 1;
+    rec.nEscrowHouseID = nHouse;
+    rec.vchPayerPubKey = pub(keyDrawer);
+    rec.vchPrevHolderPubKey = pub(keyCustody);
+    rec.nRateNamed = 1000;
+    CMutableTransaction mtxRec;
+    mtxRec.nVersion = TRANSACTION_BILL_VERSION;
+    mtxRec.nBillOp = BILL_OP_RECOURSE;
+    mtxRec.vin.push_back(CTxIn(fund));
+    mtxRec.vout.push_back(CTxOut(6000, HouseEscrowScript(house.houseID)));
+    mtxRec.vout.push_back(CTxOut(1 * COIN - 6000 - 20000, CScript() << OP_TRUE));
+    {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << rec;
+        mtxRec.vchBillPayload.assign(ss.begin(), ss.end());   // first: the whole-tx digest reads the payload
+    }
+    BOOST_REQUIRE(keyDrawer.Sign(RecourseDigestAny(&BillRecourseSigHash, rec, bill.billID, mtxRec), rec.vchPayerSig));
+    {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << rec;
+        mtxRec.vchBillPayload.assign(ss.begin(), ss.end());
+    }
+    const CTransactionRef txMerge = MakeTransactionRef(mtxMerge), txRec = MakeTransactionRef(mtxRec);
+    const COutPoint M(txMerge->GetHash(), 0), C(txRec->GetHash(), 0);
+
+    // The reserve list by name, each with '!' if the coin is spent or missing.
+    auto snap = [&]() {
+        LOCK(cs_main);
+        CHouse h;
+        BOOST_REQUIRE(phousetree->GetHouse(nHouse, h));
+        std::vector<std::string> v;
+        for (const COutPoint& o : h.EscrowListLoad(HOUSE_ESCROW_LIST_RESERVE)) {
+            const std::string name = o == r1 ? "r1" : o == r2 ? "r2" : o == M ? "M" : o == C ? "C" : o.ToString();
+            v.push_back(name + (pcoinsTip->HaveCoin(o) ? "" : "!"));
+        }
+        std::sort(v.begin(), v.end());
+        std::string s;
+        for (const std::string& x : v) s += (s.empty() ? "" : ",") + x;
+        return "{" + s + "}";
+    };
+    // Each alone (controls).
+    BOOST_REQUIRE_MESSAGE(chain.Mine({txMerge}).empty(), "HR1-1 setup: the MERGE alone does not connect");
+    BOOST_REQUIRE_EQUAL(snap(), "{M}");
+    chain.Undo();
+    BOOST_REQUIRE_MESSAGE(chain.Mine({txRec}).empty(), "HR1-1 setup: the escrow-form RECOURSE alone does not connect");
+    BOOST_REQUIRE_EQUAL(snap(), "{C,r1,r2}");
+    chain.Undo();
+    const auto r = chain.BothOrders(txMerge, txRec, snap);
+    const std::string strWant = "{C,M}";
+    BOOST_CHECK_MESSAGE(r.first.strVerdict.empty() && r.second.strVerdict.empty() &&
+                            r.first.strSnapshot == strWant && r.second.strSnapshot == strWant,
+                        "HR1-1 (rule B): [MERGE, RECOURSE] " + Said(r.first.strVerdict) +
+                            (r.first.strVerdict.empty() ? " -> reserve " + r.first.strSnapshot : std::string()) +
+                            "; [RECOURSE, MERGE] " + Said(r.second.strVerdict) +
+                            (r.second.strVerdict.empty() ? " -> reserve " + r.second.strSnapshot : std::string()) +
+                            "; want " + strWant + " in both ('!' = a listed coin that is spent)");
+}
+
+// HR1-1, security's wider ask (12-03): MERGE with every slot-taking house writer that edits the same list. Here the
+// DEFER (a house op; it adds its locked till to the reserve list) at a Stressed house whose reserve list already holds
+// two coins, with a MERGE of those two in the same block, both orders. Rule asserted: both orders connect and leave the
+// reserve list exactly {D, M} (the DEFER's coin and the merged coin). Expected to pass on master (the house ops build on
+// the staged record); a regression guard.
+BOOST_AUTO_TEST_CASE(hr1_1_merge_and_defer_on_one_house)
+{
+    OrderChain chain;
+    OrderTestLog log;
+    BOOST_REQUIRE_MESSAGE(chain.Mine({}).empty(), "HR1-1/DEFER setup: empty block 1");
+    const int nTip = TipForTest()->nHeight, H = nTip + 1;
+    CKey keyPartner;
+    keyPartner.MakeNewKey(true);
+    const CPubKey pubPartner = keyPartner.GetPubKey();
+    const uint32_t nHouse = 12;
+    const CAmount amountTill = 5000;
+    CHouse house = StressedHouseForTest(nHouse, uint256S("c2d0"), "orderhr1d", 100000, amountTill, nTip);
+    {
+        HousePartner p;
+        p.vchPubKey.assign(pubPartner.begin(), pubPartner.end());
+        p.status = HOUSE_PARTNER_ACTIVE;
+        house.vPartner.push_back(p);
+    }
+    const COutPoint r1(uint256S("c2e1"), 0), r2(uint256S("c2e2"), 0);
+    const CAmount v1 = 7000, v2 = 2000;
+    house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, r1);
+    house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, r2);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+        BOOST_REQUIRE(SideDBTestAccess::WriteLastHouseID(*phousetree, nHouse));
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_STRESSED);
+        for (const auto& rv : {std::make_pair(r1, v1), std::make_pair(r2, v2)}) {
+            Coin c(CTxOut(rv.second, HouseEscrowScript(house.houseID)), 1, false, false, false, uint256());
+            c.SetHouseEscrow(nHouse);
+            pcoinsTip->AddCoin(rv.first, std::move(c), false);
+        }
+    }
+
+    CMutableTransaction mtxMerge;
+    mtxMerge.nVersion = TRANSACTION_HOUSE_VERSION;
+    mtxMerge.nHouseOp = HOUSE_OP_ESCROW_MERGE;
+    {
+        HouseEscrowMerge m;
+        m.nHouseID = nHouse;
+        m.nList = HOUSE_ESCROW_LIST_RESERVE;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << m;
+        mtxMerge.vchHousePayload.assign(ss.begin(), ss.end());
+    }
+    mtxMerge.vin.push_back(CTxIn(r1));
+    mtxMerge.vin.push_back(CTxIn(r2));
+    mtxMerge.vout.push_back(CTxOut(v1 + v2, HouseEscrowScript(house.houseID)));
+
+    // The DEFER, as P3 builds it.
+    CMutableTransaction mtxDefer;
+    mtxDefer.nVersion = TRANSACTION_HOUSE_VERSION;
+    mtxDefer.nHouseOp = HOUSE_OP_DEFER;
+    mtxDefer.vin.push_back(CTxIn(FundCoinForTest(9121, 1 * COIN)));
+    mtxDefer.vout.push_back(CTxOut(amountTill, HouseEscrowScript(house.houseID)));
+    mtxDefer.vout.push_back(CTxOut(1 * COIN - amountTill - 20000, CScript() << OP_TRUE));
+    {
+        HouseDefer def;
+        def.nHouseID = nHouse;
+        def.nPrevLastActivation = house.nDeferLastActivation;
+        def.nPrevEpisodeAnchor = house.nEpisodeAnchor;
+        def.nPrevEpisodeDeferBlocks = house.nEpisodeDeferBlocks;
+        def.nPrevEpisodeFloorUsed = house.fEpisodeFloorUsed;
+        def.nPrevDeferInEpisode = house.fDeferInEpisode;
+        { CDataStream s0(SER_NETWORK, PROTOCOL_VERSION); s0 << def; mtxDefer.vchHousePayload.assign(s0.begin(), s0.end()); }
+        std::vector<unsigned char> vchSig;
+        BOOST_REQUIRE(keyPartner.Sign(HouseDeferSigHash(CTransaction(mtxDefer), house.houseID), vchSig));
+        def.vApproverIndex.push_back(0);
+        def.vApproverSig.push_back(vchSig);
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << def;
+        mtxDefer.vchHousePayload.assign(ss.begin(), ss.end());
+    }
+    const CTransactionRef txMerge = MakeTransactionRef(mtxMerge), txDefer = MakeTransactionRef(mtxDefer);
+    const COutPoint M(txMerge->GetHash(), 0), Dc(txDefer->GetHash(), 0);
+    auto snap = [&]() {
+        LOCK(cs_main);
+        CHouse h;
+        BOOST_REQUIRE(phousetree->GetHouse(nHouse, h));
+        std::vector<std::string> v;
+        for (const COutPoint& o : h.EscrowListLoad(HOUSE_ESCROW_LIST_RESERVE)) {
+            const std::string name = o == r1 ? "r1" : o == r2 ? "r2" : o == M ? "M" : o == Dc ? "D" : o.ToString();
+            v.push_back(name + (pcoinsTip->HaveCoin(o) ? "" : "!"));
+        }
+        std::sort(v.begin(), v.end());
+        std::string s;
+        for (const std::string& x : v) s += (s.empty() ? "" : ",") + x;
+        return "{" + s + "}";
+    };
+    BOOST_REQUIRE_MESSAGE(chain.Mine({txMerge}).empty(), "HR1-1/DEFER setup: the MERGE alone does not connect");
+    BOOST_REQUIRE_EQUAL(snap(), "{M}");
+    chain.Undo();
+    BOOST_REQUIRE_MESSAGE(chain.Mine({txDefer}).empty(), "HR1-1/DEFER setup: the DEFER alone does not connect");
+    BOOST_REQUIRE_EQUAL(snap(), "{D,r1,r2}");
+    chain.Undo();
+    const auto r = chain.BothOrders(txMerge, txDefer, snap);
+    const std::string strWant = "{D,M}";
+    BOOST_CHECK_MESSAGE(r.first.strVerdict.empty() && r.second.strVerdict.empty() &&
+                            r.first.strSnapshot == strWant && r.second.strSnapshot == strWant,
+                        "HR1-1/DEFER (rule B): [MERGE, DEFER] " + Said(r.first.strVerdict) +
+                            (r.first.strVerdict.empty() ? " -> reserve " + r.first.strSnapshot : std::string()) +
+                            "; [DEFER, MERGE] " + Said(r.second.strVerdict) +
+                            (r.second.strVerdict.empty() ? " -> reserve " + r.second.strSnapshot : std::string()) +
+                            "; want " + strWant + " in both");
+}
+
+// HR1-1, security's wider ask, the change list: a holder's REDEEM at a Stressed house whose till is below the floor (its
+// brassage spread at vout[1] joins the escrow change list; a note op that takes the house slot) and a MERGE of two coins
+// already on that list, both orders. Rule asserted: both connect and leave the change list exactly {S, M}. Expected to
+// pass on master; a regression guard.
+BOOST_AUTO_TEST_CASE(hr1_1_merge_and_redeem_spread_on_one_house)
+{
+    OrderChain chain;
+    OrderTestLog log;
+    struct RealCapital {
+        std::function<void(const CHouse&, int, CHouseCapital&)> f;
+        RealCapital() : f(g_fnCapitalForChecksTestOverride) { g_fnCapitalForChecksTestOverride = nullptr; }
+        ~RealCapital() { g_fnCapitalForChecksTestOverride = f; }
+    } realCapital;
+    BOOST_REQUIRE_MESSAGE(chain.Mine({}).empty(), "HR1-1/REDEEM setup: empty block 1");
+    BOOST_REQUIRE_MESSAGE(chain.Mine({}).empty(), "HR1-1/REDEEM setup: empty block 2");
+    const int nTip = TipForTest()->nHeight, H = nTip + 1;
+    CKey keyHolder;
+    keyHolder.MakeNewKey(true);
+    const CPubKey pubHolder = keyHolder.GetPubKey();
+    const std::vector<unsigned char> vchHolder(pubHolder.begin(), pubHolder.end());
+    const uint32_t nHouse = 13;
+    const uint64_t N = 100000, U = 10000;   // mg: notes out, the redemption
+    CHouse house = StressedHouseForTest(nHouse, uint256S("c3d0"), "orderhr1r", N, 1000, nTip);   // 100 bps: below the floor
+    const COutPoint c1(uint256S("c3e1"), 0), c2(uint256S("c3e2"), 0);
+    const CAmount v1 = 600, v2 = 400;
+    house.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, c1);
+    house.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, c2);
+    CAmount amountSpread = 0;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+        BOOST_REQUIRE(SideDBTestAccess::WriteLastHouseID(*phousetree, nHouse));
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_STRESSED);
+        for (const auto& cv : {std::make_pair(c1, v1), std::make_pair(c2, v2)}) {
+            Coin c(CTxOut(cv.second, HouseEscrowScript(house.houseID)), 1, false, false, false, uint256());
+            c.SetHouseEscrow(nHouse);
+            pcoinsTip->AddCoin(cv.first, std::move(c), false);
+        }
+        amountSpread = GoldBrassageAmount(house, H, U);
+    }
+    BOOST_REQUIRE_MESSAGE(amountSpread > 0, "HR1-1/REDEEM setup: no spread owed at the house");
+    const COutPoint noteIn = NoteCoinForTest(uint256S("c3a7"), nHouse, U, vchHolder);
+    const CTransactionRef txRedeem = RedeemTxForTest(nHouse, house.houseID, U, amountSpread, keyHolder, noteIn,
+                                                     FundCoinForTest(9131, 1 * COIN));
+
+    CMutableTransaction mtxMerge;
+    mtxMerge.nVersion = TRANSACTION_HOUSE_VERSION;
+    mtxMerge.nHouseOp = HOUSE_OP_ESCROW_MERGE;
+    {
+        HouseEscrowMerge m;
+        m.nHouseID = nHouse;
+        m.nList = HOUSE_ESCROW_LIST_CHANGE;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << m;
+        mtxMerge.vchHousePayload.assign(ss.begin(), ss.end());
+    }
+    mtxMerge.vin.push_back(CTxIn(c1));
+    mtxMerge.vin.push_back(CTxIn(c2));
+    mtxMerge.vout.push_back(CTxOut(v1 + v2, HouseEscrowScript(house.houseID)));
+    const CTransactionRef txMerge = MakeTransactionRef(mtxMerge);
+    const COutPoint M(txMerge->GetHash(), 0), S(txRedeem->GetHash(), 1);
+    auto snap = [&]() {
+        LOCK(cs_main);
+        CHouse h;
+        BOOST_REQUIRE(phousetree->GetHouse(nHouse, h));
+        std::vector<std::string> v;
+        for (const COutPoint& o : h.EscrowListLoad(HOUSE_ESCROW_LIST_CHANGE)) {
+            const std::string name = o == c1 ? "c1" : o == c2 ? "c2" : o == M ? "M" : o == S ? "S" : o.ToString();
+            v.push_back(name + (pcoinsTip->HaveCoin(o) ? "" : "!"));
+        }
+        std::sort(v.begin(), v.end());
+        std::string s;
+        for (const std::string& x : v) s += (s.empty() ? "" : ",") + x;
+        return "{" + s + "}";
+    };
+    BOOST_REQUIRE_MESSAGE(chain.Mine({txMerge}).empty(), "HR1-1/REDEEM setup: the MERGE alone does not connect");
+    BOOST_REQUIRE_EQUAL(snap(), "{M}");
+    chain.Undo();
+    BOOST_REQUIRE_MESSAGE(chain.Mine({txRedeem}).empty(), "HR1-1/REDEEM setup: the REDEEM alone does not connect");
+    BOOST_REQUIRE_EQUAL(snap(), "{S,c1,c2}");
+    chain.Undo();
+    const auto r = chain.BothOrders(txMerge, txRedeem, snap);
+    const std::string strWant = "{M,S}";
+    BOOST_CHECK_MESSAGE(r.first.strVerdict.empty() && r.second.strVerdict.empty() &&
+                            r.first.strSnapshot == strWant && r.second.strSnapshot == strWant,
+                        "HR1-1/REDEEM (rule B): [MERGE, REDEEM] " + Said(r.first.strVerdict) +
+                            (r.first.strVerdict.empty() ? " -> change " + r.first.strSnapshot : std::string()) +
+                            "; [REDEEM, MERGE] " + Said(r.second.strVerdict) +
+                            (r.second.strVerdict.empty() ? " -> change " + r.second.strSnapshot : std::string()) +
+                            "; want " + strWant + " in both");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

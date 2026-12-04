@@ -234,15 +234,11 @@ BOOST_AUTO_TEST_CASE(settle_house_ser_v6_migration)
     BOOST_REQUIRE_EQUAL(v7bytes[0], HOUSE_SER_VERSION);
     std::vector<unsigned char> v6bytes(v7bytes.begin(), v7bytes.end() - 28);
     v6bytes[0] = 6;
+    // RF-6: every record from before v16 is refused (-reindex); no migration path remains (disk format 6).
     {
         CDataStream rs(v6bytes, SER_DISK, PROTOCOL_VERSION);
         CHouse r;
-        rs >> r;
-        BOOST_CHECK_EQUAL(r.nLastSettleHeight, 0);
-        BOOST_CHECK_EQUAL(r.nHouseID, h.nHouseID);
-        BOOST_CHECK_EQUAL(r.nMintedUnits, h.nMintedUnits);
-        BOOST_CHECK_EQUAL(r.nLastAttestHeight, h.nLastAttestHeight);
-        BOOST_CHECK_EQUAL(r.amountLastAttestReserves, h.amountLastAttestReserves);
+        BOOST_CHECK_THROW(rs >> r, std::ios_base::failure);
     }
 
     // A FUTURE version stays a hard read failure (never silently defaulted).
@@ -1029,6 +1025,75 @@ BOOST_AUTO_TEST_CASE(settle_cadence_per_network)
 {
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().nSettleCadence, 144U);
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().nSettleCadence, 12U);
+}
+
+// Mutation batch 2 (testing, 12-03): EXCHANGE's payload bound was not noticed when removed. Well-formed approver sets
+// of up to MAX_HOUSE_PARTNERS each can carry the payload far past MAX_SETTLE_PAYLOAD; nothing else bounds it.
+BOOST_AUTO_TEST_CASE(exchange_shape_payload_is_bounded_at_max_settle_payload)
+{
+    SettleExchange x;
+    const std::vector<unsigned char> pkA = FreshPubKey(), pkB = FreshPubKey();
+    CMutableTransaction m = ShapeValidTx(x, pkA, pkB);
+    BOOST_CHECK_EQUAL(ShapeReject(m), "OK");
+
+    // Both houses' approver sets: nAppr ascending indices, 70-byte signatures (well formed up to 80 bytes).
+    auto withApprovers = [&x](size_t nAppr) {
+        SettleExchange y = x;
+        y.vApproverIndexA.clear(); y.vApproverSigA.clear();
+        for (uint32_t i = 0; i < nAppr; i++) {
+            y.vApproverIndexA.push_back(i);
+            y.vApproverSigA.push_back(std::vector<unsigned char>(70, 0x03));
+        }
+        y.vApproverIndexB = y.vApproverIndexA;
+        y.vApproverSigB = y.vApproverSigA;
+        return y;
+    };
+    size_t nFit = 1;
+    while (nFit < MAX_HOUSE_PARTNERS && Encode(withApprovers(nFit + 1)).size() <= MAX_SETTLE_PAYLOAD)
+        nFit++;
+    BOOST_REQUIRE(nFit < MAX_HOUSE_PARTNERS);
+    {
+        // The bound leaves room for the largest legitimate EXCHANGE: two houses at MAX_HOUSE_THRESHOLD, every
+        // signature 72 bytes (the longest low-S DER).
+        SettleExchange z = withApprovers(MAX_HOUSE_THRESHOLD);
+        for (auto& sig : z.vApproverSigA) sig.assign(72, 0x03);
+        for (auto& sig : z.vApproverSigB) sig.assign(72, 0x04);
+        BOOST_TEST_MESSAGE("EXCHANGE payload: " << nFit << " approvers a house fit at 70-byte sigs; "
+                           << MAX_HOUSE_THRESHOLD << " + " << MAX_HOUSE_THRESHOLD << " at 72 bytes = "
+                           << Encode(z).size() << " bytes (cap " << MAX_SETTLE_PAYLOAD << ")");
+        m.vchSettlePayload = Encode(z);
+        BOOST_CHECK_LE(m.vchSettlePayload.size(), MAX_SETTLE_PAYLOAD);
+        BOOST_CHECK_EQUAL(ShapeReject(m), "OK");
+    }
+
+    // Lengthen signatures (at most 80 bytes each) until the payload is exactly MAX_SETTLE_PAYLOAD.
+    SettleExchange y = withApprovers(nFit);
+    size_t nShort = MAX_SETTLE_PAYLOAD - Encode(y).size();
+    for (std::vector<unsigned char>* pSig : [&y] {
+             std::vector<std::vector<unsigned char>*> v;
+             for (auto& sig : y.vApproverSigA) v.push_back(&sig);
+             for (auto& sig : y.vApproverSigB) v.push_back(&sig);
+             return v; }()) {
+        const size_t nAdd = std::min<size_t>(80 - pSig->size(), nShort);
+        pSig->insert(pSig->end(), nAdd, 0x07);
+        nShort -= nAdd;
+    }
+    m.vchSettlePayload = Encode(y);
+    BOOST_REQUIRE_EQUAL(m.vchSettlePayload.size(), MAX_SETTLE_PAYLOAD);
+    BOOST_CHECK_EQUAL(ShapeReject(m), "OK");
+
+    // One byte more.
+    for (auto& sig : y.vApproverSigA) {
+        if (sig.size() < 80) { sig.push_back(0x07); break; }
+    }
+    m.vchSettlePayload = Encode(y);
+    BOOST_REQUIRE_EQUAL(m.vchSettlePayload.size(), MAX_SETTLE_PAYLOAD + 1);
+    BOOST_CHECK_EQUAL(ShapeReject(m), "bad-settle-payload-size");
+
+    // The full sets: well formed, and far past the bound.
+    m.vchSettlePayload = Encode(withApprovers(MAX_HOUSE_PARTNERS));
+    BOOST_CHECK_GT(m.vchSettlePayload.size(), 2 * MAX_SETTLE_PAYLOAD);
+    BOOST_CHECK_EQUAL(ShapeReject(m), "bad-settle-payload-size");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

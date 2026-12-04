@@ -65,8 +65,8 @@ public:
     uint64_t PruneAfterHeight() const { return nPruneAfterHeight; }
     /** Make miner stop after a block is found. In RPC, don't return until nGenProcLimit blocks are generated */
     bool MineBlocksOnDemand() const { return fMineBlocksOnDemand; }
-    /** D-2026-11-13-3 (PG-1): a node hands a withdrawal bundle to its enforcer only once the bundle's block is this
-     *  many FreeBank blocks deep, so a side reorg can't leave two bundles holding the same withdrawals on the L1.
+    /** A node hands a withdrawal bundle to its enforcer only once the bundle's block is this many FreeBank blocks deep,
+     *  so a side reorg can't leave two bundles holding the same withdrawals on the L1 (D-2026-11-13-3).
      *  Node policy, not a consensus rule. */
     int WithdrawalBundleSendDepth() const { return nWithdrawalBundleSendDepth; }
     /** Withdrawal-bundle wire format: CUSF enforcer BlindedM6 layout (fee at
@@ -76,7 +76,7 @@ public:
     bool CUSFBundleFormat() const { return fCUSFBundleFormat; }
     /** Return the BIP70 network string (main, test or regtest) */
     std::string NetworkIDString() const { return strNetworkID; }
-    /** FB-14: this network's own L1 identity pin, "<height>:<blockhash>", used when neither -mainchainblockpin nor
+    /** This network's own L1 identity pin, "<height>:<blockhash>", used when neither -mainchainblockpin nor
      *  -mainchainchallenge is given (an explicit pin always wins). Empty: none built in, so a pin must be passed. */
     const std::string& DefaultMainchainBlockPin() const { return strDefaultMainchainBlockPin; }
     /** Return the list of hostnames to look up for DNS seeds */
@@ -87,16 +87,15 @@ public:
     const CCheckpointData& Checkpoints() const { return checkpointData; }
     const ChainTxData& TxData() const { return chainTxData; }
     void UpdateVersionBitsParameters(Consensus::DeploymentPos d, int64_t nStartTime, int64_t nTimeout);
-    /** Regtest (-housepooltime, -dollarpooltime, -fullforfeittime) and unit tests only: when each later rule switches
-     *  on (D-2026-11-05-3; Consensus::LATER_RULE_NEVER = never, 0 = from genesis). */
+    /** Regtest (-housepooltime, -dollarpooltime) and unit tests only: when each later rule switches on
+     *  (D-2026-11-05-3; Consensus::LATER_RULE_NEVER = never, 0 = from genesis). */
     void UpdateLaterRuleTimes(int64_t nNotePoolTime, int64_t nDollarPoolTime);
-    /** SA-H4 (regtest -realclock): Gold B's windows count the real chain clock (600 s of active time per clock block)
-     *  instead of blocks, as on every public network. */
+    /** Regtest -realclock: the credit layer's windows (GOLD_B.md §6) count the real chain clock (600 s of active time
+     *  per clock block) instead of blocks, as on every public network. */
     void UpdateClockIsHeight(bool fClockIsHeight) { consensus.fClockIsHeight = fClockIsHeight; }
     /** Unit tests only: the creation burn (D-2026-11-04-1, 3b) on every gram step. */
     void UpdateCreateFeeForTest(int64_t nCreateFeeSats);
     void UpdateRampPeriodForTest(uint32_t nRampPeriodBlocks);
-    /** Regtest (-oracleunbonddelay) only: a reporter's withdraw delay on every gram step. */
     /** Regtest (-depositstartheight) only: the L1 height deposits count from. */
     void UpdateDepositStartL1Height(int nHeight);
     void UpdateChainDormant(bool fDormant);
@@ -118,8 +117,8 @@ protected:
     bool fRequireStandard;
     bool fMineBlocksOnDemand;
     int nWithdrawalBundleSendDepth = 144;
-    // Legacy layout everywhere today; flips to true in the eCash-signet /
-    // enforcer network params when those are locked (M1 package, S-5).
+    // Legacy layout by default (regtest: -cusfbundleformat); beta sets the
+    // enforcer layout, and mainnet and easynet inherit it.
     bool fCUSFBundleFormat = false;
     CCheckpointData checkpointData;
     ChainTxData chainTxData;
@@ -149,20 +148,19 @@ void SelectParams(const std::string& chain);
  */
 void UpdateVersionBitsParameters(Consensus::DeploymentPos d, int64_t nStartTime, int64_t nTimeout);
 
-/** v0.2.19: regtest only (-dormant), so gates can show a dormant chain and its switch-on. */
+/** Regtest only (-dormant), so gates can show a dormant chain and its switch-on. */
 void UpdateChainDormantForTest(bool fDormant);
 
 /** No forks (D-2026-11-05-3): regtest and unit tests only, when each later rule switches on. */
 void UpdateLaterRuleTimes(int64_t nNotePoolTime, int64_t nDollarPoolTime);
 
-/** SA-H4: regtest only (-realclock), the real chain clock instead of block counts. */
+/** Regtest only (-realclock): the real chain clock instead of block counts. */
 void UpdateClockIsHeight(bool fClockIsHeight);
 
 /** Unit tests only: the creation burn (D-2026-11-04-1, 3b) on every gram step. */
 void UpdateCreateFeeForTest(int64_t nCreateFeeSats);
-/** Regtest (-rampperiod) only: the escrow ramp period on every gram step (S1X-65: lets a gate reach a TOPUP merge). */
+/** Regtest (-rampperiod) only: the escrow ramp period on every gram step (lets a gate reach a TOPUP merge). */
 void UpdateRampPeriodForTest(uint32_t nRampPeriodBlocks);
-/** Regtest (-oracleunbonddelay) only. */
 
 /** Regtest (-depositstartheight) only: the L1 height deposits count from. */
 void UpdateDepositStartL1Height(int nHeight);

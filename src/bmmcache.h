@@ -19,11 +19,11 @@ struct MainBlockIndex
 
 class CBlockHeader;
 
-/** S5X-2 (switch-on, from genesis; Michael 2026-11-19 "Yes", security agreed): the hash a FreeBank block's BMM bid
- *  carries on the L1 (h*, the M8 "critical hash") - a tagged hash of the network (genesis hash) and nVersion,
- *  hashPrevBlock, hashMerkleRoot and hashWithdrawalBundle. It was hashMerkleRoot alone, so one paid bid admitted any
- *  number of headers that varied the other fields (testing's repro: 61 for one pair). The L1 block E the bid lands in
- *  fixes the two fields left out (hashMainchainBlock = E, nTime pinned to E's), so one bid now admits one header. */
+/** The hash a FreeBank block's BMM bid carries on the L1 (h*, the M8 "critical hash"), at every height - a tagged
+ *  hash of the network (genesis hash) and nVersion, hashPrevBlock, hashMerkleRoot and hashWithdrawalBundle. The L1
+ *  block E the bid lands in fixes the two fields left out (hashMainchainBlock = E, nTime pinned to E's), so one paid
+ *  bid admits one header. (A hash of hashMerkleRoot alone would let one bid admit any number of headers that vary the
+ *  other fields.) */
 uint256 BMMCommitment(const CBlockHeader& header);
 
 class BMMCache
@@ -33,7 +33,7 @@ public:
 
     bool StoreBMMBlock(const CBlock& block);
 
-    bool GetBMMBlock(const uint256& hashCommitment, CBlock& block);   // keyed by BMMCommitment (S5X-2)
+    bool GetBMMBlock(const uint256& hashCommitment, CBlock& block);   // keyed by BMMCommitment
 
     std::vector<CBlock> GetBMMBlockCache() const;
 
@@ -43,10 +43,10 @@ public:
 
     std::vector<uint256> GetRecentMainBlockHashes() const;
 
-    // v0.2.16: up to n of the newest cached mainchain block hashes, oldest first
+    // Up to n of the newest cached mainchain block hashes, oldest first
     std::vector<uint256> GetLastMainBlockHashes(size_t n) const;
 
-    // v0.2.16: the cached mainchain block whose parent is hashBlock (null if
+    // The cached mainchain block whose parent is hashBlock (null if
     // hashBlock is not cached or is the cached tip)
     uint256 GetMainChildBlockHash(const uint256& hashBlock) const;
 
@@ -58,7 +58,7 @@ public:
 
     bool HaveBroadcastedWithdrawalBundle(const uint256& hashWithdrawalBundle) const;
 
-    // v0.2.17: a bundle undone by a reorg is sent again once re-created
+    // A bundle undone by a reorg is sent again once re-created
     void ForgetBroadcastedWithdrawalBundle(const uint256& hashWithdrawalBundle);
 
     // Check if we already verified BMM for this sidechain block
@@ -67,22 +67,24 @@ public:
     // Cache that we verified BMM for this sidechain block
     void CacheVerifiedBMM(const uint256& hashBlock);
 
-    // v0.2.19 (7c): the header time of an L1 block, by hash (it never changes
+    // The header time of an L1 block, by hash (it never changes
     // for a hash). Memory only; cleared when it reaches MAX_MAIN_BLOCK_TIMES.
     bool GetMainBlockTime(const uint256& hashMainBlock, uint32_t& nTime) const;
     void CacheMainBlockTime(const uint256& hashMainBlock, uint32_t nTime);
 
-    // v0.2.19: (L1 block, h*) pairs the L1 confirmed carry the bid. A fact
+    // (L1 block, h*) pairs the L1 confirmed carry the bid. A fact
     // about the L1 block's contents, so copies of a header (same pair, another
     // parent) cost no L1 call. Memory only; cleared at MAX_MAIN_BLOCK_TIMES.
     bool HaveBmmPair(const uint256& hashMainBlock, const uint256& hashBMM) const;
     void CacheBmmPair(const uint256& hashMainBlock, const uint256& hashBMM);
-    /** S5X-2b (security 11-19, Medium): an L1 block carries at most one slot-130 commitment, and its content never
+    /** An L1 block carries at most one slot-130 commitment, and its content never
      *  changes. The first DEFINITE answer for E (its h*, or none) is kept; then any header naming E is answered here,
      *  with no L1 call: YES only for E's own h*. Never filled from a "can't tell". Memory only, never written to
-     *  disk: a wrong answer from a faulty enforcer goes at the next restart (security 11-19). */
+     *  disk: a wrong answer from a faulty enforcer goes at the next restart. */
     void CacheMainBlockCommitment(const uint256& hashMainBlock, bool fCommitted, const uint256& hashCommitment);
     bool GetMainBlockCommitmentAnswer(const uint256& hashMainBlock, const uint256& hashBMM, bool& fYes) const;
+    /** E's kept definite answer itself (the chain-work sync test reads what E carries, not a yes/no for one h*). */
+    bool GetMainBlockCommitment(const uint256& hashMainBlock, bool& fCommitted, uint256& hashCommitment) const;
 
     // Check if we already verified deposit
     bool HaveVerifiedDeposit(const uint256& txid) const;
@@ -108,7 +110,7 @@ public:
 
     int GetMainchainBlockHeight(const uint256& hash) const;
 
-    // v0.2.18: positions of two blocks in the list, read under ONE lock (the
+    // Positions of two blocks in the list, read under ONE lock (the
     // list changes under refreshbmm between separate calls). False unless both
     // are in the list.
     bool GetMainBlockPositions(const uint256& hashA, const uint256& hashB, size_t& nA, size_t& nB) const;
@@ -116,6 +118,9 @@ public:
     bool HaveMainBlock(const uint256& hash) const;
 
     bool HaveBMMRequestForPrevBlock(const uint256& hashPrevBlock) const;
+    // The L1 tips bid on (saved with the bid blocks at a clean stop, bmmbids.dat, so a restart neither loses a won
+    // block nor bids a second time on the same tip)
+    std::vector<uint256> GetPrevBlocksBMMCreated() const;
 
     // A bid on L1 tip hashPrevBlock refused by the L1's own node as a conflict with another bid from the same wallet
     // (L1Client::LastBMMRequestConflicted): RefreshBMM resends the same block's bid on the next call, at most
@@ -131,14 +136,19 @@ public:
 
     void ResetMainBlockCache();
 
-    // v0.2.16: replace the whole main block cache (hashes oldest first, from
+    // Replace the whole main block cache (hashes oldest first, from
     // the genesis block) in one step under the cache mutex
     void ReplaceMainBlockCache(const std::deque<uint256>& deqHash);
 
-    // v0.2.16: the n cached main block hashes from height nHeight up
+    // The n cached main block hashes from height nHeight up
     bool GetMainBlockHashesFrom(int nHeight, size_t n, std::vector<uint256>& vHash) const;
 
-    // v0.2.16, in one step: hashMain if it is cached as the child of
+    // The chain-work sync test (l1sync.cpp), under one lock: the list's blocks after hashFrom up to the list's tip,
+    // oldest first, with each one's list position and the tip's position. A null hashFrom (a tip with no anchor:
+    // genesis) gives every listed block (placeholders below the pin left out). False when hashFrom is not on the list.
+    bool GetMainBlocksAfter(const uint256& hashFrom, std::vector<std::pair<size_t, uint256>>& vAfter, size_t& nTipPos) const;
+
+    // In one step: hashMain if it is cached as the child of
     // hashPrevMain, otherwise hashPrevMain's cached child (null if none)
     uint256 GetMainBlockThroughT(const uint256& hashMain, const uint256& hashPrevMain) const;
 
@@ -152,17 +162,17 @@ private:
     void CacheMainBlockHashLocked(const uint256& hash);
     uint256 GetMainChildBlockHashLocked(const uint256& hashBlock) const;
 
-    // v0.2.16: guards mapMainBlock and vMainBlockHash (a leaf lock). The other
-    // members are guarded by their callers, as before.
+    // Guards mapMainBlock and vMainBlockHash (a leaf lock). Every other
+    // member has its own lock below (csVerified or csBid).
     mutable std::mutex csMainBlockCache;
 
-    // v0.2.18 (layer-B review BMM M3): guards setBMMVerified and
-    // setDepositVerified (a leaf lock). CheckBlockBMM reads and writes them
+    // Guards setBMMVerified, setDepositVerified and the L1 block facts
+    // (mapMainBlockTime, setBmmPair, mapMainBlockCommitment; a leaf lock). CheckBlockBMM reads and writes them
     // outside cs_main (ProcessNewBlock), while AcceptBlockHeader and the
     // block-submit RPC write them from other threads.
     mutable std::mutex csVerified;
 
-    // UR5-5 (plain v1.2.2): guards mapBMMBlocks, the resend state, setWithdrawalBundleBroadcasted,
+    // Guards mapBMMBlocks, the resend state, setWithdrawalBundleBroadcasted,
     // setPrevBlockBMMCreated, setMainBlockChecked and setWITHDRAWALIDCache (a leaf lock: no method that holds it calls
     // out). RPC bid paths also hold csBMMRpc, but createwithdrawal, listmywithdrawals and refundallwithdrawals read
     // and write the withdrawal-ID cache from separate RPC threads without it.
@@ -170,7 +180,7 @@ private:
 
     // BMM blocks that we have created with the intention of connecting to the
     // side blockchain once the BMM h* hash is included on the mainchain
-    std::map<uint256 /* BMMCommitment (S5X-2; was hashMerkleRoot) */, CBlock> mapBMMBlocks;
+    std::map<uint256 /* BMMCommitment */, CBlock> mapBMMBlocks;
 
     // The bid to resend (MarkBidResend): its L1 tip, its block's merkle root, and how often it was refused on that tip
     uint256 hashResendPrev;
@@ -184,7 +194,7 @@ private:
     // Cache of deposit txid which we have already verified with the mainchain
     std::set<uint256 /* txid */> setDepositVerified;
 
-    // v0.2.19 (7c): L1 block header times (guarded by csVerified)
+    // L1 block header times (guarded by csVerified)
     std::map<uint256 /* hashMainchainBlock */, uint32_t> mapMainBlockTime;
     std::set<std::pair<uint256, uint256>> setBmmPair; // (hashMainchainBlock, h*), guarded by csVerified
     std::map<uint256, std::pair<bool, uint256>> mapMainBlockCommitment; // E -> (has one, its h*); csVerified

@@ -5,9 +5,9 @@
 #ifndef FREEBANK_NOTICES_H
 #define FREEBANK_NOTICES_H
 
-/** The user warnings legal chose (gateway/docs/legal/USER_WARNINGS_2026-11.md section 2; Michael's OK 2026-11-05).
- *  Keep the wording exactly as legal wrote it: S (short line), N (standard notice), L6 (the warnings field) and the
- *  role lines R1-R5 for the RPC help. NOTICE.md (the full notice, F) ships in every release tarball. */
+/** The user warnings of gateway/docs/legal/USER_WARNINGS_2026-11.md section 2. Keep the wording exactly as that
+ *  document has it: S (short line), N (standard notice), L6 (the warnings field) and the role lines R1-R5 for the RPC
+ *  help. NOTICE.md (the full notice, F) ships in every release tarball. */
 
 #define FREEBANK_NOTICE_URL "https://github.com/mbdrivechains/freebank/blob/master/NOTICE.md"
 
@@ -40,7 +40,7 @@
     "This is a pre-release build of experimental software: use only funds you can afford to lose. See NOTICE.md."
 
 /** R1-R5: in the help of the RPCs where someone takes on a role that may need a licence. Assigned by which side
- *  calls each RPC (legal's table 3.1, place 7). */
+ *  calls each RPC (the document's table 3.1, place 7). */
 #define HELP_ROLE_HOUSE \
     "\nRunning a house for others (issuing notes, lending them out, taking deposits or discounting bills) may be\n" \
     "banking, deposit-taking or a financial service where you do it, and need a licence. Gram notes may count as\n" \

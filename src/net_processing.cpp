@@ -13,6 +13,7 @@
 #include <hash.h>
 #include <init.h>
 #include <validation.h>
+#include <bmmcache.h>   // CR1-33: the re-ask checks our list of L1 main-chain blocks
 #include <merkleblock.h>
 #include <netmessagemaker.h>
 #include <netbase.h>
@@ -238,6 +239,18 @@ struct CNodeState {
 
     //! Time of last new block announcement
     int64_t m_last_block_announcement;
+
+    /** CR1-33: a header from this peer the L1 couldn't answer for yet (bmm-unknown: its L1 anchor not on our list
+     *  yet, or the L1 can't tell about the pair). Nothing else asks this peer for it again: unless it announces
+     *  something new, we miss the block. Recorded here; SendMessages sends one getheaders once our list holds the
+     *  anchor after a refresh newer than the answer. */
+    struct StrandedHeader {
+        uint256 hashHeader;          //!< the header (the record clears once we hold it, from anyone)
+        uint256 hashAnchor;          //!< its L1 anchor (null: nothing recorded)
+        uint64_t nRefreshes{0};      //!< g_nL1ListRefreshes at the answer (or the last re-ask)
+        int64_t nSince{0};           //!< when first recorded (GetTime)
+        int nReasks{0};              //!< getheaders sent for it so far
+    } m_stranded;
 
     CNodeState(CAddress addrIn, std::string addrNameIn) : address(addrIn), name(addrNameIn) {
         fCurrentlyConnected = false;
@@ -474,7 +487,7 @@ void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vector<con
     // Make sure pindexBestKnownBlock is up to date, we'll need it.
     ProcessBlockAvailability(nodeid);
 
-    // v0.2.18 (layer-B review BMM H3): work is height here, and an equal-height
+    // Work is height here, and an equal-height
     // block is either our tip or a sibling that can never win first-seen - but
     // with no proof of work, an nTime copy of our tip costs nothing to make and
     // would be fetched and stored. Fetch only strictly higher; a sibling we
@@ -1305,9 +1318,9 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
         }
         // else: the first item on the queue is a type we do not serve (0, 5,
         // MSG_FILTERED_WITNESS_BLOCK, or anything unknown). It is erased below
-        // and the rest of the queue is processed on the next call. Before this
-        // (as upstream before v0.20, PR #18808) such an item was never removed:
-        // the queue never drained and the message handler spun on cs_main.
+        // and the rest of the queue is processed on the next call: an item that
+        // stayed would keep the queue from draining, and the message handler
+        // would spin on cs_main (upstream's fix: PR #18808, Core v0.20).
     }
 
     pfrom->vRecvGetData.erase(pfrom->vRecvGetData.begin(), it);
@@ -1348,6 +1361,36 @@ inline void static SendBlockTransactions(const CBlock& block, const BlockTransac
     connman->PushMessage(pfrom, msgMaker.Make(nSendFlags, NetMsgType::BLOCKTXN, resp));
 }
 
+
+/** CR1-33: how often, and how long, a peer whose header the L1 couldn't answer for is asked for its headers again */
+static constexpr int STRANDED_HEADER_MAX_REASKS = 3;
+static constexpr int64_t STRANDED_HEADER_EXPIRY = 10 * 60;
+
+/** CR1-33: a header answered bmm-unknown (state.Error, no score) is recorded for its peer (CNodeState::m_stranded), so
+ *  SendMessages can ask again once our list holds its L1 anchor. The same anchor again keeps the re-ask count (the
+ *  bound holds across re-asks); another anchor starts a new record. */
+static void NoteStrandedHeader(NodeId nodeid, const CBlockHeader& header, const CValidationState& state)
+{
+    AssertLockHeld(cs_main);
+    // bmm-unknown only (security 12-04): never an invalid header, never another error
+    if (header.hashMainchainBlock.IsNull() || state.IsInvalid() ||
+            state.GetRejectReason().rfind("bmm-unknown", 0) != 0)
+        return;
+    CNodeState* nodestate = State(nodeid);
+    if (!nodestate)
+        return;
+    CNodeState::StrandedHeader& st = nodestate->m_stranded;
+    if (st.hashAnchor != header.hashMainchainBlock) {
+        st.hashHeader = header.GetHash();
+        st.hashAnchor = header.hashMainchainBlock;
+        st.nSince = GetTime();
+        st.nReasks = 0;
+    }
+    st.nRefreshes = g_nL1ListRefreshes.load();
+    LogPrint(BCLog::NET, "peer=%d: header %s waits for its L1 block %s (%s); asked again once our list holds it\n",
+             nodeid, header.GetHash().ToString(), header.hashMainchainBlock.ToString(), state.GetRejectReason());
+}
+
 bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::vector<CBlockHeader>& headers, const CChainParams& chainparams, bool punish_duplicate_invalid)
 {
     const CNetMsgMaker msgMaker(pfrom->GetSendVersion());
@@ -1386,10 +1429,10 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
             // we can use this peer to download.
             UpdateBlockAvailability(pfrom->GetId(), headers.back().GetHash());
 
-            // v0.2.17: not while this node's own L1 view lags. A header it
-            // could not check (its BMM: "can't tell") was dropped, so the
-            // peer's next ones cannot connect; an honest seed was banned
-            // after hours of an enforcer resync.
+            // Not while this node's own L1 view lags (a BMM "can't tell" in
+            // the last hour). A header it could not check was dropped, so the
+            // peer's next ones cannot connect, and an honest peer would be
+            // banned for our L1's lag (an enforcer resync can take hours).
             if (nodestate->nUnconnectingHeaders % MAX_UNCONNECTING_HEADERS == 0 &&
                     GetTime() - g_nLastBmmUnknown > 3600) {
                 Misbehaving(pfrom->GetId(), 20);
@@ -1412,11 +1455,11 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
         }
     }
 
-    // v0.2.19 (C6 headers replay amplification): every header here is known
-    // already (the last one is, so its ancestors are). Nothing to validate, so
-    // no L1 refresh and no L1 call: a peer replaying our own headers back costs
-    // us a hash per header. A known-invalid one is treated as before (the
-    // "duplicate" answer AcceptBlockHeader would give).
+    // Every header here is known already (the last one is, so its ancestors
+    // are). Nothing to validate, so no L1 refresh and no L1 call: a peer
+    // replaying our own headers back costs us a hash per header. A
+    // known-invalid one gets the "duplicate" answer AcceptBlockHeader would
+    // give.
     bool fAllKnown = false;
     if (!received_new_header) {
         LOCK(cs_main);
@@ -1426,9 +1469,11 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
                 break;   // can't happen (see above); take the full path
             if (mi->second->nStatus & BLOCK_FAILED_MASK) {
                 LogPrint(BCLog::NET, "peer=%d: invalid header received (known invalid)\n", pfrom->GetId());
-                if (punish_duplicate_invalid) {
+                // CR1-11: a header failed only for an orphaned L1 anchor comes from a peer that hasn't seen the L1
+                // reorg yet; refuse it without a disconnect
+                if (punish_duplicate_invalid && !FailedOnlyForOrphanedL1(mi->second)) {
                     pfrom->fDisconnect = true;
-                    connman->NoteInvalidHeaderPeer(pfrom);   // gram-notes release: and don't redial it straight away
+                    connman->NoteInvalidHeaderPeer(pfrom);   // and don't redial it straight away
                 }
                 return false;
             }
@@ -1439,7 +1484,8 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
 
     CValidationState state;
     CBlockHeader first_invalid_header;
-    if (!fAllKnown && !ProcessNewBlockHeaders(headers, state, chainparams, &pindexLast, &first_invalid_header)) {
+    if (!fAllKnown && !ProcessNewBlockHeaders(headers, state, chainparams, &pindexLast, &first_invalid_header,
+                                               &pfrom->nLastL1ListRefreshMs)) {
         int nDoS;
         if (state.IsInvalid(nDoS)) {
             LOCK(cs_main);
@@ -1481,7 +1527,7 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
                 // with ours (eg block->nVersion softforks, MTP violations,
                 // etc), and not just the duplicate-invalid case.
                 pfrom->fDisconnect = true;
-                // Gram-notes release: and don't redial it straight away.
+                // And don't redial it straight away.
                 connman->NoteInvalidHeaderPeer(pfrom);
             }
             return false;
@@ -1489,8 +1535,12 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
         // Not invalid, just not processed: the mainchain block cache could not be
         // updated (mainchain unreachable). Nothing to punish - the peer will
         // re-announce and we re-request once the mainchain answers again. Falling
-        // through would dereference a null pindexLast (v0.2.10 aborted here).
+        // through would dereference a null pindexLast.
         LogPrint(BCLog::NET, "peer=%d: headers not processed (mainchain unavailable), will retry\n", pfrom->GetId());
+        {
+            LOCK(cs_main);
+            NoteStrandedHeader(pfrom->GetId(), first_invalid_header, state);   // CR1-33
+        }
         return true;
     }
 
@@ -1523,8 +1573,8 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
 
         bool fCanDirectFetch = CanDirectFetch(chainparams.GetConsensus());
         // If this set of headers is valid and ends in a block with MORE work
-        // than our tip, download as much as possible. Strictly more (v0.2.18,
-        // layer-B review BMM H3): see FindNextBlocksToDownload.
+        // than our tip, download as much as possible. Strictly more: see
+        // FindNextBlocksToDownload.
         if (fCanDirectFetch && pindexLast->IsValid(BLOCK_VALID_TREE) && chainActive.Tip()->nHeight < pindexLast->nHeight) {
             std::vector<const CBlockIndex*> vToFetch;
             const CBlockIndex *pindexWalk = pindexLast;
@@ -1655,7 +1705,7 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
     }
 }
 
-/** v0.2.19 (Core #13907): the most block hashes a getheaders / getblocks
+/** (Core #13907) The most block hashes a getheaders / getblocks
  *  locator may carry. Our own locators are ~10 + log2(height) long. */
 static const unsigned int MAX_LOCATOR_SZ = 101;
 
@@ -2039,9 +2089,9 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         LOCK(cs_main);
 
         uint32_t nFetchFlags = GetFetchFlags(pfrom);
-        // v0.2.19 (CVE-2024-52915, Core #18962): one getheaders per inv message,
-        // for its last unknown block, not one per block: an inv of 50,000 unknown
-        // block hashes queued ~50 MB of getheaders.
+        // (CVE-2024-52915, Core #18962) One getheaders per inv message, for its
+        // last unknown block, not one per block: an inv of 50,000 unknown block
+        // hashes would queue ~50 MB of getheaders.
         const uint256* best_block{nullptr};
 
         for (CInv &inv : vInv)
@@ -2237,7 +2287,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         }
 
         LOCK(cs_main);
-        // v0.2.17: with the 2 h -maxtipage a node restarted during a long stall is in
+        // With the 2 h -maxtipage a node restarted during a long stall is in
         // initial block download at the network's tip. It still answers getheaders
         // then, or the seed would turn every new node away until the next side block.
         if (IsInitialBlockDownload() && !pfrom->fWhitelisted && pindexBestHeader != chainActive.Tip()) {
@@ -2444,7 +2494,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
 
         const CBlockIndex *pindex = nullptr;
         CValidationState state;
-        if (!ProcessNewBlockHeaders({cmpctblock.header}, state, chainparams, &pindex)) {
+        if (!ProcessNewBlockHeaders({cmpctblock.header}, state, chainparams, &pindex, nullptr, &pfrom->nLastL1ListRefreshMs)) {
             int nDoS;
             if (state.IsInvalid(nDoS)) {
                 if (nDoS > 0) {
@@ -2457,6 +2507,8 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             }
             // Mainchain unreachable (see the headers path): nothing processed, retry later
             LogPrint(BCLog::NET, "peer=%d: cmpctblock header not processed (mainchain unavailable), will retry\n", pfrom->GetId());
+            LOCK(cs_main);
+            NoteStrandedHeader(pfrom->GetId(), cmpctblock.header, state);   // CR1-33
             return true;
         }
 
@@ -2965,11 +3017,34 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         CAmount newFeeFilter = 0;
         vRecv >> newFeeFilter;
         if (MoneyRange(newFeeFilter)) {
+            // A peer in IBD drops tx invs without fetching them, and our
+            // filterInventoryKnown then skips it on every resend. Such a peer sends MAX_MONEY until it leaves IBD
+            // (SendMessages), so nothing is offered to it meanwhile. On its first filter below that - right after the
+            // handshake, or the moment it leaves IBD - offer our mempool once through the BIP35 path (its filter
+            // honoured), so a tx made with no peers, or held back from a catching-up peer, goes out at once instead of
+            // waiting for the wallet's random resend after a new block. Outbound peers only (we chose them): a stranger
+            // connecting can't make us send a mempool's worth of inv for a handshake.
+            bool fRelayTxes = false, fOffer = false;
+            {
+                LOCK(pfrom->cs_filter);
+                fRelayTxes = pfrom->fRelayTxes;
+            }
             {
                 LOCK(pfrom->cs_feeFilter);
                 pfrom->minFeeFilter = newFeeFilter;
+                // As the MEMPOOL handler: no dump once -maxuploadtarget is reached
+                if (newFeeFilter < MAX_MONEY && !pfrom->fFeeFilterMempoolOffered && !pfrom->fInbound && fRelayTxes &&
+                        (!connman->OutboundTargetReached(false) || pfrom->fWhitelisted)) {
+                    pfrom->fFeeFilterMempoolOffered = true;
+                    fOffer = true;
+                }
             }
-            LogPrint(BCLog::NET, "received: feefilter of %s from peer=%d\n", CFeeRate(newFeeFilter).ToString(), pfrom->GetId());
+            if (fOffer) {
+                LOCK(pfrom->cs_inventory);
+                pfrom->fSendMempool = true;
+            }
+            LogPrint(BCLog::NET, "received: feefilter of %s from peer=%d%s\n", CFeeRate(newFeeFilter).ToString(),
+                     pfrom->GetId(), fOffer ? " (FB-16: offering our mempool)" : "");
         }
     }
 
@@ -3405,6 +3480,24 @@ bool PeerLogicValidation::SendMessages(CNode* pto, std::atomic<bool>& interruptM
             }
         }
 
+        // CR1-33: a header of this peer's the L1 couldn't answer for: once a refresh newer than the answer has put its L1
+        // anchor on our list, ask the peer again (one getheaders from our best header; its reply re-sends the header),
+        // at most STRANDED_HEADER_MAX_REASKS times, for STRANDED_HEADER_EXPIRY. Cleared once we hold the header.
+        if (!state.m_stranded.hashAnchor.IsNull()) {
+            CNodeState::StrandedHeader& st = state.m_stranded;
+            if (mapBlockIndex.count(st.hashHeader) || st.nReasks >= STRANDED_HEADER_MAX_REASKS ||
+                    GetTime() - st.nSince > STRANDED_HEADER_EXPIRY) {
+                st = CNodeState::StrandedHeader();
+            } else if (g_nL1ListRefreshes.load() > st.nRefreshes && !fImporting && !fReindex &&
+                       bmmCache.HaveMainBlock(st.hashAnchor)) {
+                st.nRefreshes = g_nL1ListRefreshes.load();
+                ++st.nReasks;
+                LogPrint(BCLog::NET, "peer=%d: L1 block %s is on our list now: asking again for the header that waited on it (getheaders %d, try %d)\n",
+                         pto->GetId(), st.hashAnchor.ToString(), pindexBestHeader->nHeight, st.nReasks);
+                connman->PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS, chainActive.GetLocator(pindexBestHeader), uint256()));
+            }
+        }
+
         // Resend wallet transactions that haven't gotten in a block yet
         // Except during reindex, importing and IBD, when old wallet
         // transactions become unconfirmed and spams other nodes.
@@ -3804,10 +3897,18 @@ bool PeerLogicValidation::SendMessages(CNode* pto, std::atomic<bool>& interruptM
             !(pto->fWhitelisted && gArgs.GetBoolArg("-whitelistforcerelay", DEFAULT_WHITELISTFORCERELAY))) {
             CAmount currentFilter = mempool.GetMinFee(MaxMempoolBytes()).GetFeePerK();
             int64_t timeNow = GetTimeMicros();
+            // While in IBD we drop tx invs unfetched (the INV handler), and the sender marks them known, so it
+            // never offers them again: ask for none (MAX_MONEY, unrounded: no tx pays that much). Out of IBD, send the
+            // real filter at once; the peer then offers its mempool (the FEEFILTER handler).
+            const bool fIBD = IsInitialBlockDownload();
+            if (fIBD)
+                currentFilter = MAX_MONEY;
+            else if (pto->lastSentFeeFilter == MAX_MONEY)
+                pto->nextSendTimeFeeFilter = 0;
             if (timeNow > pto->nextSendTimeFeeFilter) {
                 static CFeeRate default_feerate(DEFAULT_MIN_RELAY_TX_FEE);
                 static FeeFilterRounder filterRounder(default_feerate);
-                CAmount filterToSend = filterRounder.round(currentFilter);
+                CAmount filterToSend = fIBD ? MAX_MONEY : filterRounder.round(currentFilter);
                 // We always have a fee filter of at least minRelayTxFee
                 filterToSend = std::max(filterToSend, ::minRelayTxFee.GetFeePerK());
                 if (filterToSend != pto->lastSentFeeFilter) {

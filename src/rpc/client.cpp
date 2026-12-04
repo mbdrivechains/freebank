@@ -178,6 +178,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "claimbillescrow", 0, "id" },
     { "claimbillescrow", 1, "fee" },
     { "getbill", 0, "id" },
+    { "getsidedbhashes", 0, "mode" },
     { "listloanbook", 0, "house_id" },
     { "mintnote", 0, "id" },
     { "mintnote", 1, "units" },

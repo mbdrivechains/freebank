@@ -11,6 +11,7 @@
 #include <uint256.h>
 
 #include <boost/test/unit_test.hpp>
+#include <test/sidedb_test_access.h>
 
 namespace {
 
@@ -39,7 +40,7 @@ bool WriteView(CUnitsDB& db, const CUnitsView& view, const uint256& hashBlock)
 {
     std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
     view.GetChanges(mapChange, mapBefore);
-    return db.WriteBlock(mapChange, mapBefore, hashBlock);
+    return SideDBTestAccess::WriteBlock(db, mapChange, mapBefore, hashBlock);
 }
 
 } // namespace
@@ -114,7 +115,7 @@ BOOST_AUTO_TEST_CASE(units_block_write_and_undo)
     BOOST_CHECK(db.Exists(UnitsKey(UNITS_BLOCK_UNDO).Hash(h2)));
 
     // Undo block 2: every key back to block 1's value, the record gone, the marker at block 1.
-    BOOST_REQUIRE(db.UndoBlock(h2, h1));
+    BOOST_REQUIRE(SideDBTestAccess::UndoBlock(db, h2, h1));
     CUnitsView after(&db);
     BOOST_CHECK_EQUAL(ValueOf(after, 1), 10u);
     BOOST_CHECK_EQUAL(ValueOf(after, 2), 20u);
@@ -124,11 +125,11 @@ BOOST_AUTO_TEST_CASE(units_block_write_and_undo)
     BOOST_CHECK(db.GetBestBlock(hashBest) && hashBest == h1);
 
     // Undo block 1 back to the empty state.
-    BOOST_REQUIRE(db.UndoBlock(h1, uint256S("00")));
+    BOOST_REQUIRE(SideDBTestAccess::UndoBlock(db, h1, uint256S("00")));
     BOOST_CHECK(db.Scan(UnitsKey(UNITS_TEST), UnitsKey(), SIZE_MAX).empty());
 }
 
-BOOST_AUTO_TEST_CASE(units_unchanged_block_writes_only_the_marker)
+BOOST_AUTO_TEST_CASE(units_unchanged_block_writes_an_empty_record)
 {
     CUnitsDB db(1 << 20, true, true);
     {
@@ -141,11 +142,15 @@ BOOST_AUTO_TEST_CASE(units_unchanged_block_writes_only_the_marker)
     std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
     view.GetChanges(mapChange, mapBefore);
     BOOST_CHECK(mapChange.empty());
-    BOOST_REQUIRE(db.WriteBlock(mapChange, mapBefore, uint256S("02")));
-    BOOST_CHECK(!db.Exists(UnitsKey(UNITS_BLOCK_UNDO).Hash(uint256S("02"))));
-    // A block with no record undoes to just a marker step.
-    BOOST_REQUIRE(db.UndoBlock(uint256S("02"), uint256S("01")));
+    BOOST_REQUIRE(SideDBTestAccess::WriteBlock(db, mapChange, mapBefore, uint256S("02")));
+    // RS3-3: the record is written even when empty (a missing one now means damage, and UndoBlock refuses it).
+    BOOST_CHECK(db.Exists(UnitsKey(UNITS_BLOCK_UNDO).Hash(uint256S("02"))));
+    // The empty record undoes to just a marker step.
+    BOOST_REQUIRE(SideDBTestAccess::UndoBlock(db, uint256S("02"), uint256S("01")));
     BOOST_CHECK_EQUAL(ValueOf(CUnitsView(&db), 1), 10u);
+    BOOST_CHECK(!db.Exists(UnitsKey(UNITS_BLOCK_UNDO).Hash(uint256S("02"))));
+    // A block whose record is gone is refused, nothing written.
+    BOOST_CHECK(!SideDBTestAccess::UndoBlock(db, uint256S("02"), uint256S("01")));
 }
 
 BOOST_AUTO_TEST_CASE(units_block_cannot_write_reserved_keys)

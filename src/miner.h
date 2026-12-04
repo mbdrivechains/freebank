@@ -124,7 +124,7 @@ struct update_for_parent_inclusion
 };
 
 /** Generate a new block, without valid proof-of-work */
-//! -bmmblockmaxweight default (v0.2.16): the weight cap for get_block_template's
+//! -bmmblockmaxweight default: the weight cap for get_block_template's
 //! mempool transactions. The BMM engine stores every template in its bid records.
 static const unsigned int DEFAULT_BMM_BLOCK_MAX_WEIGHT = 300000;
 /** The weight and sigop cost every template reserves for its coinbase before anything else (BlockAssembler::resetBlock) */
@@ -138,20 +138,24 @@ void DepositOutputsCost(const std::vector<CTxOut>& vOut, uint64_t& nWeight, int6
  *  alike: -blockmaxweight (default MAX_BLOCK_WEIGHT - 4000). -bmmblockmaxweight caps get_block_template's mempool
  *  transactions only, never deposits. */
 uint64_t DepositMaxWeight();
-/** Deposits' share of a template, on every path (security 11-19): half the room -blockmaxweight leaves after the coinbase
+/** Deposits' share of a template, on every path: half the room -blockmaxweight leaves after the coinbase
  *  reserve, for weight; half of MAX_BLOCK_SIGOPS_COST after its reserve, for sigops. Packages always keep the rest. */
 uint64_t DepositCapWeight();
 int64_t DepositCapSigOpsCost();
-/** S5X-5: true if no template this node builds can ever hold the deposit's outputs, even with no other deposit (the
- *  builder's own test, against DepositCapWeight / DepositCapSigOpsCost). Such a deposit doesn't hold UpdateDeposits' window back; any
- *  other one does until it is recorded (security 11-19: a test that disagrees with the builder either pins the window
+/** True if no template this node builds can ever hold the deposit's outputs, even with no other deposit (the
+ *  builder's own test, against DepositCapWeight / DepositCapSigOpsCost). Such a deposit doesn't hold UpdateDeposits'
+ *  window back; any other one does until it is recorded (a test that disagrees with the builder either pins the window
  *  or drops a deposit the builder would take). */
 bool DepositNeverFitsTemplate(const SidechainDeposit& deposit);
-/** Pooled transactions a template drops before it builds the block from no mempool transactions (v0.2.19) */
+/** Pooled transactions a template drops before it builds the block from no mempool transactions */
 static const int MAX_TEMPLATE_EVICTIONS = 10;
 
-/** S1X-4: the most weight the template holds back for the rate pass (about a dozen rate ops) */
+/** The most weight the template holds back for the rate pass (about a dozen rate ops) */
 static const uint64_t RATE_PASS_MAX_RESERVED_WEIGHT = 16000;
+
+/** At shutdown, before the wallets close: keep the BMM templates' reserved coinbase key if a block paying it has
+ *  connected, else hand it back to the keypool. */
+void ReleaseMiningKey();
 
 class BlockAssembler
 {
@@ -168,7 +172,7 @@ private:
 
     // Information on the current status of the block
     uint64_t nBlockWeight;
-    // S5X-5 / security 11-19: neither deposits nor mempool packages may starve the other. Deposits are reserved first,
+    // Neither deposits nor mempool packages may starve the other. Deposits are reserved first,
     // up to DepositCapWeight (half the room after the coinbase reserve); then nBlockWeight may grow to
     // nPackageWeightLimit = min(nBlockMaxWeight + the deposits' weight, DepositMaxWeight()): packages are held to this
     // path's cap counted on themselves (plus the reserve), and the block to -blockmaxweight.
@@ -210,7 +214,7 @@ private:
     // Note: Moved to private, should always use GenerateBMMBlock().
     /** Construct a new block template with coinbase to scriptPubKeyIn */
     std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, bool fMineWitnessTx=true, bool fCheckBMM = true, const uint256& hashPrevBlock = uint256(), CAmount* nFeesOut = nullptr, const uint256& hashMainTip = uint256());
-    /** One attempt (v0.2.19): fNoMempoolTxs builds the block from no mempool
+    /** One attempt: fNoMempoolTxs builds the block from no mempool
       * transactions. A template that fails TestBlockValidity comes back with
       * fInvalid set and the failure in state, for CreateNewBlock to find and
       * drop the transaction at fault. Caller holds cs_main and mempool.cs. */
@@ -219,23 +223,23 @@ private:
     // utility functions
     /** Clear the block's state and prepare for assembling a new block */
     void resetBlock();
-    /** v0.2.18: withdrawal ids the template already creates (bad-withdrawal-not-new) */
+    /** Withdrawal ids the template already creates (bad-withdrawal-not-new) */
     std::set<uint256> setBlockWithdrawalIDs;
     /** D-2026-11-11-3: houses whose rate op (POST or SETKEY) the template already holds (one per house per block) */
     std::set<uint32_t> setBlockRateHouses;
-    /** Stage 0 rule B2: the token slots the template already holds (TokenSlotKeys: one op per slot per block,
+    /** The token slots the template already holds (TokenSlotKeys: one op per slot per block,
      *  bad-blk-token-slot). The pool holds one per slot; this is the template's own check when it holds more
      *  (-tokenslotguard=0 on regtest, or a reorg's re-adds). */
     std::set<uint256> setBlockTokenSlots;
-    /** S2X-1: the units state as the template's issued ops leave it, and the coins they read (null: no check, as when
+    /** The units state as the template's issued ops leave it, and the coins they read (null: no check, as when
       * the template builds on a block other than the tip, whose state these views don't hold) */
     CUnitsView* pTemplateUnits = nullptr;
     const CCoinsViewCache* pTemplateCoins = nullptr;
-    /** S1X-4: while set (the clock and fee-rate passes), packages holding a rate op wait for addRateTxs */
+    /** While set (the clock and fee-rate passes), packages holding a rate op wait for addRateTxs */
     bool fDeferRateOps = false;
-    /** S1X-4: weight held back from the earlier passes for addRateTxs */
+    /** Weight held back from the earlier passes for addRateTxs */
     uint64_t nRateReservedWeight = 0;
-    /** S2X-1b: token packages this template skipped because an issued op didn't follow (TestPackageIssued; logged) */
+    /** Token packages this template skipped because an issued op didn't follow (TestPackageIssued; logged) */
     int nIssuedFailed = 0;
     /** Add a tx to the block */
     void AddToBlock(CTxMemPool::txiter iter);
@@ -248,14 +252,14 @@ private:
       * Increments nPackagesSelected / nDescendantsUpdated with corresponding
       * statistics from the package selection (for logging statistics). */
     void addPackageTxs(int &nPackagesSelected, int &nDescendantsUpdated, std::vector<CTxMemPool::txiter>& vRefundTx, bool fIncludeRefunds);
-    /** v0.2.19: before the fee-rate pass, add the pooled transactions that run a
+    /** Before the fee-rate pass, add the pooled transactions that run a
       * house's solvency clock (IsClockTx) with their ancestors, oldest first, in at
       * most half the block. A demand, protest or redemption must not wait behind
       * cheaper traffic: the sole producer's no-censorship rule (D-2026-10-03-2). */
     void addClockTxs(int &nPackagesSelected);
-    /** S1X-4: last, the pooled rate ops (POST, SETKEY) with their ancestors, so no reader in the block follows a post */
+    /** Last, the pooled rate ops (POST, SETKEY) with their ancestors, so no reader in the block follows a post */
     void addRateTxs(int &nPackagesSelected);
-    /** S1X-4: hold back the pooled rate ops' weight (capped) from the earlier passes */
+    /** Hold back the pooled rate ops' weight (capped) from the earlier passes */
     void ReserveRateWeight();
 
     // helper functions for addPackageTxs()
@@ -268,7 +272,7 @@ private:
       * These checks should always succeed, and they're here
       * only as an extra check in case of suboptimal node configuration */
     bool TestPackageTransactions(const CTxMemPool::setEntries& package);
-    /** S2X-1: run the package's issued-version txs, in block order, against the template's units state; on success the
+    /** Run the package's issued-version txs, in block order, against the template's units state; on success the
       * template state moves on, on failure it is untouched and the package is skipped */
     bool TestPackageIssued(const std::vector<CTxMemPool::txiter>& sortedEntries);
     /** Return true if given transaction from mapTx has already been evaluated,
@@ -282,13 +286,13 @@ private:
     int UpdatePackagesForAdded(const CTxMemPool::setEntries& alreadyAdded, indexed_modified_transaction_set &mapModifiedTx);
 };
 
-/** Block assembler options for get_block_template (v0.2.16): the usual ones,
- *  with the transaction weight capped at -bmmblockmaxweight. Deposits come
- *  after the transactions and are still bounded by MAX_BLOCK_WEIGHT only,
- *  so the cap never truncates them. */
+/** Block assembler options for get_block_template: the usual ones, with the
+ *  transaction weight capped at -bmmblockmaxweight. The cap holds mempool
+ *  transactions only: deposits are budgeted first, against DepositCapWeight
+ *  on every path, so the cap never truncates them. */
 BlockAssembler::Options BMMTemplateAssemblerOptions();
 
-/** v0.2.19 policy: a transaction that runs a house's solvency clock or a holder's
+/** Policy: a transaction that runs a house's solvency clock or a holder's
  *  exit from it. Notes: REDEEM (a holder's redemption or the house's discharge of
  *  queued demands), DEMAND, PROTEST, CLAIM. Term deposits: WITHDRAW, CLAIM. Houses:
  *  ATTEST (a missed cadence makes a house Stressed). */
@@ -319,7 +323,7 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
 
 bool CreateDepositTx(CMutableTransaction& depositTx);
 
-// Gram-notes release (GOLD_USD_SCOPE.md 7j; legal condition 6, "no discretion"): the producer's inclusion log -
+// The producer's inclusion log (GOLD_USD_SCOPE.md 7j: the producer shows it uses no discretion) -
 // node-side, not consensus. Each block template this node builds (its height, the pool transactions it carries and the
 // ones it leaves out, logged when that set changes) and each transaction a template had to drop. JSON lines appended to
 // <datadir>/inclusion.log; the last 1,000 entries also kept for getinclusionlog.

@@ -56,8 +56,8 @@
 using boost::asio::ip::tcp;
 
 //
-// JsonRpcL1Client - the legacy drivechain JSON-RPC transport. Method bodies
-// moved verbatim from SidechainClient (which is now a facade over L1Client).
+// JsonRpcL1Client - the legacy drivechain JSON-RPC transport, behind
+// SidechainClient (a facade over L1Client).
 //
 
 class JsonRpcL1Client final : public L1Client
@@ -80,8 +80,8 @@ public:
     bool GetAncestorHashes(const uint256& hashBlock, int nHeight, uint32_t nMax, std::vector<uint256>& vHash) override;
     bool HaveSpentWithdrawalBundle(const uint256& hash) override;
     bool HaveFailedWithdrawalBundle(const uint256& hash) override;
-    /** UR5-11: the deposits of the window [hashStart, hashEnd] from BitcoinX's own RPCs (BuildJsonRpcDepositEvents); no
-     *  withdrawal events (BitcoinX payouts aren't supported, docs-local/UR5_11.md). */
+    /** The deposits of the window [hashStart, hashEnd] from BitcoinX's own RPCs (BuildJsonRpcDepositEvents); no
+     *  withdrawal events (this transport doesn't support BitcoinX payouts). */
     L1Answer GetPegEvents(const uint256& hashStart, const uint256& hashEnd, L1PegEvents& events) override;
 
 private:
@@ -90,13 +90,13 @@ private:
      */
     bool SendRequestToMainchain(const std::string& json, boost::property_tree::ptree& ptree, std::string* pstrRpcError = nullptr,
                                 std::string* pstrBody = nullptr);
-    /** UR5-11: one call, its "result" as UniValue (the ptree drops JSON types). */
+    /** One call, its "result" as UniValue (the ptree drops JSON types). */
     bool CallMainchain(const std::string& strMethod, const UniValue& params, UniValue& result);
 };
 
 //
 // EnforcerL1Client - the CUSF bip300301_enforcer transport, over the Connect
-// protocol (HTTP/1.1 + JSON, enforcerconnect.h; the v0.2.17 default) or by
+// protocol (HTTP/1.1 + JSON, enforcerconnect.h; the default) or by
 // shelling out to grpcurl (-enforcertransport=grpcurl): mainchain state and
 // withdrawal-bundle events from ValidatorService,
 // BMM requests from WalletService (SendBMMRequest needs the enforcer wallet),
@@ -138,7 +138,7 @@ public:
 
 private:
     std::atomic<bool> m_fLastBidConflict{false}; // set by SendBMMRequest (LastBMMRequestConflicted)
-    // S5X-5: UpdateDeposits reads the treasury's changes in a window (start, L1 tip], not the whole L1 history on
+    // UpdateDeposits reads the treasury's changes in a window (start, L1 tip], not the whole L1 history on
     // every template. The start sits just below the oldest change not yet recorded (or a few blocks under the tip when
     // none is pending), so a deposit the builder skipped is read again until it is recorded. Valid only while the
     // FreeBank tip it was computed for is still on the active chain (a disconnect can unrecord deposits) and the start
@@ -146,7 +146,7 @@ private:
     std::mutex m_csPegWindow;
     uint256 m_hashPegWindowStart;        // null: the whole history next time
     uint256 m_hashPegWindowSideTip;      // the FreeBank tip the window was computed for
-    int m_nPegWindowRecordedPos = -1;    // the newest recorded change's L1 position as of that tip (peg map 13)
+    int m_nPegWindowRecordedPos = -1;    // the newest recorded change's L1 position as of that tip
     /*
      * Invoke a ValidatorService method and parse the JSON reply. The enforcer
      * is only ever invoked at runtime by service name - nothing of it is
@@ -166,7 +166,7 @@ private:
      * transient failure (ClassifyGrpcurlFailure). */
     int CallEnforcerStatus(const std::string& strService, const std::string& strMethod, const std::string& strRequest, std::string& strError);
 
-    /* v0.2.17: run one enforcer call on the transport -enforcertransport
+    /* Run one enforcer call on the transport -enforcertransport
      * selects. The reply (or, if fStderr, the error text too) goes to
      * strOutput. Returns the status in grpcurl's exit convention (0 ok, 64 +
      * gRPC code for an enforcer error, 1 client side, -1 could not run), which
@@ -184,7 +184,7 @@ private:
     /* The persistent Connect-protocol client (-enforcertransport=connect) */
     enforcerconnect::Client connectClient;
 
-    /* One enforcer method that takes a withdrawal bundle (D7) */
+    /* One enforcer method that takes a withdrawal bundle */
     struct BundleMethod {
         const char* pszService;
         const char* pszMethod;
@@ -196,7 +196,7 @@ private:
     /* GetChainTip convenience wrapper */
     bool GetChainTip(L1BlockHeader& header);
 
-    /* v0.2.25: BMM answers for a run of L1 blocks from hashMainBlock up, in
+    /* BMM answers for a run of L1 blocks from hashMainBlock up, in
      * two calls, kept by L1 hash (see FetchBmmAhead) */
     bool FetchBmmAhead(const uint256& hashMainBlock);
 
@@ -209,14 +209,14 @@ private:
      * fetch them from the mainchain node's REST interface. */
     bool RestGet(const std::string& strPath, std::string& strBody);
     bool RestGetBlockTxids(const uint256& hashBlock, std::vector<uint256>& vTxid);
-    /* v0.2.17: L1 block hashBlock, raw (/rest/block/<hash>.hex), to read a
+    /* L1 block hashBlock, raw (/rest/block/<hash>.hex), to read a
      * tx and its index from (FindL1TxInBlock). No -txindex needed: on a node
      * started from an assumeutxo snapshot the tx index covers only the
      * background chainstate, and /rest/tx answers 404 for weeks. */
     bool RestGetBlock(const uint256& hashBlock, std::vector<unsigned char>& vchBlock);
 
     /* Fetch withdrawal-bundle events for THIS_SIDECHAIN via GetTwoWayPegData: the whole history, or with fRecent
-     * (S5X-5) only the last g_nPegBundleWindow L1 blocks, enough to see every bundle the L1 still tracks. */
+     * only the last g_nPegBundleWindow L1 blocks, enough to see every bundle the L1 still tracks. */
     bool FetchWithdrawalEvents(std::vector<L1WithdrawalEvent>& vEvents, bool fRecent = false);
 
     /* Log a message once per key */
@@ -228,7 +228,7 @@ private:
     std::mutex mutexLogged;
     std::set<std::string> setLogged;
 
-    /* D7: true once WalletService/BroadcastWithdrawalBundle has taken a bundle
+    /* True once WalletService/BroadcastWithdrawalBundle has taken a bundle
      * after ProposeWithdrawalBundle answered Unimplemented (an enforcer older
      * than 7958cef). Changed only by a successful call on the other method,
      * never by a transient failure. */
@@ -259,7 +259,7 @@ std::string ConsensusHexFromUint256(const uint256& hash)
 }
 
 /** Read a {"hex": "..."} wrapper (ReverseHex / ConsensusHex / Hex). */
-// L1F-1 (testing, 2026-11-13): read a JSON number as int32 / int64 without throwing. UniValue's get_int / get_int64
+// Read a JSON number as int32 / int64 without throwing. UniValue's get_int / get_int64
 // throw on a value outside the type, a fraction or an exponent. proto3 JSON never sends those for these fields, but a
 // broken or hostile answer can, and a throw skips the caller's "can't read" handling (on the import thread behind
 // CheckBlockBMM, or the scheduler's L1 cycles, it ends the node). Anything not a plain integer of the type reads false.
@@ -361,9 +361,9 @@ bool ParseEnforcerHeaderInfos(const UniValue& response, std::vector<L1BlockHeade
     return !vHeader.empty();
 }
 
-// One commitment field (UR5-10: the single-block and batched reads share it, so they can't drift apart on one L1
+// One commitment field (the single-block and batched reads share it, so they can't drift apart on one L1
 // block): absent is "none" (proto3 JSON omits the field); present but unreadable is "can't tell" (false), never "no"
-// (layer-B review BMM L2: a "no" marks the side block invalid for good). BlockInfo.bmm_commitment is ConsensusHex
+// (a "no" marks the side block invalid for good). BlockInfo.bmm_commitment is ConsensusHex
 // (internal byte order).
 static bool ReadCommitmentField(const UniValue& field, bool& fHave, uint256& hash)
 {
@@ -396,7 +396,7 @@ bool ParseEnforcerBmmCommitment(const UniValue& response, bool& fBlockFound, boo
         return false;
 
     fBlockFound = true;
-    // Block known; no h* committed for this sidechain is "none" (UR5-10: the batched read's own field reader).
+    // Block known; no h* committed for this sidechain is "none" (the batched read's own field reader).
     return ReadCommitmentField(find_value(commitment, "commitment"), fHaveCommitment, hashCommitment);
 }
 
@@ -644,7 +644,7 @@ static bool ParsePegEventsInner(const UniValue& response, L1PegEvents& events)
                     return false;
                 ev.status = fSucceeded ? 'S' : fFailed ? 'F' : 'U';
                 if (fSucceeded) {
-                    // D7: the running number and the M6, when sent
+                    // The running number and the M6, when sent
                     const UniValue& succeeded = find_value(event, "succeeded");
                     const UniValue& seq = find_value(succeeded, "sequenceNumber");
                     if (!seq.isNull()) {
@@ -749,7 +749,7 @@ bool ComputeM6id(const CMutableTransaction& mtx, CAmount nPrevTreasury, unsigned
     CMutableTransaction mtxBlind(mtx);
     mtxBlind.vin.clear();
     mtxBlind.vout[0] = CTxOut(0, EncodeWithdrawalFeesCUSF(nFee));
-    m6id = L1MutableTransaction(mtxBlind).GetHash(); // the L1 layout (A5), as the enforcer hashes it
+    m6id = L1MutableTransaction(mtxBlind).GetHash(); // the L1 layout, as the enforcer hashes it
     return true;
 }
 
@@ -785,7 +785,7 @@ L1TxFetch ClassifyRawTxBody(std::string body, CMutableTransaction& tx)
     if (body.empty() || !IsHex(body))
         return L1TxFetch::FAILED;
 
-    // v0.2.17 A5: an L1 tx, read in the plain Bitcoin layout (with witness
+    // An L1 tx, read in the plain Bitcoin layout (with witness
     // if it has one, as DecodeHexTx tries), never FreeBank's own layouts
     const std::vector<unsigned char> vch = ParseHex(body);
     for (const int nVersionFlags : {PROTOCOL_VERSION, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS}) {
@@ -853,7 +853,7 @@ int EnforcerL1Client::RunGrpcurl(const std::string& strService, const std::strin
         return -1;
     }
 
-    // v0.2.19 (C6 l1-client-unbounded): the reply is capped like the Connect
+    // The reply is capped like the Connect
     // transport's (64 MiB); grpcurl's -max-time bounds the time.
     static const size_t MAX_GRPCURL_REPLY = 64 * 1024 * 1024;
     char buffer[4096];
@@ -1020,7 +1020,7 @@ bool EnforcerL1Client::BroadcastWithdrawalBundle(const std::string& hex)
     std::string strRequest = "{\"sidechain_id\": " + std::to_string(THIS_SIDECHAIN) +
         ", \"transaction\": \"" + strB64 + "\"}";
 
-    // D7 (v0.2.16): the bundle goes to BlockProducerService/
+    // The bundle goes to BlockProducerService/
     // ProposeWithdrawalBundle (enforcer 7958cef and later). The enforcer
     // registers that service with --enable-wallet or with
     // --enable-block-template-server, so it also reaches BitWindow's enforcer,
@@ -1073,7 +1073,7 @@ bool EnforcerL1Client::BroadcastWithdrawalBundle(const std::string& hex)
 // Mainchain REST client + deposit parsing (enforcer transport deposit path)
 //
 
-// v0.2.18: RestGet's limits. A block's hex is at most ~8 MB (4 MWU); 64 MB
+// RestGet's limits. A block's hex is at most ~8 MB (4 MWU); 64 MB
 // leaves room for anything the L1 REST interface serves us.
 static const int64_t L1_REST_TIMEOUT_MS = 60 * 1000;
 static const size_t L1_REST_MAX_REPLY = 64 * 1024 * 1024;
@@ -1084,7 +1084,7 @@ bool EnforcerL1Client::RestGet(const std::string& strPath, std::string& strBody)
     if (strHostPort.empty())
         return false;
 
-    // UR5-6 (plain v1.2.2): the same split as enforcerconnect::SplitHostPort, which -mainchainrest's checks already
+    // The same split as enforcerconnect::SplitHostPort, which -mainchainrest's checks already
     // accept: "[v6addr]:port" (brackets stripped for the resolver), "host:port", or a bare host.
     std::string strHost = strHostPort;
     std::string strPort = "8332";
@@ -1113,9 +1113,9 @@ bool EnforcerL1Client::RestGet(const std::string& strPath, std::string& strBody)
         tcp::resolver::iterator endpoint_iterator = resolver.resolve(query);
         tcp::resolver::iterator end;
 
-        // One deadline for the whole call, connect included (v0.2.18, layer-B
-        // review wallet M3): a black-holed path otherwise blocks ~2 min per
-        // connect in SYN retries, under cs_main.
+        // One deadline for the whole call, connect included: a black-holed
+        // path otherwise blocks ~2 min per connect in SYN retries (under
+        // cs_main when CreateNewBlock reads a deposit's block).
         const int64_t nDeadline = GetTimeMillis() + L1_REST_TIMEOUT_MS;
         tcp::socket socket(io_service);
         boost::system::error_code error = boost::asio::error::host_not_found;
@@ -1184,12 +1184,12 @@ bool EnforcerL1Client::RestGet(const std::string& strPath, std::string& strBody)
         os << "Connection: close\r\n\r\n";
         boost::asio::write(socket, output);
 
-        // v0.2.18 (layer-B review wallet M3): a deadline and a size cap. These
-        // calls run under cs_main (block checks, CreateNewBlock), so an L1 that
+        // A deadline and a size cap. CreateNewBlock reads deposits' blocks
+        // here under cs_main (block checks never call REST), so an L1 that
         // accepts the connection and then stops answering - a tailnet path
-        // dropping packets - used to hold the lock for hours. Non-blocking reads
-        // with our own poll(): boost's blocking read_some waits forever in its
-        // own poll() whatever SO_RCVTIMEO says.
+        // dropping packets - would otherwise hold the lock for hours.
+        // Non-blocking reads with our own poll(): boost's blocking read_some
+        // waits forever in its own poll() whatever SO_RCVTIMEO says.
         socket.non_blocking(true);
         std::string data;
         for (;;) {
@@ -1266,13 +1266,12 @@ bool ProbeMainchainRest(std::string& strError, bool* pfIdentityMismatch)
 
     // L1 IDENTITY PIN. Reachability alone is not identity: a REST endpoint that
     // answers is not necessarily the L1 this node's history was built against.
-    // Failure observed 2026-07-28: a second freebankd took the DEFAULT
-    // -mainchainrest and silently BMM'd against a different node's mainchain -
-    // one that is wiped nightly. Everything looked healthy; the probe was
-    // satisfied because a mainchain replied.
+    // A second freebankd on the DEFAULT -mainchainrest would silently BMM
+    // against whatever mainchain answers there, and everything would look
+    // healthy: a probe satisfied by any mainchain reply proves nothing.
     //
-    // NOTE the pinned fields. `chain` alone catches signet-vs-mainnet (the
-    // threat the plan docs anticipated) but NOT signet-vs-signet, and the
+    // NOTE the pinned fields. `chain` alone catches signet-vs-mainnet but NOT
+    // signet-vs-signet, and the
     // genesis hash catches neither: Core's signet genesis is HARDCODED and does
     // not derive from the challenge, so two custom signets share it byte for
     // byte (verified on these two chains). The `signetchallenge` IS the network
@@ -1283,7 +1282,7 @@ bool ProbeMainchainRest(std::string& strError, bool* pfIdentityMismatch)
         return false;
     }
 
-    // A9: record the L1 family for mainchain-address decoding. Read from the
+    // Record the L1 family for mainchain-address decoding. Read from the
     // L1 itself, never from configuration, so every node following this L1
     // derives the same withdrawal-destination prefix (bundle build/validate).
     {
@@ -1473,7 +1472,7 @@ bool ProbeMainchainEnforcerOnly(std::string& strError, bool* pfIdentityMismatch)
         // block cache walk, every time it passes the pin height
     }
 
-    // A9: the L1 family from the L1's own answer, as ProbeMainchainRest does,
+    // The L1 family from the L1's own answer, as ProbeMainchainRest does,
     // once every check above passed. It decides how withdrawal addresses
     // decode, so it is set once (the first pass, at init) and never changes
     // while the node runs: a later answer that would change it is another L1.
@@ -1679,10 +1678,9 @@ EnforcerIdentity ProbeEnforcerIdentity(std::string& strError, bool* pfStale)
                 // This is a MAINCHAIN header: 80 bytes (version, prev, merkle,
                 // time, bits, nonce), hash = SHA256d over the 80 bytes. It must
                 // NOT be deserialized as the sidechain's CBlockHeader (which has
-                // a different layout and no nBits/nNonce) - that was the v0.2.8
-                // defect that made this probe report NOT-READY on every network,
-                // so the gRPC pin never verified and its refuse path was
-                // unreachable (found by the guide's stranger-run, 2026-08-28).
+                // a different layout and no nBits/nNonce): read that way, this
+                // probe would report NOT-READY on every network, so the gRPC pin
+                // would never verify and its refuse path would be unreachable.
                 const std::vector<unsigned char> raw = ParseHex(strHdr);
                 if (raw.size() == 80) {
                     fMember = (Hash(raw.begin(), raw.end()) == enfTip.hashBlock);
@@ -1743,24 +1741,23 @@ bool EnforcerL1Client::RestGetBlockTxids(const uint256& hashBlock, std::vector<u
 // One enforcer Deposit event, flattened. output.address is a Hex of the ASCII
 // bytes of the sidechain address string (== the jsonrpc strdest, verified
 // live), so we decode it back to the string. value_sats is what the deposit
-// added to the treasury, and since v1.0.1 (DEPOSITS_664_SPEC R1) it is what the
-// record credits: after L2L #664 the treasury outputs a deposit spends can be
-// merges, which no record holds, so the delta cannot be computed here.
-// hashLastDeposit / nLastBurnIndex are not used: records no longer form a
-// chain (R2), so "everything after the last record" is not "everything new".
+// added to the treasury, and it is what the record credits (DEPOSITS_664_SPEC
+// R1): with L2L #664 the treasury outputs a deposit spends can be merges, which
+// no record holds, so the delta cannot be computed here. hashLastDeposit /
+// nLastBurnIndex are not used: records do not form a chain (DEPOSITS_664_SPEC
+// R2), so "everything after the last record" is not "everything new".
 TreasuryScan ScanTreasuryChanges(const L1PegEvents& events, int nLastRecordedPos,
                                  const std::function<int(const uint256&)>& fnMainchainPos,
                                  const std::function<bool(const uint256&)>& fnBelowDepositStart,
                                  std::vector<TreasuryChange>& vOut)
 {
-    // v0.2.17 A9 + D7: every change to the treasury in running-number order, deposits and bundle payouts together
-    // (they share the counter; since #664 the deposits of one L1 block share a number, so the sort is stable:
+    // Every change to the treasury in running-number order, deposits and bundle payouts together
+    // (they share the counter; with #664 the deposits of one L1 block share a number, so the sort is stable:
     // deposits before payouts, each in the enforcer's order). A payout's M6 is the tx the enforcer sends with its
-    // "paid" event. A6: a deposit with an empty address is kept (recorded and paid to no one).
-    // Ultra s5 #3 (UR5-3): a paid event that can't be used - no running number, no M6, or an M6 that won't decode -
-    // used to fail the whole batch before the below-start skip and the recorded check ran, so one old payout stopped
-    // every new deposit for good. Now one below the deposit start (the chain before's), or at or before the newest
-    // recorded change (history already processed), is skipped; only a NEW one fails closed.
+    // "paid" event. A deposit with an empty address is kept (recorded and paid to no one).
+    // A paid event below the deposit start (the chain before's) is skipped. One that can't be used - no running
+    // number, no M6, or an M6 that won't decode - is skipped if it is at or before the newest recorded change (history
+    // already processed); only a NEW one fails the whole batch closed, so one old payout can't stop every new deposit.
     vOut.clear();
     const auto Processed = [&](const uint256& hashBlock) {
         const int nPos = fnMainchainPos(hashBlock);
@@ -1823,7 +1820,7 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
         return incoming;
     }
 
-    // The treasury's changes in the window (S5X-5: m_hashPegWindowStart), else over the whole L1 history; the ones
+    // The treasury's changes in the window (m_hashPegWindowStart), else over the whole L1 history; the ones
     // already recorded are dropped below by their outpoint, before their L1 block is read.
     L1BlockHeader tip;
     if (!GetChainTip(tip))
@@ -1846,20 +1843,17 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
         return incoming;
     }
 
-    // v0.2.17 A9 + D7: every change to the treasury in running-number order,
-    // deposits and bundle payouts together (they share the counter; since
+    // Every change to the treasury in running-number order,
+    // deposits and bundle payouts together (they share the counter; with
     // #664 the deposits of one L1 block share a number, so the sort is stable:
     // deposits before payouts, each in the enforcer's order). A payout's
-    // M6 is the tx the enforcer sends with its "paid" event; freebankd searched
-    // the L1 block for it (BuildM6Candidates). A6: a deposit with an empty
-    // address is kept (the parser used to drop it, leaving a gap in the
-    // treasury chain that stopped every later deposit); it is recorded and paid
-    // to no one.
-    // UR5-3: the decision (which changes, which skipped, when to fail closed) is ScanTreasuryChanges, a pure function
-    // Peg map 13 (testing 11-11): the newest recorded change is the HIGHEST L1 position of any recorded deposit, not
-    // the last one written. A deposit recorded out of L1 order (an older one included after newer ones) moved the
-    // point back, and old malformed paid events then failed the batch closed again (UR5-3's kind): deposits stalled.
-    // S5X-5: in a window, the newest recorded change is the larger of the last call's (the recorded set only grew
+    // M6 is the tx the enforcer sends with its "paid" event. A deposit with an
+    // empty address is kept; it is recorded and paid to no one.
+    // The decision (which changes, which skipped, when to fail closed) is ScanTreasuryChanges, a pure function.
+    // The newest recorded change is the HIGHEST L1 position of any recorded deposit, not the last one written: a
+    // deposit recorded out of L1 order (an older one included after newer ones) would move the point back, and old
+    // malformed paid events would then fail the batch closed and stall deposits.
+    // In a window, the newest recorded change is the larger of the last call's (the recorded set only grew
     // since: the FreeBank tip it was taken at is still on the active chain) and any recorded change the window shows
     // (everything recorded since was a change in the window). Only the whole-history read scans the DB.
     int nLastRecordedPos = -1;
@@ -1911,7 +1905,7 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
         vRecord.push_back(deposit);
     }
 
-    // The new ones (outpoint not recorded yet, R3), each tx read from its own
+    // The new ones (outpoint not recorded yet, DEPOSITS_664_SPEC R3), each tx read from its own
     // L1 block (which also shows it is there). All or nothing: one failure
     // gives no new deposits this time, and the builder builds without them.
     // The last block read is kept: the changes come in L1 order, and since
@@ -1919,7 +1913,7 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
     // them: a mainnet backlog's blocks would not fit in memory).
     uint256 hashBlockHeld;
     std::vector<unsigned char> vchBlockHeld;
-    // S5X-5: the oldest change still pending (not recorded, not below the deposit start, able to fit a block), for the
+    // The oldest change still pending (not recorded, not below the deposit start, able to fit a block), for the
     // next window's start; one whose L1 position isn't known leaves no window (the whole history next time)
     int nPendingPos = INT_MAX;
     bool fWindowKnown = true;
@@ -1927,7 +1921,7 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
         SidechainDeposit& deposit = vRecord[i];
         if (psidechaintree && psidechaintree->HaveDepositOutpoint(COutPoint(vTxid[i], deposit.nBurnIndex)))
             continue;
-        // Gram-notes release (scope 7h, review 11-04): a treasury change below the chain's deposit start belongs to
+        // A treasury change below the chain's deposit start belongs to
         // the chain that ran before; it is never recorded here, so skip it before reading its L1 block (else every
         // template reads them all again, and one unreadable old block would stop every new deposit).
         if (L1BlockBelowDepositStart(deposit.hashMainchainBlock)) {
@@ -1958,12 +1952,12 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
                       vTxid[i].ToString(), deposit.nBurnIndex);
             return std::vector<SidechainDeposit>();
         }
-        // What it credits (R1, R4): the enforcer's increment for a deposit,
+        // What it credits (DEPOSITS_664_SPEC R1, R4): the enforcer's increment for a deposit,
         // nothing for a withdrawal return
         deposit.amtUserPayout = vChange[i].pDeposit ? vChange[i].pDeposit->nValue : CAmount(0);
         incoming.push_back(deposit);
-        // S5X-5: pending unless this node's templates can never hold it (DepositNeverFitsTemplate, the builder's own
-        // test: security 11-19 - MAX_BLOCK_WEIGHT here let one ~90 kB standard deposit pin the window for good)
+        // Pending unless this node's templates can never hold it (DepositNeverFitsTemplate, the builder's own
+        // test: a MAX_BLOCK_WEIGHT test here would let one ~90 kB standard deposit pin the window for good)
         if (!DepositNeverFitsTemplate(deposit)) {
             const int nPos = bmmCache.GetMainchainBlockHeight(deposit.hashMainchainBlock);
             if (nPos < 0)
@@ -1973,7 +1967,7 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
         }
     }
 
-    // S5X-5: the next window. Its start (exclusive) is the parent of the oldest pending change's L1 block, or, with
+    // The next window. Its start (exclusive) is the parent of the oldest pending change's L1 block, or, with
     // none pending, the block PEG_WINDOW_TIP_MARGIN under the tip (a shallow L1 reorg stays inside the window).
     // GetMainchainBlockHeight(h) is the list position of h's parent, so GetMainBlockHashesFrom(pos, 1) is the parent.
     static const int PEG_WINDOW_TIP_MARGIN = 6;
@@ -2010,17 +2004,16 @@ bool EnforcerL1Client::VerifyDeposit(const uint256& hashMainBlock, const uint256
     return vTxid[nTx] == txid;
 }
 
-// v0.2.25: BMM answers fetched ahead, during a sync. A block check asks the
+// BMM answers fetched ahead, during a sync. A block check asks the
 // enforcer whether L1 block E carries the bid, then for E's header time: two
 // calls, one after another, for every block (three with the tip check), which
-// was most of a fresh sync over a slow link (5.5 of 12 minutes rebuilding
-// beta on DEV over the tailnet). Both calls take max_ancestors, so one pair of
+// over a slow link is most of a fresh sync. Both calls take max_ancestors, so one pair of
 // calls answers for up to BMM_AHEAD_BATCH L1 blocks: from E up our list of L1
 // main-chain blocks. Same answers: what an L1 block commits and its header
 // time never change for its hash, and only blocks the enforcer has (a
 // commitment record, a header that is our list's block at that height) are
 // kept. A block near our list's tip (a node in step with eCash) is asked one
-// at a time, as before.
+// at a time.
 namespace {
 struct BmmAhead {
     bool fCommitment;
@@ -2290,20 +2283,19 @@ bool EnforcerL1Client::ListWithdrawalBundleStatus(std::vector<uint256>& vHashWit
     // Double-propose guard for CreateWithdrawalBundleTx (block-template path
     // only; replication never calls it): true iff L1 is STILL tracking
     // (proposed, not yet paid or expired) a bundle on this slot - the legacy
-    // listwithdrawalstatus semantics. v0.2.12 kept every Submitted/Succeeded
-    // event in the full L1 history (FetchWithdrawalEvents has no start block),
-    // so once the first bundle was ever proposed this returned true forever and
-    // no second bundle could be created (v0.2.13 item 2). Any pending bundle
+    // listwithdrawalstatus semantics. Counting every Submitted event ever
+    // seen instead would answer true forever once the first bundle was
+    // proposed, and no second bundle could be created. Any pending bundle
     // blocks, ours or foreign: an m6id cannot tell a foreign bundle from one of
     // ours broadcast from an orphaned branch carrying the same withdrawals.
     // NB the returned hashes are enforcer m6ids (blinded txids), not chassis
     // bundle hashes; do not match them against chassis hashes.
-    // S5X-5: only the recent events (FetchWithdrawalEvents fRecent): the builder asks on every template once a bundle
+    // Only the recent events (FetchWithdrawalEvents fRecent): the builder asks on every template once a bundle
     // has ever been made, and a bundle the L1 still tracks was proposed within its max age.
     std::vector<L1WithdrawalEvent> vEvents;
     if (!FetchWithdrawalEvents(vEvents, true /* fRecent */)) {
         // Fail CLOSED: an unreachable or timed-out enforcer must not read as
-        // "nothing pending" (v0.2.12 failed open). It only delays a proposal to
+        // "nothing pending". It only delays a proposal to
         // a later block; with the events unreadable HaveSpent/HaveFailed fail
         // too, so the chassis would keep the previous bundle CREATED anyway.
         LogOnce("bundle-guard-fetch", "Enforcer client: could not fetch L1 withdrawal events; "
@@ -2415,7 +2407,7 @@ EnforcerSettingsCheck CheckEnforcerSettings(std::string& strError)
 {
     int nForkHeight = 0;
     uint256 hashPin;
-    // FB-14: the pin in force, built-in included (an explicit -mainchainblockpin still wins)
+    // The pin in force, built-in included (an explicit -mainchainblockpin wins)
     if (!ParseMainchainBlockPin(MainchainBlockPinArg(), nForkHeight, hashPin))
         return EnforcerSettingsCheck::OK;
     EnforcerL1Client client;
@@ -2457,10 +2449,10 @@ bool EnforcerL1Client::FetchWithdrawalEvents(std::vector<L1WithdrawalEvent>& vEv
     if (!GetChainTip(tip))
         return false;
 
-    // S5X-5: with fRecent, start PEG_BUNDLE_WINDOW L1 blocks under the tip. A bundle the L1 still tracks was proposed
+    // With fRecent, start PEG_BUNDLE_WINDOW L1 blocks under the tip. A bundle the L1 still tracks was proposed
     // within its max age (the enforcer's presets: at most 26,300), so its "proposed" event is in the window; a "paid"
     // or "failed" event whose proposal fell outside it is ignored (PendingM6idsFromEvents only erases what it saw
-    // proposed). If our list of L1 blocks doesn't reach that far, the whole history, as before.
+    // proposed). If our list of L1 blocks doesn't reach that far, the whole history.
     uint256 hashStart;
     if (fRecent) {
         const int nWindow = g_nPegBundleWindow.load();
@@ -2474,10 +2466,10 @@ bool EnforcerL1Client::FetchWithdrawalEvents(std::vector<L1WithdrawalEvent>& vEv
         (hashStart.IsNull() ? std::string() : ", \"start_block_hash\": {\"hex\": \"" + hashStart.ToString() + "\"}") +
         ", \"end_block_hash\": {\"hex\": \"" + tip.hashBlock.ToString() + "\"}}";
 
-    // Ultra s5 #2 (UR5-2): the same whole-history GetTwoWayPegData call as UpdateDeposits' (GetPegEvents), which
-    // gets 60 s, went through CallValidator at the 15 s default, so on a long L1 history it timed out and bundles were
-    // never proposed (or stayed CREATED once paid or failed). Same timeout now. The withdrawal-status parser stays the
-    // lenient one on purpose: it must not drop a whole reply over a deposit field the status track doesn't use.
+    // The same GetTwoWayPegData call as UpdateDeposits' (GetPegEvents), which can span the whole L1 history, so it
+    // gets the same 60 s timeout: at the 15 s default a long L1 history times out, and bundles would never be proposed
+    // (or stay CREATED once paid or failed). The withdrawal-status parser is the lenient one on purpose: it must not
+    // drop a whole reply over a deposit field the status track doesn't use.
     std::string strOutput;
     if (RunEnforcerCall("cusf.mainchain.v1.ValidatorService", "GetTwoWayPegData", strRequest, false, strOutput,
                         true /* fRetrySafe */, ENFORCER_WHOLE_HISTORY_TIMEOUT) != 0)
@@ -2513,7 +2505,7 @@ uint256 BundleM6id(const CTransaction& txBundle)
 {
     CMutableTransaction mtx(txBundle);
     mtx.vin.clear();
-    return L1MutableTransaction(mtx).GetHash(); // the L1 layout (A5), as the enforcer hashes it
+    return L1MutableTransaction(mtx).GetHash(); // the L1 layout, as the enforcer hashes it
 }
 
 static bool BlindedM6IdForBundle(const uint256& hashBundle, uint256& m6id)
@@ -2844,7 +2836,7 @@ public:
         if (g_fL1AnswersHeld)
             return L1Answer::UNKNOWN;
         bool fYes = false;
-        if (bmmCache.GetMainBlockCommitmentAnswer(hashMainBlock, hashBMM, fYes))   // S5X-2b: E's one commitment, known
+        if (bmmCache.GetMainBlockCommitmentAnswer(hashMainBlock, hashBMM, fYes))   // E's one commitment, known
             return fYes ? L1Answer::YES : L1Answer::NO;
         uint256 hashCommitment;
         switch (GetL1Client().ReadBmmCommitment(hashMainBlock, hashCommitment)) {
@@ -2857,7 +2849,7 @@ public:
         case L1Client::Commitment::NOT_FOUND: return L1Answer::UNKNOWN;
         case L1Client::Commitment::UNKNOWN: break;
         }
-        // The JSON-RPC mainchain has no reader: its verifybmm, three-way (UR5-1: a definite miss is NO)
+        // The JSON-RPC mainchain has no reader: its verifybmm, three-way (a definite miss is NO)
         return GetL1Client().VerifyBMMAnswer(hashMainBlock, hashBMM);
     }
     L1Answer BmmBlockTime(const uint256& hashMainBlock, const uint256& hashBMM, uint32_t& nTime) override
@@ -3020,10 +3012,8 @@ std::vector<SidechainDeposit> JsonRpcL1Client::UpdateDeposits(const uint256& has
             continue;
         }
 
-        // Get the user payout amount from the deposit output: the total CTIP.
-        // Since v1.0.1 the builder no longer subtracts the previous one (records
-        // carry what they credit, DEPOSITS_664_SPEC R1); this transport's
-        // deposits are parked anyway (it cannot answer the L1 check, v0.2.17).
+        // The treasury output's total; the pass below turns it into what this
+        // deposit added (records carry what they credit, DEPOSITS_664_SPEC R1).
         deposit.amtUserPayout = deposit.dtx.vout[deposit.nBurnIndex].nValue;
 
         // Add this deposit to the list
@@ -3034,6 +3024,28 @@ std::vector<SidechainDeposit> JsonRpcL1Client::UpdateDeposits(const uint256& has
     // The deposits are sent in reverse order. Putting the deposits back in
     // order should make sorting faster.
     std::reverse(incoming.begin(), incoming.end());
+
+    // Each record credits what its deposit added to the treasury, counted as the L1 check counts it
+    // (BuildJsonRpcDepositEvents): the treasury output less the previous deposit's, when it spends that one; the first
+    // deposit credits its whole output. One that doesn't spend the previous treasury keeps its total, and the L1 check
+    // (can't tell) leaves it out of the block. The list is the whole chain of deposits: the only caller asks with no
+    // last deposit (CreateNewBlock).
+    bool fHaveTreasury = false;
+    COutPoint outTreasury;
+    CAmount nTreasury = 0;
+    for (SidechainDeposit& d : incoming) {
+        const CAmount nOut = d.dtx.vout[d.nBurnIndex].nValue;
+        if (fHaveTreasury) {
+            bool fSpends = false;
+            for (const CTxIn& in : d.dtx.vin)
+                fSpends = fSpends || in.prevout == outTreasury;
+            if (fSpends && nOut > nTreasury)
+                d.amtUserPayout = nOut - nTreasury;
+        }
+        outTreasury = COutPoint(d.dtx.GetHash(), d.nBurnIndex);
+        nTreasury = nOut;
+        fHaveTreasury = true;
+    }
 
     // return valid (in terms of format) deposits in sidechain format
     return incoming;
@@ -3129,9 +3141,9 @@ bool BuildJsonRpcDepositEvents(const UniValue& deposits, const std::function<boo
         if (!fnHeight(hashBlock, nHeight) || nHeight < 0)
             return false;
         const CAmount nOut = tx.vout[nBurn].nValue;
-        // L1F-2 (testing, 2026-11-13): the treasury output must be a valid amount, as ParsePegEvents requires of the
-        // enforcer's valueSats. Unchecked, a negative or over-MAX_MONEY first output became a deposit of that value
-        // (and a negative one let the next delta overflow).
+        // The treasury output must be a valid amount, as ParsePegEvents requires of the enforcer's valueSats.
+        // Unchecked, a negative or over-MAX_MONEY first output would become a deposit of that value (and a negative
+        // one would let the next delta overflow).
         if (!MoneyRange(nOut))
             return false;
         CAmount nAdded = nOut;
@@ -3205,8 +3217,8 @@ L1Answer JsonRpcL1Client::GetPegEvents(const uint256& hashStart, const uint256& 
     return L1Answer::YES;
 }
 
-/** UR5-1 (plain v1.2.2): the JSON-RPC transport had no way to say NO, so RefreshBMM's check that the last bid missed
- *  (C3) returned early forever and the sidechain bid once and stopped (ultra s5 #1; regtest's default transport).
+/** The JSON-RPC transport's way to say NO: without it, RefreshBMM's check that the last bid missed would return early
+ *  forever and the sidechain would bid once and stop (this is regtest's default transport).
  *  BitcoinX's verifybmm answers a block it knows with either the commitment or "h* not found in block": that is a
  *  definite NO. Anything else (no reply, block unknown, sidechain inactive, a read error) stays UNKNOWN. */
 L1Answer JsonRpcL1Client::VerifyBMMAnswer(const uint256& hashMainBlock, const uint256& hashBMM)
@@ -3297,7 +3309,7 @@ bool JsonRpcL1Client::VerifyBMM(const uint256& hashMainBlock, const uint256& has
 uint256 JsonRpcL1Client::SendBMMRequest(const uint256& hashCritical, const uint256& hashBlockMain, int nHeight, CAmount amount, bool& fNotSent)
 {
     // A failed call here cannot tell a refusal from a lost reply: never
-    // report "not sent", so the tip stays claimed (the pre-v0.2.16 rule).
+    // report "not sent", so the tip stays claimed.
     fNotSent = false;
     uint256 txid = uint256();
     std::string strPrevHash = hashBlockMain.ToString();
@@ -3651,10 +3663,9 @@ bool JsonRpcL1Client::HaveFailedWithdrawalBundle(const uint256& hash)
     return fFailed;
 }
 
-/** UR5-4 (plain v1.2.2): the JSON-RPC transport gets RestGet's bounds (v0.2.18, layer-B review wallet M3): one deadline
- *  for connect and read together, and a reply size cap. Its calls run under cs_main too, so a wedged local L1 that
- *  accepted the connection and stopped answering held the lock for hours (ultra s5 #4). The transport stays (Michael
- *  2026-11-09: "must keep the old json"). */
+/** The JSON-RPC transport gets RestGet's bounds: one deadline for connect and read together, and a reply size cap.
+ *  Its calls run under cs_main too, so a wedged local L1 that accepted the connection and stopped answering would
+ *  otherwise hold the lock for hours. */
 static const int64_t L1_JSONRPC_TIMEOUT_MS = 60 * 1000;
 static const size_t L1_JSONRPC_MAX_REPLY = 64 * 1024 * 1024;
 
@@ -3763,7 +3774,7 @@ bool JsonRpcL1Client::SendRequestToMainchain(const std::string& json, boost::pro
         tcp::resolver::query query("127.0.0.1", std::to_string(port));
         tcp::resolver::iterator endpoint_iterator = resolver.resolve(query);
 
-        // UR5-4: connect and read share one deadline.
+        // Connect and read share one deadline.
         const int64_t nDeadline = GetTimeMillis() + L1_JSONRPC_TIMEOUT_MS;
         tcp::socket socket(io_service);
         boost::system::error_code error = ConnectByDeadline(socket, endpoint_iterator, nDeadline);
@@ -3779,8 +3790,8 @@ bool JsonRpcL1Client::SendRequestToMainchain(const std::string& json, boost::pro
         // HTTP request (package the json for sending). HTTP/1.0 + Connection:
         // close, same rationale as RestGet: a 1.0 client must not be sent a
         // chunked reply (RFC 7230 3.3.1), so the body is Content-Length-framed
-        // or close-delimited. CRLF endings per the RFC - the old bare-\n
-        // endings worked only by evhttp leniency.
+        // or close-delimited. CRLF endings per the RFC: bare-LF endings
+        // work only by evhttp leniency.
         boost::asio::streambuf output;
         std::ostream os(&output);
         os << "POST / HTTP/1.0\r\n";
@@ -3794,7 +3805,7 @@ bool JsonRpcL1Client::SendRequestToMainchain(const std::string& json, boost::pro
         // Send the request
         boost::asio::write(socket, output);
 
-        // Read the reponse: to EOF, by the deadline, under the cap (UR5-4)
+        // Read the response: to EOF, by the deadline, under the cap
         socket.non_blocking(true);
         std::string data;
         const int nRead = ReadAllByDeadline(socket, nDeadline, L1_JSONRPC_MAX_REPLY, data);
@@ -3808,14 +3819,10 @@ bool JsonRpcL1Client::SendRequestToMainchain(const std::string& json, boost::pro
             return false;
         }
 
-        // Structural response parse. The old positional parse (skip 5 CRs,
-        // then a whitespace-delimited `>>` token read) was silently tuned to
-        // 0.16-evhttp's exact header emission - which is 6 CRs before the
-        // body, not 5, so it only worked because `>>` skipped the leftover
-        // line as whitespace - and truncated any body containing a space.
-        // That boundary miscount is also why the earlier "read the rest as
-        // the body" fix returned an empty body for EVERY call and stalled
-        // the whole peg. Parse the framing explicitly instead.
+        // Structural response parse: the framing is parsed explicitly. A
+        // positional parse (skip N CRs, then a whitespace-delimited `>>` token
+        // read) would depend on 0.16-evhttp's exact header emission (6 CRs
+        // before the body) and truncate any body containing a space.
 
         // Split headers from body at the first blank line.
         size_t headerEnd = data.find("\r\n\r\n");
@@ -3835,7 +3842,7 @@ bool JsonRpcL1Client::SendRequestToMainchain(const std::string& json, boost::pro
         if (sp == std::string::npos)
             return false;
         int code = atoi(headers.substr(sp + 1, 4).c_str());
-        // UR5-1 (plain v1.2.2): a non-200 reply still carries the RPC error as JSON (BitcoinX answers an RPC error
+        // A non-200 reply still carries the RPC error as JSON (BitcoinX answers an RPC error
         // with HTTP 500): parse it below, so a caller can tell a definite answer ("h* not found in block") from none.
         const bool fHttpOk = code == 200;
         if (!fHttpOk && (code < 400 || code > 599))
@@ -3899,11 +3906,9 @@ bool JsonRpcL1Client::SendRequestToMainchain(const std::string& json, boost::pro
         // JSON-RPC-level errors. This L1 can answer HTTP 200 with
         // {"error":{...},"id":...} and NO "result" node, and every caller
         // does a bare get_child("result") - so returning true here would
-        // throw "No such node" out through the caller's RPC handler. The
-        // old truncating parse never hit this only because the SPACE in the
-        // error message crashed read_json first: the truncation bug was
-        // doubling as the error handler. Handle it explicitly - and now the
-        // actual error message reaches the log instead of being destroyed.
+        // throw "No such node" out through the caller's RPC handler. Handle it
+        // explicitly, so the actual error message reaches the caller or the
+        // log.
         if (!fHttpOk || !ptree.get_child_optional("result")) {
             boost::optional<boost::property_tree::ptree&> err = ptree.get_child_optional("error");
             const std::string strMessage = err ? err->get<std::string>("message", "(no message)") : "(no result node)";

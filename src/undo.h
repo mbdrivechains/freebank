@@ -44,7 +44,7 @@ public:
         ::Serialize(s, txout->fBitAsset);
         ::Serialize(s, txout->fBitAssetControl);
         if (txout->fBitAsset || txout->fBitAssetControl)
-            ::Serialize(s, txout->assetID);       // v0.2.18: the full genesis txid
+            ::Serialize(s, txout->assetID);       // the full genesis txid
         ::Serialize(s, txout->fBill);
         ::Serialize(s, txout->fBillEscrow);
         ::Serialize(s, txout->nBillID);
@@ -53,25 +53,25 @@ public:
         ::Serialize(s, txout->fNote);
         ::Serialize(s, txout->nNoteUnits);
         ::Serialize(s, txout->nDemandHeight);
-        // Deposit receipt terms (Phase 3.8) must survive a disconnect too, or a
+        // Deposit receipt terms must survive a disconnect too, or a
         // reorg-restored receipt loses its principal/rate/maturity.
         ::Serialize(s, txout->fDeposit);
         ::Serialize(s, txout->nDepositPrincipal);
         ::Serialize(s, txout->nDepositRateBps);
         ::Serialize(s, txout->nDepositMaturityHeight);
         ::Serialize(s, txout->nDepositOriginationHeight);
-        // Pool custody / LP tags (Phase 3.7) must survive a disconnect, or a
+        // Pool custody / LP tags must survive a disconnect, or a
         // reorg-restored escrow coin re-enters the UTXO set anyone-can-spend.
         ::Serialize(s, txout->fPoolEscrow);
         ::Serialize(s, txout->fLpShare);
         ::Serialize(s, txout->nLpUnits);
-        // Oracle bond escrow (Phase G-1) for the SAME reason as the pool tags
-        // above, and more sharply: the bond script is anyone-can-spend, so this
-        // tag IS the coin's entire protection. Omitting it here let a reorg over
-        // any bond consolidation restore the coin UNTAGGED - free to sweep, and
-        // a consensus split between reorged and freshly-synced nodes.
+        // A token pool's custody pair, for the SAME reason as the pool tags
+        // above, and more sharply: the pool script is anyone-can-spend, so this
+        // tag IS the coins' entire protection. Omitted here, a reorg over a pool
+        // op would restore the pair UNTAGGED - free to sweep, and a consensus
+        // split between reorged and freshly-synced nodes.
         ::Serialize(s, txout->fCustody);
-        // v4 (gram-notes release): the issued-token units, as Coin::Serialize.
+        // v4: the issued-token units, as Coin::Serialize.
         ::Serialize(s, txout->fIssued);
         if (txout->fIssued) {
             ::Serialize(s, txout->assetID);

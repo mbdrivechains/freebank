@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <string.h>
 
-extern bool g_fMainchainMainFamily; // base58.cpp (A9), set from the L1 at init
+extern bool g_fMainchainMainFamily; // base58.cpp, set from the L1 at init
 
 MainchainAddrParams GetMainchainAddrParams()
 {

@@ -90,7 +90,7 @@ bool CheckAssetGenesisShape(const CTransaction& tx, std::string& strReason)
 bool IsAssetTransferVersion(int nVersion)
 {
     // The plain versions: 1-9 (the wallet writes 3, CTransaction::CURRENT_VERSION).
-    // 10-17 are the genesis and the FreeBank ops; anything else is refused too,
+    // 10-18 are the genesis and the FreeBank ops; anything else is refused too,
     // so a future op version cannot inherit asset coins by accident.
     return nVersion >= 1 && nVersion < TRANSACTION_BITASSET_CREATE_VERSION;
 }
@@ -107,15 +107,15 @@ bool ComputeAssetTags(const CTransaction& tx, const std::vector<const Coin*>& vS
     CAmount nUnitsIn = 0;
     int nControl = 0;
     for (const Coin* coin : vSpent) {
-        // Issued-token coins (gram-notes release) are coloured but no asset: their own rule (CheckIssuedFlow) moves
-        // them, and CheckTxInputs refuses them in the versions that move assets.
+        // Issued-token coins are coloured but no asset: their own rule (CheckIssuedFlow) moves them, and
+        // CheckTxInputs refuses them in the versions that move assets.
         if (!coin || !coin->IsV10Asset())
             continue;
         if (coin->assetID.IsNull() || (coin->fBitAsset && coin->fBitAssetControl)) {
             strReason = "bad-asset-input-tag"; return false;
         }
         // Remember the FIRST id and hold every coloured input to it: a plain
-        // input in between must not reset it (layer-B review A1).
+        // input in between must not reset it.
         if (id.IsNull())
             id = coin->assetID;
         else if (coin->assetID != id) {

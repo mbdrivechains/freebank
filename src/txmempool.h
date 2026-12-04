@@ -444,14 +444,14 @@ public:
  * prevent these calculations from being too CPU intensive.
  *
  */
-/** S1X-27: the keys under which two pooled txs could not both enter one block, by identity, for the txs whose identity
+/** The keys under which two pooled txs could not both enter one block, by identity, for the txs whose identity
  * exists before connect: a bill ISSUE by its encrypted body (the bill's identity is sha256(body); no dense id exists
  * until it connects), any other bill op by the dense bill id its payload leads with (the raw 4 bytes), and a house
  * REGISTER by its declared house id and by its class id, a token CLAIM by (house, Y id) per entry (TokenClaimIdentityKey),
  * and a token pool's CREATE / ADD / REMOVE by the pool's token. Domain-tagged hashes, so no key of one kind equals another.
  * Empty for every other tx. ATMP computes the incomer's keys the same way, so the two sides can't drift. */
 void PooledIdentityKeys(const CTransaction& tx, std::vector<uint256>& vKeys);
-/** S1X-27: the identity key of one token (Y id) claimed at a house: a pooled NOTE_OP_TOKEN_CLAIM carries one per entry. */
+/** The identity key of one token (Y id) claimed at a house: a pooled NOTE_OP_TOKEN_CLAIM carries one per entry. */
 uint256 TokenClaimIdentityKey(uint32_t nHouseID, const uint256& y);
 
 class CTxMemPool
@@ -535,47 +535,46 @@ private:
     // refunds for the same Withdrawalinto the mempool.
     std::set<uint256> setWithdrawalRefund;
 
-    // v0.2.18: pooled txs that move an asset (a genesis, or one spending a
+    // Pooled txs that move an asset (a genesis, or one spending a
     // coloured coin), decided at acceptance from the coins it spent. An
     // outpoint's colour never changes, so the flag stays true for the entry's
     // life. Nothing in the pool may spend such a tx's outputs.
     std::set<uint256> setAssetTx;
 
-    // Gold B (security stage A N1 follow-up, plain v1.2.1): the hash lock of every pooled swap op (the six
-    // NOTE_OP_SWAP* ops), kept on add and remove, so ATMP's one-swap-op-per-hash-lock guard is one lookup instead of a
-    // scan that decoded every pooled swap op for each arrival. Counted because a reorg can return two.
+    // The hash lock of every pooled swap op (the six NOTE_OP_SWAP* ops), kept on add and remove, so ATMP's
+    // one-swap-op-per-hash-lock guard is one lookup, not a scan decoding every pooled swap op for each arrival.
+    // Counted because a reorg can return two.
     std::map<uint256 /* txid */, uint256 /* hash lock */> mapSwapTxLock;
     std::map<uint256 /* hash lock */, uint32_t /* pooled swap ops */> mapSwapLockCount;
 
-    // UR-ext-9 (plain v1.2.2): the withdrawal ids each pooled tx creates, kept on add and remove, so ATMP's
+    // The withdrawal ids each pooled tx creates, kept on add and remove, so ATMP's
     // withdrawal-not-new guard is a lookup instead of a scan of every pooled tx. A multimap: a reorg can return two.
     std::map<uint256 /* txid */, std::vector<uint256> /* withdrawal ids */> mapTxWithdrawalIDs;
 
-    // S1X-27 (Claude max run 3 #20; security 11-25: Medium): the identity keys of each pooled bill op and house
-    // REGISTER (PooledIdentityKeys), kept on add and remove, so ATMP's one-op-per-bill and REGISTER x REGISTER guards
-    // are lookups. Before, every incoming ISSUE decoded every pooled ISSUE (and every REGISTER every pooled REGISTER),
-    // and a zero-fee probe re-wrapping a seen payload paid for that scan before any fee check. Counted: a reorg can
-    // return two.
+    // The identity keys of each pooled bill op and house REGISTER (PooledIdentityKeys), kept on add and remove, so
+    // ATMP's one-op-per-bill and REGISTER x REGISTER guards are lookups: a scan would decode every pooled ISSUE for
+    // every incoming ISSUE (and every pooled REGISTER for every REGISTER), and a zero-fee probe re-wrapping a seen
+    // payload would pay for that scan before any fee check. Counted: a reorg can return two.
     std::map<uint256 /* txid */, std::vector<uint256> /* identity keys */> mapTxIdentityKeys;
     std::map<uint256 /* identity key */, uint32_t /* pooled txs */> mapIdentityKeyCount;
-    size_t nIndexVecUsage = 0;   // the inner vectors of mapTxIdentityKeys and mapTxWithdrawalIDs (security's nit)
+    size_t nIndexVecUsage = 0;   // the inner vectors of mapTxIdentityKeys and mapTxWithdrawalIDs
     std::multimap<uint256 /* withdrawal id */, uint256 /* txid */> mapWithdrawalTx;
 
-    // UR-ext-8 (plain v1.2.2): the coins each pooled FREEZE/UNFREEZE targets, so ATMP keeps a pooled FREEZE and a
-    // pooled spend of one of its targets apart (ordered in one template, one fails, and enough of them emptied blocks).
+    // The coins each pooled FREEZE/UNFREEZE targets, so ATMP keeps a pooled FREEZE and a pooled spend of one of its
+    // targets apart (ordered in one template, one fails, and enough of them would empty blocks).
     std::map<uint256 /* txid */, std::vector<COutPoint> /* targets */> mapTxFreezeTargets;
     std::map<COutPoint /* target */, uint32_t /* pooled FREEZE/UNFREEZE ops */> mapFreezeTargetCount;
 
-    // S2X-1 (plain; external s1/s2, High): the units each pooled MINT adds to its token, and their sum per token, so ATMP
-    // refuses a MINT that doesn't fit with the token's confirmed supply plus every pooled MINT of it (each fitting alone,
-    // eleven together failed every template). Kept on add and remove: a lookup, not a scan of the pool per MINT.
+    // The units each pooled MINT adds to its token, and their sum per token, so ATMP refuses a MINT that doesn't fit
+    // with the token's confirmed supply plus every pooled MINT of it (MINTs each fitting alone could together fail
+    // every template). Kept on add and remove: a lookup, not a scan of the pool per MINT.
     std::map<uint256 /* txid */, std::pair<uint256 /* token */, uint64_t /* units */>> mapTxMintUnits;
     std::map<uint256 /* token */, uint64_t /* units of its pooled MINTs */> mapPendingMintUnits;
 
-    // Stage 0 rule A (security 2026-11-26: "no admission step scans the pool; every guard is an indexed lookup"). The
-    // slots each pooled tx takes, kept on add and remove: the house slots and the house whose status it reads
-    // (GetHouseStateKeys, UR3-8's universal guard and the settle guard), its member-op house, rate-op house and pool.
-    // Before, each slot-taking incomer read every pooled tx's keys (testing: 7.6 ms at 50,000 pooled txs).
+    // No admission step scans the pool; every guard is an indexed lookup. The slots each pooled tx takes, kept on add
+    // and remove: the house slots and the house whose status it reads (GetHouseStateKeys, the universal guard and the
+    // settle guard), its member-op house, rate-op house and pool. (Reading every pooled tx's keys for each
+    // slot-taking incomer costs ~7.6 ms at 50,000 pooled txs.)
     struct PooledSlots {
         std::vector<uint32_t> vHouse;   // GetHouseSlotSet
         uint32_t nReader = 0;           // GetHouseStatusReaderID
@@ -587,9 +586,9 @@ private:
     std::map<uint32_t /* house */, std::set<uint256> /* txids */> mapHouseSlotTxs, mapHouseReaderTxs, mapMemberOpTxs,
                                                                   mapRateOpTxs;
     std::map<uint32_t /* pool */, std::set<uint256> /* txids */> mapPoolOpTxs;
-    // Stage 0 rule A ("decode once"): the coins each pooled FreeBank tx makes, tagged once when it enters (the shared
-    // payload-pure taggers, PooledOutputCoin). CCoinsViewMemPool::GetCoin returns these, so a child's input fetch and
-    // SpendsPooledCreditOutput no longer decode the parent's payload per input (testing: 141 ms for 2,400 inputs off
+    // Decode once: the coins each pooled FreeBank tx makes, tagged once when it enters (the shared payload-pure
+    // taggers, PooledOutputCoin). CCoinsViewMemPool::GetCoin returns these, so a child's input fetch and
+    // SpendsPooledCreditOutput don't decode the parent's payload per input (that costs ~141 ms for 2,400 inputs off
     // pooled MINTs).
     std::unordered_map<uint256 /* txid */, std::vector<Coin>, SaltedTxidHasher> mapTxOutCoins;
     std::unordered_map<uint256 /* txid */, uint32_t /* stamped leading outputs */, SaltedTxidHasher> mapTxStampedOuts;
@@ -729,7 +728,7 @@ public:
         return setWithdrawalRefund.count(wtid);
     }
 
-    /** v0.2.18: mark a pooled tx as moving an asset (ATMP, after addUnchecked). */
+    /** Mark a pooled tx as moving an asset (ATMP, after addUnchecked). */
     void SetAssetTx(const uint256& hash)
     {
         LOCK(cs);
@@ -742,14 +741,14 @@ public:
         return setAssetTx.count(hash);
     }
 
-    /** UR-ext-8: does a pooled FREEZE or UNFREEZE target this coin? */
+    /** Does a pooled FREEZE or UNFREEZE target this coin? */
     bool HaveFreezeTarget(const COutPoint& out) const
     {
         LOCK(cs);
         return mapFreezeTargetCount.count(out);
     }
 
-    /** S2X-1: the units of every pooled MINT of this token (0 if none). */
+    /** The units of every pooled MINT of this token (0 if none). */
     uint64_t PendingMintUnits(const uint256& token) const
     {
         LOCK(cs);
@@ -757,7 +756,7 @@ public:
         return it == mapPendingMintUnits.end() ? 0 : it->second;
     }
 
-    /** UR-ext-9: the pooled txs that create withdrawal id wid. */
+    /** The pooled txs that create withdrawal id wid. */
     std::vector<uint256> GetWithdrawalTxs(const uint256& wid) const
     {
         LOCK(cs);
@@ -768,14 +767,14 @@ public:
         return v;
     }
 
-    /** Gold B N1: does the pool hold a swap op with this hash lock? */
+    /** Does the pool hold a swap op with this hash lock? */
     bool HaveSwapLock(const uint256& hashLock) const
     {
         LOCK(cs);
         return mapSwapLockCount.count(hashLock);
     }
 
-    /** Stage 0 rule G: the pooled txs holding this hash lock. A scan of the swap-op index (pooled swap ops only), run
+    /** The pooled txs holding this hash lock. A scan of the swap-op index (pooled swap ops only), run
      *  only when a protective incomer meets the lock, after the fee floor. */
     std::vector<uint256> SwapLockHolders(const uint256& hashLock) const
     {
@@ -789,7 +788,7 @@ public:
         return v;
     }
 
-    /** Stage 0 rule G: the pooled txs holding any of these identity keys (a scan of the identity index: pooled bill ops
+    /** The pooled txs holding any of these identity keys (a scan of the identity index: pooled bill ops
      *  and REGISTERs only), run only when a protective incomer meets the guard, after the fee floor. */
     std::vector<uint256> IdentityKeyHolders(const std::vector<uint256>& vKeys) const
     {
@@ -806,21 +805,21 @@ public:
         return v;
     }
 
-    /** Stage 0 rule A: the pooled txs that can't share a block with an incomer taking the house slots vSlot
-     *  (HouseStateKeysConflict, by index): every pooled op taking one of those slots. Since TG-3 a status reader (nReader,
+    /** The pooled txs that can't share a block with an incomer taking the house slots vSlot
+     *  (HouseStateKeysConflict, by index): every pooled op taking one of those slots. A status reader (nReader,
      *  kept for the callers' shape) conflicts with nothing. Sorted, no duplicates. */
     std::vector<uint256> HouseStateConflictTxs(const std::vector<uint32_t>& vSlot, uint32_t nReader) const;
-    /** Stage 0 rule A: the pooled member ops of house nHouse, rate ops of house nHouse, ops on pool nPool. */
+    /** The pooled member ops of house nHouse, rate ops of house nHouse, ops on pool nPool. */
     std::vector<uint256> MemberOpTxs(uint32_t nHouse) const;
     std::vector<uint256> RateOpTxs(uint32_t nHouse) const;
     std::vector<uint256> PoolOpTxs(uint32_t nPool) const;
-    /** Stage 0 rule A: a pooled FreeBank tx's output as tagged at its admission; false if out isn't one (the caller tags
+    /** A pooled FreeBank tx's output as tagged at its admission; false if out isn't one (the caller tags
      *  a plain pooled tx's output itself). */
     bool GetPooledOutCoin(const COutPoint& out, Coin& coin) const;
-    /** Stage 0 rule A: is out a stamped output of a pooled tx (PooledStampedOutputCount, kept at its admission)? */
+    /** Is out a stamped output of a pooled tx (PooledStampedOutputCount, kept at its admission)? */
     bool IsPooledStampedOutput(const COutPoint& out) const;
 
-    /** S1X-27: does the pool hold a bill op or house REGISTER with one of these identity keys (PooledIdentityKeys)? */
+    /** Does the pool hold a bill op or house REGISTER with one of these identity keys (PooledIdentityKeys)? */
     bool HaveIdentityKey(const std::vector<uint256>& vKeys) const
     {
         LOCK(cs);
@@ -889,6 +888,10 @@ private:
  * It also allows you to sign a double-spend directly in signrawtransaction,
  * as long as the conflicting transaction is not yet confirmed.
  */
+/** The coin output n of a pooled tx makes, with the tags the mempool view gives it (the shared payload-pure taggers;
+ * refactor step 3c's proof test compares it with its frozen copy). */
+Coin PooledOutputCoin(const CTransaction& tx, uint32_t n);
+
 class CCoinsViewMemPool : public CCoinsViewBacked
 {
 protected:

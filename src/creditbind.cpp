@@ -107,8 +107,8 @@ void Strip(HouseRenew& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(HouseRelease& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(HouseMemberOp& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(HouseClose&) {}
-void Strip(HouseEscrowMerge&) {}   // S1X-18: unsigned; the inputs and the output are pinned by consensus
-void Strip(BillTitleRelease&) {}   // S1X-29: the title's own input signature authorises it
+void Strip(HouseEscrowMerge&) {}   // unsigned; the inputs and the output are pinned by consensus
+void Strip(BillTitleRelease&) {}   // the title's own input signature authorises it
 void Strip(HouseRate& p) { p.vchRateSig.clear(); p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(HouseCharter& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 
@@ -206,7 +206,7 @@ void BindBill(CHashWriter& ss, uint8_t nOp, const std::vector<unsigned char>& vc
     case BILL_OP_HRETIRE_NOTES: Bind<BillHRetireNotes>(ss, vch); break;
     case BILL_OP_HRETIRE_ESCROW: Bind<BillHRetireNotes>(ss, vch); break;   // the HRETIRE_NOTES payload
     case BILL_OP_HCLAIM_ESCROW: Bind<BillHClaimEscrow>(ss, vch); break;
-    case BILL_OP_TITLE_RELEASE: Bind<BillTitleRelease>(ss, vch); break;   // S1X-29: no signature field
+    case BILL_OP_TITLE_RELEASE: Bind<BillTitleRelease>(ss, vch); break;   // no signature field
     default: BindRaw(ss, vch);
     }
 }
@@ -224,7 +224,7 @@ void BindHouse(CHashWriter& ss, uint8_t nOp, const std::vector<unsigned char>& v
     case HOUSE_OP_DEFER: Bind<HouseDefer>(ss, vch); break;
     case HOUSE_OP_RENEW: Bind<HouseRenew>(ss, vch); break;
     case HOUSE_OP_RELEASE: Bind<HouseRelease>(ss, vch); break;
-    case HOUSE_OP_ESCROW_MERGE: Bind<HouseEscrowMerge>(ss, vch); break;   // S1X-18: no signature field
+    case HOUSE_OP_ESCROW_MERGE: Bind<HouseEscrowMerge>(ss, vch); break;   // no signature field
     case HOUSE_OP_REGISTER_MO: Bind<HouseRegisterMO>(ss, vch); break;
     case HOUSE_OP_MEMBER_ADD:
     case HOUSE_OP_MEMBER_REMOVE:
@@ -321,9 +321,10 @@ bool IsCreditBindingVersion(int32_t nVersion)
 
 uint256 CreditBindingHash(const CTransaction& tx)
 {
-    // Stage 0 rule A: one tx's binding is wanted several times (the early input-script check's precomputed data, then
-    // each payload digest: Stage 0 C1's CreditTxSigHash, then the full input check), and it decodes and re-serializes
-    // the payload. A small per-thread cache keyed by txid (which commits to the op, the payload and the annex).
+    // One tx's binding is wanted several times (the early input-script check's precomputed data, then each payload
+    // digest - CreditTxSigHash, the whole-tx digest a payload signature signs - then the full input check), and it
+    // decodes and re-serializes the payload. A small per-thread cache keyed by txid (which commits to the op, the
+    // payload and the annex) keeps it to one computation.
     static thread_local std::pair<uint256, uint256> s_cache[4];
     static thread_local unsigned int s_next = 0;
     const uint256& txid = tx.GetHash();
@@ -348,7 +349,7 @@ uint256 CreditBindingHashUncached(const CTransaction& tx)
     case TRANSACTION_TOKEN_VERSION: ss << tx.nIssuedOp; BindIssued(ss, tx.nIssuedOp, tx.vchIssuedPayload); break;
     default: break;
     }
-    // Gram-notes release: which outputs carry which issued units is the annex's alone, so it is bound whole.
+    // Which outputs carry which issued units is the annex's alone, so it is bound whole.
     if (HasIssuedAnnex(tx.nVersion)) {
         ss << tx.vIssuedOut;
     }

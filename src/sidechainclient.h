@@ -64,7 +64,10 @@ public:
 
     bool CreateBMMBlock(CBlock& block, std::string& strError, CAmount& nFees, const uint256& hashPrevBlock = uint256());
 
-    bool SubmitBMMBlock(const CBlock& block);
+    /** Submit a won bid's block. False if not connected: *pfRefused is then true when validation refused it for good
+     *  (it or its parent invalid, a bad header), false when it may pass on a later try (the L1 can't tell yet, the L1
+     *  list refresh failed, ActivateBestChain stopped). */
+    bool SubmitBMMBlock(const CBlock& block, bool* pfRefused = nullptr);
 
     bool GetAverageFees(int nBlocks, int nStartHeight, CAmount& nAverageFees);
 

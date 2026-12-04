@@ -121,14 +121,53 @@ struct SideDBScope {
         house.swap(phousetree);
         pool.swap(ppooltree);
         units.swap(punitsdb);
-        passettree.reset(new BitAssetDB(1 << 20, true /* fMemory */));
-        pbilltree.reset(new BillDB(1 << 20, true /* fMemory */));
-        phousetree.reset(new HouseDB(1 << 20, true /* fMemory */));
-        ppooltree.reset(new PoolDB(1 << 20, true /* fMemory */));
-        punitsdb.reset(new CUnitsDB(1 << 20, true /* fMemory */));
+        if (psidedbroot) {
+            // Refactor 2: views on the test's shared side DB (as a node opens them), emptied, so each scope starts
+            // from nothing as its own in-memory DBs did.
+            passettree.reset(new BitAssetDB(*psidedbroot));
+            pbilltree.reset(new BillDB(*psidedbroot));
+            phousetree.reset(new HouseDB(*psidedbroot));
+            ppooltree.reset(new PoolDB(*psidedbroot));
+            punitsdb.reset(new CUnitsDB(*psidedbroot));
+            EmptyViews();
+        } else {
+            passettree.reset(new BitAssetDB(1 << 20, true /* fMemory */));
+            pbilltree.reset(new BillDB(1 << 20, true /* fMemory */));
+            phousetree.reset(new HouseDB(1 << 20, true /* fMemory */));
+            ppooltree.reset(new PoolDB(1 << 20, true /* fMemory */));
+            punitsdb.reset(new CUnitsDB(1 << 20, true /* fMemory */));
+        }
+    }
+    /** Erase every record of the five views (each in its own namespace on the shared DB). */
+    static void EmptyView(CDBWrapper& db)
+    {
+        std::vector<std::string> vKeys;
+        std::unique_ptr<CDBIterator> it(db.NewIterator());
+        for (it->SeekToFirst(); it->Valid(); it->Next()) {
+            std::string strKey, strValue;
+            it->GetRawKeyValue(strKey, strValue);
+            vKeys.push_back(strKey);
+        }
+        CDBBatch batch(db);
+        for (const std::string& strKey : vKeys)
+            batch.EraseSerialized(strKey);
+        // Refactor 2: a side DB view commits only through its root (its own WriteBatch is refused)
+        const bool fEmptied = CommitSideDBOutsideBlock(db, batch, "test: SideDBScope empties a view", true);
+        assert(fEmptied);
+        (void)fEmptied;
+    }
+    void EmptyViews()
+    {
+        EmptyView(*passettree);
+        EmptyView(*pbilltree);
+        EmptyView(*phousetree);
+        EmptyView(*ppooltree);
+        EmptyView(*punitsdb);
     }
     ~SideDBScope()
     {
+        if (psidedbroot && passettree && passettree->SharesDB(*psidedbroot))
+            EmptyViews();
         passettree.swap(asset);
         pbilltree.swap(bill);
         phousetree.swap(house);

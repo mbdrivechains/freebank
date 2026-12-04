@@ -18,7 +18,7 @@ struct event_base;
 class CService;
 class HTTPRequest;
 
-/** v0.2.17 port guard. Core 0.16 binds the RPC server to every interface
+/** Port guard. Core 0.16 binds the RPC server to every interface
  * (0.0.0.0 and ::) when -rpcallowip is set without -rpcbind (HTTPBindAddresses).
  * Returns the reason to refuse startup for that combination on any network but
  * regtest, or "" when the combination is fine. Pure, so it is unit-testable.

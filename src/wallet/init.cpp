@@ -192,7 +192,7 @@ bool WalletParameterInteraction()
     return true;
 }
 
-void RegisterIssuedNodeRPCCommands(CRPCTable& t);   // wallet/issued_wallet.cpp: read-only, no wallet needed (v1.1.1)
+void RegisterIssuedNodeRPCCommands(CRPCTable& t);   // wallet/issued_wallet.cpp: read-only, no wallet needed
 
 void RegisterWalletRPC(CRPCTable &t)
 {
@@ -287,7 +287,7 @@ bool OpenWallets()
         if (!pwallet) {
             return false;
         }
-        // v0.2.17 self-audit: warn loudly (log + stderr/GUI), never refuse.
+        // Self-audit: warn loudly (log + stderr/GUI), never refuse.
         const std::string strEncWarning = pwallet->GetEncryptionWarning();
         if (!strEncWarning.empty()) {
             InitWarning(strprintf("Wallet %s: %s", walletFile, strEncWarning));

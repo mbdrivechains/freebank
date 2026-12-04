@@ -34,10 +34,9 @@ const CBaseChainParams& BaseParams()
 
 std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const std::string& chain)
 {
-    // LOCKED (S-5, v0.1.0 M1 package, 2026-07-11): RPC 8454 for the FreeBank
-    // network. v0.2.19: mainnet and beta share it (they never run side by side)
-    // but not the data directory: beta keeps the directory itself, as before;
-    // mainnet lives in "mainnet".
+    // LOCKED: RPC 8454 for the FreeBank network. Mainnet and beta share it
+    // (they never run side by side) but not the data directory: beta keeps the
+    // directory itself; mainnet lives in "mainnet".
     if (chain == CBaseChainParams::MAIN)
         return MakeUnique<CBaseChainParams>("mainnet", 8454);
     else if (chain == CBaseChainParams::BETA)
@@ -57,9 +56,9 @@ void SelectBaseParams(const std::string& chain)
 
 std::string ChainNameFromCommandLine()
 {
-    // One public network per build (Michael, 2026-10-04): the mainnet release
-    // (v1.0.0 on) runs FreeBank mainnet with no flag, as the beta releases run
-    // beta. No flag selects beta in a mainnet build.
+    // One public network per build: a release build runs FreeBank mainnet with
+    // no flag, an easynet build runs easynet (PublicNetworkOfThisBuild). No
+    // flag selects beta.
     bool fRegTest = gArgs.GetBoolArg("-regtest", false);
 
     if (fRegTest)
@@ -72,7 +71,7 @@ const std::string& PublicNetworkOfThisBuild()
 {
     // An easynet build (configure --with-easynet) is the same source as the
     // release it is cut from, with easynet as its one public network: that is how
-    // easynet tracks each FreeBank release (Michael, 2026-10-12).
+    // easynet tracks each FreeBank release.
 #ifdef FREEBANK_EASYNET_BUILD
     return CBaseChainParams::EASYNET;
 #else

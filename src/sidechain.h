@@ -40,7 +40,7 @@
 /* Sidechain Identifiers */
 
 //! Sidechain number
-// LOCKED (S-5/Tx-10, v0.1.0 M1 package, 2026-07-11): FreeBank = slot 130
+// LOCKED: FreeBank = slot 130
 static const unsigned int THIS_SIDECHAIN = 130;
 
 //! Sidechain build commit hash (M1 hash_id_2). Display-only; the authoritative
@@ -96,6 +96,11 @@ static const CAmount SIDECHAIN_DEPOSIT_FEE = 0.00001 * COIN;
 
 static const char DB_SIDECHAIN_DEPOSIT_OP = 'D';
 static const char DB_SIDECHAIN_WITHDRAWAL_OP = 'W';
+//! GS-C3 part 2: (DB_SIDECHAIN_UNSPENT_WITHDRAWAL, id) -> 1 exists exactly when the withdrawal row 'W' id has status
+//! WITHDRAWAL_UNSPENT, so the bundle builder reads the unspent rows only, not every row ever written. Written in the
+//! same batch as the row (the block's undo record covers it); a restore re-derives it from each restored row
+//! (StageUnspentWithdrawalIndexFixup); start-up checks it against a walk of the rows (CheckUnspentWithdrawalIndex).
+static const char DB_SIDECHAIN_UNSPENT_WITHDRAWAL = 'X';
 static const char DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP = 'P';
 
 /**
@@ -125,7 +130,7 @@ struct BitAssetObj {
  * BitAsset
  */
 struct BitAsset : public BitAssetObj {
-    // v0.2.18: identified by its genesis txid (the RPC index's key; consensus
+    // Identified by its genesis txid (the RPC index's key; consensus
     // never reads this record - the coins carry the id themselves).
     uint256 txid;
     std::string strTicker;
@@ -209,9 +214,9 @@ struct SidechainWithdrawalBundle: public SidechainObj {
     char status;
 
     // Every scalar is set: the producer default-constructs the bundle and writes
-    // it into the coinbase, and before v0.2.15 nFailHeight went out as 4 bytes
+    // it into the coinbase, where an unset nFailHeight would go out as 4 bytes
     // of stack. Validators ignore those bytes (replication compares the bundle
-    // tx; GetID zeroes them), so this is not a consensus change.
+    // tx; GetID zeroes them).
     SidechainWithdrawalBundle(void) : SidechainObj() { sidechainop = DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP; nSidechain = 0; nHeight = 0; nFailHeight = 0; status = WITHDRAWAL_BUNDLE_CREATED; }
     virtual ~SidechainWithdrawalBundle(void) { }
 
@@ -248,7 +253,7 @@ struct SidechainDeposit : public SidechainObj {
     uint8_t nSidechain;
     std::string strDest;
     CAmount amtUserPayout;
-    L1MutableTransaction dtx; // Mainchain deposit transaction (v0.2.17 A5: read and hashed as the L1 does)
+    L1MutableTransaction dtx; // Mainchain deposit transaction (read and hashed as the L1 does)
     uint32_t nBurnIndex; // Deposit burn output index
     uint32_t nTx; // Deposit transaction number in mainchain block
     uint256 hashMainchainBlock;
@@ -330,13 +335,12 @@ void SelectUnspentWithdrawal(std::vector<SidechainWithdrawal>& vWithdrawal);
  * SINGLE SOURCE OF TRUTH for the block BUILDER (miner.cpp) and the block
  * VALIDATOR (validation.cpp).
  *
- * D-2 existed precisely because these were two independent implementations that
- * disagreed. The builder declined to pay a deposit whose destination does not
- * decode, or whose payout does not exceed SIDECHAIN_DEPOSIT_FEE; the validator
- * demanded a payout output unconditionally. The node therefore looped building
- * blocks its OWN validator rejected ("invalid-deposit-missing-output"), and
- * because deposits are processed in strict CTIP order and can never be skipped,
- * the deposit queue stuck permanently. Any depositor could trigger it with dust.
+ * Two independent implementations would disagree: a builder declining to pay
+ * a deposit whose destination does not decode, or whose payout does not exceed
+ * SIDECHAIN_DEPOSIT_FEE, against a validator demanding a payout output for
+ * every deposit, leaves the node looping on blocks its OWN validator rejects
+ * ("invalid-deposit-missing-output"). Any depositor could trigger that with
+ * dust.
  *
  * Returns false when nothing is owed (bundle-change return, dust at or below the
  * fee, or an undecodable destination) - such a deposit is still RECORDED, it is
@@ -348,7 +352,7 @@ void SelectUnspentWithdrawal(std::vector<SidechainWithdrawal>& vWithdrawal);
 bool GetDepositPayoutOutput(const SidechainDeposit& deposit, CTxOut& out);
 
 /**
- * v0.2.17 consensus: if strDest is exactly a full deposit address for this
+ * Consensus: if strDest is exactly a full deposit address for this
  * sidechain, s130_<address>_<checksum> as GenerateDepositAddress makes it,
  * with <address> valid and canonical, set strAddressOut to <address> and
  * return true. Anything else returns false.
@@ -356,7 +360,7 @@ bool GetDepositPayoutOutput(const SidechainDeposit& deposit, CTxOut& out);
 bool ParseFullDepositAddress(const std::string& strDest, std::string& strAddressOut);
 
 /**
- * v0.2.19 (7a, consensus): the address a BIP300 deposit transaction carries,
+ * Consensus: the address a BIP300 deposit transaction carries,
  * read exactly as the enforcer reads it (try_parse_op_return_address): output
  * nBurnIndex + 1 must be OP_RETURN followed by one data push (any push opcode,
  * an empty push included) and nothing else; the pushed bytes are the address.
@@ -367,13 +371,13 @@ bool GetDepositAddressFromL1Tx(const CMutableTransaction& tx, uint32_t nBurnInde
 /**
  * Claim a coinbase output satisfying `required`, marking it consumed.
  *
- * D-1: the old check scanned the coinbase for a matching (value, scriptPubKey)
- * and broke on the FIRST hit without consuming it. Two deposits in one block to
- * the same destination for the same CTIP increment therefore produce two
- * IDENTICAL requirements that a SINGLE coinbase output satisfies - so a miner
- * could emit one output instead of two, pocket the second deposit, and every
- * node would accept the block. No attacker is needed: a depositor sending the
- * same amount twice to the same address is enough.
+ * Two deposits in one block to the same destination for the same CTIP
+ * increment produce two IDENTICAL requirements. A check that stopped at the
+ * FIRST matching (value, scriptPubKey) without consuming it would let a SINGLE
+ * coinbase output satisfy both - a miner could emit one output instead of two,
+ * pocket the second deposit, and every node would accept the block. No
+ * attacker is needed: a depositor sending the same amount twice to the same
+ * address is enough.
  *
  * Two identical deposits require two identical outputs. `setClaimed` carries
  * the indices already spoken for by earlier deposits in the same block.
@@ -383,10 +387,10 @@ bool ClaimDepositPayoutOutput(const CTxOut& required,
                               std::set<size_t>& setClaimed);
 
 /**
- * C6-A: the withdrawal-side twin of ClaimDepositPayoutOutput. A withdrawal
+ * The withdrawal-side twin of ClaimDepositPayoutOutput. A withdrawal
  * object must be backed by a DISTINCT burn OP_RETURN whose value equals its
- * amount (with a valid amount/fee). The original check set a flag on ANY match
- * and never consumed it, so one burn satisfied every withdrawal object of the
+ * amount (with a valid amount/fee). A check that set a flag on ANY match and
+ * never consumed it would let one burn satisfy every withdrawal object of the
  * same amount in a transaction (distinct destinations -> distinct GetID ->
  * distinct rows), each later paid independently (N* escrow draw on the bundle
  * path, N* mint on the refund path). Claim the lowest-indexed not-yet-claimed
@@ -397,11 +401,11 @@ bool ClaimWithdrawalBurn(const SidechainWithdrawal& withdrawal,
                          const std::vector<CTxOut>& vout,
                          std::set<size_t>& setClaimed);
 
-/** Withdrawal poison-row guard (v0.2.13): true iff the withdrawal's
+/** Withdrawal poison-row guard: true iff the withdrawal's
  *  payout (amount - mainchainFee > 0) goes to a standard, non-dust L1 script
  *  under a family-independent decode (MainchainPayoutScriptAnyFamily). A row
- *  failing this could never be paid, and the bundle builder used to fail on it
- *  forever, blocking every peg-out. Pure. */
+ *  failing this could never be paid, and a bundle builder that took it would
+ *  fail on it forever, blocking every peg-out. Pure. */
 bool CheckWithdrawalPayable(const SidechainWithdrawal& withdrawal, std::string& strReason);
 
 /** Is the withdrawal poison-row guard active at sidechain height nHeight? */
@@ -418,7 +422,7 @@ bool WithdrawalGuardActive(int nHeight, int nGuardHeight);
  *  does not parse is not reported: ATMP refuses those outright. Pure. */
 bool TxHasUnpayableWithdrawal(const CTransaction& tx, std::string& strReason);
 
-/** v0.2.18: the ids of the withdrawal objects tx creates (in output order). A
+/** The ids of the withdrawal objects tx creates (in output order). A
  *  block may create an id only once, and never one already stored. */
 void GetTxWithdrawalIDs(const CTransaction& tx, std::vector<uint256>& vID);
 

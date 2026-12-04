@@ -42,7 +42,7 @@ bool IsNotePreAuthScript(const CScript& script)
 {
     // <20-byte push> OP_DROP OP_TRUE - the escrow family with a keyid-sized
     // push (the escrows push 32). Shape only; WHICH keyid is contextual.
-    // S1X-14: or a note demand's form, which carries its demand id.
+    // Or the demand form, which carries its demand id.
     return (script.size() == 23 && script[0] == 0x14 &&
             script[21] == OP_DROP && script[22] == OP_TRUE) ||
            IsNoteDemandCustodyScript(script);
@@ -93,7 +93,7 @@ uint256 NoteDemandId(const CTransaction& tx, const std::vector<uint64_t>& vUnits
                      const std::vector<unsigned char>& vchPayoutScript)
 {
     CHashWriter ss(SER_GETHASH, 0);
-    ss << std::string("FreeBankNote/demandid");   // S1X-42
+    ss << std::string("FreeBankNote/demandid");
     ss << NoteHashPrevouts(tx);
     ss << vUnits;
     ss << vchPayoutScript;
@@ -102,25 +102,25 @@ uint256 NoteDemandId(const CTransaction& tx, const std::vector<uint64_t>& vUnits
 
 uint256 NoteMintSigHash(const CTransaction& tx, const uint256& houseID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankNote/mint", houseID);   // R5-15 (D-2026-11-27-2 (1)): binds the house's permanent id
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
+    return CreditTxSigHash(tx, "FreeBankNote/mint", houseID);   // D-2026-11-27-2 (1): binds the house's permanent id
 }
 
 uint256 NoteTransferSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankNote/transfer");
 }
 
 uint256 NoteRedeemSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankNote/redeem");
 }
 
 uint256 NoteClaimSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankNote/claim");
 }
 
@@ -141,13 +141,13 @@ bool NoteSwapOpHashLock(const CTransaction& tx, uint256& hashLock)
 
 uint256 NoteSwapSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankNote/swap");
 }
 
 uint256 NoteDemandSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankNote/demand");
 }
 
@@ -156,30 +156,30 @@ uint256 NotePreAuthSigHash(uint32_t nHouseID, const std::vector<uint64_t>& vUnit
 {
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankNote/preauth");   // domain-separated: NOT the demand digest
-    HashNetworkTag(ss);   // UR-ext-13
+    HashNetworkTag(ss);   // the network: a pre-auth signed on one chain never verifies on another
     ss << nHouseID;
     ss << vUnits;
     ss << vchPayoutScript;
-    ss << demandId;   // S1X-14: this one demand (S1X-42: NoteDemandId of its DEMAND), never a later one by the same key
+    ss << demandId;   // this one demand (NoteDemandId of its DEMAND), never a later one by the same key
     return ss.GetHash();
 }
 
 uint256 NoteProtestSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankNote/protest");
 }
 
 uint256 NoteLockSigHash(const CTransaction& tx, const uint256& houseID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankNote/lock", houseID);   // R5-15 (D-2026-11-27-2 (1)): binds the house's permanent id
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
+    return CreditTxSigHash(tx, "FreeBankNote/lock", houseID);   // D-2026-11-27-2 (1): binds the house's permanent id
 }
 
 uint256 NoteUnlockSigHash(const CTransaction& tx, const uint256& houseID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (issued.h CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankNote/unlock", houseID);   // R5-15 (D-2026-11-27-2 (1)): binds the house's permanent id
+    // The whole transaction except the signatures (issued.h CreditTxSigHash).
+    return CreditTxSigHash(tx, "FreeBankNote/unlock", houseID);   // D-2026-11-27-2 (1): binds the house's permanent id
 }
 
 uint32_t DeferInterestBpsAt(const std::vector<Consensus::DeferInterestStep>& vSchedule, uint32_t nHeight)
@@ -227,29 +227,29 @@ CAmount NoteDeferralInterest(uint64_t nUnits, uint32_t nFrom, uint32_t nTo,
 void NoteDemandAccrualWindow(const CHouse& house, uint32_t nDemandTag, uint32_t nPayHeight,
                              uint32_t nDemandWindow, uint32_t& nStartOut, uint32_t& nEndOut)
 {
-    // THE TAG IS READ MASKED: the raw field carries the B3 marker bits (bit 31
-    // pre-auth, bit 30 protested); reading it raw made the height ~2^31 and the
-    // floor vanish on exactly the coins B3 protects.
+    // THE TAG IS READ MASKED: the raw field carries the marker bits (bit 31
+    // pre-auth, bit 30 protested, bit 29 queue); read raw, the height would be
+    // ~2^31 and the floor would vanish on exactly the coins the markers protect.
     const uint32_t nDemandHeight = NoteDemandHeightOf(nDemandTag);
-    // D-iii (operator-signed 2026-08-04): a B3 formal demand (pre-auth, filed at
-    // Open/Stressed) starts at window LAPSE ("pay in a week and it costs you
-    // par"). The suspension queue - every plain demand, and a pre-auth demand
-    // carrying the queue marker (v0.2.18) - accrues from the demand itself.
+    // A formal demand (pre-auth, filed at Open/Stressed) starts at window LAPSE
+    // ("pay in a week and it costs you par"). The suspension queue - every plain
+    // demand, and a pre-auth demand carrying the queue marker - accrues from the
+    // demand itself.
     uint32_t nStart = nDemandHeight;
     if (!NoteDemandAccruesFromDemand(nDemandTag))
         nStart += nDemandWindow;
-    // Q8 (operator-signed 2026-10-02): accrue until PAID, except after a reopen
-    // E with the house open at payment:
+    // Accrue until PAID, except after a reopen E with the house open at
+    // payment:
     //  - paid within W of E (INCLUSIVE: paying at E + W is in time): stop at E;
     //  - later, a QUEUE demand (plain, or pre-auth with the queue marker) stops
-    //    at E + W (Q8 follow-up "b": no perpetual bond). For a plain demand the
+    //    at E + W (no perpetual bond). For a plain demand the
     //    house cannot pay alone, so the holder's week to cash in at par ends the
     //    clock. For a pre-auth queue demand the holder's remedy after that week
     //    is PROTEST (its window also starts at E), not more interest - which
     //    also closes the side door of upgrading a plain demand long after the
     //    reopen to restart its clock;
-    //  - later, a B3 formal demand (filed at Open) keeps accruing to payment, as
-    //    before: the house can discharge it alone at any time.
+    //  - later, a formal demand (filed at Open) keeps accruing to payment: the
+    //    house can discharge it alone at any time.
     // A demand in the same block as the reopen (D == E) has a zero window. A
     // payment while the house is suspended again accrues to payment: a reopen
     // followed by re-suspension can never freeze a clock. (A queue demand from
@@ -274,9 +274,9 @@ CAmount NoteDemandInterest(const CHouse& houseIn, uint32_t nDemandTagIn, uint64_
 {
     if (NoteDemandHeightOf(nDemandTagIn) == 0)
         return 0;
-    // Gold B clocks in time (GOLD_B.md §6): the heights below - the demand, the reopen E, the re-suspension I and the
+    // Clocks in time (GOLD_B.md §6): the heights below - the demand, the reopen E, the re-suspension I and the
     // payment - are read as clock blocks (600 s of chain active time each), so interest accrues by time, not by how many
-    // blocks the chain happened to make. The window logic is unchanged; only its inputs are mapped (monotone, so every
+    // blocks the chain happened to make. The window logic is the same; only its inputs are mapped (monotone, so every
     // order between them holds). Identity when the clock is the height (regtest, unit tests).
     auto fnClock = [](uint32_t h) -> uint32_t {
         const int64_t c = ClockAtHeight((int)h);
@@ -334,6 +334,46 @@ CAmount HouseResidualShare(const CAmount& amountPledge, const CAmount& amountRes
                      / (unsigned __int128)amountPledgeSum);
 }
 
+void HouseResidualShares(const CHouse& house, const CAmount& amountResidual,
+                         std::vector<std::pair<size_t, CAmount>>& vShare, CAmount& amountShareSum)
+{
+    vShare.clear();
+    amountShareSum = 0;
+    CAmount amountPledgeSum = 0, amountParSum = 0;
+    for (const HousePartner& p : house.vPartner)
+        if (p.status != HOUSE_PARTNER_SETTLED) {
+            amountPledgeSum += p.amountInsolventPledge;
+            amountParSum += p.amountInsolventPar;
+        }
+    if (amountResidual <= 0)
+        return;
+    // HR3-2: the late money first, back at par (pro rata if the residual is short of it); the rest by the older money's
+    // weights, or (security (c)) by the late amounts when no older money is left, so the rest never strands. With no
+    // late money this is the split as before; with only late money it is one pro-rata split by live pledge, as before.
+    const CAmount amountParPaid = std::min(amountResidual, amountParSum);
+    const CAmount amountRest = amountResidual - amountParPaid;
+    const bool fRestByPar = amountPledgeSum <= 0;
+    for (size_t j = 0; j < house.vPartner.size(); j++) {
+        const HousePartner& p = house.vPartner[j];
+        if (p.status == HOUSE_PARTNER_SETTLED)
+            continue;
+        CAmount s;
+        if (fRestByPar) {
+            // Every weight is 0: one split of the whole residual by the par amounts - one floor, so with only late money
+            // the shares are exactly the pro-rata split by live pledge from before HR3-2 (security's nit)
+            s = HouseResidualShare(p.amountInsolventPar, amountResidual, amountParSum);
+        } else {
+            s = HouseResidualShare(p.amountInsolventPar, amountParPaid, amountParSum);
+            if (amountRest > 0)
+                s += HouseResidualShare(p.amountInsolventPledge, amountRest, amountPledgeSum);
+        }
+        if (s > 0) {
+            vShare.push_back(std::make_pair(j, s));
+            amountShareSum += s;
+        }
+    }
+}
+
 bool SumNoteUnits(const std::vector<uint64_t>& vUnits, uint64_t& total)
 {
     total = 0;
@@ -382,10 +422,10 @@ template bool DecodeNotePayload<NoteSwapDone>(const std::vector<unsigned char>&,
 template bool DecodeNotePayload<NoteSwapPay>(const std::vector<unsigned char>&, NoteSwapPay&);
 template bool DecodeNotePayload<NoteSwapProtest>(const std::vector<unsigned char>&, NoteSwapProtest&);
 template bool DecodeNotePayload<NoteSwapExpire>(const std::vector<unsigned char>&, NoteSwapExpire&);
-template bool DecodeNotePayload<NoteSwapClaim>(const std::vector<unsigned char>&, NoteSwapClaim&);   // UR1-4: validation.cpp, issued_connect.cpp
+template bool DecodeNotePayload<NoteSwapClaim>(const std::vector<unsigned char>&, NoteSwapClaim&);   // used elsewhere
 
-/** MM-2: the op's payload, decoded once per transaction when the caller passes a cache (AddCoins: one call per output),
- *  else decoded into `local` as before. Null if it doesn't decode. */
+/** The op's payload, decoded once per transaction when the caller passes a cache (AddCoins: one call per output),
+ *  else decoded into `local`. Null if it doesn't decode. */
 template <typename T>
 static const T* NoteTagPayload(const CTransaction& tx, NoteTagCache* pCache, T NoteTagCache::*pField, T& local)
 {
@@ -420,11 +460,11 @@ void ApplyNoteCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, bool fCon
         if (x && x->nHouseID != 0 && n < x->vUnits.size())
             coin.SetNote(x->nHouseID, x->vUnits[n], x->nDemandHeight);
     } else if (tx.nNoteOp == NOTE_OP_DEMAND) {
-        // B3: a fresh demand stamps the height it confirms at; the delta-1b
-        // upgrade re-stamps the PRIOR height (tx_verify has forced it to equal
+        // A fresh demand stamps the height it confirms at; an upgrade of a
+        // plain demand re-stamps the PRIOR height (tx_verify has forced it to equal
         // the spent coins'), so the clock is preserved rather than reset. The
         // pre-auth bit rides in the same field - see NOTE_DEMAND_PREAUTH_BIT
-        // (D-i: no Coin format change, so no fleet -reindex). Unconfirmed, a
+        // (no Coin format change, so no -reindex). Unconfirmed, a
         // fresh demand's stamp is unknown: tag 0, and spending it is refused.
         NoteDemand dLocal;
         const NoteDemand* d = NoteTagPayload(tx, pCache, &NoteTagCache::d, dLocal);
@@ -444,20 +484,20 @@ void ApplyNoteCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, bool fCon
         if (pro && pro->nHouseID != 0 && n < pro->vUnits.size())
             coin.SetNote(pro->nHouseID, pro->vUnits[n], pro->nDemandTag);
     } else if (tx.nNoteOp == NOTE_OP_LOCK) {
-        // v0.2.20: a lock's change notes go back to the holder, undemanded
+        // A lock's change notes go back to the holder, undemanded
         // (only undemanded notes can be locked).
         NoteLock lLocal;
         const NoteLock* l = NoteTagPayload(tx, pCache, &NoteTagCache::l, lLocal);
         if (l && l->nHouseID != 0 && n < l->vChangeUnits.size())
             coin.SetNote(l->nHouseID, l->vChangeUnits[n], 0);
     } else if (tx.nNoteOp == NOTE_OP_UNLOCK) {
-        // v0.2.20: released backing becomes ordinary undemanded notes.
+        // Released backing becomes ordinary undemanded notes.
         NoteUnlock uLocal;
         const NoteUnlock* u = NoteTagPayload(tx, pCache, &NoteTagCache::u, uLocal);
         if (u && u->nHouseID != 0 && n < u->vUnits.size())
             coin.SetNote(u->nHouseID, u->vUnits[n], 0);
     } else if (tx.nNoteOp == NOTE_OP_REDEEM && n == 1) {
-        // The dynamic-brassage spread (3.5) is an escrow output at vout[1].
+        // The dynamic-brassage spread is an escrow output at vout[1].
         NoteRedeem r;
         if (DecodeNotePayload(tx.vchNotePayload, r) && r.fBrassage)
             coin.SetHouseEscrow(fConnected ? r.nHouseID : 0);
@@ -469,12 +509,12 @@ void ApplyNoteCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, bool fCon
         if (DecodeNotePayload(tx.vchNotePayload, c) && c.fEscrowChange)
             coin.SetHouseEscrow(fConnected ? c.nHouseID : 0);
     } else if (tx.nNoteOp == NOTE_OP_SWAP_CLAIM && n == 1) {
-        // Gold B: a swap claim may return escrow change at vout[1]; the contextual check pinned its script.
+        // A swap claim may return escrow change at vout[1]; the contextual check pinned its script.
         NoteSwapClaim c;
         if (DecodeNotePayload(tx.vchNotePayload, c) && c.fEscrowChange)
             coin.SetHouseEscrow(fConnected ? c.nHouseID : 0);
     } else if (tx.nNoteOp == NOTE_OP_TOKEN_COLLECT && n == 0) {
-        // v0.2.21: a token collect may return escrow change at vout[0]; the contextual check pinned its script.
+        // A token collect may return escrow change at vout[0]; the contextual check pinned its script.
         NoteTokenCollect c;
         if (DecodeNotePayload(tx.vchNotePayload, c) && c.fEscrowChange)
             coin.SetHouseEscrow(fConnected ? c.nHouseID : 0);
@@ -489,7 +529,7 @@ static bool IsValidNotePubKey(const std::vector<unsigned char>& vch)
     return pubkey.IsFullyValid();
 }
 
-/** S1X-36: a compressed key's bytes only (33 bytes, 0x02/0x03) - no curve work. For lists a peer can fill for free
+/** A compressed key's bytes only (33 bytes, 0x02/0x03) - no curve work. For lists a peer can fill for free
  *  inside CheckTransaction; the point itself is parsed in the contextual check, after the signature that pays for it. */
 static bool IsNotePubKeyShape(const std::vector<unsigned char>& vch)
 {
@@ -497,7 +537,7 @@ static bool IsNotePubKeyShape(const std::vector<unsigned char>& vch)
 }
 
 /** vout[0..nUnits-1] must each be a dust-valued note output: P2PKH normally,
- * or (fCustody, B3) the consensus-custody shape a pre-auth re-issue moves the
+ * or (fCustody) the consensus-custody shape a pre-auth re-issue moves the
  * coins onto. Shape only; the exact keyid inside a custody script is
  * contextual (it must be the demanding holder's - CheckNoteOperation). */
 static bool CheckNoteOutputs(const CTransaction& tx, size_t nUnits, CValidationState& state,
@@ -522,8 +562,8 @@ static bool CheckNoteOutputs(const CTransaction& tx, size_t nUnits, CValidationS
  * partner set and the ECDSA are contextual (VerifyHouseApprovers). */
 static bool CheckNoteApproverShape(const std::vector<uint32_t>& vIndex, const std::vector<std::vector<unsigned char>>& vSig)
 {
-    // UR1-7 (switch-on, Michael 2026-11-10): no more approvers than a house can have partners, as the house, bill and
-    // settle copies already bound it (the contextual check caught it; now the shape does too).
+    // Switch-on: no more approvers than a house can have partners, as the house, bill and settle copies bound it (the
+    // contextual check catches it too).
     if (vIndex.empty() || vIndex.size() != vSig.size() || vIndex.size() > MAX_HOUSE_PARTNERS)
         return false;
     for (size_t i = 0; i < vIndex.size(); i++) {
@@ -540,13 +580,12 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
     if (tx.IsCoinBase())
         return state.DoS(100, false, REJECT_INVALID, "bad-note-coinbase");
 
-    // v0.2.20: LOCK (4) and UNLOCK (5), reserved inert since v1, are live (the
-    // token mint and burn record, D-2026-10-08-1).
-    // v0.2.21: 9-12 are the token holders' claim at a failed house (token.h).
+    // LOCK (4) and UNLOCK (5) are the token mint and burn record (D-2026-10-08-1);
+    // 9-12 are the token holders' claim at a failed house (token.h).
     if (tx.nNoteOp < NOTE_OP_MINT || (tx.nNoteOp > NOTE_OP_PROTEST && !IsTokenClaimOp(tx.nNoteOp) && !IsNoteSwapOp(tx.nNoteOp)))
         return state.DoS(100, false, REJECT_INVALID, "bad-note-op");
 
-    // Gold B (GOLD_B.md §4): the swap ops' shapes. A SWAP hands notes in (no note outputs); the others carry no notes.
+    // GOLD_B.md §4: the swap ops' shapes. A SWAP hands notes in (no note outputs); the others carry no notes.
     if (IsNoteSwapOp(tx.nNoteOp)) {
         if (!tx.vIssuedOut.empty())
             return state.DoS(100, false, REJECT_INVALID, "bad-note-swap-units");
@@ -585,7 +624,7 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         return true;
     }
 
-    // 100 outputs x u64 + M approver sigs + (MINT, R-i7) up to 64 reserve proofs
+    // 100 outputs x u64 + M approver sigs + (MINT) up to 64 reserve proofs
     // (~145 B each); bounded well above the worst case.
     // A token POST (2,000 entries of up to 42 bytes) and CLAIM (64 tokens) are larger by design.
     const size_t nMaxPayload = (tx.nNoteOp == NOTE_OP_TOKEN_POST || tx.nNoteOp == NOTE_OP_TOKEN_CLAIM) ? 100000 : 32768;
@@ -606,7 +645,7 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         // Approver arrays: non-empty, ascending, sized, sanely bounded. Index
         // ranges vs the current partner set are contextual; ECDSA is contextual.
         if (mint.vApproverIndex.empty() || mint.vApproverIndex.size() != mint.vApproverSig.size() ||
-                mint.vApproverIndex.size() > MAX_HOUSE_PARTNERS)   // UR1-7
+                mint.vApproverIndex.size() > MAX_HOUSE_PARTNERS)   // switch-on
             return state.DoS(100, false, REJECT_INVALID, "bad-note-mint-approvers");
         for (size_t i = 0; i < mint.vApproverIndex.size(); i++) {
             if (i > 0 && mint.vApproverIndex[i] <= mint.vApproverIndex[i - 1])
@@ -615,7 +654,7 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-mint-approvers");
         }
 
-        // R-i7 reserve proof (context-free shape only; ECDSA + liveness are
+        // The reserve proofs (context-free shape only; ECDSA + liveness are
         // contextual). Bound the set and each proof's key/sig, and require
         // unique outpoints - mirrors the HOUSE_OP_ATTEST proof shape checks.
         if (mint.vReserveProofs.size() > MAX_ATTEST_PROOFS)
@@ -649,7 +688,7 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         if (!DecodeNotePayload(tx.vchNotePayload, redeem))
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-payload");
 
-        // A DISCHARGE (B3) carries no fresh holder signature - that is its
+        // A DISCHARGE carries no fresh holder signature - that is its
         // entire point - so the holder-sig requirement applies only to the
         // plain form. The holder KEY is always required: it is what the
         // pre-auth digest verifies against, and what the burned inputs must
@@ -663,8 +702,8 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-flag");
         if (redeem.fPreAuthDischarge > 1)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-flag");
-        // Discharge fields are all-or-nothing, both directions (the T-b2 demand
-        // rule, same reasoning): units+script+sig present iff discharging.
+        // Discharge fields are all-or-nothing, both directions (the pre-authorised
+        // DEMAND's rule, same reasoning): units+script+sig present iff discharging.
         if (redeem.fPreAuthDischarge) {
             uint64_t nAuthTotal = 0;
             if (!SumNoteUnits(redeem.vPreAuthUnits, nAuthTotal))
@@ -702,8 +741,8 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         if (!IsValidNotePubKey(dem.vchHolderPubKey) ||
                 dem.vchHolderSig.empty() || dem.vchHolderSig.size() > 80)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-auth");
-        // B3: the PRE-AUTH leg. Shape only - WHICH house states require or
-        // forbid it is contextual (T-b3), because it depends on the house
+        // The PRE-AUTH leg. Shape only - WHICH house states require or
+        // forbid it is contextual, because it depends on the house
         // record. Here we pin that the flag is a real boolean and that the two
         // pre-auth fields are present exactly when it is set: a payload
         // carrying a payout script with fPreAuth clear would be a standing
@@ -803,8 +842,8 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
             const TokenKey& k = ks.vKey[i];
             if (k.nExp > MAX_TOKEN_AMOUNT_EXP || (i > 0 && k.nExp <= ks.vKey[i - 1].nExp))
                 return state.DoS(100, false, REJECT_INVALID, "bad-token-keyset-amounts");
-            // One key per amount: a key listed twice would let a small token claim as a large one. Stage 0 rule A
-            // (S1X-36's rule, daemon-wide): bytes only here; each point is parsed after the approvers' signatures.
+            // One key per amount: a key listed twice would let a small token claim as a large one. The cheaper check
+            // first: bytes only here; each point is parsed after the approvers' signatures.
             if (!IsNotePubKeyShape(k.vchPubKey) || !setKey.insert(k.vchPubKey).second)
                 return state.DoS(100, false, REJECT_INVALID, "bad-token-keyset-key");
         }
@@ -818,9 +857,9 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         const size_t n = post.vIssued.size() + post.vSpent.size();
         if (n == 0 || n > MAX_TOKEN_POST_ENTRIES)
             return state.DoS(100, false, REJECT_INVALID, "bad-token-post-size");
-        // S1X-36 (testing: Medium; security 11-26): bytes only here - up to MAX_TOKEN_POST_ENTRIES full point parses
-        // (~13 ms) ran inside CheckTransaction before any input or fee check. Each B is parsed in CheckNoteOperation,
-        // after the posting key's signature (the same transactions are refused, only later).
+        // Bytes only here - up to MAX_TOKEN_POST_ENTRIES full point parses (~13 ms) would run inside CheckTransaction
+        // before any input or fee check. Each B is parsed in CheckNoteOperation, after the posting key's signature (the
+        // same transactions are refused, only later).
         std::set<std::vector<unsigned char>> setB;
         for (const TokenIssued& iss : post.vIssued) {
             if (!IsNotePubKeyShape(iss.vchB) || iss.nAmount == 0 || !setB.insert(iss.vchB).second)
@@ -843,16 +882,16 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         for (const TokenClaimEntry& e : claim.vEntry) {
             if (e.vchSecret.empty() || e.vchSecret.size() > MAX_TOKEN_SECRET_SIZE)
                 return state.DoS(100, false, REJECT_INVALID, "bad-token-claim-secret");
-            // Stage 0 rule A: bytes only; B and C are parsed in the contextual check, after the fee floor.
+            // The cheaper check first: bytes only; B and C are parsed in the contextual check, after the fee floor.
             if (!IsNotePubKeyShape(e.vchB) || !IsNotePubKeyShape(e.vchC) ||
                     e.vchE.size() != 32 || e.vchS.size() != 32)
                 return state.DoS(100, false, REJECT_INVALID, "bad-token-claim-proof");
             if (e.vchPayoutScript.empty() || e.vchPayoutScript.size() > MAX_TOKEN_PAYOUT_SCRIPT)
                 return state.DoS(100, false, REJECT_INVALID, "bad-token-claim-payout");
-            // Review round 1 (G8e): a payout script the collect couldn't pay gold to (unspendable, or another family's
-            // tagged script) would block every collect of the house for good.
-            // R5-7 (D-2026-11-27-2 (6), S1X-15's whitelist on every payout a counterparty names): a script every stock
-            // node relays (IsHousePayableScript), for the payout and any relayer, or the house's COLLECT can't be sent.
+            // A payout script the collect couldn't pay gold to (unspendable, or another family's tagged script) would
+            // block every collect of the house for good. D-2026-11-27-2 (6), the whitelist on every payout a
+            // counterparty names: a script every stock node relays (IsHousePayableScript), for the payout and any
+            // relayer, or the house's COLLECT can't be sent.
             {
                 const CScript scriptPay(e.vchPayoutScript.begin(), e.vchPayoutScript.end());
                 if (!IsHousePayableScript(scriptPay))

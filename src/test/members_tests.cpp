@@ -145,13 +145,10 @@ BOOST_AUTO_TEST_CASE(members_chouse_v10_and_v9)
                          + 2 * sizeof(uint64_t) + sizeof(uint32_t)                              // + the v13 fields
                          + sizeof(uint32_t) + 1 + sizeof(uint32_t)                              // + v14 no-cure, tranches, cure left
                          + 3 * sizeof(uint32_t) + 2));                                          // + v15 episode counters + end height
+    // RF-6: every record from before v16 is refused (-reindex); no migration path remains (disk format 6).
     CDataStream ss9(v, SER_DISK, CLIENT_VERSION);
     CHouse old;
-    ss9 >> old;
-    BOOST_CHECK(ss9.empty());
-    BOOST_CHECK_EQUAL(old.nFlags, 0);
-    BOOST_CHECK(!old.IsMembersOnly());
-    BOOST_CHECK_EQUAL(old.nHouseID, 7U);
+    BOOST_CHECK_THROW(ss9 >> old, std::ios_base::failure);
 }
 
 BOOST_AUTO_TEST_CASE(members_active_rule)

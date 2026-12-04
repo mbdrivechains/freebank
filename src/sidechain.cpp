@@ -172,11 +172,11 @@ struct CompareMainchainFee
 {
     bool operator()(const SidechainWithdrawal& a, const SidechainWithdrawal& b) const
     {
-        // C6-B: TOTAL ORDER. mainchainFee is user-chosen, so ties are the common
-        // case; an unstable std::sort left tied elements in libstdc++/libc++
+        // TOTAL ORDER. mainchainFee is user-chosen, so ties are the common
+        // case; an unstable std::sort would leave tied elements in libstdc++/libc++
         // order, which differs between the Linux and macOS binaries -> the bundle
-        // payout order diverged -> the exact-tx replication check
-        // (validation.cpp) rejected across platforms = chain split. Tie-break on
+        // payout order would diverge -> the exact-tx replication check
+        // (validation.cpp) would reject across platforms = chain split. Tie-break on
         // GetID() (a hash, platform-identical and unique per row) so the order is
         // deterministic regardless of standard library or sort algorithm.
         if (a.mainchainFee != b.mainchainFee)
@@ -391,8 +391,8 @@ bool GetDepositPayoutOutput(const SidechainDeposit& deposit, CTxOut& out)
 
     // Nothing left after the deposit fee. Note the comparison is strict: a
     // payout EQUAL to the fee would leave a zero-value output, which is not
-    // worth creating and which the old validator demanded anyway - the dust
-    // case that halted the deposit queue.
+    // worth creating. Builder and validator both ask here, so neither demands
+    // an output for dust the other skips.
     if (deposit.amtUserPayout <= SIDECHAIN_DEPOSIT_FEE)
         return false;
 
@@ -401,10 +401,10 @@ bool GetDepositPayoutOutput(const SidechainDeposit& deposit, CTxOut& out)
     // destination is a user error, not a reason to stop the chain: the deposit
     // is recorded and the value simply stays burned on the mainchain.
     //
-    // v0.2.17: the full deposit address s130_<address>_<checksum> pays
-    // <address>. It is what getdepositaddress returns, and the enforcer writes
-    // whatever string it is given into the OP_RETURN, so a depositor who
-    // passed it on unchanged lost the deposit (beta block 211, 10 ECX).
+    // The full deposit address s130_<address>_<checksum> pays <address>. It
+    // is what getdepositaddress returns, and the enforcer writes whatever
+    // string it is given into the OP_RETURN, so a depositor may pass it on
+    // unchanged.
     std::string strAddress;
     if (!ParseFullDepositAddress(deposit.strDest, strAddress))
         strAddress = deposit.strDest;
@@ -422,9 +422,9 @@ bool ClaimDepositPayoutOutput(const CTxOut& required,
                               std::set<size_t>& setClaimed)
 {
     for (size_t i = 0; i < vout.size(); i++) {
-        // Skip outputs an earlier deposit in this block already claimed. This
-        // single line IS the D-1 fix: without it one output settles every
-        // identical debt and the miner keeps the rest.
+        // Skip outputs an earlier deposit in this block already claimed:
+        // without this one output would settle every identical debt and the
+        // miner would keep the rest.
         if (setClaimed.count(i))
             continue;
         if (vout[i] == required) {
@@ -507,9 +507,9 @@ bool ClaimWithdrawalBurn(const SidechainWithdrawal& withdrawal,
         return false;
 
     for (size_t i = 0; i < vout.size(); i++) {
-        // Skip a burn an earlier withdrawal in this tx already claimed. This is
-        // the C6-A fix: without it one OP_RETURN backs every identical-amount
-        // withdrawal row and each is paid, minting/draining the rest.
+        // Skip a burn an earlier withdrawal in this tx already claimed: without
+        // this one OP_RETURN would back every identical-amount withdrawal row
+        // and each would be paid, minting/draining the rest.
         if (setClaimed.count(i))
             continue;
         const CTxOut& o = vout[i];

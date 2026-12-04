@@ -3,8 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <token.h>
-#include <issued.h>   // Stage 0 C1: CreditTxSigHash
-#include <house.h>   // HashNetworkTag (UR-ext-13)
+#include <issued.h>   // CreditTxSigHash
+#include <house.h>   // HashNetworkTag
 
 #include <crypto/sha256.h>
 #include <hash.h>
@@ -60,13 +60,13 @@ CPubKey TokenYPoint(const uint256& y)
 
 uint256 TokenKeysetSigHash(const CTransaction& tx, const uint256& houseID)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
-    return CreditTxSigHash(tx, "FreeBankToken/keyset", houseID);   // R5-15 (D-2026-11-27-2 (1)): binds the house's permanent id
+    // The whole transaction except the signatures (CreditTxSigHash).
+    return CreditTxSigHash(tx, "FreeBankToken/keyset", houseID);   // D-2026-11-27-2 (1): binds the house's permanent id
 }
 
 uint256 TokenPostSigHash(const CTransaction& tx)
 {
-    // Stage 0 rule C1: the whole transaction except the signatures (CreditTxSigHash).
+    // The whole transaction except the signatures (CreditTxSigHash).
     return CreditTxSigHash(tx, "FreeBankToken/post");
 }
 
@@ -75,7 +75,7 @@ uint256 TokenClaimSigHash(uint32_t nHouseID, const uint256& y, const std::vector
 {
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankToken/claim");
-    HashNetworkTag(ss);   // UR-ext-13
+    HashNetworkTag(ss);   // the network: a claim signed on one chain never verifies on another
     ss << nHouseID;
     ss << y;
     ss << vchPayoutScript;

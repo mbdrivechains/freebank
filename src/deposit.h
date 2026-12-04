@@ -16,30 +16,29 @@
 #include <vector>
 
 class CValidationState;
+class Coin;
 
 //
-// Term deposits (Phase 3.8, SO-1c) - the Scottish funding flywheel.
+// Term deposits - the Scottish funding flywheel.
 //
 // A deposit is a TERM-LOCKED, NON-REDEEMABLE-EARLY, TRANSFERABLE receipt: the
 // saver lends the house `principal` at a house-set `rate` until `maturity`, and
 // takes principal + accrued interest at maturity. There is NO run channel - the
 // house never redeems a live receipt; early liquidity is a market sale of the
-// receipt (the AMM prices it). Deposits are the D in the CM-2 cap N + D <= lambda
-// * E (a liability sharing the notes' leverage ceiling), sit OUTSIDE the rho /
-// demand-coverage liquidity machinery (a term-locked claim cannot run), and are
+// receipt (the AMM prices it). Deposits are the D in the capital cap
+// N + D <= CapitalCapUnits (a liability sharing the notes' issuing ceiling), sit
+// OUTSIDE the till cap (notes only: a term-locked claim cannot run), and are
 // JUNIOR to notes in the failure waterfall (loss order escrow -> deposits ->
 // notes; notes senior). Receipt-ness rides the coin TAG (fDeposit + terms), never
 // the script - like notes/bills.
 //
-// v1 was base-native 1:1 (principal in base sats). Since gram notes the principal
-// (nDepositUnits) is in mg, like notes and the loan book (S1X-9). The ECX/gold
-// denomination distinction the canon markets does not physically exist until the
-// D14 oracle migration). Whole-receipt atomic transfers (divisibility via batch
-// origination). Mint-model funding (ORIGINATE authorizes the liability + emits
+// The principal (nDepositUnits) is in mg of gold, like notes and the loan book.
+// Whole-receipt atomic transfers (divisibility via batch origination).
+// Mint-model funding (ORIGINATE authorizes the liability + emits
 // the receipt; the saver->house payment is built in-tx by the wallet but is not a
 // consensus invariant, exactly as NoteMint does not verify a note holder paid).
 //
-// All constants PROVISIONAL (D-1) - revisit before real value.
+// All constants PROVISIONAL - revisit before real value.
 //
 
 // Deposit operations carried by TRANSACTION_DEPOSIT_VERSION transactions
@@ -47,10 +46,10 @@ static const uint8_t DEPOSIT_OP_ORIGINATE = 1;   // house issues receipt(s) (bat
 static const uint8_t DEPOSIT_OP_TRANSFER  = 2;   // holder reassigns a whole receipt
 static const uint8_t DEPOSIT_OP_WITHDRAW  = 3;   // holder takes principal + accrued at maturity (Open)
 static const uint8_t DEPOSIT_OP_CLAIM     = 4;   // holder takes the subordinated pro-rata at Insolvent
-// v0.2.29 (gateway/docs/freebank/FAILED_HOUSE_DESIGN.md D, signed off 2026-10-16): a saver can force payment at
-// maturity, mirroring the notes' B3 demand/protest. The receipt moves onto the B3 custody script (NotePreAuthScript of
-// the holder key) with the pre-auth bit in nDemandHeight, so the house can pay it ALONE to the payout script the holder
-// pre-authorized; unpaid a week later, the holder protests and the house is Stressed.
+// FAILED_HOUSE_DESIGN.md D (gateway/docs/freebank/): a saver can force payment at maturity, mirroring the notes'
+// pre-authorized demand / protest. The receipt moves onto the demand custody script (NoteDemandCustodyScript of the
+// holder key and DepositDemandId) with the pre-auth bit in nDemandHeight, so the house can pay it ALONE to the payout
+// script the holder pre-authorized; unpaid a week later, the holder protests and the house is Stressed.
 static const uint8_t DEPOSIT_OP_DEMAND    = 5;   // holder: matured receipt into custody + pre-authorized payout (Open/Stressed)
 static const uint8_t DEPOSIT_OP_PROTEST   = 6;   // holder: unpaid nDemandWindow after the demand -> the house is Stressed
 static const uint8_t DEPOSIT_OP_DISCHARGE = 7;   // anyone: pays a demanded receipt to its payout script (Open/Stressed)
@@ -60,14 +59,14 @@ static const CAmount DEPOSIT_DUST_VALUE = 1000;
 
 // Max receipts originated per ORIGINATE tx (bounds payload + per-tx loops).
 static const size_t MAX_DEPOSIT_OUTPUTS = 100;
-/** D-2026-11-20-1 (S2X-2, switch-on): the highest annual rate a receipt may carry at ORIGINATE, 10,000 bps (100% a
+/** D-2026-11-20-1 (switch-on): the highest annual rate a receipt may carry at ORIGINATE, 10,000 bps (100% a
  *  year). It throws out absurd rates, whose interest saturates at MAX_MONEY and makes the receipt unpayable; it is not a
  *  usury cap. TRANSFER carries the terms unchanged. */
 static const uint32_t MAX_DEPOSIT_RATE_BPS = 10000;
 
 // Max term (blocks) a receipt may run: bounds the 128-bit weighted-maturity
 // accumulator magnitude and rejects absurd maturities. ~50 years at 10-min
-// blocks. PROVISIONAL (D-1).
+// blocks. PROVISIONAL.
 static const uint32_t MAX_DEPOSIT_TERM_BLOCKS = 2628000;
 
 /** ORIGINATE: a house issues a BATCH of term-deposit receipts. vout[0..n-1] are
@@ -75,9 +74,10 @@ static const uint32_t MAX_DEPOSIT_TERM_BLOCKS = 2628000;
  * vMaturityHeight[i], origination = this block's height) and DEPOSIT_DUST_VALUE
  * sats. A batch is how divisibility is achieved (transfers are whole-receipt).
  * Approved by the house M-of-N over the ORIGINATE sighash, which binds
- * hashPrevouts (ORIGINATE spends only fungible plain inputs, so without it the
- * approval is replayable with fresh funding - the notes-MINT lesson). Cap:
- * N + D + sum(vPrincipal) <= (lambda/10) * ActiveEscrow(). */
+ * every prevout (ORIGINATE spends only fungible plain inputs, so without them
+ * the approval would be replayable with fresh funding). Cap:
+ * N + D + sum(vPrincipal) <= CapitalCapUnits (the house's counted capital less
+ * what it owes outside notes). */
 struct DepositOriginate {
     uint32_t nHouseID;                                    // LEADING (mempool one-op guard memcpys first 4 bytes)
     std::vector<uint64_t> vPrincipal;                     // parallel to the receipt outputs
@@ -103,9 +103,9 @@ struct DepositOriginate {
 
 /** TRANSFER: the holder reassigns ONE whole receipt to a new holder. The
  * immutable terms are carried in the payload and MUST equal the spent receipt's
- * coin-tag fields byte-exact (no re-pricing); the new output is tagged
+ * coin-tag fields exactly (no re-pricing); the new output is tagged
  * identically to the new holder. Authorized by the sender's signature over
- * (house_id + terms + hashOutputs). Changes NO house state (the liability is
+ * the whole tx (CreditTxSigHash). Changes NO house state (the liability is
  * unchanged - only its bearer moves), so it does not take the house's per-block
  * op slot and is unlimited per block. */
 struct DepositTransfer {
@@ -136,18 +136,18 @@ struct DepositTransfer {
 /** WITHDRAW: at or after maturity AND while the house is effectively Open, the
  * holder burns the receipt and is paid principal + accrued interest. The receipt
  * terms come from the spent coin tag (not the payload). Consensus enforces a
- * FLOOR (unlike note par-redemption's free-choice payout): vout[0] to the holder
- * >= principal + DepositMaturityInterest(principal, payment_height -
- * origination_height, rate) - a matured saver with no leverage must not be forced
- * to sign away accrued. The holder also signs the exact output set (SIGHASH_ALL
- * on the burned receipt input) so cannot be shortchanged. House funds the payout
+ * FLOOR (unlike note par-redemption's free-choice payout): the outputs to the
+ * holder's script pay >= principal + DepositMaturityInterest(principal, clock
+ * blocks since origination, rate), mg paid in sECX at the bid the payload names -
+ * a matured saver with no leverage must not be forced to sign away accrued.
+ * The holder also signs the exact output set (SIGHASH_ALL on the burned
+ * receipt input) so cannot be shortchanged. House funds the payout
  * from its own base-coin inputs. nDepositUnits -= principal. */
 struct DepositWithdraw {
     uint32_t nHouseID;
     std::vector<unsigned char> vchHolderPubKey;           // must hash to the burned receipt input; receives payout
     std::vector<unsigned char> vchHolderSig;
-    // Gram-notes release: the height whose payout price values the sECX paid (at most nPriceBackBlocks back).
-    uint64_t nRateNamed;   // Gold B: the house's bid it accepts (sats per gram)
+    uint64_t nRateNamed;   // the house's bid in effect, named exactly (sats per gram): values the sECX paid
 
     DepositWithdraw() : nHouseID(0), nRateNamed(0) {}
 
@@ -194,9 +194,10 @@ struct DepositClaim {
 // Pure helpers (deposit.cpp)
 //
 
-/** DEMAND (v0.2.29): the receipt's terms ride in the payload (AddCoins tags the re-issued vout[0] from it alone;
- * tx_verify pins them to the spent receipt). vout[0] = the receipt on NotePreAuthScript(holder), dust value. The
- * pre-auth signature covers (house, terms, payout script) only - no transaction - so the house can reuse it to pay. */
+/** DEMAND: the receipt's terms ride in the payload (AddCoins tags the re-issued vout[0] from it alone;
+ * tx_verify pins them to the spent receipt). vout[0] = the receipt on NoteDemandCustodyScript(holder, DepositDemandId),
+ * dust value. The pre-auth signature covers (house, terms, payout script, demand id) only - no transaction - so the
+ * house can reuse it to pay. */
 struct DepositDemand {
     uint32_t nHouseID;                                    // LEADING
     uint64_t nPrincipal;
@@ -224,8 +225,9 @@ struct DepositDemand {
     }
 };
 
-/** PROTEST (v0.2.29): re-issues the demanded receipt (terms + the spent tag, pinned by tx_verify) with the protested
- * bit; the house's protest count and heights move exactly as a note protest moves them (priors for the undo). */
+/** PROTEST: re-issues the demanded receipt (terms + the spent tag, pinned by tx_verify) with the protested
+ * bit; the house's protest count and heights move exactly as a note protest moves them (the priors must equal the
+ * house record, so a stale protest fails). */
 struct DepositProtest {
     uint32_t nHouseID;                                    // LEADING (house slot)
     uint64_t nPrincipal;
@@ -264,16 +266,16 @@ struct DepositProtest {
     }
 };
 
-/** DISCHARGE (v0.2.29): anyone pays a demanded receipt to its pre-authorized payout script (vout[0]) at no less than
+/** DISCHARGE: anyone pays a demanded receipt to its pre-authorized payout script (vout[0]) at no less than
  * principal + interest at its own rate from origination; the holder's pre-auth signature is re-verified. A protested
- * receipt takes one off the house's protest count (prior for the undo). */
+ * receipt takes one off the house's protest count (its prior must equal the house record). */
 struct DepositDischarge {
     uint32_t nHouseID;                                    // LEADING (house slot)
     std::vector<unsigned char> vchHolderPubKey;
     std::vector<unsigned char> vchPayoutScript;
     std::vector<unsigned char> vchPreAuthSig;
     uint32_t nPrevProtestOpen;
-    uint64_t nRateNamed;   // Gold B: as DepositWithdraw
+    uint64_t nRateNamed;   // the bid it pays at (sats per gram): at least the bid at the demand (BoundDischargeRate)
 
     DepositDischarge() : nHouseID(0), nPrevProtestOpen(0), nRateNamed(0) {}
 
@@ -295,27 +297,27 @@ struct DepositDischarge {
  * ordinary key-spend and the tag propagates via the v14 op (notes/bills pattern). */
 CScript DepositScriptForPubKey(const std::vector<unsigned char>& vchPubKey);
 
-/** SHA256d over every input outpoint of tx - bound into the ORIGINATE sighash so
- * reused M-of-N approver signatures cannot authorize a second, differently-funded
- * origination. */
+/** SHA256d over every input outpoint of tx. The ORIGINATE sighash doesn't call
+ * it: CreditTxSigHash binds every prevout itself, so reused M-of-N approver
+ * signatures cannot authorize a second, differently-funded origination. */
 uint256 DepositHashPrevouts(const CTransaction& tx);
 
-uint256 DepositOriginateSigHash(const CTransaction& tx, const uint256& houseID);   // Stage 0 C1; R5-15
-uint256 DepositTransferSigHash(const CTransaction& tx);    // Stage 0 C1
-uint256 DepositWithdrawSigHash(const CTransaction& tx);    // Stage 0 C1
-uint256 DepositClaimSigHash(const CTransaction& tx);       // Stage 0 C1
-/** v0.2.29: the holder's standing authorization - (house, terms, payout script), no transaction, so a DISCHARGE built
- * by anyone re-verifies it. */
+uint256 DepositOriginateSigHash(const CTransaction& tx, const uint256& houseID);   // CreditTxSigHash, with the house id
+uint256 DepositTransferSigHash(const CTransaction& tx);    // CreditTxSigHash
+uint256 DepositWithdrawSigHash(const CTransaction& tx);    // CreditTxSigHash
+uint256 DepositClaimSigHash(const CTransaction& tx);       // CreditTxSigHash
+/** The holder's standing authorization - (house, terms, payout script, demand id), no transaction, so a DISCHARGE
+ * built by anyone re-verifies it. */
 uint256 DepositPreAuthSigHash(uint32_t nHouseID, uint64_t nPrincipal, uint32_t nRateBps, uint32_t nMaturityHeight,
                               uint32_t nOriginationHeight, const std::vector<unsigned char>& vchPayoutScript,
                               const uint256& demandId);
-/** S1X-53 (security's counter; Stage 0 C3): a deposit demand's id - H(the receipt the DEMAND spends, its terms, its
+/** A deposit demand's id - H(the receipt the DEMAND spends, its terms, its
  *  payout). It goes into the custody script at DEMAND, PROTEST copies it, DISCHARGE reads it from the receipt it spends,
  *  and the standing pre-auth signs it: another receipt's pre-auth (another outpoint) or a replaced DEMAND's (another
  *  payout) pays nothing. The receipt outpoint rather than every prevout: the wallet funds a DEMAND after the holder has
  *  signed its pre-auth, and the receipt is what makes the demand unique. */
 uint256 DepositDemandId(const COutPoint& receipt, const DepositDemand& d);
-uint256 DepositProtestSigHash(const CTransaction& tx);     // Stage 0 C1 (closes S1X-54)
+uint256 DepositProtestSigHash(const CTransaction& tx);     // CreditTxSigHash: it protests only the receipt it spends
 
 /** Accrued interest on a matured receipt: principal held nBlocks at rateBps per
  * year, pro-rated by block (simple, not compounding). 128-bit intermediate
@@ -333,5 +335,26 @@ bool DecodeDepositPayload(const std::vector<unsigned char>& vch, T& payload);
 /** Context-free shape rules for v14 deposit txs (no DB, no ECDSA - signatures and
  * the cap/status/maturity checks run contextually in CheckDepositOperation). */
 bool CheckDepositTransactionShape(const CTransaction& tx, CValidationState& state);
+
+/** Refactor step 3c (3b): one transaction's receipt terms, decoded once for ApplyDepositCoinTags called per output. */
+struct DepositTagCache {
+    bool fTried = false;
+    bool fOk = false;
+    uint32_t nHouseID = 0;
+    std::vector<uint64_t> vPrincipal;
+    std::vector<uint32_t> vRateBps, vMaturityHeight;
+    uint32_t nOriginationHeight = 0;
+    bool fDemandTag = false;   // DEMAND and PROTEST re-issue the receipt with a demand tag
+    uint32_t nDemandTag = 0;
+    bool fEscrowChange = false;   // CLAIM: vout[1] is the house's escrow change
+};
+
+/** The deposit tags on output n of tx: the one rule for the block view (AddCoins, fConnected) and the mempool view
+ * (PooledOutputCoin), which outputs from the op table's coinTag and the terms from the payload. The two views differ only
+ * where the connect height matters: connected, an ORIGINATE's receipts are born at nHeight and a DEMAND's tag carries
+ * it, and a receipt naming house 0 is left untagged; in the mempool the origination is 0, a DEMAND's tag is the
+ * pre-auth bit alone, and CLAIM's escrow change carries house id 0. */
+void ApplyDepositCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, bool fConnected, uint32_t nHeight,
+                          DepositTagCache* pCache = nullptr);
 
 #endif // BITCOIN_DEPOSIT_H

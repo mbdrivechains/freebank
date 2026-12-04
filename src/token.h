@@ -5,9 +5,9 @@
 #ifndef FREEBANK_TOKEN_H
 #define FREEBANK_TOKEN_H
 
-// The token holders' claim at a failed house, without the partners (gateway docs/freebank/TOKEN_CLAIM_DESIGN.md,
-// draft 3, signed off by Michael 2026-10-08; overriding rule: "keep noteholders whole" - claims are paid only out of
-// the token backing, at a note's per-unit share).
+// The token holders' claim at a failed house, without the partners (gateway docs/freebank/TOKEN_CLAIM_DESIGN.md;
+// overriding rule: "keep noteholders whole" - claims are paid only out of the token backing, at a note's per-unit
+// share).
 //
 //   NOTE_OP_TOKEN_KEYSET  the partners record a mint keyset (its posting key and one public key per amount 2^i).
 //                         No house slot; the same keyset recorded twice in a block keeps its first record.
@@ -32,7 +32,7 @@
 #include <set>
 #include <vector>
 
-class CTransaction;   // Stage 0 C1: the token digests take the whole tx
+class CTransaction;   // the token digests take the whole tx
 
 static const uint8_t NOTE_OP_TOKEN_KEYSET  = 9;
 static const uint8_t NOTE_OP_TOKEN_POST    = 10;
@@ -46,7 +46,7 @@ static const uint8_t MAX_TOKEN_AMOUNT_EXP = 50;
 /** Entries per POST (issued + spent), tokens per CLAIM, claims per COLLECT. */
 static const size_t MAX_TOKEN_POST_ENTRIES = 2000;
 static const size_t MAX_TOKEN_CLAIM_ENTRIES = 64;
-/** Stage 0 rule A (security's ruling 2026-11-26, note 2026-11-26-from-security-stage0-a2-rulings): relay takes a claim of
+/** Relay takes a claim of
  *  at most MAX_TOKEN_CLAIM_ENTRIES_RELAY entries and hashes its secrets within 2 x entries + TOKEN_CLAIM_RELAY_EXTRA_TRIES
  *  hash-to-curve tries in all: at most 96 tries (about 0.64 ms), and an honest 32-entry claim needs 64 +/- 8, so it is
  *  essentially never refused. The holder's Cashu wallet makes the secrets (a random one needs 2 tries on average), so
@@ -54,10 +54,10 @@ static const size_t MAX_TOKEN_CLAIM_ENTRIES = 64;
 static const size_t MAX_TOKEN_CLAIM_ENTRIES_RELAY = 32;
 static const uint32_t TOKEN_CLAIM_RELAY_EXTRA_TRIES = 32;
 inline uint32_t TokenClaimRelayTryBudget(size_t nEntries) { return 2 * (uint32_t)nEntries + TOKEN_CLAIM_RELAY_EXTRA_TRIES; }
-/** S4X-1 (security High, Michael 2026-11-23 "Yes, build it"): a house's claim total T. A CLAIM is checked against the
+/** A house's claim total T. A CLAIM is checked against the
  *  CONFIRMED T only (T <= MAX_TOKEN_CLAIM_CONFIRMED_TOTAL - its sum), and ConnectBlock adds the block's claims at the
  *  flush, which stops with a system error past TOKEN_CLAIM_FLUSH_MAX. The gap between them, 3 x 2^61, is about 96
- *  full claims (64 x 2^50); a block holds about 67, so no block can reach the flush limit (was max/4: 65, and 67 fit).
+ *  full claims (64 x 2^50); a block holds about 67, so no block can reach the flush limit.
  *  token_tests pins the gap against the smallest claim entry a block can carry. */
 static const uint64_t MAX_TOKEN_CLAIM_CONFIRMED_TOTAL = std::numeric_limits<uint64_t>::max() / 8;
 static const uint64_t TOKEN_CLAIM_FLUSH_MAX = std::numeric_limits<uint64_t>::max() / 2;
@@ -308,8 +308,8 @@ uint256 TokenYID(const CPubKey& Y);
 /** The point back from its stored form. */
 CPubKey TokenYPoint(const uint256& y);
 
-uint256 TokenKeysetSigHash(const CTransaction& tx, const uint256& houseID);   // Stage 0 C1: CreditTxSigHash; R5-15
-uint256 TokenPostSigHash(const CTransaction& tx);   // Stage 0 C1: CreditTxSigHash
+uint256 TokenKeysetSigHash(const CTransaction& tx, const uint256& houseID);   // CreditTxSigHash, with the house id
+uint256 TokenPostSigHash(const CTransaction& tx);   // CreditTxSigHash
 /** What a holder signs with P = B_ - Y: the house, the token, and its payout terms. Not bound to the tx, so any
  *  relayer can carry it; a token can be claimed once, so it can't be replayed. */
 uint256 TokenClaimSigHash(uint32_t nHouseID, const uint256& y, const std::vector<unsigned char>& vchPayoutScript,

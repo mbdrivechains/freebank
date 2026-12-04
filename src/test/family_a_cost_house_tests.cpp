@@ -39,6 +39,7 @@
 #include <script/standard.h>
 #include <test/sidechain_test_util.h>
 #include <test/test_bitcoin.h>
+#include <test/sidedb_test_access.h>
 #include <txdb.h>
 #include <txmempool.h>
 #include <units.h>
@@ -256,7 +257,7 @@ struct FamilyACostHouseSetup : public TestChain100Setup {
             }
             h.vPartner.push_back(p);
         }
-        BOOST_REQUIRE(phousetree->WriteHouse(h));
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
         return h;
     }
     /** One rate post per house at the tip (in effect from the next block) on the chain clock the connected blocks wrote
@@ -297,7 +298,7 @@ struct FamilyACostHouseSetup : public TestChain100Setup {
         }
         std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
         v.GetChanges(mapChange, mapBefore);
-        BOOST_REQUIRE(punitsdb->WriteBlock(mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlock(*punitsdb, mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
     }
     /** Times ATMP on nRuns fresh probes. Each must be refused. */
     FaResult Time(const std::string& strName, const std::function<CMutableTransaction(int)>& fnBuild, int nRuns, bool fCounts = true)
@@ -541,7 +542,7 @@ BOOST_AUTO_TEST_CASE(family_a_cost_house_exit_capital_before_signature)
                 p->vEscrowTranche[t].nStartHeight = 2 + (uint32_t)(t % nSpan);
             p->nRegisteredHeight = 2;
             p->nMintedUnits = 1000000000000ULL;   // 1,000 t: above any capacity here
-            BOOST_REQUIRE(phousetree->WriteHouse(*p));
+            BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, *p));
         }
     }
     SeedRealClockAndRates({911, 912});
@@ -751,7 +752,7 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
     for (CHouse* p : {&hSmall, &h64, &hSame, &hDistinct, &hYear, &hFive}) {
         p->nRegisteredHeight = 2;
         p->nLastAttestHeight = N - 5;
-        BOOST_REQUIRE(phousetree->WriteHouse(*p));
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, *p));
     }
 
     // The clock: a record per height 1..N and the chain clock at N; one rate post per house at N - 10.
@@ -773,7 +774,7 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
         }
         std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
         v.GetChanges(mapChange, mapBefore);
-        BOOST_REQUIRE(punitsdb->WriteBlock(mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlock(*punitsdb, mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
     }
 
     auto fnMedian = [](std::vector<int64_t> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };

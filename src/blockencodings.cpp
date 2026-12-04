@@ -4,6 +4,7 @@
 
 #include <blockencodings.h>
 #include <consensus/consensus.h>
+#include <consensus/merkle.h>
 #include <consensus/validation.h>
 #include <chainparams.h>
 #include <hash.h>
@@ -209,6 +210,14 @@ ReadStatus PartiallyDownloadedBlock::FillBlock(CBlock& block, const std::vector<
         // check its own merkle root and cache that check.
         if (state.CorruptionPossible())
             return READ_STATUS_FAILED; // Possible Short ID collision
+        // CR2-14: CheckBlock asks about the BMM bid before it builds the merkle tree. When the L1 can't tell yet
+        // (state.Error, not a verdict), the tree was never checked: a short ID collision would pass for an
+        // unanswered block. Check the tree here in that case only, so a collision still falls back to getdata.
+        if (state.IsError()) {
+            bool fMutated = false;
+            if (BlockMerkleRoot(block, &fMutated) != block.hashMerkleRoot || fMutated)
+                return READ_STATUS_FAILED; // Possible Short ID collision
+        }
         return READ_STATUS_CHECKBLOCK_FAILED;
     }
 

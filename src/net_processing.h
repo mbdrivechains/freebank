@@ -79,7 +79,7 @@ struct CNodeStateStats {
 /** Get statistics from node state */
 bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats);
 
-/** v0.2.17: what the connected peers say about how far our active chain is behind. */
+/** What the connected peers say about how far our active chain is behind. */
 struct PeerTipEvidence {
     //! Fully connected peers.
     int nPeers = 0;
@@ -104,7 +104,7 @@ enum class BMMBehind {
     HEADER, //!< a better header that no peer vouches for, within its time box (RPC -40)
 };
 
-/** The v0.2.17 "behind" judgement for get_block_template. Pure, unit-tested.
+/** The "behind" judgement for get_block_template. Pure, unit-tested.
  *  fIBD: IsInitialBlockDownload() (import and reindex are refused before this).
  *  fHeaderBoxOpen: a better, not-failed header than the tip is known and its time box is open.
  *  A peer's announced better block refuses with no time box. A starting height alone refuses

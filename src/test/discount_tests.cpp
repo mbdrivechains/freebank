@@ -3,10 +3,13 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <bill.h>
+#include <deposit.h>     // S1X-63: a real ORIGINATE before the DISCOUNT
 #include <house.h>
 #include <houserate.h>   // SwapPendingKey (UR-ext-11)
 #include <issued.h>      // UnitsCheckScope, g_fnCapitalForChecksTestOverride (UR-ext-11)
 #include <note.h>
+#include <pool.h>
+#include <token.h>
 #include <units.h>       // CUnitsView (UR-ext-11)
 
 #include <chainparams.h>
@@ -27,25 +30,17 @@
 #include <memory>
 #include <string>
 
-#include <boost/test/unit_test.hpp>
+#include <validation_credit.h>   // VerifyReserveProofs, CheckBillOperation, CheckNoteOperation; it includes nothing itself
 
-// Contextual bill-op validator (validation.cpp, external linkage; not in a
-// public header) - the note_tests.cpp precedent. B1 (Phase 3.9) extends it with
-// the house resolvers: ops 5/7/8 mutate a CHouse, op 6 deliberately does not.
-bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHeight, const CAmount& nTxFee,
-                        const std::function<bool(uint32_t, CBill&)>& fnGetBill,
-                        const std::function<bool(const uint256&)>& fnHaveBillHash,
-                        const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                        const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
-                        const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, bool fMempool = false);
-// And the note-op one (UR-ext-11's MINT case).
-bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHeight, uint64_t nNoteUnitsIn,
-                        const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                        const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                        const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
-                        const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                        CHouse& houseOut, bool& fHouseChanged, bool fMempool = false);
+#include <boost/test/unit_test.hpp>
+#include <test/sidedb_test_access.h>
+
+// The bill- and note-op validators are declared in validation_credit.h (included above).
+// S1X-63 (testing 2026-12-02): the deposit-op validator (validation_deposit.cpp, external linkage), for a real ORIGINATE.
+bool CheckDepositOperation(const CTransaction& tx, CValidationState& state, int nHeight,
+                           const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                           const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
+                           CHouse& houseOut, bool& fHouseChanged, bool fMempool);
 
 BOOST_FIXTURE_TEST_SUITE(discount_tests, BasicTestingSetup)
 
@@ -1130,8 +1125,8 @@ BOOST_AUTO_TEST_CASE(hretire_escrow_pays_the_failed_house_escrow)
         BOOST_CHECK_EQUAL(b.nOwnerHouseID, 0);
         BOOST_CHECK_EQUAL(h.nLoanBookFace, 0);
         BOOST_CHECK_EQUAL(h.nMintedUnits, (uint64_t)PRICE + OTHER_NOTES - nUnits);
-        BOOST_CHECK_EQUAL(h.vOutReserveLock.size(), 1U);   // CHECK, not REQUIRE: the refusals below must still run
-        BOOST_CHECK(!h.vOutReserveLock.empty() && h.vOutReserveLock[0] == COutPoint(CTransaction(mtx).GetHash(), 0));
+        BOOST_CHECK_EQUAL(h.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE), 1U);   // CHECK, not REQUIRE: the refusals below must still run
+        BOOST_CHECK(!(h.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE) == 0) && h.EscrowListLoad(HOUSE_ESCROW_LIST_RESERVE)[0] == COutPoint(CTransaction(mtx).GetHash(), 0));
     }
     auto reject = [](const std::function<void(Scene&)>& scene, const std::function<void(BillHRetireNotes&,
                      CMutableTransaction&)>& pre, const std::string& reason, bool fSignAsOp9) {
@@ -1200,7 +1195,7 @@ BOOST_AUTO_TEST_CASE(hclaim_escrow_anyone_after_default)
         BOOST_CHECK(RunOp(s, mtx, state, b, h, f, 100000, nLate));
         BOOST_CHECK_EQUAL(b.status, BILL_STATUS_DEFAULTED);
         BOOST_CHECK_EQUAL(h.nLoanBookFace, 0);
-        BOOST_CHECK_EQUAL(h.vOutReserveLock.size(), 1U);
+        BOOST_CHECK_EQUAL(h.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE), 1U);
     }
     auto reject = [](const std::function<void(Scene&)>& scene,
                      const std::function<void(BillHClaimEscrow&, CMutableTransaction&)>& pre,
@@ -2212,7 +2207,7 @@ BOOST_AUTO_TEST_CASE(billdb_block_effects_atomic_undo)
 
     const uint256 hashBlock = uint256S("1111");
     const uint32_t nLast = 2;
-    BOOST_CHECK(db.WriteBlockEffects({bill, bill2}, {}, &nLast, hashBlock));
+    BOOST_CHECK(SideDBTestAccess::WriteBlockEffects(db, {bill, bill2}, {}, &nLast, hashBlock));
 
     uint256 hashBest;
     BOOST_CHECK(db.GetBestBlock(hashBest));
@@ -2228,7 +2223,7 @@ BOOST_AUTO_TEST_CASE(billdb_block_effects_atomic_undo)
     reverted.status = BILL_STATUS_RETIRED;
     const uint256 hashPrev = uint256S("2222");
     const uint32_t nLastPrev = 1;
-    BOOST_CHECK(db.WriteBlockEffects({reverted}, {2}, &nLastPrev, hashPrev));
+    BOOST_CHECK(SideDBTestAccess::WriteBlockEffects(db, {reverted}, {2}, &nLastPrev, hashPrev));
 
     CBill got;
     BOOST_CHECK(db.GetBill(1, got));
@@ -2246,7 +2241,7 @@ BOOST_AUTO_TEST_CASE(billdb_block_effects_atomic_undo)
 
     // Replaying the same undo batch is a no-op, not an error: removing an
     // already-removed bill must not abort a restart.
-    BOOST_CHECK(db.WriteBlockEffects({reverted}, {2}, &nLastPrev, hashPrev));
+    BOOST_CHECK(SideDBTestAccess::WriteBlockEffects(db, {reverted}, {2}, &nLastPrev, hashPrev));
     BOOST_CHECK(!db.GetBill(2, got));
     BOOST_CHECK_EQUAL(db.GetBills().size(), 1u);
 }
@@ -2794,8 +2789,9 @@ BOOST_AUTO_TEST_CASE(s1x65_mint_and_discount_bind_at_the_model_caps)
         const uint64_t P = 1 + rng.randrange(std::min<uint64_t>(L, (uint64_t)FACE - 1));
         house.nMintedUnits = L - P;
         house.nDepositUnits = D;
-        if (D)   // long deposits (maturing far ahead), so the DISCOUNT's post-state match funding never binds here
-            house.SetDepositWtMaturity((unsigned __int128)D * (uint64_t)(H + 100000));
+        if (D)   // long deposits (maturing far ahead on the clock the weights use, S1X-63), so the DISCOUNT's post-state
+                 // match funding never binds here
+            house.SetDepositWtMaturity((unsigned __int128)D * (uint64_t)(clk(H) + 100000));
         sc.coinReserve = Coin(CTxOut(nTillSats, GetScriptForDestination(sc.reserve.GetPubKey().GetID())), H - 500, false, false,
                               false, uint256());
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
@@ -2875,6 +2871,339 @@ BOOST_AUTO_TEST_CASE(s1x65_mint_and_discount_bind_at_the_model_caps)
     g_nHouseRateTestOverride = nRatePrev;
     g_fClockIsHeightForTests = fClockPrev;
     UpdateClockIsHeight(fParamsClockPrev);
+}
+
+// ===========================================================================
+// testing (2026-12-02): FB-13 (testing's row: the unit tests' shared setup emulates the old caps, so no unit test checks
+// a mint/discount boundary against Gold B's capital rule at the 30-day highest ask). The spec (README "Capital in sECX",
+// GOLD_B §5): "A house's escrow (its partners' pledges) and its till (sECX it proves it controls, by attestation) count
+// in grams at its 30-day highest ask." Here the house's rate history is real (ApplyHouseRatePost into the check view, no
+// rate override): ask 150,000 sats per gram posted 3,000 blocks (~21 days) before H, cut to 100,000 at H - 2,000 and
+// re-posted at H - 10 (fresh). So the 30-day highest ask is 150,000 and the ask in effect 100,000. Capital and clock
+// are real too (no capital override; a clock record a block, one clock block each; registration 5,000 blocks back, so
+// the ramp is 1x). Two houses:
+//   capital binds: escrow 300 COIN = 200,000,000 mg at 150,000 (300,000,000 at the ask in effect); a huge till;
+//   till binds:    till 6 COIN = 4,000,000 mg at 150,000, x 10000 / nTillMinBps = 200,000,000 (300,000,000 at the ask
+//                  in effect); a huge escrow.
+// N is set so the binding cap leaves exactly the DISCOUNT's price of room. A DISCOUNT and a MINT of exactly that are
+// accepted; one mg more is refused with the binding cap's reason. A cap valued at the ask in effect would leave
+// 100,000,000 mg more room and accept the second. Passes on master 8ae5976e; with the capital helpers' 30-day window
+// set to 0 days (the ask in effect; a local mutation, 12-02) all four one-mg-over cases are accepted.
+// ===========================================================================
+namespace {
+// The real rate history, capital count and clock (the unit tests' shared setup pins all three).
+struct FB13Scope {
+    std::function<void(const CHouse&, int, CHouseCapital&)> fnCapPrev;
+    uint64_t nRatePrev;
+    bool fClockPrev, fParamsClockPrev;
+    FB13Scope()
+        : fnCapPrev(g_fnCapitalForChecksTestOverride), nRatePrev(g_nHouseRateTestOverride),
+          fClockPrev(g_fClockIsHeightForTests), fParamsClockPrev(Params().GetConsensus().fClockIsHeight)
+    {
+        g_fnCapitalForChecksTestOverride = nullptr;
+        g_nHouseRateTestOverride = 0;
+        g_fClockIsHeightForTests = false;
+        UpdateClockIsHeight(false);
+    }
+    ~FB13Scope()
+    {
+        g_fnCapitalForChecksTestOverride = fnCapPrev;
+        g_nHouseRateTestOverride = nRatePrev;
+        g_fClockIsHeightForTests = fClockPrev;
+        UpdateClockIsHeight(fParamsClockPrev);
+    }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(fb13_caps_count_escrow_and_till_at_the_30_day_highest_ask)
+{
+    const uint64_t ASK_HIGH = 150000, ASK_NOW = 100000;   // sats per gram
+    const uint64_t P = (uint64_t)PRICE;                    // the room left, in mg
+    struct Case { const char* name; CAmount nPledge; CAmount nTill; uint64_t nCapMg; bool fCapital; };
+    const Case cases[] = {
+        {"capital binds", 300 * COIN, 1000 * COIN, 200000000, true},
+        {"till binds", 3000 * COIN, 6 * COIN, 200000000, false}};
+    for (const Case& c : cases) {
+        FB13Scope scope;
+        const Consensus::GramParams& gp = Params().GetConsensus().GramAt(H);
+        // The case's numbers, from the spec's rule, independent of the code's helpers.
+        const uint64_t nEscrowHigh = (uint64_t)c.nPledge * 1000 / ASK_HIGH, nEscrowNow = (uint64_t)c.nPledge * 1000 / ASK_NOW;
+        const uint64_t nTillCapHigh = (uint64_t)c.nTill * 1000 / ASK_HIGH * 10000 / gp.nTillMinBps;
+        const uint64_t nTillCapNow = (uint64_t)c.nTill * 1000 / ASK_NOW * 10000 / gp.nTillMinBps;
+        BOOST_REQUIRE_EQUAL(c.fCapital ? nEscrowHigh : nTillCapHigh, c.nCapMg);
+        BOOST_REQUIRE((c.fCapital ? nTillCapHigh : nEscrowHigh) > c.nCapMg + 100000000);   // the other cap is far away
+        BOOST_REQUIRE((c.fCapital ? nEscrowNow : nTillCapNow) >= c.nCapMg + 100000000);    // at the ask in effect: more room
+
+        std::vector<int64_t> vActive(H + 1, 0);
+        for (int h = 1; h <= H; h++)
+            vActive[h] = 3000000 + 600 * (int64_t)h;
+        CUnitsView units(nullptr);
+        for (int h = 1; h <= H; h++) {
+            CClockAt at;
+            at.nActive = at.nMono = vActive[h];
+            units.Put(ClockAtKey((uint32_t)h), at);
+        }
+        // The rate history: each post at its block's parent's clock, as ConnectBlock gives it.
+        const std::pair<int, std::pair<uint64_t, uint64_t>> posts[] = {
+            {H - 3000, {147100, ASK_HIGH}}, {H - 2000, {ASK_NOW, ASK_NOW}}, {H - 10, {ASK_NOW, ASK_NOW}}};
+        for (const auto& post : posts) {
+            const int h = post.first;
+            CChainClock at;
+            at.nHeight = (uint32_t)(h - 1);
+            at.nMonoTime = at.nActiveTime = vActive[h - 1];
+            units.Put(ChainClockKey(), at);
+            std::string strReject;
+            BOOST_REQUIRE_MESSAGE(ApplyHouseRatePost(units, HOUSE_ID, post.second.first, post.second.second, (uint32_t)h,
+                                                     vActive[h - 1], gp, strReject, vActive[h - 1]),
+                                  "FB-13: the rate post at " << h << " was refused: " << strReject);
+        }
+        CChainClock clock;
+        clock.nHeight = (uint32_t)(H - 1);
+        clock.nMonoTime = clock.nActiveTime = vActive[H - 1];
+        units.Put(ChainClockKey(), clock);
+        UnitsCheckScope check(&units);
+        {
+            uint64_t nBid = 0, nAsk = 0, nBidMax = 0, nAskMax = 0;
+            BOOST_REQUIRE(HouseRateForChecks(HOUSE_ID, H, nBid, nAsk));
+            BOOST_REQUIRE(HouseRateMaxForChecks(HOUSE_ID, H, 30, nBidMax, nAskMax));
+            BOOST_REQUIRE_EQUAL(nAsk, ASK_NOW);
+            BOOST_REQUIRE_EQUAL(nAskMax, ASK_HIGH);
+        }
+
+        Scene sc = MakeScene();
+        CHouse& house = sc.house;
+        house.vPartner[0].amountPledge = c.nPledge;
+        house.nMintedUnits = c.nCapMg - P;
+        sc.coinReserve = Coin(CTxOut(c.nTill, GetScriptForDestination(sc.reserve.GetPubKey().GetID())), H - 500, false,
+                              false, false, uint256());
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
+
+        auto fnDiscount = [&](uint64_t nPrice) {
+            BillDiscount d;
+            const CMutableTransaction mtx = MakeDiscount(sc, d, [&](BillDiscount& dd, CMutableTransaction&) {
+                dd.amountPrice = (CAmount)nPrice;
+                dd.vUnits.assign(1, nPrice);
+            });
+            CValidationState state; CBill billOut; CHouse houseOut; bool fChanged = false;
+            return RunOp(sc, mtx, state, billOut, houseOut, fChanged) ? std::string() : state.GetRejectReason();
+        };
+        const Resolvers r = MakeResolvers(sc);
+        auto fnMint = [&](uint64_t nTotal) {
+            NoteMint mint;
+            mint.nHouseID = HOUSE_ID;
+            mint.vUnits.assign(1, nTotal);
+            mint.nAsOfHeight = ASOF;
+            mint.vReserveProofs.push_back(MakeReserveProof(sc));
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_NOTE_VERSION;
+            mtx.nNoteOp = NOTE_OP_MINT;
+            mtx.vin.push_back(CTxIn(COutPoint(GetRandHash(), 0)));
+            mtx.vout.push_back(CTxOut(NOTE_DUST_VALUE, NoteScriptForPubKey(Pub(sc.seller))));
+            { CDataStream s0(SER_NETWORK, PROTOCOL_VERSION); s0 << mint; mtx.vchNotePayload.assign(s0.begin(), s0.end()); }
+            std::vector<unsigned char> vchSig;
+            BOOST_REQUIRE(sc.partner.Sign(NoteMintSigHash(CTransaction(mtx), house.houseID), vchSig));
+            mint.vApproverIndex.push_back(0);
+            mint.vApproverSig.push_back(vchSig);
+            { CDataStream s1(SER_NETWORK, PROTOCOL_VERSION); s1 << mint; mtx.vchNotePayload.assign(s1.begin(), s1.end()); }
+            auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+            CValidationState state; CHouse houseOut; bool fChanged = false;
+            return CheckNoteOperation(CTransaction(mtx), state, H, 0, r.getHouse, fnNoCoin, r.getProofCoin, r.getBlockHash,
+                                      houseOut, fChanged) ? std::string() : state.GetRejectReason();
+        };
+        std::string got = fnDiscount(P);
+        BOOST_CHECK_MESSAGE(got.empty(), "FB-13 " << c.name << ": a DISCOUNT exactly at the cap (at the 30-day highest ask) "
+                                         "was refused: " << got);
+        got = fnDiscount(P + 1);
+        BOOST_CHECK_MESSAGE(got == (c.fCapital ? "bad-bill-discount-capital-cap" : "bad-bill-discount-reserve-cap"),
+                            "FB-13 " << c.name << ": a DISCOUNT one mg over the cap at the 30-day highest ask got '" << got
+                                     << "' (accepted = the cap valued at the ask in effect)");
+        got = fnMint(P);
+        BOOST_CHECK_MESSAGE(got.empty(), "FB-13 " << c.name << ": a MINT exactly at the cap was refused: " << got);
+        got = fnMint(P + 1);
+        BOOST_CHECK_MESSAGE(got == (c.fCapital ? "bad-note-mint-over-cap" : "bad-note-mint-under-reserved"),
+                            "FB-13 " << c.name << ": a MINT one mg over the cap at the 30-day highest ask got '" << got << "'");
+    }
+}
+
+
+// S1X-62: MINT and DISCOUNT prove their till with reserve proofs as of a height, and nothing bounded how old that height
+// could be, though ATTEST's is bounded (HOUSE_ATTEST_STALENESS). VerifyReserveProofs is the one place every caller's
+// proofs pass, so the bound is checked there: as of at most HOUSE_ATTEST_STALENESS blocks back. No proofs and any coin
+// read are needed to reach it (the bound comes before the block-hash and coin reads).
+BOOST_AUTO_TEST_CASE(s1x_62_reserve_proofs_refuse_an_as_of_older_than_the_staleness_bound)
+{
+    const int nHeight = 1000;
+    const std::function<bool(const COutPoint&, Coin&)> fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+    const std::function<bool(uint32_t, uint256&)> fnHash = [&](uint32_t h, uint256& hash) {
+        if (h >= (uint32_t)nHeight) return false;
+        hash = uint256S(strprintf("%064x", h + 1));
+        return true;
+    };
+    const std::vector<AttestProof> vNone;
+    const std::vector<CTxIn> vin;
+    for (const std::string prefix : {std::string("bad-note-mint-reserve"), std::string("bad-bill-discount-reserve")}) {
+        for (const bool fMempool : {true, false}) {
+            CAmount amount = -1;
+            CValidationState ok;
+            BOOST_CHECK_MESSAGE(VerifyReserveProofs(uint256(), (uint32_t)(nHeight - HOUSE_ATTEST_STALENESS), vNone, vin,
+                                                    nHeight, fnNoCoin, fnHash, amount, ok, prefix, fMempool),
+                                prefix << ": as of exactly the bound must pass, got " << ok.GetRejectReason());
+            BOOST_CHECK_EQUAL(amount, 0);
+            CValidationState stale;
+            BOOST_CHECK(!VerifyReserveProofs(uint256(), (uint32_t)(nHeight - HOUSE_ATTEST_STALENESS - 1), vNone, vin,
+                                             nHeight, fnNoCoin, fnHash, amount, stale, prefix, fMempool));
+            BOOST_CHECK_EQUAL(stale.GetRejectReason(), prefix + "-stale");
+            int nDoS = -1;
+            stale.IsInvalid(nDoS);
+            BOOST_CHECK_EQUAL(nDoS, fMempool ? 0 : 100);   // a timing reject, as ATTEST's
+            CValidationState future;   // a future as-of stays the block-hash reject
+            BOOST_CHECK(!VerifyReserveProofs(uint256(), (uint32_t)nHeight, vNone, vin, nHeight, fnNoCoin, fnHash, amount,
+                                             future, prefix, fMempool));
+            BOOST_CHECK_EQUAL(future.GetRejectReason(), prefix + "-asof-unknown");
+        }
+    }
+}
+
+// ===========================================================================
+// testing (2026-12-02): S1X-63 (GPT harness run on v1.2.8, G2; security 11-28: Low, upper end, B, live). Match funding (the DISCOUNT's post-state rule) measures what is left of each deposit's and each bill's term
+// in BLOCKS (nominal maturity height minus the height now), while deposits and bills mature on the CLOCK
+// (TermDeadlineHeight: the term runs in clock blocks from the start). When heights and the clock part, the rule reads
+// the wrong remaining term: on a sparse chain a deposit the depositor may already withdraw counts as long funding; on a
+// fast chain a deposit with more clock time to run than the bill counts as too short. The fix (OPEN.md, security's
+// wording): weighted sums in clock units, sum of p x (ClockAt(start) + term), remaining = sum - P x clock now;
+// consensus, so Michael's yes before it is built.
+// Fix-agnostic: the deposit is made by a real ORIGINATE at H0 and the book by the real DISCOUNT at H, so both
+// accumulators hold whatever units the code keeps. The clock (a non-height clock, as the S1X-65 test installs it):
+// one hour a block over heights 50..4500 (the escrow ramp's x2: 26,400 clock blocks), then one clock block a block, and
+// over H0..H-300 the case's pace (one, six or a fifth of a clock block a block); one a block over the bill's life.
+// The house: escrow 30,000,000 mg (300 COIN at 1,000 sats per mg), deposits 10,000,000 mg, the DISCOUNT's book
+// 40,000,000 mg maturing 8,640 clock blocks after H. The slice is 10,000,000 mg, so the DISCOUNT passes match funding
+// iff the deposit has at least 8,640 clock blocks left. Each case checks its premise with TermDeadlineHeight, the rule
+// the deposit's own WITHDRAW uses. The control passes on master 8ae5976e; "sparse" (master accepts) and "fast" (master
+// refuses) FAIL.
+// ===========================================================================
+namespace {
+struct S1X63Scope {
+    std::function<void(const CHouse&, int, CHouseCapital&)> fnCapPrev;
+    uint64_t nRatePrev;
+    bool fClockPrev, fParamsClockPrev;
+    explicit S1X63Scope(uint64_t nSatsPerGram)
+        : fnCapPrev(g_fnCapitalForChecksTestOverride), nRatePrev(g_nHouseRateTestOverride),
+          fClockPrev(g_fClockIsHeightForTests), fParamsClockPrev(Params().GetConsensus().fClockIsHeight)
+    {
+        g_fnCapitalForChecksTestOverride = nullptr;   // the real capital count
+        g_nHouseRateTestOverride = nSatsPerGram;
+        g_fClockIsHeightForTests = false;              // the clock records below, not heights
+        UpdateClockIsHeight(false);
+    }
+    ~S1X63Scope()
+    {
+        g_fnCapitalForChecksTestOverride = fnCapPrev;
+        g_nHouseRateTestOverride = nRatePrev;
+        g_fClockIsHeightForTests = fClockPrev;
+        UpdateClockIsHeight(fParamsClockPrev);
+    }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(s1x_63_match_funding_counts_terms_on_the_clock)
+{
+    const uint64_t RATE = 1000000;                 // sats per gram = 1,000 sats per mg
+    const CAmount PLEDGE = 300 * COIN;             // 30,000,000 mg of escrow at RATE
+    const uint64_t DEP = 10000000;                 // mg of deposits
+    const int H0 = H - 2500;                       // the ORIGINATE's height
+    const int64_t BILL_LEFT = (int64_t)MATURITY - H;   // 8,640: one clock block a block over the bill's life
+    struct Case { const char* name; int64_t nPaceSecs; uint32_t nMaturity; bool fWant; };
+    const Case cases[] = {
+        {"control: one clock block a block, 10,000 left", 600, (uint32_t)H + 10000, true},
+        {"sparse: six clock blocks a block; nominally 10,000 left, withdrawable on the clock", 3600, (uint32_t)H + 10000, false},
+        {"fast: a fifth of a clock block a block; nominally 8,000 left, 9,760 on the clock", 120, (uint32_t)H + 8000, true}};
+    for (const Case& c : cases) {
+        S1X63Scope scope(RATE);
+        std::vector<int64_t> vActive(H + 1, 0);
+        int64_t t = 600;
+        for (int h = 1; h <= H; h++) {
+            t += h >= 50 && h < 4500 ? 3600 : h > H0 && h < H - 300 ? c.nPaceSecs : 600;
+            vActive[h] = t;
+        }
+        CUnitsView units(nullptr);
+        for (int h = 1; h <= H; h++) {
+            CClockAt at;
+            at.nActive = at.nMono = vActive[h];
+            units.Put(ClockAtKey((uint32_t)h), at);
+        }
+        CChainClock clock;
+        clock.nHeight = (uint32_t)(H - 1);
+        clock.nMonoTime = clock.nActiveTime = vActive[H - 1];
+        units.Put(ChainClockKey(), clock);
+        UnitsCheckScope check(&units);
+
+        // The premises, read with the rule each term's own op uses.
+        const uint32_t nDepDeadline = TermDeadlineHeight((uint32_t)H0, c.nMaturity, 0, H);
+        const uint32_t nBillDeadline = TermDeadlineHeight((uint32_t)H - 100, MATURITY, 0, H);
+        BOOST_REQUIRE_EQUAL((int64_t)nBillDeadline - H, BILL_LEFT);
+        if (c.fWant)
+            BOOST_REQUIRE_MESSAGE((int64_t)nDepDeadline - H >= BILL_LEFT, c.name << ": deposit deadline " << nDepDeadline);
+        else
+            BOOST_REQUIRE_MESSAGE(nDepDeadline <= (uint32_t)H, c.name << ": the deposit isn't withdrawable at H (" << nDepDeadline << ")");
+
+        // The house: registered at 50 (the ramp's x2 by H0), attested 10 blocks before each op.
+        Scene s = MakeScene();
+        s.house.vPartner[0].amountPledge = PLEDGE;
+        s.house.nRegisteredHeight = 50;
+        s.house.nLastAttestHeight = (uint32_t)H0 - 10;
+        s.coinReserve = Coin(CTxOut(1000 * COIN, GetScriptForDestination(s.reserve.GetPubKey().GetID())), H - 500, false,
+                             false, false, uint256());
+
+        // ORIGINATE at H0: DEP mg maturing at the case's nominal height.
+        DepositOriginate org;
+        org.nHouseID = HOUSE_ID;
+        org.vPrincipal = {DEP};
+        org.vRateBps = {500};
+        org.vMaturityHeight = {c.nMaturity};
+        org.vApproverIndex = {0};
+        CMutableTransaction mo;
+        mo.nVersion = TRANSACTION_DEPOSIT_VERSION;
+        mo.nDepositOp = DEPOSIT_OP_ORIGINATE;
+        mo.vin.push_back(CTxIn(COutPoint(uint256S("6301"), 0)));
+        mo.vout.push_back(CTxOut(DEPOSIT_DUST_VALUE, DepositScriptForPubKey(Pub(s.stranger))));
+        {
+            CDataStream s0(SER_NETWORK, PROTOCOL_VERSION);
+            s0 << org;
+            mo.vchDepositPayload.assign(s0.begin(), s0.end());   // the approvers sign the finished tx (Stage 0 C1)
+            std::vector<unsigned char> vchSig;
+            BOOST_REQUIRE(s.partner.Sign(DepositOriginateSigHash(CTransaction(mo), s.house.houseID), vchSig));
+            org.vApproverSig = {vchSig};
+            CDataStream s1(SER_NETWORK, PROTOCOL_VERSION);
+            s1 << org;
+            mo.vchDepositPayload.assign(s1.begin(), s1.end());
+        }
+        const CHouse houseBefore = s.house;
+        auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id != HOUSE_ID) return false; out = houseBefore; return true; };
+        auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+        CValidationState stOrg; CHouse houseAfter; bool fOrgChanged = false;
+        BOOST_REQUIRE_MESSAGE(CheckDepositOperation(CTransaction(mo), stOrg, H0, fnGetHouse, fnNoCoin, houseAfter, fOrgChanged, false),
+                              c.name << ": the ORIGINATE was refused: " << stOrg.GetRejectReason());
+        BOOST_REQUIRE(fOrgChanged);
+        BOOST_REQUIRE_EQUAL(houseAfter.nDepositUnits, DEP);
+
+        // An ATTEST since (10 blocks before H); then the DISCOUNT at H takes the book to 40,000,000 mg.
+        s.house = houseAfter;
+        s.house.nLastAttestHeight = (uint32_t)H - 10;
+        BOOST_REQUIRE_EQUAL(s.house.nLoanBookFace, 0u);
+        BillDiscount d;
+        const CMutableTransaction mtx = MakeDiscount(s, d);
+        CValidationState state; CBill billOut; CHouse houseOut; bool fChanged = false;
+        const bool fOk = RunOp(s, mtx, state, billOut, houseOut, fChanged);
+        if (c.fWant) {
+            BOOST_CHECK_MESSAGE(fOk, "S1X-63 " << c.name << ": the DISCOUNT was refused (" << state.GetRejectReason()
+                                     << "); the deposit has at least the bill's " << BILL_LEFT << " clock blocks to run");
+        } else {
+            BOOST_CHECK_MESSAGE(!fOk, "S1X-63 " << c.name << ": the DISCOUNT was accepted, funded by a deposit its holder "
+                                      "may already withdraw");
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-discount-match-funding");
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -283,7 +283,7 @@ UniValue setmocktime(const JSONRPCRequest& request)
             "   Pass 0 to go back to using the system time."
         );
 
-    if (Params().NetworkIDString() != CBaseChainParams::REGTEST)   // SA-V2: by network, not MineBlocksOnDemand
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST)   // by network, not MineBlocksOnDemand
         throw std::runtime_error("setmocktime for regression testing (-regtest mode) only");
 
     // For now, don't change mocktime if we're in the middle of validation, as
@@ -490,14 +490,13 @@ static UniValue getinfo_deprecated(const JSONRPCRequest& request)
 }
 
 //
-// v0.2.16: BMM JSON-RPCs for an outside BMM engine (BitWindow's orchestrator):
+// BMM JSON-RPCs for an outside BMM engine (BitWindow's orchestrator):
 // get_block_template, connect_block, get_bmm_inclusions. Contract:
-// gateway/docs/distribution/FREEBANKD_BMM_RPC_SPEC.md as amended by freebank's
-// reply of 2026-09-26 (inbox/distribution/2026-09-26-from-freebank-bmm-spec.md).
+// gateway/docs/distribution/FREEBANKD_BMM_RPC_SPEC.md as amended by
+// inbox/distribution/2026-09-26-from-freebank-bmm-spec.md.
 //
-// Byte orders: critical_hash is h* = BMMCommitment(header) (S5X-2, switch-on; it was
-// hashMerkleRoot) as ConsensusHex (internal byte order, what the M8 carries). Every other hash is display order. All hex
-// is lowercase.
+// Byte orders: critical_hash is h* = BMMCommitment(header) (switch-on) as ConsensusHex (internal byte order, what the
+// M8 carries). Every other hash is display order. All hex is lowercase.
 //
 // Money rule: connect_block answers false only on a definite rejection. Every
 // passing failure is a JSON-RPC error, so the engine retries rather than
@@ -543,20 +542,21 @@ static const size_t BMM_TEMPLATES_REMEMBERED = 64;
 static const int64_t BMM_REFUSAL_SECONDS = 60;
 static std::pair<uint256, int64_t> bmmTimeBoxHeader;
 
-// v0.2.17: how long a peer's version-message starting height above our tip
+// How long a peer's version-message starting height above our tip
 // refuses templates on its own, before the peer's headers back it up. Honest
 // headers arrive within seconds; the bound stops a peer that lies about its
 // height from stopping bidding for as long as it stays connected.
 static const int64_t BMM_PEER_START_SECONDS = 120;
 static std::pair<uint256, int64_t> bmmTimeBoxPending;
 
-// v0.2.18 (layer-B review BMM M2): the PEER refusal had no time box, so an
-// inbound peer that announced one header it never served (or reconnected
-// every two minutes with a high starting height) stopped bidding for good.
-// Honest catch-up moves our tip within seconds; once the tip has stood still
-// this long while peers claim more, bid anyway (worst case: one stale bid).
-// The box is keyed on our tip and reset whenever the verdict is not PEER, so
-// a stale signal cannot pre-open it for a later, real one. Guarded by csBMMRpc (get_block_template is the only caller).
+// The PEER refusal's time box: without one, an inbound peer that announced one
+// header it never served (or reconnected every two minutes with a high
+// starting height) would stop bidding for good. Honest catch-up moves our tip
+// within seconds; once the tip has stood still this long while peers claim
+// more, bid anyway (worst case: one stale bid). The box is keyed on our tip and
+// reset whenever the verdict is not PEER, so a stale signal cannot pre-open it
+// for a later, real one. Guarded by csBMMRpc (get_block_template is the only
+// caller).
 static const int64_t BMM_PEER_STALL_SECONDS = 300;
 struct BMMPeerBox { uint256 hashTip; int64_t nStart = 0; };
 static BMMPeerBox bmmTimeBoxPeer;
@@ -580,7 +580,7 @@ static void BMMRequireEnforcer(const std::string& strMethod)
                            "(the legacy transport writes h* in the other byte order)");
 }
 
-// v0.2.19 (genesis M1): a dormant network has no blocks to produce
+// A dormant network has no blocks to produce
 static void BMMRefuseWhileDormant(const std::string& strMethod)
 {
     if (Params().GetConsensus().fChainDormant)
@@ -612,11 +612,44 @@ static void BMMRefreshMainView(const std::string& strMethod)
                               !GetGrpcurlLocation().fFound ? " (grpcurl not found; see getmainchaininfo)" : ""));
     }
 
-    if (fReorg)
-        HandleMainchainReorg(vDisconnected);
+    HandleL1ListRefresh(fReorg, vDisconnected);   // the reorg, then the flip-back clear (NX-46)
 
     if (!CheckMainchainConnection())
         throw JSONRPCError(RPC_BMM_RETRY, strMethod + ": not connected to eCash; try again");
+}
+
+/** The chain-work sync thread's timer (l1sync.cpp, every 30 s). (1) Refresh the L1 list, with the reorg and flip-back
+ *  handling (HandleL1ListRefresh): nothing else refreshes it on a node with no peers. (2) The producer's won bid: the
+ *  L1 block after a producer's last refreshbmm carries its bid, and that block lives only in the producer's memory
+ *  until a refreshbmm runs again; a loop that stopped left it unpublished for good (testing 12-04). So run refreshbmm's
+ *  scan-and-connect step (no new bid: fCreateNew false) when bid blocks are held, under the BMM RPCs' mutex, taken
+ *  only if free (a refreshbmm running does the same). Runs on the sync thread, never the scheduler's. False when the
+ *  refresh failed (the sync test then reads can't tell). */
+bool BMMTimerTick()
+{
+    if (fImporting || fReindex)
+        return false;   // mainchain reorgs are held until the import is done
+    bool fReorg = false;
+    bool fBusy = false;
+    std::vector<uint256> vDisconnected;
+    if (!TryUpdateMainBlockHashCache(fReorg, vDisconnected, 1, fBusy))
+        return fBusy;   // busy: another thread is bringing the list to the tip right now
+    HandleL1ListRefresh(fReorg, vDisconnected);
+
+    if (Params().GetConsensus().fChainDormant || bmmCache.GetBMMBlockCache().empty())
+        return true;
+    std::unique_lock<std::timed_mutex> lock(csBMMRpc, std::try_to_lock);
+    if (!lock.owns_lock())
+        return true;
+    SidechainClient client;
+    std::string strError;
+    uint256 hashCreated, hashConnected, hashConnectedBlind, txid;
+    int ntxn = 0;
+    CAmount nFees = 0;
+    if (client.RefreshBMM(0, strError, hashCreated, hashConnected, hashConnectedBlind, txid, ntxn, nFees,
+                          /* fCreateNew */ false, uint256()) && !hashConnected.IsNull())
+        LogPrintf("%s: connected our won BMM block %s (no refreshbmm since its bid)\n", __func__, hashConnected.ToString());
+    return true;
 }
 
 /** True while the refusal keyed by key is within its time box. */
@@ -630,10 +663,11 @@ static bool BMMWithinTimeBox(std::pair<uint256, int64_t>& box, const uint256& ke
     return nNow - box.second < BMM_REFUSAL_SECONDS;
 }
 
-/** v0.2.17: refuse while this node is behind (JudgeBMMBehind): -10 in initial
- *  block download, -40 while a peer has or claims a better chain (no time box),
- *  -40 for a better header no peer vouches for (time-boxed from when it stands
- *  alone, so a header that never connects cannot stop bidding). */
+/** Refuse while this node is behind (JudgeBMMBehind): -10 in initial block
+ *  download, -40 while a peer has or claims a better chain (until our tip has
+ *  stood still BMM_PEER_STALL_SECONDS), -40 for a better header no peer vouches
+ *  for (time-boxed from when it stands alone, so a header that never connects
+ *  cannot stop bidding). */
 static void BMMRefuseWhileBehind(const std::string& strMethod)
 {
     AssertLockNotHeld(cs_main);
@@ -674,8 +708,8 @@ static void BMMRefuseWhileBehind(const std::string& strMethod)
     // A lone regtest node (the integration gates, a local bench) starts a chain
     // on its own: with no peer and no better header it is not behind, as
     // Bitcoin Core's getblocktemplate allows on regtest.
-    // SW-4 (security 11-11): by network, not MineBlocksOnDemand (main and easynet inherit it from CBetaParams). On a
-    // public network a node with no peers waits for one: a seed starts the chain peered with a second node (net_tests
+    // By network, not MineBlocksOnDemand (main and easynet inherit it from CBetaParams). On a public network a node
+    // with no peers waits for one: a seed starts the chain peered with a second node (net_tests
     // bmm_behind_judgement), and an isolated node never bids BMM on a tip it can't check.
     if (Params().NetworkIDString() == CBaseChainParams::REGTEST && evidence.nPeers == 0 && hashBetterHeader.IsNull())
         return;
@@ -693,7 +727,7 @@ static void BMMRefuseWhileBehind(const std::string& strMethod)
         const int nClaimed = std::max(evidence.nBestKnownHeight, evidence.nRecentStartingHeight);
         // Keyed on our tip only: the claimed height comes from version
         // messages, which a reconnecting peer can raise at will to keep
-        // restarting the box (layer-B review round 3). A stale signal cannot
+        // restarting the box. A stale signal cannot
         // pre-open it: the box is reset whenever the verdict is not PEER.
         if (bmmTimeBoxPeer.hashTip != hashTip) {
             bmmTimeBoxPeer.hashTip = hashTip;
@@ -725,19 +759,19 @@ static bool BMMGetPrevBlockCommit(const CBlock& block, uint256& hashPrevMain, ui
     return false;
 }
 
-/** A block with merkle root h* among the last BMM_RESEND_DEPTH blocks of the active chain. */
+/** A block whose commitment is h* among the last BMM_RESEND_DEPTH blocks of the active chain. */
 static bool BMMOnActiveChain(const uint256& hashCritical)
 {
     AssertLockHeld(cs_main);
     const CBlockIndex* pindex = chainActive.Tip();
     for (int i = 0; pindex && i < BMM_RESEND_DEPTH; i++, pindex = pindex->pprev) {
-        if (BMMCommitment(pindex->GetBlockHeader()) == hashCritical)   // S5X-2: h* is the header's commitment
+        if (BMMCommitment(pindex->GetBlockHeader()) == hashCritical)   // h* is the header's commitment
             return true;
     }
     return false;
 }
 
-/** A block with merkle root h* that this node marked failed. */
+/** A block whose commitment is h* that this node marked failed. */
 static bool BMMHaveFailedBlock(const uint256& hashCritical)
 {
     AssertLockHeld(cs_main);
@@ -811,9 +845,9 @@ UniValue get_block_template(const JSONRPCRequest& request)
     if (!HasWallets())
         throw JSONRPCError(RPC_WALLET_NOT_FOUND, "No wallet: the block's coinbase pays this node's wallet");
 
-    // v0.2.17: never a template while this node is behind (a Mac sync got one
-    // 65 blocks behind, and its engine bid on it). Judged before the eCash view
-    // is touched: it needs no eCash call.
+    // Never a template while this node is behind (its engine would bid on a
+    // stale tip). Judged before the eCash view is touched: it needs no eCash
+    // call.
     BMMRefuseWhileBehind(strMethod);
 
     BMMRefreshMainView(strMethod);
@@ -888,7 +922,7 @@ UniValue get_block_template(const JSONRPCRequest& request)
     pBMMTemplatePin->nFees = nFees;
     pBMMTemplatePin->nHeight = nHeight;
 
-    const uint256 hashCriticalT = BMMCommitment(block);   // S5X-2
+    const uint256 hashCriticalT = BMMCommitment(block);   // h* is the header's commitment
     if (!mapBMMTemplateMainTip.count(hashCriticalT)) {
         mapBMMTemplateMainTip[hashCriticalT] = hashMainTip;
         deqBMMTemplate.push_back(hashCriticalT);
@@ -935,7 +969,7 @@ static bool BMMIsPassingRejectReason(const std::string& strReason)
         || strReason == "duplicate"                 // marked failed by another thread after the clear above
         || strReason == "bad-prevblk"               // the parent was marked during this call (see connect_block)
         || strReason == "bad-bmm"                   // the commitment was read just before; a "no" now is an eCash reorg
-        || strReason == "invalid-sidechain-deposit"; // VerifyDeposit likewise, until N13
+        || strReason == "invalid-sidechain-deposit"; // VerifyDeposit likewise
 }
 
 UniValue connect_block(const JSONRPCRequest& request)
@@ -990,14 +1024,14 @@ UniValue connect_block(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "block's coinbase has no PrevBlockCommit");
 
     const uint256 hashMain = ParseHashV(request.params[1], "main_block_hash");
-    const uint256 hashCritical = BMMCommitment(block);   // S5X-2
+    const uint256 hashCritical = BMMCommitment(block);   // h* is the header's commitment
 
     BMMRefuseWhileDormant(strMethod);
     BMMRequireEnforcer(strMethod);
     BMMRpcLock lock(strMethod, 30);
 
     // A re-send of a block already on the active chain: answered from the
-    // chain alone (merkle root only), so it holds while the L1 is down.
+    // chain alone (h* only), so it holds while the L1 is down.
     {
         LOCK(cs_main);
         if (BMMOnActiveChain(hashCritical))
@@ -1112,7 +1146,7 @@ UniValue connect_block(const JSONRPCRequest& request)
     }
 
     // Only undo a mainchain-failure disable, never an operator's
-    // `setnetworkactive false` (layer-B review wallet L3).
+    // `setnetworkactive false`.
     if (fResult && g_fNetworkDisabledByMainchain)
         SetNetworkActive(true, "connect_block RPC connected a block");
 
@@ -1227,22 +1261,22 @@ UniValue refreshbmm(const JSONRPCRequest& request)
             "3. \"prevblock\"             (string) Hash of sidechain block to build on (optional, default: chaintip)\n"
             "\nResult:\n"
             "hash_last_main_block  (string) Hash of mainchain tip.\n"
-            "bmm_block_created     (string) Hash of new BMM block created.\n"
+            "bmm_block_created     (string) Merkle root of the new BMM block (its hash is fixed only when it connects).\n"
             "bmm_block_submitted   (string) Hash of BMM block connected to sidechain.\n"
             "ntxn                  (number) Number of txn in new BMM request (if created).\n"
             "nfees                 (number) Total fees in new block (if created).\n"
-            "bmm_block_submitted_blind (string) h* (merkle root) of the connected block.\n"
+            "bmm_block_submitted_blind (string) Merkle root of the connected block (its bid carried h*, the header's BMM commitment).\n"
             "txid                  (string) Mainchain BMM request TXID.\n"
             "error                 (string) Output from sidechain client (\"already created for mainchain tip\" is normal).\n"
             "\nExamples:\n"
             + HelpExampleCli("refreshbmm", "0.0001")
         );
 
-    // v0.2.16: not while stored blocks are being imported or replayed
+    // Not while stored blocks are being imported or replayed
     // (-reindex, -loadblock, startup). The replay's tip is not this node's
     // chain yet, so a block built or connected now would build on the wrong
     // one, and mainchain reorgs are held until the import is done.
-    // v0.2.16: one mutex for all four BMM RPCs (mapBMMBlocks has no lock)
+    // One mutex for all four BMM RPCs, so their steps don't interleave (mapBMMBlocks itself is under csBid)
     BMMRefuseWhileDormant("refreshbmm");
     BMMRpcLock lock("refreshbmm", 30);
 
@@ -1254,8 +1288,7 @@ UniValue refreshbmm(const JSONRPCRequest& request)
     if (!UpdateMainBlockHashCache(fReorg, vDisconnected))
         throw JSONRPCError(RPC_MISC_ERROR, "Failed to update mainchain block cache!");
 
-    if (fReorg)
-        HandleMainchainReorg(vDisconnected);
+    HandleL1ListRefresh(fReorg, vDisconnected);   // the reorg, then the flip-back clear (NX-46)
 
     CAmount amount = AmountFromValue(request.params[0]);
     if (amount <= 0)
@@ -1266,7 +1299,7 @@ UniValue refreshbmm(const JSONRPCRequest& request)
     // connect those blocks but not generate a new BMM block and request.
     bool fCreateNew = request.params.size() >= 2 ? request.params[1].get_bool() : true;
 
-    // v0.2.16 one-bidder guard (opt-in): when an outside engine bids through
+    // One-bidder guard (opt-in): when an outside engine bids through
     // get_block_template, refreshbmm still scans for and connects won blocks
     // but never places a bid of its own.
     if (fCreateNew && BMMBidderIsEngine())
@@ -1291,7 +1324,7 @@ UniValue refreshbmm(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_MISC_ERROR, "Must be connected to mainchain (not connected)!");
 
     // The L1 answered just now: undo a mainchain-failure disable, but never an
-    // operator's `setnetworkactive false` (layer-B review wallet L3).
+    // operator's `setnetworkactive false`.
     if (g_fNetworkDisabledByMainchain)
         SetNetworkActive(true, "refreshbmm RPC command issued");
 
@@ -1457,7 +1490,7 @@ UniValue verifymainblockcache(const JSONRPCRequest& request)
             "checked_from  (numeric) Lowest height compared; heights below it follow by prevblock links.\n"
         );
 
-    // v0.2.16: checks the newest MAIN_BLOCK_CACHE_VERIFY_TAIL heights in one
+    // Checks the newest MAIN_BLOCK_CACHE_VERIFY_TAIL heights in one
     // batch; the cache is built along prevblock links, so a match at the
     // oldest of them covers everything below.
     std::string strError = "";
@@ -1494,8 +1527,7 @@ UniValue updatemainblockcache(const JSONRPCRequest& request)
     if (!UpdateMainBlockHashCache(fReorg, vDisconnected))
         throw JSONRPCError(RPC_MISC_ERROR, "Failed to update!");
 
-    if (fReorg)
-        HandleMainchainReorg(vDisconnected);
+    HandleL1ListRefresh(fReorg, vDisconnected);   // the reorg, then the flip-back clear (NX-46)
 
     int nCachedResult = bmmCache.GetCachedBlockCount();
 
@@ -1562,17 +1594,16 @@ UniValue rebroadcastwithdrawalbundle(const JSONRPCRequest& request)
     if (!psidechaintree->GetWithdrawalBundle(hashLatest, withdrawalBundle))
         throw JSONRPCError(RPC_MISC_ERROR, "Failed to load latest WithdrawalBundle from database");
 
-    // PG-1 (testing 11-11): the v0.2.17 rule ConnectBlock and MaybeReproposeWithdrawalBundle apply - only a pending
-    // bundle goes to the mainchain; a failed bundle's withdrawals go back to their owners.
+    // The rule ConnectBlock and MaybeReproposeWithdrawalBundle apply: only a pending bundle goes to the mainchain; a
+    // failed bundle's withdrawals go back to their owners.
     if (withdrawalBundle.status != WITHDRAWAL_BUNDLE_CREATED)
         throw JSONRPCError(RPC_MISC_ERROR, strprintf("The latest WithdrawalBundle %s is %s, not pending: only a pending "
             "bundle is handed to the mainchain (a failed bundle's withdrawals go back to their owners)",
             hashLatest.ToString(), withdrawalBundle.status == WITHDRAWAL_BUNDLE_FAILED ? "failed" : "already paid"));
 
-    // PG-1 (D-2026-11-13-3; security 11-12, design 11-13): the same rules as the node's own cycle. Between the L1
-    // paying or failing a bundle and its mark on this chain, the bundle is still CREATED here, and FreeBank never hands
-    // the enforcer a bundle the L1 has already seen. So: buried, the L1 asked, and sent only when the L1 has never
-    // seen it.
+    // The same rules as the node's own cycle (D-2026-11-13-3). Between the L1 paying or failing a bundle and its
+    // mark on this chain, the bundle is still CREATED here, and FreeBank never hands the enforcer a bundle the L1 has
+    // already seen. So: buried, the L1 asked, and sent only when the L1 has never seen it.
     {
         char cOutcome = 0;
         L1Answer answer;
@@ -1656,7 +1687,7 @@ UniValue getpegstatus(const JSONRPCRequest& request)
     if (request.fHelp || request.params.size())
         throw std::runtime_error(
             "getpegstatus\n"
-            "\nThe withdrawal side of the peg (PG-1, D-2026-11-13-3). The pending bundle (created, neither paid nor\n"
+            "\nThe withdrawal side of the peg. The pending bundle (created, neither paid nor\n"
             "failed here) goes to the mainchain once its block is send_depth deep, and only while the mainchain has never\n"
             "seen it. A bundle that fails on the mainchain is never sent again: its withdrawals go back to their owners.\n"
             "shortfall_sats counts mainchain payouts from this sidechain's slot that were not the pending bundle's own\n"
@@ -1794,8 +1825,8 @@ UniValue formatdepositaddress(const JSONRPCRequest& request)
     std::string strAddress = request.params[0].get_str();
     if (strAddress.empty())
         throw JSONRPCError(RPC_MISC_ERROR, "Input is blank!");
-    // Layer-B review wallet M4: the same decode the deposit path uses
-    // (sidechain.cpp), so whatever this returns is an address a deposit can pay.
+    // The same decode the deposit path uses (sidechain.cpp), so whatever this
+    // returns is an address a deposit can pay.
     if (!IsValidDestination(DecodeDestination(strAddress)))
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                            "Not a valid FreeBank address - a deposit to it would be burned with no payout");
@@ -1876,24 +1907,23 @@ static UniValue BillToJSON(const CBill& bill, bool fIncludeBody)
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("id", (uint64_t)bill.nBillID);
     obj.pushKV("bill_id", bill.billID.ToString());
-    // v1.1.1: the face is mg of gold (gram notes), a whole number like every other gram amount; v1.1.0 printed it as
-    // an 8-decimal "amount" (x1e-8). The escrow is sECX.
+    // The face is mg of gold (gram notes), a whole number like every other gram amount. The escrow is sECX.
     obj.pushKV("face_mg", (uint64_t)bill.amount);
     obj.pushKV("escrow", ValueFromAmount(bill.amountEscrow));
     obj.pushKV("status", std::string(1, bill.status));
     obj.pushKV("issued_height", (uint64_t)bill.nIssuedHeight);
     obj.pushKV("maturity_height", (uint64_t)bill.nMaturityHeight);
     obj.pushKV("grace_blocks", (uint64_t)bill.nGraceBlocks);
-    obj.pushKV("ref_house_id", (uint64_t)bill.nRefHouseID);   // Gold B: the house whose 30-day highest ask it repays at
+    obj.pushKV("ref_house_id", (uint64_t)bill.nRefHouseID);   // the house whose 30-day highest ask it repays at
     obj.pushKV("drawer_pubkey", HexStr(bill.vchDrawerPubKey));
     obj.pushKV("acceptor_pubkey", HexStr(bill.vchAcceptorPubKey));
     obj.pushKV("holder_pubkey", HexStr(bill.vchHolderPubKey));
-    // B1: 0 unless a discount house holds this bill in its loan book. Exposed
+    // 0 unless a discount house holds this bill in its loan book. Exposed
     // because the deep-reorg gate byte-compares CBill across nodes, and this is
     // the field that discriminates the canonical-minimal encoding - without it
     // the comparison silently cannot see the one field ops 5-8 move.
     obj.pushKV("owner_house_id", (uint64_t)bill.nOwnerHouseID);
-    obj.pushKV("escrow_house_id", (uint64_t)bill.nEscrowHouseID);   // S1X-25: the failed house whose escrow took it (0: none)
+    obj.pushKV("escrow_house_id", (uint64_t)bill.nEscrowHouseID);   // the failed house whose escrow took it (0: none)
     obj.pushKV("issue_txid", bill.txidIssue.ToString());
     obj.pushKV("escrow_outpoint", bill.outEscrow.hash.ToString() + ":" + itostr(bill.outEscrow.n));
     obj.pushKV("title_outpoint", bill.outTitle.hash.ToString() + ":" + itostr(bill.outTitle.n));
@@ -1952,7 +1982,8 @@ UniValue listloanbook(const JSONRPCRequest& request)
             "  \"face_total\": n,           (numeric) summed face, mg of gold\n"
             "  \"recorded_face\": n,        (numeric) the house's own nLoanBookFace\n"
             "  \"face_matches\": true|false,(boolean) the two agree - the state invariant\n"
-            "  \"wtd_avg_maturity\": n,     (numeric) sum(face*maturity)/sum(face), as a height\n"
+            "  \"wtd_avg_maturity\": n,     (numeric) sum(face*maturity)/sum(face), on the clock (clock blocks; the height\n"
+            "                              on regtest, where the clock is the height)\n"
             "  \"bills\": [ ... ]           (array) the bill records\n"
             "}\n"
             "\nface_total is summed from the BILL records; recorded_face is the counter the\n"
@@ -1992,8 +2023,8 @@ UniValue listloanbook(const JSONRPCRequest& request)
         ret.pushKV("recorded_face", fHave ? house.nLoanBookFace : 0);
         ret.pushKV("face_matches", fHave && house.nLoanBookFace == (uint64_t)amountFace);
         // The book's DURATION, which is the half of match funding a face total
-        // cannot show: sum(face * maturity) / sum(face). Published as a height
-        // so it reads against the tip directly. Derived from the house's own
+        // cannot show: sum(face * maturity) / sum(face), each maturity on the clock
+        // (TermClockMaturity; the height where the clock is the height). Derived from the house's own
         // 128-bit weight, so a divergence from the records shows up as
         // face_matches false rather than as a quietly wrong average.
         if (fHave && house.nLoanBookFace > 0) {
@@ -2038,8 +2069,8 @@ static UniValue HouseToJSON(const CHouse& house)
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("id", (uint64_t)house.nHouseID);
     obj.pushKV("househash", house.houseID.ToString());
-    // v0.2.19 members-only houses: "open", "members" (notes only between members) or "redeem" (notes only between
-    // the house and the holder), fixed at registration; and the member record count
+    // Members-only houses: "open", "members" (notes only between members) or "redeem" (notes only between the house
+    // and the holder), fixed at registration; and the member record count
     obj.pushKV("type", house.IsRedeemOnly() ? "redeem" : house.IsMembersOnly() ? "members" : "open");
     if (house.IsMembersOnly())
         obj.pushKV("member_records", (uint64_t)phousetree->GetHouseMemberCount(house.nHouseID));
@@ -2049,51 +2080,51 @@ static UniValue HouseToJSON(const CHouse& house)
     obj.pushKV("denominationmggold", house.nDenomMgGold);
     obj.pushKV("activeescrow", ValueFromAmount(house.ActiveEscrow()));
     obj.pushKV("mintedunits", house.nMintedUnits);
-    // v0.2.20: the part of mintedunits held as the backing of the house's Chaumian tokens (locked by the mint record,
+    // The part of mintedunits held as the backing of the house's Chaumian tokens (locked by the mint record,
     // released by the burn record). Tokens outstanding can't be redeemed against more than this.
     obj.pushKV("tokenunits", house.nTokenUnits);
-    // v0.2.21 token holders' claim (gettokenclaims has the detail)
+    // Token holders' claim (gettokenclaims has the detail)
     obj.pushKV("tokenclaimed", house.nTokenClaimed);
     obj.pushKV("tokenclaims", (int64_t)house.nTokenClaims);
     obj.pushKV("tokencollected", (int64_t)house.nTokenCollected);
-    // Term-deposit accounting (Phase 3.8): the D in the shared cap N + D <=
-    // lambda*E, and the weighted-average REMAINING term (blocks) of the deposit
-    // book - the market's view of the maturity profile (a full bucketed ladder
-    // lands with the wallet in T-i10). match_funding is the attestation-checked
-    // long-vs-short rule (vacuously true in v1 - no loan book yet).
+    // Term-deposit accounting: the D in the shared capital cap (notes plus
+    // deposits), and the weighted-average REMAINING term (blocks) of the deposit
+    // book - the market's view of the maturity profile. matchfundingok is the
+    // long-vs-short rule a deposit ORIGINATE and a bill DISCOUNT must keep
+    // (HouseMatchFundingOK).
     obj.pushKV("depositunits", house.nDepositUnits);
     obj.pushKV("depositwam", (uint64_t)HouseDepositWAM(house, chainActive.Height() + 1));
     obj.pushKV("matchfundingok", HouseMatchFundingOK(house, chainActive.Height() + 1));
     // Raw weighted-maturity accumulator (Sigma principal*maturity), the two u64
     // words of the 128-bit value. Height-independent house state - the reorg gate
-    // folds these into its canonical signature so a DisconnectBlock undo of a
-    // deposit op is checked byte-exact, not just via the depositunits counter.
+    // folds these into its canonical signature so its byte-compare across nodes
+    // sees the deposit book in full, not just the depositunits counter.
     obj.pushKV("depositwtmathi", house.nDepositWtMatHi);
     obj.pushKV("depositwtmatlo", house.nDepositWtMatLo);
-    // B1 loan book: face value of the bills this house holds, and the same
+    // Loan book: face value of the bills this house holds, and the same
     // 128-bit weighted-maturity accumulator on the ASSET side. These three are
     // exactly what a DISCOUNT / HRETIRE / HCLAIM moves, so the reorg gate folds
     // them into its canonical signature - without them a byte-compare across
-    // nodes cannot see the loan-book half of the undo at all, and (because the
-    // gate's field reader defaults a missing key to 0) would pass GREEN against
-    // a completely broken one.
+    // nodes cannot see the loan book at all, and (because the gate's field
+    // reader defaults a missing key to 0) would pass GREEN against a completely
+    // broken one.
     obj.pushKV("loanbookface", house.nLoanBookFace);
     obj.pushKV("loanwtmathi", house.nLoanWtMatHi);
     obj.pushKV("loanwtmatlo", house.nLoanWtMatLo);
-    // The CUSTODY key. Already load-bearing for redemption; B1 makes it the one
-    // place a discounted bill's title may land (check 14) and the only address
-    // an HRETIRE may pay (check 28). Publishing it is what lets an observer
+    // The CUSTODY key. Load-bearing for redemption, the one place a discounted
+    // bill's title may land, and the only address an HRETIRE may pay.
+    // Publishing it is what lets an observer
     // verify either of those from the chain alone - without it "the title landed
     // on the house's consensus-known key" is unfalsifiable from outside.
     obj.pushKV("redemptiondestpk", HexStr(house.vchRedemptionDestPK));
     obj.pushKV("insolventdepositprincipal", house.nInsolventDepositPrincipal);
-    // The BINDING cap is the min of the two (3.5 D2): capital (lambda*escrow)
-    // and reserve (attested till / rho). Publish all three - the market prices
-    // which constraint is binding.
-    // Gold B (D-2026-11-07-1): the caps are in mg from the house's sECX at its 30-day highest ask, as the issue checks
-    // count them: capital = the ramped escrow capacity (each tranche 1x doubling per 180 clean days to 10x) less the
-    // notes owed by open swaps, less the deposits (the room for notes under it); reserve = attested till / nTillMinBps
-    // less the open swaps; mint = the lower. The binding cap is the mint cap. No rate posted: every cap is 0.
+    // The BINDING cap is the lower of two, capital and reserve. Publish all three - the market prices which
+    // constraint is binding.
+    // The caps are in mg from the house's sECX at its 30-day highest ask, as the issue checks count them
+    // (D-2026-11-07-1): capital = the ramped escrow capacity (each tranche 1x doubling per 180 clean days to 10x)
+    // less the notes owed by open swaps, less the deposits (the room for notes under it); reserve = attested till /
+    // nTillMinBps less the open swaps; mint = the lower. The binding cap is the mint cap. No rate posted: every cap
+    // is 0.
     {
         const int nNext = chainActive.Height() + 1;
         const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nNext);
@@ -2108,12 +2139,10 @@ static UniValue HouseToJSON(const CHouse& house)
         obj.pushKV("capitalcapunits", nCapitalNotes);
         obj.pushKV("reservecapunits", nTillCap);
     }
-    // The attested ratio and the redemption spread it implies (3.5). Published
-    // so a holder can see the cost of the exit BEFORE they take it - the whole
+    // The till ratio and the redemption spread it implies. Published so a
+    // holder can see the cost of the exit BEFORE they take it - the whole
     // deterrent depends on the fee being known ex ante.
-    // v1.1.0: "attestedratiobps" dropped (attested ECX sats over notes in mg: no meaning under gram notes, and no
-    // longer read by any rule).
-    // The spread a redemption owes reads the till (attested sECX at A30, Gold B) against the 2% till floor
+    // The spread a redemption owes reads the till (attested sECX at the 30-day highest ask) against the 2% till floor
     obj.pushKV("tillratiobps", (uint64_t)GoldTillRatioBps(house, chainActive.Height() + 1));
     obj.pushKV("brassagebps", (uint64_t)GoldBrassageBps(house, chainActive.Height() + 1));
 
@@ -2126,14 +2155,14 @@ static UniValue HouseToJSON(const CHouse& house)
         return "unknown";
     };
     obj.pushKV("status", StatusName(house.status));
-    // The consensus-operative status at the current tip (3.4): stressed /
+    // The consensus-operative status at the current tip: stressed /
     // insolvent are usually DERIVED (missed cadence, window expiry), not
     // stored - display must not go stale between transitions and txs.
     {
         const int nTipHeight = chainActive.Height();
         obj.pushKV("effective_status", StatusName(HouseEffectiveStatus(house, nTipHeight)));
-        // The merged three-origin derivation (T-b4) - a hand-rolled copy here
-        // went stale the moment the protest origin landed.
+        // The merged three-origin derivation (HouseStressOrigin), never a
+        // hand-rolled copy here that could miss an origin.
         const uint32_t nStress = HouseStressOrigin(house, nTipHeight);
         const uint32_t nDeadline = house.nLastAttestHeight + HOUSE_ATTEST_MISS_N * HOUSE_ATTEST_CADENCE;
         if (nStress != 0)
@@ -2141,14 +2170,14 @@ static UniValue HouseToJSON(const CHouse& house)
         // A protest-stressed house must show its cause: without these a
         // stressed effective_status with healthy attest numbers is opaque.
         // Shown inert too (protest_open 0, heights set): a protest builder
-        // needs the raw record for its payload priors (T-b5 inert-at-zero).
+        // needs the raw record for its payload priors.
         if (house.ProtestLive() || house.nProtestHeight != 0) {
             obj.pushKV("protest_open", (uint64_t)house.nProtestOpen);
             obj.pushKV("protest_height", (uint64_t)house.nProtestHeight);
             obj.pushKV("protest_demand_height", (uint64_t)house.nProtestDemandHeight);
         }
-        // Gold B (D-2026-11-07-3): the cure a stressed house is running - its length in clock blocks (a fresh cure's
-        // 7 days, or the time a re-armed protest had left) and the first height it is insolvent unless it pays.
+        // The cure a stressed house is running (D-2026-11-07-3): its length in clock blocks (a fresh cure's 7 days, or
+        // the time a re-armed protest had left) and the first height it is insolvent unless it pays.
         if (nStress != 0 && house.nDeferInvokedHeight == 0 && house.status != HOUSE_STATUS_INSOLVENT &&
             house.nNoCureHeight == 0) {
             const uint64_t nWindow = HouseCureWindow(house, nStress);
@@ -2159,9 +2188,9 @@ static UniValue HouseToJSON(const CHouse& house)
             obj.pushKV("cure_left", (uint64_t)house.nCureLeft);
         if (house.nNoCureHeight != 0)
             obj.pushKV("no_cure_height", (uint64_t)house.nNoCureHeight);
-        // One cure per 180 days, counted from the end of the last episode (UR-ext-12 precision 2: nEpisodeEndHeight, the
-        // last protest paid with the house not suspended, or the recovery after it): the first height a new protest
-        // gets a cure. Neither shown while an episode runs or before the first one ends.
+        // One cure per 180 days, counted from the end of the last episode (nEpisodeEndHeight: the last protest paid
+        // with the house not suspended, or the recovery after it): the first height a new protest gets a cure.
+        // Neither shown while an episode runs or before the first one ends.
         if (house.nEpisodeEndHeight != 0) {
             obj.pushKV("episode_end_height", (uint64_t)house.nEpisodeEndHeight);
             obj.pushKV("next_cure_height", (uint64_t)ClockDeadlineHeight(house.nEpisodeEndHeight,
@@ -2170,45 +2199,46 @@ static UniValue HouseToJSON(const CHouse& house)
         obj.pushKV("attest_deadline", (uint64_t)nDeadline);
         obj.pushKV("lastattestheight", (uint64_t)house.nLastAttestHeight);
         obj.pushKV("lastattestreserves", ValueFromAmount(house.amountLastAttestReserves));
-        // Settlement (Phase 3.7 pt2): the per-house cadence stamp + the derived
+        // Settlement: the per-house cadence stamp + the derived
         // par-eligibility the clearing board keys its "par lamp" on.
         obj.pushKV("lastsettleheight", (uint64_t)house.nLastSettleHeight);
         obj.pushKV("pareligible", GoldParEligible(house, chainActive.Height()));
         if (house.nInsolventHeight != 0) {
             obj.pushKV("insolventheight", (uint64_t)house.nInsolventHeight);
             obj.pushKV("insolventunits", house.nInsolventUnits);
-            obj.pushKV("insolvent_sats_per_gram", house.nInsolventSatsPerGram);   // the snapshot's price (R2-int-10)
-            // Always 0 since Gold B (a failed house's pot holds no gold); kept so existing readers, the explorer's
-            // among them, still find it (FB-2d).
+            obj.pushKV("insolvent_sats_per_gram", house.nInsolventSatsPerGram);   // the snapshot's price
+            // Always 0 (a failed house's pot holds no gold); kept so existing readers, the explorer's among them,
+            // still find it.
             obj.pushKV("insolvent_gold_mg", house.nInsolventGoldMg);
             obj.pushKV("insolventpot", ValueFromAmount(house.amountInsolventPot));
         }
-        obj.pushKV("escrowchangeoutputs", (uint64_t)house.vOutEscrowChange.size());
-        obj.pushKV("reservelockoutputs", (uint64_t)house.vOutReserveLock.size());
-        // Option-clause state (3.5; v0.2.18). The suspension counters stay
-        // published: there is no on-chain limit on suspending any more, so the
-        // MARKET is what prices a house that keeps reaching for the clause.
-        // defer_end_height and confidence_dead are gone (no end date, no CD).
+        obj.pushKV("escrowchangeoutputs", house.EscrowListCount(HOUSE_ESCROW_LIST_CHANGE));
+        obj.pushKV("reservelockoutputs", house.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE));
+        // Option-clause state. The suspension counters are published: no rule
+        // limits how often a house suspends (nSuspensionCap bounds how long it
+        // stays suspended: per suspension, or summed over the suspensions of one
+        // protest episode), so the MARKET is what prices a house that keeps
+        // reaching for the clause.
         if (house.nDeferInvokedHeight != 0) {
             obj.pushKV("defer_invoked_height", (uint64_t)house.nDeferInvokedHeight);
             // The silence deadline: the first height at which this suspended
             // house is Insolvent unless it attests before then (missed
             // MISS_N cadences + nDeferSilenceWindow). Moves on every attest.
             obj.pushKV("defer_silence_insolvent_height", (uint64_t)HouseDeferSilenceInsolventHeight(house, chainActive.Height() + 1));
-            // v0.2.28: no suspension outlasts nSuspensionCap; the house is Insolvent at the earlier of the two.
+            // No suspension outlasts nSuspensionCap; the house is Insolvent at the earlier of the two.
             obj.pushKV("defer_cap_insolvent_height", (uint64_t)HouseDeferCapInsolventHeight(house, chainActive.Height() + 1));
             obj.pushKV("defer_insolvent_height", (uint64_t)HouseDeferInsolventHeight(house, chainActive.Height() + 1));
         }
         obj.pushKV("defer_renewals", (uint64_t)house.nDeferRenewals);
         obj.pushKV("defer_activations", (uint64_t)house.nDeferActivations);
-        // v0.2.28 (FAILED_HOUSE_DESIGN.md B, E): a failed house's timeline - when it counts as insolvent, whether its
-        // book has run off (payouts open), when anyone may CLOSE it, and whether it is closed.
+        // A failed house's timeline (FAILED_HOUSE_DESIGN.md B, E): when it counts as insolvent, whether its book has
+        // run off (payouts open), when anyone may CLOSE it, and whether it is closed.
         {
             const uint32_t nE = HouseInsolventSince(house, nTipHeight + 1);
             if (nE != 0) {
                 obj.pushKV("insolvent_since", (uint64_t)nE);
                 obj.pushKV("collection_done", HouseCollectionDone(house, nTipHeight + 1));
-                // TG-2 (D-2026-11-27-1): payouts wait for an empty loan book, at most to the backstop.
+                // Payouts wait for an empty loan book, at most to the backstop (D-2026-11-27-1).
                 const Consensus::Params& cp = Params().GetConsensus();
                 obj.pushKV("collection_window_ends", (uint64_t)ClockDeadlineHeight(nE, cp.nCollectWindow, nTipHeight + 1));
                 obj.pushKV("collection_backstop", (uint64_t)ClockDeadlineHeight(nE, (uint64_t)cp.nCollectWindow +
@@ -2217,13 +2247,13 @@ static UniValue HouseToJSON(const CHouse& house)
             }
             obj.pushKV("closed", HouseClosed(house));
         }
-        // The scheduled rate (bps/yr) on queued and lapsed-B3 demands, as the
+        // The scheduled rate (bps/yr) on queued and lapsed pre-authorised demands, as the
         // NEXT block accrues it (the schedule is per block).
         obj.pushKV("defer_interest_bps", (uint64_t)DeferInterestBpsAt(
             Params().GetConsensus().vDeferInterestSchedule, (uint32_t)std::max(nTipHeight + 1, 0)));
-        // DR-2: the height the most recent episode ended (recovery), 0 if none.
-        // v0.2.18 (Q8): a demanded note paid within the demand window after
-        // this height stops accruing here; otherwise it accrues until paid.
+        // The height the most recent episode ended (recovery), 0 if none.
+        // A demanded note paid within the demand window after this height
+        // stops accruing here; otherwise it accrues until paid.
         obj.pushKV("defer_ended_height", (uint64_t)house.nDeferEndedHeight);
         obj.pushKV("defer_suspended_blocks", (uint64_t)house.DeferSuspendedBlocks(nTipHeight));
     }
@@ -2432,7 +2462,7 @@ static UniValue PoolToJSON(const CPool& pool)
 {
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("pool_id", (uint64_t)pool.nPoolID);
-    obj.pushKV("house_id", (uint64_t)pool.nPoolID);   // v1 invariant: one pool per house
+    obj.pushKV("house_id", (uint64_t)pool.nPoolID);   // invariant: one pool per house
     obj.pushKV("fee_bps", (uint64_t)pool.nFeeBps);
     obj.pushKV("note_reserve", pool.nNoteReserve);
     obj.pushKV("btx_reserve", pool.amountBtxReserve);
@@ -2498,39 +2528,71 @@ UniValue getpool(const JSONRPCRequest& request)
     return PoolToJSON(pool);
 }
 
-/** FB-6 (testing's harness, regtest only): byte-exact state for the reorg-exactness check. */
+/** Regtest only (a test hook): byte-exact state for the reorg-exactness check. */
 UniValue getsidedbhashes(const JSONRPCRequest& request)
 {
-    if (request.fHelp || request.params.size() != 0)
+    if (request.fHelp || request.params.size() > 1)
         throw std::runtime_error(
-            "getsidedbhashes\n"
+            "getsidedbhashes ( mode )\n"
             "\nRegtest only (a test hook): SHA256 over every record of each side database at the tip - the key raw, the\n"
             "value de-obfuscated, in key order, the obfuscation key's own record left out - and over the UTXO set's full\n"
             "coin records (FreeBank tags included). Two nodes at the same state give the same hashes.\n"
+            "\nArguments:\n"
+            "1. mode   (boolean or numeric, optional, default=false) true or 1: also leave out the bill and house databases'\n"
+            "          last-id record while it holds 0. Every reader takes 0 the same as no record, and undoing the block with\n"
+            "          the first bill (or house) writes 0 where a fresh node has no record, so the two give the same hashes.\n"
+            "          2: also leave out the bookkeeping records an earlier build wrote differently, by key prefix: house 'N'\n"
+            "          (the per-block episode-end undo) and 'u', bill 'u' and 'r', pool 'u' (the undo and redo records), units\n"
+            "          'u' (its per-block undo, pruned at -sidedbundodepth). Every other record stays\n"
+            "          byte for byte. 3: every record byte for byte, the last-id records\n"
+            "          and every undo record included, but bill 'r' (the newest block's redo record, present only after a\n"
+            "          connect) left out: one build compared against itself. 4: as 2, and each house record hashed\n"
+            "          as CHouse v15 bytes (lists, partners and tranches inline) however the build stores it, with\n"
+            "          house 'O' and 'P' (the per-outpoint list keys and partner records) left out too. false or 0:\n"
+            "          every record byte for byte.\n"
             "\nResult: {\"height\", \"bestblock\", \"house\": {\"hash\", \"records\"}, \"pool\", \"bill\", \"units\",\n"
-            "         \"asset\", \"sidechain\", \"utxo\": {\"hash\", \"records\"}}\n");
+            "         \"asset\", \"sidechain\", \"utxo\": {\"hash\", \"records\"},\n"
+            "         \"lastid_by_meaning\": true (mode 1, 2 or 4),\n"
+            "         \"mode\": 2, 3 or 4, \"left_out\": {\"house\": {\"prefixes\", \"records\"}, \"pool\", \"bill\", \"units\"}\n"
+            "         (modes 2-4: the prefixes left out of each DB, and how many records they held; mode 3: bill only)}\n");
     if (Params().NetworkIDString() != CBaseChainParams::REGTEST)
         throw JSONRPCError(RPC_MISC_ERROR, "getsidedbhashes is a regtest-only test hook");
-    LOCK(cs_main);   // before the flush: side DBs and the UTXO set from one tip (security 11-11)
+    int nMode = 0;
+    if (!request.params[0].isNull()) {
+        if (request.params[0].isBool())
+            nMode = request.params[0].get_bool() ? 1 : 0;
+        else if (request.params[0].isNum())
+            nMode = request.params[0].get_int();
+        else
+            nMode = -1;
+        if (nMode < 0 || nMode > 4)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "mode must be a boolean, 0, 1, 2, 3 or 4");
+    }
+    LOCK(cs_main);   // before the flush: side DBs and the UTXO set from one tip
     FlushStateToDisk();
+    // Every house's list counts equal its listed keys, checked wherever state is compared (every gate and
+    // reorg-exactness check calls this).
+    std::string strCountError;
+    if (phousetree && !phousetree->CheckEscrowListCounts(strCountError))
+        throw JSONRPCError(RPC_DATABASE_ERROR, "escrow list counts: " + strCountError);
     UniValue o(UniValue::VOBJ);
     o.pushKV("height", chainActive.Height());
     o.pushKV("bestblock", chainActive.Tip()->GetBlockHash().GetHex());
-    const auto add = [&o](const char* name, CDBWrapper* db) {
+    UniValue leftOut(UniValue::VOBJ);
+    for (const SideDBHash& db : HashSideDBs(nMode)) {   // the FBDBH line's own function
         UniValue d(UniValue::VOBJ);
-        if (db) {
-            size_t n = 0;
-            d.pushKV("hash", db->HashAllRecords(n).GetHex());
-            d.pushKV("records", (uint64_t)n);
+        if (db.fOpen) {
+            d.pushKV("hash", db.hash.GetHex());
+            d.pushKV("records", (uint64_t)db.nRecords);
         }
-        o.pushKV(name, d);
-    };
-    add("house", phousetree.get());
-    add("pool", ppooltree.get());
-    add("bill", pbilltree.get());
-    add("units", punitsdb.get());
-    add("asset", passettree.get());
-    add("sidechain", psidechaintree.get());
+        o.pushKV(db.pszName, d);
+        if (*db.pszLeftOut) {
+            UniValue l(UniValue::VOBJ);
+            l.pushKV("prefixes", std::string(db.pszLeftOut));
+            l.pushKV("records", (uint64_t)db.nLeftOut);
+            leftOut.pushKV(db.pszName, l);
+        }
+    }
     {
         std::unique_ptr<CCoinsViewCursor> pcursor(pcoinsdbview->Cursor());
         CSHA256 hasher;
@@ -2552,10 +2614,16 @@ UniValue getsidedbhashes(const JSONRPCRequest& request)
         d.pushKV("records", n);
         o.pushKV("utxo", d);
     }
+    if (nMode == 1 || nMode == 2 || nMode == 4)
+        o.pushKV("lastid_by_meaning", true);
+    if (nMode >= 2) {
+        o.pushKV("mode", nMode);
+        o.pushKV("left_out", leftOut);
+    }
     return o;
 }
 
-/** FB-6 (testing's harness, regtest only): chain-wide per-house sums, for a conservation check without a closed world. */
+/** Regtest only (a test hook): chain-wide per-house sums, for a conservation check without a closed world. */
 UniValue getcreditaudit(const JSONRPCRequest& request)
 {
     if (request.fHelp || request.params.size() != 0)
@@ -2564,7 +2632,7 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
             "\nRegtest only (a test hook): per house, what its records say (minted units, deposit units) beside what the\n"
             "UTXO set holds (note units in note coins, demanded among them; escrow coins' value; deposit receipts'\n"
             "principal), and per pool its escrow coins' value. Read from the flushed UTXO set at the tip.\n"
-            "\nStage 0 D/E (security's invariants, FB-6 asserts each pair equal after every block): protest_open beside\n"
+            "\nEach pair below must be equal after every block (the random-operation harness asserts it): protest_open beside\n"
             "protested_utxo (marked note coins + protested deposit receipts in the UTXO set + protested open swaps);\n"
             "loan_book_face beside book_face_bills (face of the bills it holds); escrow_listed_sats (the outpoints the record\n"
             "lists: every pledge, the escrow change, the reserve locks) beside escrow_sats (the\n"
@@ -2578,7 +2646,7 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
             "         \"pools\": [{\"id\", \"lp_units_utxo\", \"lp_supply\", \"lp_min_locked\", \"escrow_sats\"}]}\n");
     if (Params().NetworkIDString() != CBaseChainParams::REGTEST)
         throw JSONRPCError(RPC_MISC_ERROR, "getcreditaudit is a regtest-only test hook");
-    LOCK(cs_main);   // before the flush: side DBs and the UTXO set from one tip (security 11-11)
+    LOCK(cs_main);   // before the flush: side DBs and the UTXO set from one tip
     FlushStateToDisk();
     struct Sums { uint64_t nNotes = 0, nDemanded = 0, nDeposit = 0; CAmount nEscrow = 0; uint64_t nProtested = 0;
                   unsigned __int128 nWtMat = 0; };
@@ -2598,17 +2666,18 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
                 if (coin.nDemandHeight != 0)
                     mapSums[coin.nHouseID].nDemanded += coin.nNoteUnits;
                 if (NoteDemandIsProtested(coin.nDemandHeight))
-                    mapSums[coin.nHouseID].nProtested++;   // the counter is per marked coin (D-v)
+                    mapSums[coin.nHouseID].nProtested++;   // the counter is per marked coin
             }
             if (coin.fHouseEscrow) {
                 mapSums[coin.nHouseID].nEscrow += coin.out.nValue;
                 COutPoint key;
                 if (pcursor->GetKey(key))
-                    mapEscrowCoins[coin.nHouseID][key] = coin.out.nValue;   // Stage 0 D/E: the pair by outpoint
+                    mapEscrowCoins[coin.nHouseID][key] = coin.out.nValue;   // for the set comparison by outpoint
             }
             if (coin.fDeposit) {
                 mapSums[coin.nHouseID].nDeposit += coin.nDepositPrincipal;
-                mapSums[coin.nHouseID].nWtMat += (unsigned __int128)coin.nDepositPrincipal * coin.nDepositMaturityHeight;
+                mapSums[coin.nHouseID].nWtMat += (unsigned __int128)coin.nDepositPrincipal *
+                                                 TermClockMaturity(coin.nDepositOriginationHeight, coin.nDepositMaturityHeight);
                 if (NoteDemandIsProtested(coin.nDemandHeight))
                     mapSums[coin.nHouseID].nProtested++;   // one per protested receipt
             }
@@ -2620,7 +2689,7 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
                 mapPool[coin.nHouseID].nLpUnits += coin.nLpUnits;
         }
     }
-    // Stage 0 D/E: the book from the bills, the swaps from their records, both from the flushed DBs.
+    // The book from the bills, the swaps from their records, both from the flushed DBs.
     std::map<uint32_t, uint64_t> mapBookFace;
     for (const CBill& bill : pbilltree->GetBills())
         if (bill.nOwnerHouseID != 0)
@@ -2665,21 +2734,23 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
         h.pushKV("demanded_units_utxo", s.nDemanded);
         h.pushKV("escrow_sats", s.nEscrow);
         h.pushKV("deposit_principal_utxo", s.nDeposit);
-        // Stage 0 D/E pairs (FB-6: each equal after every block).
+        // The invariant pairs (the harness asserts each equal after every block).
         h.pushKV("protest_open", (uint64_t)house.nProtestOpen);
         h.pushKV("protested_utxo", s.nProtested + mapProtestedSwaps[house.nHouseID]);
         h.pushKV("loan_book_face", (uint64_t)house.nLoanBookFace);
         h.pushKV("book_face_bills", mapBookFace[house.nHouseID]);
-        // Stage 0 D/E (testing 11-26, security: set equality by outpoint): what the record lists - every partner's pledge
-        // outpoints (active and tail), the escrow change and the reserve locks - against the house's escrow-tagged coins.
-        // escrow_listed_sats sums the listed outpoints the UTXO set holds tagged; the two counts are the coins in one set
-        // and not the other (FB-6 asserts both 0).
+        // Set equality by outpoint: what the record lists - every partner's pledge outpoints (active and tail), the
+        // escrow change and the reserve locks - against the house's escrow-tagged coins. escrow_listed_sats sums the
+        // listed outpoints the UTXO set holds tagged; the two counts are the coins in one set and not the other (the
+        // harness asserts both 0).
         {
             std::set<COutPoint> setListed;
             for (const HousePartner& p : house.vPartner)
                 setListed.insert(p.vOutPledge.begin(), p.vOutPledge.end());
-            setListed.insert(house.vOutEscrowChange.begin(), house.vOutEscrowChange.end());
-            setListed.insert(house.vOutReserveLock.begin(), house.vOutReserveLock.end());
+            for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++) {
+                const std::vector<COutPoint> vList = house.EscrowListLoad(nList);   // the whole-set loader
+                setListed.insert(vList.begin(), vList.end());
+            }
             const std::map<COutPoint, CAmount>& tagged = mapEscrowCoins[house.nHouseID];
             CAmount nListedSats = 0;
             uint64_t nListedUntagged = 0, nTaggedUnlisted = 0;
@@ -2704,8 +2775,8 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
         h.pushKV("pending_swaps_records_mg", mapPendingRec[house.nHouseID]);
         h.pushKV("live_shortfall_mg", HouseLiveShortfallMg(unitsAudit, house.nHouseID, nClockNext, nLapseClock));
         h.pushKV("live_shortfall_records_mg", mapShortRec[house.nHouseID]);
-        // Stage 0 D/E (d) (security's invariant; testing's FB-6): the issue checks' own numbers at the tip, after the tip
-        // block - what CapitalCapUnits and TillCapUnits compare. FB-6 asserts capital_owed_mg <= capital_capacity_mg and
+        // The issue checks' own numbers at the tip, after the tip block - what CapitalCapUnits and TillCapUnits
+        // compare. The harness asserts capital_owed_mg <= capital_capacity_mg and
         // till_owed_mg <= till_cap_gross_mg at any block holding a MINT, DISCOUNT, ORIGINATE, EXIT, RECLAIM or SWAP of
         // the house (rate moves may push a house over passively; that is allowed). The till here is the attested one;
         // a MINT or DISCOUNT proves its own.
@@ -2752,7 +2823,7 @@ static const CRPCCommand commands[] =
 { //  category              name                        actor (function)           argNames
   //  --------------------- ------------------------    -----------------------    ----------
     { "control",            "getmemoryinfo",            &getmemoryinfo,            {"mode"} },
-    { "hidden",             "getsidedbhashes",          &getsidedbhashes,          {} },
+    { "hidden",             "getsidedbhashes",          &getsidedbhashes,          {"mode"} },
     { "hidden",             "getcreditaudit",           &getcreditaudit,           {} },
     { "control",            "logging",                  &logging,                  {"include", "exclude"}},
     { "util",               "validateaddress",          &validateaddress,          {"address"} }, /* uses wallet if enabled */

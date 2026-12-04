@@ -23,8 +23,8 @@ std::string Encode(const std::string& hrp, const std::vector<uint8_t>& values);
  *
  *  CONSENSUS-FROZEN (FreeBank): withdrawal destinations are decoded with this
  *  function (via DecodeDestination(..., fMainchain=true)) when a withdrawal
- *  bundle is built and verified, and v0.2.13+ stores bech32 withdrawal
- *  destinations as BIP173-checksummed "carrier" strings (mainchainaddress.h).
+ *  bundle is built and verified, and bech32 withdrawal destinations are
+ *  stored as BIP173-checksummed "carrier" strings (mainchainaddress.h).
  *  Never upgrade this function to BIP350 or otherwise change what it accepts:
  *  stored rows would stop decoding and the chain would split. Use DecodeEx /
  *  EncodeM below for BIP350 (bech32m) work. */
@@ -48,8 +48,8 @@ struct DecodeResult {
 };
 
 /** Decode a bech32 OR bech32m string and report which checksum it carries.
- *  Same syntax rules as Decode (<= 90 chars, no mixed case, charset). Additive:
- *  Decode above is unchanged. Port of Core 0.21's bech32::Decode. */
+ *  Same syntax rules as Decode (<= 90 chars, no mixed case, charset). Decode
+ *  above stays BIP173-only. Port of Core 0.21's bech32::Decode. */
 DecodeResult DecodeEx(const std::string& str);
 
 } // namespace bech32

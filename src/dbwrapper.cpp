@@ -13,6 +13,7 @@
 #include <memenv.h>
 #include <stdint.h>
 #include <algorithm>
+#include <atomic>
 
 class CBitcoinLevelDBLogger : public leveldb::Logger {
 public:
@@ -140,8 +141,18 @@ CDBWrapper::CDBWrapper(const fs::path& path, size_t nCacheSize, bool fMemory, bo
     LogPrintf("Using obfuscation key for %s: %s\n", path.string(), HexStr(obfuscate_key));
 }
 
+CDBWrapper::CDBWrapper(CDBWrapper& root, char chNamespace)
+    : penv(nullptr), options(root.options), readoptions(root.readoptions), iteroptions(root.iteroptions),
+      writeoptions(root.writeoptions), syncoptions(root.syncoptions), pdb(root.pdb), m_strNS(1, chNamespace),
+      m_fOwnsDB(false), m_pRoot(&root), obfuscate_key(root.obfuscate_key)
+{
+    assert(root.m_strNS.empty() && root.m_fOwnsDB);
+}
+
 CDBWrapper::~CDBWrapper()
 {
+    if (!m_fOwnsDB)
+        return;   // a view: the root owns pdb and the options' objects
     delete pdb;
     pdb = nullptr;
     delete options.filter_policy;
@@ -156,8 +167,40 @@ CDBWrapper::~CDBWrapper()
 
 bool CDBWrapper::WriteBatch(CDBBatch& batch, bool fSync)
 {
+    if (m_fNoOwnCommit) {
+        LogPrintf("CDBWrapper::WriteBatch: refused: a side DB view (namespace 0x%02x) commits only through its root, in "
+                  "the block's batch or by name (refactor 2)\n", m_strNS.empty() ? 0 : (unsigned char)m_strNS[0]);
+        return false;
+    }
+    assert(batch.parent.pdb == pdb);   // a batch commits only to its own LevelDB
     leveldb::Status status = pdb->Write(fSync ? syncoptions : writeoptions, &batch.batch);
     dbwrapper_private::HandleError(status);
+    return true;
+}
+
+// Refactor 2: how many block batches on the shared side DB are open (ConnectBlock holds cs_main, so 0 or 1).
+static std::atomic<int> g_nSideDBBlockBatchesOpen{0};
+
+SideDBBlockBatch::SideDBBlockBatch(const CDBWrapper& root) : UndoRecordingBatch(root) { ++g_nSideDBBlockBatchesOpen; }
+SideDBBlockBatch::~SideDBBlockBatch() { --g_nSideDBBlockBatchesOpen; }
+
+bool CommitSideDBBlockWrites(CDBWrapper& db, CDBBatch& batch, bool fSync)
+{
+    CDBWrapper& target = db.m_pRoot ? *db.m_pRoot : db;
+    return target.WriteBatch(batch, fSync);
+}
+
+bool CommitSideDBOutsideBlock(CDBWrapper& db, CDBBatch& batch, const char* pszName, bool fSync)
+{
+    if (g_nSideDBBlockBatchesOpen > 0) {
+        LogPrintf("CommitSideDBOutsideBlock: %s refused: a block's side DB batch is open, and every side DB write in its "
+                  "window goes in that batch\n", pszName);
+        return false;
+    }
+    CDBWrapper& target = db.m_pRoot ? *db.m_pRoot : db;
+    if (!target.WriteBatch(batch, fSync))
+        return false;
+    db.OnBatchCommitted();
     return true;
 }
 
@@ -188,9 +231,31 @@ bool CDBWrapper::IsEmpty()
     return !(it->Valid());
 }
 
+CDBIterator::CDBIterator(const CDBWrapper &_parent, leveldb::Iterator *_piter) :
+    parent(_parent), piter(_piter), m_strNS(_parent.m_strNS) { }
 CDBIterator::~CDBIterator() { delete piter; }
-bool CDBIterator::Valid() const { return piter->Valid(); }
-void CDBIterator::SeekToFirst() { piter->SeekToFirst(); }
+bool CDBIterator::Valid() const
+{
+    return piter->Valid() && (m_strNS.empty() || piter->key().starts_with(leveldb::Slice(m_strNS)));
+}
+void CDBIterator::SeekToFirst()
+{
+    if (m_strNS.empty())
+        piter->SeekToFirst();
+    else
+        piter->Seek(leveldb::Slice(m_strNS));
+}
+
+CDBBatch::CDBBatch(const CDBWrapper &_parent) : parent(_parent), m_strBaseNS(_parent.m_strNS),
+    m_strNS(_parent.m_strNS), ssKey(SER_DISK, CLIENT_VERSION), ssValue(SER_DISK, CLIENT_VERSION),
+    size_estimate(0) { }
+
+void CDBBatch::SetView(const CDBWrapper& view)
+{
+    assert(view.pdb == parent.pdb && view.m_strNS.compare(0, m_strBaseNS.size(), m_strBaseNS) == 0);
+    assert(view.obfuscate_key == parent.obfuscate_key);
+    m_strNS = view.m_strNS;
+}
 void CDBIterator::Next() { piter->Next(); }
 
 namespace dbwrapper_private {
@@ -216,9 +281,52 @@ const std::vector<unsigned char>& GetObfuscateKey(const CDBWrapper &w)
 
 } // namespace dbwrapper_private
 
-uint256 CDBWrapper::HashAllRecords(size_t& nCount)
+bool CDBWrapper::ReadSerialized(const std::string& strKey, std::string& strValue) const
+{
+    const std::string strFull = m_strNS + strKey;
+    leveldb::Slice slKey(strFull.data(), strFull.size());
+    std::string strRaw;
+    leveldb::Status status = pdb->Get(readoptions, slKey, &strRaw);
+    if (!status.ok()) {
+        if (status.IsNotFound())
+            return false;
+        LogPrintf("LevelDB read failure: %s\n", status.ToString());
+        dbwrapper_private::HandleError(status);
+    }
+    CDataStream ssValue(strRaw.data(), strRaw.data() + strRaw.size(), SER_DISK, CLIENT_VERSION);
+    ssValue.Xor(obfuscate_key);
+    strValue.assign(ssValue.begin(), ssValue.end());
+    return true;
+}
+
+bool UndoRecordingBatch::AddUndoRecord(char chUndoPrefix, const uint256& hashBlock, const std::set<std::string>& setLeftOut)
+{
+    if (m_fAdded)
+        return false;
+    SideDBBlockUndo undo;
+    for (const auto& kv : m_mapTouched) {
+        const std::string& strKey = kv.first;
+        if (!strKey.empty() && strKey[0] == chUndoPrefix)
+            return false;   // a block's effects may never write over an undo record
+        if (setLeftOut.count(strKey))
+            continue;
+        SideDBBlockUndo::Before b;
+        b.strKey = strKey;
+        b.fPresent = m_db.ReadSerialized(strKey, b.strValue);
+        undo.vBefore.push_back(std::move(b));
+    }
+    m_fAdded = true;
+    pmapTouched = nullptr;   // nothing after the record is noted: the record itself, the prune erase
+    Write(std::make_pair(chUndoPrefix, hashBlock), undo);
+    return true;
+}
+
+uint256 CDBWrapper::HashAllRecords(size_t& nCount, const std::pair<std::string, std::string>* pSkipRecord,
+                                   const std::string& strSkipPrefixes, size_t* pnSkipped)
 {
     nCount = 0;
+    if (pnSkipped)
+        *pnSkipped = 0;
     CDataStream ssObfuscateKey(SER_DISK, CLIENT_VERSION);
     ssObfuscateKey << OBFUSCATE_KEY_KEY;
     const std::string strSkip(ssObfuscateKey.begin(), ssObfuscateKey.end());
@@ -229,6 +337,13 @@ uint256 CDBWrapper::HashAllRecords(size_t& nCount)
         pcursor->GetRawKeyValue(strKey, strValue);
         if (strKey == strSkip)
             continue;
+        if (pSkipRecord && strKey == pSkipRecord->first && strValue == pSkipRecord->second)
+            continue;
+        if (!strKey.empty() && strSkipPrefixes.find(strKey[0]) != std::string::npos) {
+            if (pnSkipped)
+                ++*pnSkipped;
+            continue;
+        }
         const uint64_t nKey = strKey.size(), nValue = strValue.size();
         hasher.Write((const unsigned char*)&nKey, sizeof(nKey));
         hasher.Write((const unsigned char*)strKey.data(), strKey.size());

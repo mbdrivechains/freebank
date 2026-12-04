@@ -186,3 +186,15 @@ It will do the following automatically:
 - add missing translations to the build system (TODO)
 
 See doc/translation-process.md for more information.
+
+token-stream.py
+===============
+
+Proves a comments-only change: the C/C++ token stream of every file (comments and whitespace left out, trigraphs and
+line splices applied first, as the compiler does) is the same in two git revisions. It also refuses any new line that
+ends a comment in a backslash or holds a trigraph.
+
+```
+contrib/devtools/token-stream.py compare <old> <new> [pathspec...]   # default pathspec: src
+contrib/devtools/token-stream.py selftest
+```

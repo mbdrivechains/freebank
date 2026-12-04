@@ -100,90 +100,29 @@ void AddCoins(CCoinsViewCache& cache, const CTransaction &tx, int nHeight, const
         // take this branch.
         bool fBillTx = tx.nVersion == TRANSACTION_BILL_VERSION && nBillID != 0;
 
-        // House transactions tag pledge escrow outputs: REGISTER posts one per
-        // partner at vout[0..N-1] (N from the payload), TOPUP / ADMIT at
-        // vout[0]. House txs cannot spend asset-colored inputs
-        // (bad-house-colored-input), so they always take this branch.
+        // House transactions tag escrow outputs, which ones from the shared payload-pure rule (IsHouseEscrowOutput:
+        // REGISTER's pledges at vout[0..N-1], the escrow output of TOPUP, ADMIT, DEFER and ESCROW_MERGE at vout[0]).
+        // House txs cannot spend asset-colored inputs (bad-house-colored-input), so they always take this branch.
         bool fHouseTx = tx.nVersion == TRANSACTION_HOUSE_VERSION && nHouseID != 0;
-        size_t nHousePledges = 0;
-        if (fHouseTx && IsHouseRegisterOp(tx.nHouseOp)) {
-            HouseRegister reg;
-            uint8_t nFlags = 0;
-            if (DecodeHouseRegisterAny(tx, reg, nFlags))
-                nHousePledges = reg.vPartnerPubKey.size();
-        }
 
         // Note transactions tag their outputs via the shared payload-pure
         // tagger (ApplyNoteCoinTags, below): no threaded id, so connect ==
         // rollforward == the mempool view.
 
-        // Term-deposit receipts (Phase 3.8) self-tag from the payload, exactly
-        // like notes - no threaded dense id, so connect == rollforward. ORIGINATE
-        // stamps origination = THIS block's height across the whole batch;
-        // TRANSFER carries the payload's origination (== the spent receipt's,
+        // Term-deposit receipts self-tag from the payload, exactly like notes (the shared ApplyDepositCoinTags, below) -
+        // no threaded dense id, so connect == rollforward == the mempool view. ORIGINATE stamps origination = THIS
+        // block's height across the whole batch; TRANSFER carries the payload's origination (== the spent receipt's,
         // enforced by tx_verify) so the receipt keeps its birth height and clock.
-        bool fDepositTx = tx.nVersion == TRANSACTION_DEPOSIT_VERSION;
-        uint32_t nDepHouse = 0;
-        std::vector<uint64_t> vDepPrincipal;
-        std::vector<uint32_t> vDepRate, vDepMaturity;
-        uint32_t nDepOrigination = 0;
-        bool fDepEscrowChange = false;
-        uint32_t nDepEscrowHouse = 0;
-        uint32_t nDepDemandTag = 0;   // v0.2.29: DEMAND / PROTEST re-issue the receipt with a demand tag
-        if (fDepositTx) {
-            if (tx.nDepositOp == DEPOSIT_OP_ORIGINATE) {
-                DepositOriginate o;
-                if (DecodeDepositPayload(tx.vchDepositPayload, o)) {
-                    nDepHouse = o.nHouseID; vDepPrincipal = o.vPrincipal;
-                    vDepRate = o.vRateBps; vDepMaturity = o.vMaturityHeight;
-                    nDepOrigination = (uint32_t)nHeight;
-                }
-            } else if (tx.nDepositOp == DEPOSIT_OP_TRANSFER) {
-                DepositTransfer x;
-                if (DecodeDepositPayload(tx.vchDepositPayload, x)) {
-                    nDepHouse = x.nHouseID;
-                    vDepPrincipal.push_back(x.nPrincipal);
-                    vDepRate.push_back(x.nRateBps);
-                    vDepMaturity.push_back(x.nMaturityHeight);
-                    nDepOrigination = x.nOriginationHeight;
-                }
-            } else if (tx.nDepositOp == DEPOSIT_OP_CLAIM) {
-                DepositClaim c;
-                if (DecodeDepositPayload(tx.vchDepositPayload, c) && c.fEscrowChange) {
-                    fDepEscrowChange = true;
-                    nDepEscrowHouse = c.nHouseID;
-                }
-            } else if (tx.nDepositOp == DEPOSIT_OP_DEMAND) {
-                // v0.2.29: vout[0] is the receipt, now in custody, stamped with this height and the pre-auth bit.
-                DepositDemand d;
-                if (DecodeDepositPayload(tx.vchDepositPayload, d)) {
-                    nDepHouse = d.nHouseID;
-                    vDepPrincipal.push_back(d.nPrincipal);
-                    vDepRate.push_back(d.nRateBps);
-                    vDepMaturity.push_back(d.nMaturityHeight);
-                    nDepOrigination = d.nOriginationHeight;
-                    nDepDemandTag = NoteDemandTag((uint32_t)nHeight, NOTE_DEMAND_MODE_PREAUTH);
-                }
-            } else if (tx.nDepositOp == DEPOSIT_OP_PROTEST) {
-                // v0.2.29: the same receipt re-issued with the protested bit on its (payload-pinned) demand tag.
-                DepositProtest pr;
-                if (DecodeDepositPayload(tx.vchDepositPayload, pr)) {
-                    nDepHouse = pr.nHouseID;
-                    vDepPrincipal.push_back(pr.nPrincipal);
-                    vDepRate.push_back(pr.nRateBps);
-                    vDepMaturity.push_back(pr.nMaturityHeight);
-                    nDepOrigination = pr.nOriginationHeight;
-                    nDepDemandTag = pr.nDemandTag | NOTE_DEMAND_PROTESTED_BIT;
-                }
-            }
-        }
 
-        // MM-2 (D-2026-11-11-3): the bill and note taggers decode the op's payload once for the whole transaction, not
-        // once per output (outputs x payload was the cost: thousands of plain outputs on a valid note op). Same tags.
+        // (D-2026-11-11-3) The bill, note, house and deposit taggers decode the op's payload once for the whole
+        // transaction, not once per output (that would cost outputs x payload: thousands of plain outputs on a valid
+        // note op). Same tags.
         BillTagCache billTagCache;
         NoteTagCache noteTagCache;
+        HouseTagCache houseTagCache;
+        DepositTagCache depositTagCache;
         for (size_t i = 0; i < tx.vout.size(); ++i) {
-            // Asset colour (v0.2.18): decided by ComputeAssetTags; an asset tx is
+            // Asset colour: decided by ComputeAssetTags; an asset tx is
             // a genesis or a plain-version transfer, so no tagger below applies
             // to it (coloured inputs are refused in every FreeBank op version).
             const uint8_t nAssetOut = assetTags.Get(i);
@@ -204,34 +143,18 @@ void AddCoins(CCoinsViewCache& cache, const CTransaction &tx, int nHeight, const
                     coin.nBillID = nBillID;
             }
 
-            if (fHouseTx) {
-                if (IsHouseRegisterOp(tx.nHouseOp) && i < nHousePledges)
-                    coin.SetHouseEscrow(nHouseID);
-                else if ((tx.nHouseOp == HOUSE_OP_TOPUP || tx.nHouseOp == HOUSE_OP_ADMIT) && i == 0)
-                    coin.SetHouseEscrow(nHouseID);
-                // The till locked at DEFER (3.5 D11) is escrow custody too.
-                else if (tx.nHouseOp == HOUSE_OP_DEFER && i == 0)
-                    coin.SetHouseEscrow(nHouseID);
-                // S1X-18: the merged coin is escrow of the same house, on the same list.
-                else if (tx.nHouseOp == HOUSE_OP_ESCROW_MERGE && i == 0)
-                    coin.SetHouseEscrow(nHouseID);
-            }
+            if (fHouseTx && IsHouseEscrowOutput(tx, i, &houseTagCache))
+                coin.SetHouseEscrow(nHouseID);
 
             ApplyNoteCoinTags(tx, i, coin, true /* fConnected */, (uint32_t)nHeight, &noteTagCache);
 
-            if (fDepositTx && nDepHouse != 0 && i < vDepPrincipal.size()) {
-                coin.SetDeposit(nDepHouse, vDepPrincipal[i], vDepRate[i], vDepMaturity[i], nDepOrigination);
-                coin.nDemandHeight = nDepDemandTag;   // 0 except a v0.2.29 DEMAND / PROTEST re-issue
-            }
+            ApplyDepositCoinTags(tx, i, coin, true /* fConnected */, (uint32_t)nHeight, &depositTagCache);
 
-            if (fDepositTx && fDepEscrowChange && i == 1)
-                coin.SetHouseEscrow(nDepEscrowHouse);
-
-            // Pool outputs (Phase 3.7) self-tag from the payload via the single
+            // Pool outputs self-tag from the payload via the single
             // shared tagger - connect == rollforward == mempool by construction.
             ApplyPoolCoinTags(tx, i, coin);
 
-            // Issued-token units (gram-notes release) self-tag from the annex, the same way.
+            // Issued-token units self-tag from the annex, the same way.
             ApplyIssuedCoinTags(tx, i, coin);
             // A token pool op's custody pair (vout[0] token, vout[1] sats; the shape check pinned the script) is
             // escrow: the pool script is anyone-can-spend, the custody tag its protection.

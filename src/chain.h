@@ -160,6 +160,11 @@ enum BlockStatus: uint32_t {
     BLOCK_FAILED_MASK        =   BLOCK_FAILED_VALID | BLOCK_FAILED_CHILD,
 
     BLOCK_OPT_WITNESS       =   128, //!< block data in blk*.data was received with a witness-enforcing client
+
+    //! FreeBank (CR1-11): with BLOCK_FAILED_VALID, failed only because its L1 anchor was orphaned (HandleMainchainReorg).
+    //! Saved with the index, so after a restart a header on it still scores nothing and the mark still clears if the L1
+    //! flips back. Cleared with the failure flags, and by a real invalidity (InvalidBlockFound).
+    BLOCK_FAILED_ORPHAN_L1  =   256,
 };
 
 /** The block chain is a tree shaped structure starting with the
@@ -212,13 +217,14 @@ public:
     uint256 hashMainBlock;
     uint256 hashWithdrawalBundle;
 
-    //! D-3: the deposit-CTIP baseline as of this block - the GetID() of the
+    //! The deposit-CTIP baseline as of this block - the GetID() of the
     //! last sidechain deposit in this block's chain (null = none yet). Unlike
     //! hashWithdrawalBundle this is DERIVED state, not header data: set when
     //! the block connects (own last deposit, else inherited from pprev), so
     //! DisconnectBlock can restore DB_LAST_SIDECHAIN_DEPOSIT from pprev's
     //! value. Recomputed for every block by -reindex; entries written by a
-    //! pre-D-3 binary carry null (the disk-format gate forces the reindex).
+    //! binary from before this field carry null (the disk-format gate forces
+    //! the reindex).
     uint256 hashLastDeposit;
 
     //! (memory only) Sequential id assigned to distinguish order in which blocks are received.
@@ -411,10 +417,10 @@ public:
         READWRITE(nTime);
         READWRITE(hashMainBlock);
         READWRITE(hashWithdrawalBundle);
-        // D-3 deposit-CTIP baseline. Appending here grew the block-index
-        // entry format: FREEBANK_DISK_FORMAT_VERSION was bumped with it, so
-        // the startup gate refuses pre-D-3 datadirs and -reindex rebuilds
-        // (and back-fills this field for) every entry.
+        // The deposit-CTIP baseline, appended to the block-index entry format
+        // (FREEBANK_DISK_FORMAT_VERSION v2): the startup gate refuses a
+        // datadir from before it, and -reindex rebuilds (and back-fills this
+        // field for) every entry.
         READWRITE(hashLastDeposit);
     }
 

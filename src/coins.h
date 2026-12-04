@@ -36,25 +36,37 @@
 //! (disk_record_format_pin) fail if you do not. Bumping forces every existing
 //! datadir to -reindex on upgrade; that is the intended cost, not a regression.
 //!
-//! v2 (D-3): CDiskBlockIndex grew hashLastDeposit (chain.h) - a block-index
+//! v2: CDiskBlockIndex grew hashLastDeposit (chain.h) - a block-index
 //! entry format change, same positional-append hazard as the records above.
 //! The forced -reindex also BACK-FILLS the new field for historical blocks,
 //! which is what makes the deposit-CTIP reorg revert correct for them.
 //!
-//! v3 (v0.2.18, D-2026-10-03-1): a coloured coin carries its asset's full
+//! v3 (D-2026-10-03-1): a coloured coin carries its asset's full
 //! genesis txid (uint256 assetID, written only when a colour flag is set) in
 //! both the coin and the undo record, replacing the uint32 counter id.
 //!
-//! v4 (gram-notes release, docs-local/GOLD_USD_SCOPE.md): issued-token coins
+//! v4 (docs-local/GOLD_USD_SCOPE.md): issued-token coins
 //! (fIssued; assetID = the token's id, nIssuedUnits, nIssuedFrozen), appended
 //! last in both records, the rest written only when fIssued is set.
 //!
-//! v5 (S5X-2, switch-on; security's S5X-2c 11-19): no record changed. The BMM
-//! bid now commits to the header, and a datadir from before it holds blocks
-//! whose bids no longer verify; nothing at load re-checks them (VerifyDB runs
-//! without the BMM check). The bump forces -reindex, where LoadBMMCache drops
-//! the pre-S5X-2 verified-BMM entries and every bid is checked again.
-static const int FREEBANK_DISK_FORMAT_VERSION = 5;
+//! v5: no record changed. The BMM bid commits to the header (BMMCommitment),
+//! and a datadir written before it did holds blocks whose bids don't verify;
+//! nothing at load re-checks them (VerifyDB runs without the BMM check). The
+//! bump forces -reindex, where LoadBMMCache drops the verified-BMM entries
+//! written before it (BMM_CACHE_S5X2_MIN_VERSION) and every bid is checked
+//! again.
+//!
+//! v6 (the snapshot undo): HouseDB, BillDB and PoolDB hold one
+//! undo record ('u' + block hash) per connected block. A datadir from before
+//! has none for the blocks it connected, and once disconnect reads them it
+//! would have nothing to undo those blocks from; the bump forces -reindex, and
+//! only one undo style is ever read. No coin or index record changed.
+//!
+//! v7: HouseDB lists each escrow outpoint as its own key and splits the house record from its partner record (house
+//! record v16). A record from before can't be read, and LevelDB's read swallows the throw, so a format-6 datadir
+//! would start with every house unknown; the bump refuses it at load.
+//! No coin or index record changed.
+static const int FREEBANK_DISK_FORMAT_VERSION = 7;
 
 /**
  * A UTXO entry.
@@ -81,7 +93,7 @@ public:
     //! Is this an asset's control coin (carries no units)?
     bool fBitAssetControl;
 
-    //! v0.2.18 (D-2026-10-03-1): the asset's identity, its genesis txid, in
+    //! (D-2026-10-03-1) The asset's identity, its genesis txid, in
     //! full - a truncated id can be ground to collide with a real asset's.
     //! Null on a plain coin. Serialized only when a colour flag is set.
     uint256 assetID;
@@ -106,14 +118,14 @@ public:
 
     uint64_t nNoteUnits;
 
-    //! Height at which the holder DEMANDED payment of this note (Phase 3.5
-    //! option clause). 0 = not demanded. Interest accrues from this height -
+    //! Height at which the holder DEMANDED payment of this note (the option
+    //! clause). 0 = not demanded. Interest accrues from this height -
     //! the historical rule is "5% per annum from the date of demand" - and the
     //! clock survives a TRANSFER, so a queued holder who needs out early can
     //! sell at a market discount instead of being trapped.
     uint32_t nDemandHeight;
 
-    //! Is this a term-deposit receipt (Phase 3.8) output? Reuses nHouseID for the
+    //! Is this a term-deposit receipt output? Reuses nHouseID for the
     //! house; the immutable receipt terms ride alongside (the coin's nValue is
     //! dust - the claim is principal + accrued, not base value).
     bool fDeposit;
@@ -122,7 +134,7 @@ public:
     uint32_t nDepositMaturityHeight;
     uint32_t nDepositOriginationHeight;
 
-    //! Is this a pool escrow output (Phase 3.7 AMM)? Reuses nHouseID for the
+    //! Is this a pool escrow output (AMM)? Reuses nHouseID for the
     //! pool (nPoolID == nHouseID, one pool per house). The note-side custody
     //! coin is DUAL-tagged fNote + fPoolEscrow (its units stay a real
     //! outstanding liability); the BTX-side coin carries the sats reserve.
@@ -133,12 +145,13 @@ public:
     bool fLpShare;
     uint64_t nLpUnits;
 
-    //! Is this a gold-oracle submitter bond escrow output (Phase G-1)? The
-    //! coin carries no id - the registered pubkey is IN the bond script, so
-    //! the spend gate pins ownership by script comparison, never a lookup.
+    //! Is this one of a token pool's custody pair (a v18 pool op's vout[0],
+    //! the token units, or vout[1], the sats, at TokenPoolScript)? That script
+    //! is anyone-can-spend: this tag is the coins' whole protection, and only a
+    //! pool op of the same token may spend them (CheckIssuedFlow).
     bool fCustody;
 
-    //! Gram-notes release (issued.h): does this coin carry issued-token units?
+    //! (issued.h) Does this coin carry issued-token units?
     //! assetID then holds the token's id (its CREATE txid), so IsAssetColoured()
     //! is true and every guard that keeps coloured coins out of an op keeps
     //! issued coins out too, until that op opts in (the annex rule).
@@ -250,7 +263,7 @@ public:
         return assetID;
     }
 
-    //! The one colour test (layer-B review A5): any flag or a non-null id. Every
+    //! The one colour test: any flag or a non-null id. Every
     //! guard that keeps asset coins out of an op uses this, never one field.
     bool IsAssetColoured() const {
         return fBitAsset || fBitAssetControl || !assetID.IsNull();
@@ -292,7 +305,7 @@ public:
         // format break: bump FREEBANK_DISK_FORMAT_VERSION so the startup gate
         // demands the reindex, instead of leaving it to whoever notices.
         ::Serialize(s, fCustody);
-        // v4 (gram-notes release): the issued-token units; assetID holds the token id.
+        // v4: the issued-token units; assetID holds the token id.
         ::Serialize(s, fIssued);
         if (fIssued) {
             ::Serialize(s, assetID);

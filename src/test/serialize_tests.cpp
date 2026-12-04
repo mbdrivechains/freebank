@@ -365,4 +365,44 @@ BOOST_AUTO_TEST_CASE(class_methods)
     BOOST_CHECK(methodtest3 == methodtest4);
 }
 
+/** SEC-12-04-1 / HR6-4 / S1X-61: a string's claimed size (up to MAX_SIZE, 32 MiB) is not allocated before the bytes are
+ *  there. A claim with no bytes behind it costs at most one step (64 KiB), not 32 MiB (~25 ms a decode, free to send);
+ *  every string that decodes decodes to the same bytes as before, and a short one still fails with the same exception. */
+BOOST_AUTO_TEST_CASE(string_reads_in_steps_bounded_by_the_bytes_present)
+{
+    // a bogus claim: MAX_SIZE with nothing behind it
+    {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        WriteCompactSize(ss, MAX_SIZE);
+        std::string str;
+        // the stream's own "end of data", as before (a block's or tx's decode fails the same way: testing 12-04)
+        BOOST_CHECK_EXCEPTION(ss >> str, std::ios_base::failure, [](const std::ios_base::failure& e) { return std::string(e.what()).find("end of data") != std::string::npos; });
+        BOOST_CHECK_MESSAGE(str.capacity() <= 2 * 65536, "a 32 MiB claim with no bytes allocated " << str.capacity()
+                            << " bytes before the read failed");
+    }
+    // a claim one byte longer than what follows: the same failure
+    {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        WriteCompactSize(ss, 70000);
+        ss.write(std::string(69999, 'x').data(), 69999);
+        std::string str;
+        BOOST_CHECK_EXCEPTION(ss >> str, std::ios_base::failure, [](const std::ios_base::failure& e) { return std::string(e.what()).find("end of data") != std::string::npos; });
+    }
+    // round trips across the step edges: the same bytes, nothing left over
+    for (const size_t n : {(size_t)0, (size_t)1, (size_t)65535, (size_t)65536, (size_t)65537, (size_t)131072,
+                           (size_t)200001}) {
+        std::string strIn(n, '\0');
+        for (size_t i = 0; i < n; i++)
+            strIn[i] = (char)(i * 131 + 7);
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << strIn << (uint8_t)0xab;
+        std::string strOut = "left from before";
+        uint8_t nAfter = 0;
+        ss >> strOut >> nAfter;
+        BOOST_CHECK_MESSAGE(strOut == strIn, "a " << n << "-byte string did not round-trip");
+        BOOST_CHECK_EQUAL(nAfter, 0xab);
+        BOOST_CHECK(ss.empty());
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -188,7 +188,7 @@ public:
     bool Verify(const uint256& hash, const std::vector<unsigned char>& vchSig) const;
 
     /**
-     * Strict-encoding verify for RAW payload signatures (A5): the signature
+     * Strict-encoding verify for RAW payload signatures: the signature
      * must be minimal DER (CheckStrictDER - the padding axis), low-S
      * (CheckLowS - the high-S axis), AND verify. For one (key, message) there
      * is exactly one byte-string that passes, so a payload sig routed through
@@ -213,7 +213,7 @@ public:
      * non-malleable. Payload sigs live in the version-tagged trailer, so the
      * script layer's standardness encoding checks never touch them.
      * (SECURITY_GATE_SIGNOFF_A5.md - VerifyStrict routes every payload-verify
-     * site through this predicate; landed with the A5 swap.)
+     * site through this predicate.)
      */
     static bool CheckStrictDER(const std::vector<unsigned char>& vchSig);
 

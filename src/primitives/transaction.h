@@ -15,31 +15,31 @@
 static const int SERIALIZE_TRANSACTION_NO_WITNESS = 0x40000000;
 
 /**
- * v0.2.17 A5: a stream version flag meaning "an L1 (eCash) transaction": the
- * plain Bitcoin layout, without FreeBank's own ones. FreeBank reads a replay
- * byte after nVersion 3 and payloads after nVersion 10-17; eCash's version 3
- * (TRUC) has neither, so read with FreeBank's layout it was misread, and its
- * txid came out wrong.
+ * A stream version flag meaning "an L1 (eCash) transaction": the plain
+ * Bitcoin layout, without FreeBank's own ones. FreeBank reads a replay byte
+ * after nVersion 3 and payloads after nVersion 10-16 and 18; eCash's version 3
+ * (TRUC) has neither, so read with FreeBank's layout it would be misread, and
+ * its txid would come out wrong.
  */
 static const int SERIALIZE_TRANSACTION_L1 = 0x20000000;
 static const int TRANSACTION_BITASSET_CREATE_VERSION = 10;
 static const int TRANSACTION_BILL_VERSION = 11;
 static const int TRANSACTION_HOUSE_VERSION = 12;
 static const int TRANSACTION_NOTE_VERSION = 13;
-static const int TRANSACTION_DEPOSIT_VERSION = 14;   // Phase 3.8 term deposits
-static const int TRANSACTION_POOL_VERSION = 15;      // Phase 3.7 AMM pools
-static const int TRANSACTION_SETTLE_VERSION = 16;    // Phase 3.7 pt2 settlement (SETTLE_EXCHANGE)
-static const int TRANSACTION_ORACLE_VERSION = 17;    // retired with the gold oracle (Gold B): CheckTransaction rejects it
-static const int TRANSACTION_TOKEN_VERSION = 18;     // gram-notes release: issued tokens (issued.h)
+static const int TRANSACTION_DEPOSIT_VERSION = 14;   // term deposits
+static const int TRANSACTION_POOL_VERSION = 15;      // AMM pools
+static const int TRANSACTION_SETTLE_VERSION = 16;    // settlement (SETTLE_EXCHANGE)
+static const int TRANSACTION_ORACLE_VERSION = 17;    // retired (there is no gold oracle): CheckTransaction rejects it
+static const int TRANSACTION_TOKEN_VERSION = 18;     // issued tokens (issued.h)
 
-/** Gram-notes release: the versions that carry the issued-units annex (vIssuedOut) after their payload. */
+/** The versions that carry the issued-units annex (vIssuedOut) after their payload. */
 inline bool HasIssuedAnnex(int32_t nVersion)
 {
     return nVersion >= TRANSACTION_BILL_VERSION && nVersion <= TRANSACTION_TOKEN_VERSION &&
            nVersion != TRANSACTION_ORACLE_VERSION;
 }
 
-/** One entry of a transaction's issued-units annex (gram-notes release, issued.h): output nOut carries nUnits of the
+/** One entry of a transaction's issued-units annex (issued.h): output nOut carries nUnits of the
  *  issued token tokenID, nFrozen of them frozen. Entries are sorted by nOut, at most one per output. */
 struct CIssuedOut
 {
@@ -255,7 +255,7 @@ struct CMutableTransaction;
  * - string ticker
  * - string headline
  * - uint256 payload
- * - uint8_t decimals (v0.2.18; display only)
+ * - uint8_t decimals (display only)
  *
  */
 template<typename Stream, typename TxType>
@@ -640,7 +640,7 @@ struct CMutableTransaction
     }
 };
 
-/** v0.2.17 A5: a stream that (un)serializes through `s` with
+/** A stream that (un)serializes through `s` with
  *  SERIALIZE_TRANSACTION_L1 set. */
 template <typename Stream>
 class L1TxStream
@@ -656,7 +656,7 @@ public:
     int GetType() const { return s.GetType(); }
 };
 
-/** v0.2.17 A5: an L1 (eCash) transaction, as a deposit record keeps it. It
+/** An L1 (eCash) transaction, as a deposit record keeps it. It
  *  (un)serializes, and so hashes, in the plain Bitcoin layout: its GetHash()
  *  is the txid the L1 knows, for every version (eCash v3 included). */
 struct L1MutableTransaction : public CMutableTransaction

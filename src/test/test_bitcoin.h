@@ -38,6 +38,9 @@ static inline bool InsecureRandBool() { return insecure_rand_ctx.randbool(); }
 /** Basic testing setup.
  * This just configures logging and chain parameters.
  */
+/** test_bitcoin_main.cpp: clear a shutdown request (AbortNode's) that a test made on purpose and checked. */
+void ClearTestShutdownRequest();
+
 struct BasicTestingSetup {
     ECCVerifyHandle globalVerifyHandle;
 

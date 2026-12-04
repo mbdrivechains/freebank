@@ -8,7 +8,7 @@
 // The main block cache (vMainBlockHash, mapMainBlock) has its own leaf mutex:
 // nothing else is locked while it is held.
 #define LOCK_MAIN_CACHE std::lock_guard<std::mutex> lockMainCache(csMainBlockCache)
-// UR5-5: the bid state and the small sets beside it (see csBid in bmmcache.h), also a leaf mutex.
+// The bid state and the small sets beside it (see csBid in bmmcache.h), also a leaf mutex.
 #define LOCK_BID std::lock_guard<std::mutex> lockBid(csBid)
 
 BMMCache::BMMCache()
@@ -18,7 +18,7 @@ BMMCache::BMMCache()
 
 uint256 BMMCommitment(const CBlockHeader& header)
 {
-    // S5X-2 (switch-on, from genesis): the network (its genesis hash, as UR-ext-13 names it in payload signatures) and
+    // The network (its genesis hash, as HashNetworkTag names it in payload signatures) and
     // every header field the L1 block doesn't fix. nTime and hashMainchainBlock are left out: the bid's L1 block E
     // sets both (CheckBlockBMMTime pins nTime to E).
     CHashWriter ss(SER_GETHASH, 0);
@@ -33,7 +33,7 @@ bool BMMCache::StoreBMMBlock(const CBlock& block)
     if (!block.vtx.size())
         return false;
 
-    const uint256 hashCommitment = BMMCommitment(block);   // S5X-2: keyed by what the bid carries
+    const uint256 hashCommitment = BMMCommitment(block);   // keyed by what the bid carries
 
     // Already have block stored
     if (mapBMMBlocks.find(hashCommitment) != mapBMMBlocks.end())
@@ -242,6 +242,17 @@ bool BMMCache::GetMainBlockCommitmentAnswer(const uint256& hashMainBlock, const 
     return true;
 }
 
+bool BMMCache::GetMainBlockCommitment(const uint256& hashMainBlock, bool& fCommitted, uint256& hashCommitment) const
+{
+    std::lock_guard<std::mutex> lock(csVerified);
+    const auto it = mapMainBlockCommitment.find(hashMainBlock);
+    if (it == mapMainBlockCommitment.end())
+        return false;
+    fCommitted = it->second.first;
+    hashCommitment = it->second.second;
+    return true;
+}
+
 bool BMMCache::HaveBmmPair(const uint256& hashMainBlock, const uint256& hashBMM) const
 {
     std::lock_guard<std::mutex> lock(csVerified);
@@ -311,7 +322,7 @@ void BMMCache::CacheMainBlockHash(const uint256& hash)
 
 void BMMCache::CacheMainBlockHashLocked(const uint256& hash)
 {
-    // v0.2.25: a null hash holds the place of an L1 block below the pin that
+    // A null hash holds the place of an L1 block below the pin that
     // was never fetched (the list stays indexed by L1 height). It is not
     // indexed, so no lookup ever finds it.
     if (hash.IsNull()) {
@@ -458,6 +469,12 @@ bool BMMCache::HaveMainBlock(const uint256& hash) const
     return mapMainBlock.count(hash);
 }
 
+std::vector<uint256> BMMCache::GetPrevBlocksBMMCreated() const
+{
+    LOCK_BID;
+    return std::vector<uint256>(setPrevBlockBMMCreated.begin(), setPrevBlockBMMCreated.end());
+}
+
 bool BMMCache::HaveBMMRequestForPrevBlock(const uint256& hashPrevBlock) const
 {
     LOCK_BID;
@@ -491,7 +508,7 @@ void BMMCache::ReplaceMainBlockCache(const std::deque<uint256>& deqHash)
     std::map<uint256, MainBlockIndex> mapIndex;
     vHash.reserve(deqHash.size());
     for (const uint256& u : deqHash) {
-        if (u.IsNull()) {   // v0.2.25: a placeholder below the pin (CacheMainBlockHashLocked)
+        if (u.IsNull()) {   // a placeholder below the pin (CacheMainBlockHashLocked)
             vHash.push_back(u);
             continue;
         }
@@ -516,6 +533,27 @@ bool BMMCache::GetMainBlockHashesFrom(int nHeight, size_t n, std::vector<uint256
     if (nHeight < 0 || (size_t)nHeight + n > vMainBlockHash.size())
         return false;
     vHash.assign(vMainBlockHash.begin() + nHeight, vMainBlockHash.begin() + nHeight + n);
+    return true;
+}
+
+bool BMMCache::GetMainBlocksAfter(const uint256& hashFrom, std::vector<std::pair<size_t, uint256>>& vAfter,
+                                  size_t& nTipPos) const
+{
+    LOCK_MAIN_CACHE;
+    vAfter.clear();
+    if (vMainBlockHash.empty())
+        return false;
+    nTipPos = vMainBlockHash.size() - 1;
+    size_t nStart = 0;
+    if (!hashFrom.IsNull()) {
+        const auto it = mapMainBlock.find(hashFrom);
+        if (it == mapMainBlock.end())
+            return false;
+        nStart = it->second.index + 1;
+    }
+    for (size_t i = nStart; i < vMainBlockHash.size(); i++)
+        if (!vMainBlockHash[i].IsNull())
+            vAfter.emplace_back(i, vMainBlockHash[i]);
     return true;
 }
 

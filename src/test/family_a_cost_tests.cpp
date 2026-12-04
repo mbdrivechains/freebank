@@ -44,6 +44,7 @@
 #include <settle.h>
 #include <test/sidechain_test_util.h>
 #include <test/test_bitcoin.h>
+#include <test/sidedb_test_access.h>
 #include <token.h>
 #include <txdb.h>
 #include <txmempool.h>
@@ -293,7 +294,7 @@ CHouse FaWriteOpenHouse(uint32_t nHouseID, const std::vector<unsigned char>& vch
     partner.vchPubKey = vchApprover;
     partner.amountPledge = COIN;
     house.vPartner.push_back(partner);
-    BOOST_REQUIRE(phousetree->WriteHouse(house));
+    BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
     return house;
 }
 
@@ -400,7 +401,7 @@ BOOST_AUTO_TEST_CASE(family_a_cost_token_claim_insolvent_house)
     TokenEffects eff;
     eff.mapKeyset[std::make_pair((uint32_t)62, (uint64_t)1)] = ks;
     eff.mapIssued[std::make_pair((uint32_t)62, vchB)] = issued;
-    BOOST_REQUIRE(phousetree->WriteBlockEffects({house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+    BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
     // Security's relay ruling (11-26, freebankd ffe871c): at most 32 entries, hashed within 2 x entries + 32 = 96 tries in
     // all. The costliest claim relay still takes spends the whole budget and goes on to the reads and the signature: 32
     // distinct secrets of exactly 3 tries each (96). The over-budget case (secrets of 4 or more tries) stops at the budget.
@@ -645,7 +646,7 @@ BOOST_AUTO_TEST_CASE(family_a_cost_token_post_key_holder)
     ks.vKey.emplace_back(0, FaV(keyMint.GetPubKey()));   // amount 1
     TokenEffects eff;
     eff.mapKeyset[std::make_pair((uint32_t)61, (uint64_t)1)] = ks;
-    BOOST_REQUIRE(phousetree->WriteBlockEffects({house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+    BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
     std::vector<TokenIssued> vIssued;
     for (size_t i = 0; i < MAX_TOKEN_POST_ENTRIES; i++) {
         CKey k;
@@ -712,7 +713,7 @@ BOOST_AUTO_TEST_CASE(family_a_token_post_slot_after_signature)
     ks.vKey.emplace_back(0, FaV(keyMint.GetPubKey()));   // amount 1
     TokenEffects eff;
     eff.mapKeyset[std::make_pair((uint32_t)62, (uint64_t)1)] = ks;
-    BOOST_REQUIRE(phousetree->WriteBlockEffects({house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+    BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
     std::vector<TokenIssued> vB;
     for (int i = 0; i < 3; i++) {
         CKey k;

@@ -14,9 +14,9 @@
 #include <vector>
 
 /**
- * v0.2.17: the Connect-protocol client for the CUSF bip300301_enforcer
- * (-enforcertransport=connect, the default). It replaces one grpcurl process
- * per query with a persistent HTTP/1.1 connection.
+ * The Connect-protocol client for the CUSF bip300301_enforcer
+ * (-enforcertransport=connect, the default): a persistent HTTP/1.1 connection
+ * instead of one grpcurl process per query.
  *
  * The enforcer (connectrpc 0.9) serves gRPC and the Connect protocol on the same
  * port. A Connect unary call is a plain HTTP/1.1 POST of proto3 JSON:
@@ -27,14 +27,14 @@
  *
  * The reply is the response message as proto3 JSON (HTTP 200: camelCase keys,
  * 64-bit integers as strings, bytes as base64, default values left out), the
- * same JSON grpcurl prints, so the existing parsers read it unchanged. An error
+ * same JSON grpcurl prints, so the same parsers read both transports. An error
  * is a non-200 status with {"code": "not_found", "message": "..."}. The request
  * JSON is the same text the grpcurl transport sends: the enforcer's JSON codec
  * (buffa) accepts both the proto field names (block_hash) and the camelCase ones.
  *
  * Every outcome is reported in grpcurl's exit-status convention, so the failure
  * classifiers in l1client.h (ClassifyGrpcurlFailure, GrpcurlBMMRequestNotSent)
- * serve both transports unchanged:
+ * serve both transports:
  *   0               success; strOutput = the reply JSON
  *   64 + gRPC code  the enforcer answered an error; strOutput is grpcurl's error
  *                   text, "ERROR:\n  Code: NotFound\n  Message: <message>\n"
@@ -51,7 +51,7 @@ namespace enforcerconnect {
 static const int DEFAULT_CALL_TIMEOUT = 15;
 /** The longest budget a call may ask for (consensus calls). */
 static const int MAX_CALL_TIMEOUT = 60;
-/** A reply larger than this fails the call (grpcurl's default was 4 MiB). */
+/** A reply larger than this fails the call (grpcurl's default is 4 MiB). */
 static const size_t MAX_REPLY_SIZE = 64 << 20;
 /** Tries to open a connection before a call gives up: waits of 250, 500, 1000 ms in between. */
 static const int DIAL_TRIES = 4;

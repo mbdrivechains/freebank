@@ -38,7 +38,7 @@
 #include <utilmoneystr.h>
 #include <utilstrencodings.h>
 #include <houserate.h>
-#include <units.h>     // v1.1.1: signdiscount's loss figures at the payout price
+#include <units.h>     // signdiscount's loss figures (the house rates live in the units DB)
 #include <issued.h>
 #include <notices.h>
 #include <wallet/coincontrol.h>
@@ -2540,11 +2540,11 @@ UniValue walletpassphrase(const JSONRPCRequest& request)
         pwallet->nRelockTime = GetTime() + nSleepTime;
     }
 
-    // Bitcoin Core PR #18487 (backport, v0.2.17): RPCRunLater must be called
-    // without cs_wallet held. It removes the previous relock timer and waits
-    // for its callback if that is running, and the callback (LockWallet) takes
-    // cs_wallet: a walletpassphrase inside its locked section when an earlier
-    // unlock's timer fired hung the node for good (cs_main held too).
+    // Bitcoin Core PR #18487 (backport): RPCRunLater must be called without
+    // cs_wallet held. It removes the previous relock timer and waits for its
+    // callback if that is running, and the callback (LockWallet) takes
+    // cs_wallet: called inside the locked section while an earlier unlock's
+    // timer fires, it would hang the node for good (cs_main held too).
     RPCRunLater(strprintf("lockwallet(%s)", pwallet->GetName()), boost::bind(LockWallet, pwallet), nSleepTime);
 
     return NullUniValue;
@@ -3016,8 +3016,8 @@ UniValue listwallets(const JSONRPCRequest& request)
     return obj;
 }
 
-// v0.2.19 (Core 0.17 #10740 / #13058): load and create wallets while the node
-// runs. A wallet name is a file name in the wallet directory, checked as a
+// Load and create wallets while the node runs (as Core 0.17 #10740 / #13058).
+// A wallet name is a file name in the wallet directory, checked as a
 // -wallet name is at startup (VerifyWallets). One load at a time, so two calls
 // for one name cannot open its database twice. Loaded wallets are not added to
 // the config: name them with -wallet= to load them at startup.
@@ -4207,7 +4207,7 @@ UniValue mintnote(const JSONRPCRequest& request)
     return response;
 }
 
-/** v0.2.21 (the mint's ask): an optional "fromaddress" (a P2PKH holder of this wallet's notes) at params[n]. */
+/** An optional "fromaddress" (a P2PKH holder of this wallet's notes) at params[n]. */
 static bool ParseFromAddress(const JSONRPCRequest& request, size_t n, CKeyID& keyFrom)
 {
     if (request.params.size() <= n || request.params[n].isNull() || request.params[n].get_str().empty())
@@ -4371,7 +4371,7 @@ UniValue approvenotelock(const JSONRPCRequest& request)
     return response;
 }
 
-// v0.2.21 token holders' claim at a failed house (token.h; gateway docs/freebank/TOKEN_CLAIM_DESIGN.md)
+// Token holders' claim at a failed house (token.h; gateway docs/freebank/TOKEN_CLAIM_DESIGN.md)
 
 static uint64_t ParseTokenKeysetID(const UniValue& v)
 {
@@ -4623,7 +4623,7 @@ UniValue relaytokenclaims(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_MISC_ERROR, strFail);
     UniValue ret(UniValue::VOBJ);
     ret.pushKV("txid", txid.ToString());
-    UniValue arr(UniValue::VARR);   // Stage 0 rule A: a claim of more than 32 entries goes as several
+    UniValue arr(UniValue::VARR);   // relays take at most 32 entries a claim: a larger one goes as several
     for (const uint256& t : vTxid)
         arr.push_back(t.ToString());
     ret.pushKV("txids", arr);
@@ -4664,7 +4664,7 @@ UniValue claimtokens(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_MISC_ERROR, strFail);
     UniValue ret(UniValue::VOBJ);
     ret.pushKV("txid", txid.ToString());
-    UniValue arr(UniValue::VARR);   // Stage 0 rule A: a claim of more than 32 proofs goes as several
+    UniValue arr(UniValue::VARR);   // relays take at most 32 proofs a claim: a larger one goes as several
     for (const uint256& t : vTxid)
         arr.push_back(t.ToString());
     ret.pushKV("txids", arr);
@@ -4694,7 +4694,7 @@ UniValue collecttokens(const JSONRPCRequest& request)
         for (const UniValue& y : request.params[1].get_array().getValues())
             vY.push_back(ParseTokenY(y));
     const CAmount nFee = ParseTokenFee(request, 2);
-    const bool fClearBills = request.params.size() <= 3 || request.params[3].isNull() ? true : request.params[3].get_bool();   // TG-2
+    const bool fClearBills = request.params.size() <= 3 || request.params[3].isNull() ? true : request.params[3].get_bool();
     EnsureWalletIsUnlocked(pwallet);
     uint256 txid;
     std::string strFail;
@@ -5116,7 +5116,7 @@ UniValue claimnote(const JSONRPCRequest& request)
     const uint64_t nUnits = request.params[1].get_int64();
     CAmount nFee = 100000;
     if (request.params.size() >= 3) nFee = AmountFromValue(request.params[2]);
-    const bool fClearBills = request.params.size() <= 3 || request.params[3].isNull() ? true : request.params[3].get_bool();   // TG-2
+    const bool fClearBills = request.params.size() <= 3 || request.params[3].isNull() ? true : request.params[3].get_bool();
 
     EnsureWalletIsUnlocked(pwallet);
     pwallet->BlockUntilSyncedToCurrentChain();
@@ -5186,7 +5186,9 @@ UniValue listmynotes(const JSONRPCRequest& request)
             "[\n"
             "  {\n"
             "    \"house_id\": n,             (numeric) the house ID\n"
-            "    \"units\": n,                (numeric) total note units held\n"
+            "    \"units\": n,                (numeric) total note units held, the pending ones included\n"
+            "    \"pending_units\": n,        (numeric) of those, units in coins whose transaction is still waiting for a\n"
+            "                                 block (the app's till says Paid only once this is 0 for a sale)\n"
             "    \"demanded_units\": n,       (numeric) units stamped with a demand (option clause)\n"
             "    \"coins\": n,                (numeric) number of note UTXOs\n"
             "    \"house_status\": \"x\",       (string) effective status: o/s/d/i/w\n"
@@ -5205,8 +5207,8 @@ UniValue listmynotes(const JSONRPCRequest& request)
         );
 
     ObserveSafeMode();
-    // v0.2.19 (Michael 2026-10-04, app request): read-only, answered on a locked
-    // wallet. It reads public keys and IsMine only, which need no passphrase.
+    // Read-only, answered on a locked wallet. It reads public keys and IsMine
+    // only, which need no passphrase.
     pwallet->BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, pwallet->cs_wallet);
 
@@ -5223,8 +5225,9 @@ UniValue listmynotes(const JSONRPCRequest& request)
         UniValue obj(UniValue::VOBJ);
         obj.pushKV("house_id", (uint64_t)kv.first);
         obj.pushKV("units", kv.second.units);
+        obj.pushKV("pending_units", kv.second.pendingUnits);   // in coins whose tx is still in the mempool
         obj.pushKV("demanded_units", kv.second.demandedUnits);
-        // B3: the formal-demand view - custody units, protested units, and the
+        // The formal-demand view - custody units, protested units, and the
         // oldest pre-auth demand height (the discharge deadline's anchor).
         if (kv.second.preauthUnits > 0) {
             obj.pushKV("preauth_units", kv.second.preauthUnits);
@@ -5233,10 +5236,10 @@ UniValue listmynotes(const JSONRPCRequest& request)
         }
         obj.pushKV("coins", (uint64_t)kv.second.coins);
         obj.pushKV("house_status", std::string(1, eff));
-        // Par redemption is open through Stressed. v0.2.18 (operator Q6): while
-        // the house is suspended (Deferred), demanded notes are redeemable too -
-        // at principal + interest; undemanded ones are not. Insolvent: none.
-        // v0.2.26: the payout comes from this wallet's coins, so only a wallet
+        // Par redemption is open through Stressed. While the house is
+        // suspended (Deferred), demanded notes are redeemable too - at
+        // principal + interest; undemanded ones are not. Insolvent: none.
+        // The payout comes from this wallet's coins, so only a wallet
         // holding the house's keys can redeem (CWallet::HoldsHouseKey).
         const bool fHouseKeys = haveHouse && pwallet->HoldsHouseKey(house);
         obj.pushKV("house_keys", fHouseKeys);
@@ -5249,8 +5252,9 @@ UniValue listmynotes(const JSONRPCRequest& request)
             nRedeemableUnits = kv.second.demandedUnits;
         obj.pushKV("redeemable", nRedeemableUnits > 0);
         obj.pushKV("redeemable_units", nRedeemableUnits);
-        // B3: a demand can be lodged in every live state - plain while the
-        // clause runs (Deferred), pre-auth/formal at Open or Stressed.
+        // A demand can be lodged in every live state - a pre-auth queue demand
+        // (or plain, on request) while the clause runs (Deferred), the formal
+        // pre-auth demand at Open or Stressed.
         obj.pushKV("demandable", eff == HOUSE_STATUS_DEFERRED ||
                                  eff == HOUSE_STATUS_OPEN || eff == HOUSE_STATUS_STRESSED);
         if (haveHouse) {
@@ -5293,8 +5297,8 @@ UniValue listmylp(const JSONRPCRequest& request)
         );
 
     ObserveSafeMode();
-    // v0.2.19 (Michael 2026-10-04, app request): read-only, answered on a locked
-    // wallet. It reads public keys and IsMine only, which need no passphrase.
+    // Read-only, answered on a locked wallet. It reads public keys and IsMine
+    // only, which need no passphrase.
     pwallet->BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, pwallet->cs_wallet);
 
@@ -5593,7 +5597,7 @@ UniValue listdepositdemands(const JSONRPCRequest& request)
             o.pushKV("protested", NoteDemandIsProtested(coin.nDemandHeight));
             o.pushKV("protest_opens_at", (uint64_t)ClockDeadlineHeight(std::max(nDemandH, house.nDeferEndedHeight),
                                                                        Params().GetConsensus().nDemandWindow, nNext));
-            o.pushKV("due_now_mg", (uint64_t)coin.nDepositPrincipal +   // v1.1.1: whole mg (v1.1.0: "due_now", x1e-8)
+            o.pushKV("due_now_mg", (uint64_t)coin.nDepositPrincipal +   // whole mg
                      (uint64_t)DepositMaturityInterest(coin.nDepositPrincipal, nBlocks, coin.nDepositRateBps));
             arr.push_back(o);
         }
@@ -5673,7 +5677,7 @@ UniValue claimdeposit(const JSONRPCRequest& request)
     const uint64_t nPrincipal = request.params[1].get_int64();
     CAmount nFee = 100000;
     if (request.params.size() >= 3) nFee = AmountFromValue(request.params[2]);
-    const bool fClearBills = request.params.size() <= 3 || request.params[3].isNull() ? true : request.params[3].get_bool();   // TG-2
+    const bool fClearBills = request.params.size() <= 3 || request.params[3].isNull() ? true : request.params[3].get_bool();
 
     EnsureWalletIsUnlocked(pwallet);
     pwallet->BlockUntilSyncedToCurrentChain();
@@ -6060,7 +6064,7 @@ UniValue completesettle(const JSONRPCRequest& request)
     return response;
 }
 
-// v0.2.22 netting rounds (gateway/docs/freebank/NETTING_DESIGN.md s6).
+// Netting rounds (gateway/docs/freebank/NETTING_DESIGN.md s6).
 
 static UniValue NettingConsolidating(const std::vector<uint256>& vConsolidate, const std::string& strHint)
 {
@@ -6377,8 +6381,8 @@ UniValue decodenetting(const JSONRPCRequest& request)
             CDataStream ss(r.vchTx, SER_NETWORK, PROTOCOL_VERSION);
             ss >> mtx;
             SettleNet n;
-            // S1X-44 (testing: Low): every per-house vector this reads, vPresentKey included, is one per house - the
-            // round comes from a counterparty, and a short vPresentKey made this read past the end (SIGSEGV).
+            // Every per-house vector this reads, vPresentKey included, must be one per house: the round comes from a
+            // counterparty, and a short vPresentKey would make this read past the end.
             if (DecodeSettlePayload(mtx.vchSettlePayload, n) && n.vApproverSig.size() == n.vHouseID.size() &&
                     n.vPresentSig.size() == n.vHouseID.size() && n.vPresentKey.size() == n.vHouseID.size() &&
                     n.vApproverIndex.size() == n.vHouseID.size()) {
@@ -6461,7 +6465,7 @@ UniValue listsettlements(const JSONRPCRequest& request)
         if (pcoin->tx->nVersion != TRANSACTION_SETTLE_VERSION)
             continue;
         if (pcoin->tx->nSettleOp == SETTLE_OP_NET) {
-            // v0.2.22 netting round: per house, the units of its notes retired, its net and what it received.
+            // Netting round: per house, the units of its notes retired, its net and what it received.
             SettleNet n;
             std::vector<int64_t> vNet;
             std::vector<uint64_t> vBurn;
@@ -6581,7 +6585,7 @@ UniValue registerhouse(const JSONRPCRequest& request)
     return response;
 }
 
-// v0.2.19 members-only houses: addhousemembers / removehousemembers / purgehousemembers
+// Members-only houses: addhousemembers / removehousemembers / purgehousemembers
 static UniValue HouseMembersRPC(const JSONRPCRequest& request, uint8_t nHouseOp, const char* strName, const char* strWhat)
 {
     CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
@@ -6925,8 +6929,8 @@ static UniValue DeferOrRenewRPC(const JSONRPCRequest& request, bool fRenew)
             + HelpExampleRpc(name, "1")
         );
 
-    // v0.2.18 (operator Q4): the op is invalid from block 0. Say so plainly,
-    // before touching the wallet, rather than "Method not found".
+    // The op is invalid from block 0. Say so plainly, before touching the
+    // wallet, rather than "Method not found".
     if (fRenew)
         throw JSONRPCError(RPC_MISC_ERROR, "renewdeferral is retired (v0.2.18): a suspension can't be extended, "
                                            "so there is nothing to renew. Keep attesting on cadence; a recovery "
@@ -7029,7 +7033,7 @@ UniValue reclaimpledge(const JSONRPCRequest& request)
     CAmount nFee = 100000;
     if (request.params.size() >= 3)
         nFee = AmountFromValue(request.params[2]);
-    const bool fClearBills = request.params.size() <= 3 || request.params[3].isNull() ? true : request.params[3].get_bool();   // TG-2
+    const bool fClearBills = request.params.size() <= 3 || request.params[3].isNull() ? true : request.params[3].get_bool();
 
     EnsureWalletIsUnlocked(pwallet);
     pwallet->BlockUntilSyncedToCurrentChain();
@@ -7079,7 +7083,7 @@ UniValue closehouse(const JSONRPCRequest& request)
     CAmount nFee = 100000;
     if (request.params.size() >= 2 && !request.params[1].isNull())
         nFee = AmountFromValue(request.params[1]);
-    const bool fClearBills = request.params.size() <= 2 || request.params[2].isNull() ? true : request.params[2].get_bool();   // TG-2
+    const bool fClearBills = request.params.size() <= 2 || request.params[2].isNull() ? true : request.params[2].get_bool();
 
     EnsureWalletIsUnlocked(pwallet);
     pwallet->BlockUntilSyncedToCurrentChain();
@@ -7097,7 +7101,7 @@ UniValue closehouse(const JSONRPCRequest& request)
     return response;
 }
 
-/** SA-W6: the optional margin_bps argument of a bill repayment (0-2500, default 50). */
+/** The optional margin_bps argument of a bill repayment (0-2500, default 50). */
 static uint32_t ParseBillMarginBps(const JSONRPCRequest& request, size_t nIndex)
 {
     if (request.params.size() <= nIndex || request.params[nIndex].isNull())
@@ -7168,7 +7172,7 @@ UniValue retirebill(const JSONRPCRequest& request)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "notes must be 0..MAX_MONEY units");
         nNoteUnits = (uint64_t)n;
     }
-    const uint32_t nMarginBps = ParseBillMarginBps(request, 3);   // SA-W6
+    const uint32_t nMarginBps = ParseBillMarginBps(request, 3);
 
     EnsureWalletIsUnlocked(pwallet);
     pwallet->BlockUntilSyncedToCurrentChain();
@@ -7243,7 +7247,7 @@ UniValue claimbillescrow(const JSONRPCRequest& request)
 }
 
 //
-// Phase 3.9 (B1) - the discount ceremony. Three messages because a discount
+// The discount ceremony. Three messages because a discount
 // carries TWO authorities over ONE digest that binds both the input set and the
 // output set: neither side can sign until the transaction is complete, and only
 // the buying house can complete it.
@@ -7353,7 +7357,7 @@ UniValue signdiscount(const JSONRPCRequest& request)
     }
     UniValue response(UniValue::VOBJ);
     response.pushKV("hex", strHexTx);
-    // v0.2.23 (B1a(b)): show what the house takes on, so the bond and the seller's recourse cannot be counted
+    // Show what the house takes on, so the bond and the seller's recourse cannot be counted
     // twice by accident: recourse is capped at the bond (SignDiscount has already decoded and checked both).
     DiscountProposalV1 prop;
     CBill bill;
@@ -7369,10 +7373,10 @@ UniValue signdiscount(const JSONRPCRequest& request)
         if (!pbilltree->GetBill(prop.nBillID, bill))
             return response;
     }
-    // v1.1.1: the face and price are mg of gold, the bond sECX; the two loss figures compare them at the rate the bill
-    // repays at once discounted. S1X-39 (testing: Medium; security 11-26): that is the bill's REFERENCE house's highest
-    // ask of the last 30 days (D-2026-11-20-1, S1X-1: consensus's BillRepaymentOwed for ops 3, 7, 9 and 10), its window
-    // ending at that house's failure if it has failed - not the buying house's ask, which stage A W3 had shown here.
+    // The face and price are mg of gold, the bond sECX; the two loss figures compare them at the rate the bill repays
+    // at once discounted: the bill's REFERENCE house's highest ask of the last 30 days (D-2026-11-20-1: consensus's
+    // BillRepaymentOwed for ops 3, 7, 9 and 10), its window ending at that house's failure if it has failed - not the
+    // buying house's ask.
     response.pushKV("face_mg", (uint64_t)bill.amount);
     response.pushKV("price_mg", (uint64_t)prop.amountPrice);
     response.pushKV("bond", ValueFromAmount(bill.amountEscrow));
@@ -7477,7 +7481,7 @@ UniValue recoursebill(const JSONRPCRequest& request)
     const uint32_t nBillID = request.params[0].get_int();
     CAmount nFee = 100000;
     if (request.params.size() >= 2 && !request.params[1].isNull()) nFee = AmountFromValue(request.params[1]);
-    const uint32_t nMarginBps = ParseBillMarginBps(request, 2);   // SA-W6
+    const uint32_t nMarginBps = ParseBillMarginBps(request, 2);
 
     EnsureWalletIsUnlocked(pwallet);
     pwallet->BlockUntilSyncedToCurrentChain();
@@ -7507,8 +7511,9 @@ UniValue mergehouseescrow(const JSONRPCRequest& request)
             "2. \"list\"  (string, required) \"change\" (the brassage / claim escrow change) or \"reserve\" (the locked till)\n"
             "3. \"fee\"   (numeric or string, optional) default 0.0001, from this wallet's plain coins\n"
             "\nMerge up to 500 of the house's escrow coins on that list into one escrow coin holding their sum, so the\n"
-            "house's settle and CLOSE stay buildable. Anyone may; nothing leaves the escrow. A pending merge gives way\n"
-            "to any other op on the house.\n"
+            "house's settle and CLOSE stay buildable. Anyone may; nothing leaves the escrow. A merge takes no house slot:\n"
+            "it shares a block with any other op on the house, and a claim, settle or CLOSE that needs one of its coins\n"
+            "replaces a pending merge for free.\n"
             + HelpRequiringPassphrase(pwallet) +
             "\nExamples:\n"
             + HelpExampleCli("mergehouseescrow", "1 change")
@@ -7628,8 +7633,8 @@ UniValue listmybills(const JSONRPCRequest& request)
 
     ObserveSafeMode();
 
-    // v0.2.19 (Michael 2026-10-04, app request): read-only, answered on a locked
-    // wallet. It asks HaveKey only, which needs no passphrase.
+    // Read-only, answered on a locked wallet. It asks HaveKey only, which
+    // needs no passphrase.
     pwallet->BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, pwallet->cs_wallet);
@@ -7645,12 +7650,12 @@ UniValue listmybills(const JSONRPCRequest& request)
         UniValue obj(UniValue::VOBJ);
         obj.pushKV("id", (uint64_t)bill.nBillID);
         obj.pushKV("bill_id", bill.billID.ToString());
-        obj.pushKV("face_mg", (uint64_t)bill.amount);   // v1.1.1: whole mg (v1.1.0: "amount", x1e-8)
+        obj.pushKV("face_mg", (uint64_t)bill.amount);   // whole mg
         obj.pushKV("escrow", ValueFromAmount(bill.amountEscrow));
         obj.pushKV("status", std::string(1, bill.status));
         obj.pushKV("maturity_height", (uint64_t)bill.nMaturityHeight);
         obj.pushKV("grace_blocks", (uint64_t)bill.nGraceBlocks);
-        obj.pushKV("ref_house_id", (uint64_t)bill.nRefHouseID);   // Gold B: the house whose 30-day highest ask it repays at
+        obj.pushKV("ref_house_id", (uint64_t)bill.nRefHouseID);   // the house whose 30-day highest ask it repays at
 
         UniValue roles(UniValue::VARR);
         if (fHolder) roles.push_back("holder");
@@ -8357,7 +8362,7 @@ static const CRPCCommand commands[] =
 
 };
 
-void RegisterIssuedRPCCommands(CRPCTable& t);   // wallet/issued_wallet.cpp (gram-notes release)
+void RegisterIssuedRPCCommands(CRPCTable& t);   // wallet/issued_wallet.cpp
 
 void RegisterWalletRPCCommands(CRPCTable &t)
 {

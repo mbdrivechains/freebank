@@ -56,7 +56,7 @@ bool AppInitLockDataDirectory();
  */
 bool AppInitMain();
 
-/** Distinct process exit code for a CONFIRMED mainchain L1 identity mismatch (A7),
+/** Distinct process exit code for a CONFIRMED mainchain L1 identity mismatch,
  *  so systemd RestartPreventExitStatus can HALT (and alarm) a wrong-chain node
  *  instead of crash-looping it, while transient init failures (exit 1) still
  *  restart-and-retry. Set fMainchainIdentityMismatch, then AppInit returns false

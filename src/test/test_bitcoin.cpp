@@ -13,6 +13,7 @@
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
 #include <crypto/sha256.h>
+#include <init.h>   // ShutdownRequested (the teardown check)
 #include <validation.h>
 #include <miner.h>
 #include <net_processing.h>
@@ -21,6 +22,8 @@
 #include <rpc/server.h>
 #include <rpc/register.h>
 #include <script/sigcache.h>
+
+#include <boost/test/unit_test.hpp>
 
 #include <memory>
 
@@ -72,6 +75,10 @@ BasicTestingSetup::BasicTestingSetup(const std::string& chainName)
 
 BasicTestingSetup::~BasicTestingSetup()
 {
+        // A shutdown request (AbortNode) a test didn't expect and clear fails it, not the run (test_bitcoin_main.cpp)
+        BOOST_CHECK_MESSAGE(!ShutdownRequested(), "the node asked to shut down (AbortNode? see the log) and the test "
+                            "did not clear it");
+        ClearTestShutdownRequest();
         g_fnCapitalForChecksTestOverride = nullptr;
         g_nHouseRateTestOverride = 0;
         g_fClockIsHeightForTests = false;
@@ -98,7 +105,8 @@ TestingSetup::TestingSetup(const std::string& chainName) : BasicTestingSetup(cha
         mempool.setSanityCheck(1.0);
         pblocktree.reset(new CBlockTreeDB(1 << 20, true));
         pcoinsdbview.reset(new CCoinsViewDB(1 << 23, true));
-        psidechaintree.reset(new CSidechainTreeDB(1 << 20, true));
+        psidedbroot.reset(new CDBWrapper(GetDataDir() / "blocks" / "sidedb", 1 << 22, true /* fMemory */));
+        psidechaintree.reset(new CSidechainTreeDB(*psidedbroot));
         pcoinsTip.reset(new CCoinsViewCache(pcoinsdbview.get()));
         if (!LoadGenesisBlock(chainparams)) {
             throw std::runtime_error("LoadGenesisBlock failed.");
@@ -130,6 +138,7 @@ TestingSetup::~TestingSetup()
         pcoinsdbview.reset();
         pblocktree.reset();
         psidechaintree.reset();
+        psidedbroot.reset();
         fs::remove_all(pathTemp);
 }
 

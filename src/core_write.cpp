@@ -344,7 +344,7 @@ void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry,
     entry.pushKV("vout", vout);
 
     CreditToUniv(tx, entry);
-    // BitAsset genesis (v0.2.18): the asset's id is this txid. Display only.
+    // BitAsset genesis: the asset's id is this txid. Display only.
     if (tx.nVersion == TRANSACTION_BITASSET_CREATE_VERSION) {
         UniValue asset(UniValue::VOBJ);
         asset.pushKV("asset_id", tx.GetHash().GetHex());

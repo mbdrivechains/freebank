@@ -74,6 +74,7 @@ BITCOIN_TESTS =\
   test/houserate_tests.cpp \
   test/settle_tests.cpp \
   test/settle_net_tests.cpp \
+  test/sidedb_undo_tests.cpp \
   test/bmmcache_tests.cpp \
   test/bswap_tests.cpp \
   test/checkqueue_tests.cpp \
@@ -86,6 +87,11 @@ BITCOIN_TESTS =\
   test/l1client_tests.cpp \
   test/l1_input_tests.cpp \
   test/compress_tests.cpp \
+  test/consensus_ops_frozen.h \
+  test/consensus_ops_golden.inc \
+  test/consensus_ops_tests.cpp \
+  test/consensus_ops3c_frozen.h \
+  test/consensus_ops3c_tests.cpp \
   test/crypto_tests.cpp \
   test/cuckoocache_tests.cpp \
   test/DoS_tests.cpp \
@@ -101,12 +107,23 @@ BITCOIN_TESTS =\
   test/multisig_tests.cpp \
   test/net_tests.cpp \
   test/netbase_tests.cpp \
+  test/l1sync_tests.cpp \
+  test/gsc3_unspent_index_tests.cpp \
   test/pegbind_tests.cpp \
   test/order_permutation_tests.cpp \
   test/family_a_cost_tests.cpp \
   test/family_a_cost_house_tests.cpp \
   test/s1x65_capital_walk_tests.cpp \
   test/family_a_cost_nosig_tests.cpp \
+  test/rf6_claim_probe_tests.cpp \
+  test/gs_c1_r_carry_tests.cpp \
+  test/gs_c4_units_undo_tests.cpp \
+  test/rf2_sidedb_tests.cpp \
+  test/mg1_1_merge_evict_tests.cpp \
+  test/hr2_5_merge_fee_input_tests.cpp \
+  test/hr1_12_close_connect_cost_tests.cpp \
+  test/hr2_4_pledge_cache_catchup_tests.cpp \
+  test/hr3_2_late_topup_split_tests.cpp \
   test/pmt_tests.cpp \
   test/policyestimator_tests.cpp \
   test/prevector_tests.cpp \
@@ -123,6 +140,7 @@ BITCOIN_TESTS =\
   test/serialize_tests.cpp \
   test/sidechain_tests.cpp \
   test/sidechain_test_util.h \
+  test/sidedb_test_access.h \
   test/sighash_tests.cpp \
   test/sigopcount_tests.cpp \
   test/skiplist_tests.cpp \

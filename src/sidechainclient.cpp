@@ -4,13 +4,18 @@
 
 #include <sidechainclient.h>
 
+#include <algorithm>
+
 #include <bmmcache.h>
 #include <chainparams.h>
+#include <consensus/validation.h>
 #include <l1client.h>
 #include <util.h>
 #include <miner.h>
 #include <sidechain.h>
+#include <validation.h>   // cs_main, mapBlockIndex: the bid blocks' parents' anchors
 
+#include <set>
 #include <string>
 
 SidechainClient::SidechainClient()
@@ -96,8 +101,41 @@ bool SidechainClient::RefreshBMM(const CAmount& amount, std::string& strError, u
     // to our BMM block and then it will be submitted to the sidechain.
     //
 
-    // Get list of the most recent mainchain blocks from the cache
-    std::vector<uint256> vHashMainBlock = bmmCache.GetRecentMainBlockHashes();
+    // The mainchain blocks the won-bid scan below reads, oldest first (back() is the L1 tip). It was the last three:
+    // L1 blocks that came in a burst, or while the node was down (bid blocks restored from bmmbids.dat), left a won
+    // bid unscanned, and the new-tip branch then dropped the block: the bid paid, the block never published (chain
+    // work, testing 12-04). Now every L1 block after the earliest anchor among our bid blocks' parents: a bid for a
+    // block on parent P can only win in an L1 block after P's anchor (anchors rise strictly along a chain), so this
+    // is the whole range a win can be in, with no fixed reach. At least the last BMM_WON_SCAN_MIN (the parent
+    // unknown, or anchored off our list). Blocks already answered for are skipped (MainBlockChecked), so each L1
+    // block is asked about once.
+    static const size_t BMM_WON_SCAN_MIN = 24;
+    std::vector<uint256> vHashMainBlock = bmmCache.GetLastMainBlockHashes(BMM_WON_SCAN_MIN);
+    vHashMainBlock.erase(std::remove_if(vHashMainBlock.begin(), vHashMainBlock.end(),
+                                        [](const uint256& u) { return u.IsNull(); }), vHashMainBlock.end());
+    {
+        std::set<uint256> setParent;
+        for (const CBlock& b : bmmCache.GetBMMBlockCache())
+            setParent.insert(b.hashPrevBlock);
+        std::vector<uint256> vAnchor;
+        if (!setParent.empty()) {
+            LOCK(cs_main);
+            for (const uint256& hash : setParent) {
+                const auto it = mapBlockIndex.find(hash);
+                if (it != mapBlockIndex.end() && it->second && !it->second->hashMainBlock.IsNull())
+                    vAnchor.push_back(it->second->hashMainBlock);
+            }
+        }
+        for (const uint256& hashAnchor : vAnchor) {
+            std::vector<std::pair<size_t, uint256>> vAfter;
+            size_t nTipPos = 0;
+            if (!bmmCache.GetMainBlocksAfter(hashAnchor, vAfter, nTipPos) || vAfter.size() <= vHashMainBlock.size())
+                continue;
+            vHashMainBlock.clear();
+            for (const auto& p : vAfter)
+                vHashMainBlock.push_back(p.second);
+        }
+    }
 
     if (vHashMainBlock.empty()) {
         strError = "Failed to request new mainchain block hashes!";
@@ -107,7 +145,7 @@ bool SidechainClient::RefreshBMM(const CAmount& amount, std::string& strError, u
     // Get our cached BMM blocks
     std::vector<CBlock> vBMMCache = bmmCache.GetBMMBlockCache();
 
-    // v0.2.17 D4: no new bid while the L1 view is behind its own node: the
+    // No new bid while the L1 view is behind its own node: the
     // bid would name an L1 block that already has a child (wasted, and it can
     // block the next bid). Asked only when a bid is about to be made.
     const auto MayBid = [&]() {
@@ -126,7 +164,7 @@ bool SidechainClient::RefreshBMM(const CAmount& amount, std::string& strError, u
             nTxn = block.vtx.size();
             hashCreatedMerkleRoot = block.hashMerkleRoot;
             bool fNotSent = false, fConflict = false;
-            // S5X-2: the bid carries BMMCommitment(block), not the merkle root
+            // The bid carries BMMCommitment(block), not the merkle root
             txid = SendBMMRequest(BMMCommitment(block), vHashMainBlock.back(), 0, amount, &fNotSent, &fConflict);
             // A bid that may have gone out claims this tip, even without a
             // txid back (a timeout after the enforcer broadcast it): a second
@@ -156,12 +194,12 @@ bool SidechainClient::RefreshBMM(const CAmount& amount, std::string& strError, u
             continue;
 
         // Check main:block for any of our current BMM requests.
-        // v0.2.17 C3: the block is recorded as checked only after a definite
-        // answer for every bid. It was recorded after every scan, so a bid won
-        // while the enforcer did not answer was never connected (paid, no block).
+        // The block is recorded as checked only after a definite answer for
+        // every bid: recorded after every scan, a bid won while the enforcer
+        // did not answer would never be connected (paid, no block).
         bool fUnknown = false;
         for (const CBlock& b : vBMMCache) {
-            const uint256 hashCommitment = BMMCommitment(b);   // S5X-2: what our bid for b carried
+            const uint256 hashCommitment = BMMCommitment(b);   // what our bid for b carried
             const L1Answer answer = GetL1Oracle().BmmCommitment(u, hashCommitment);
             if (answer == L1Answer::NO)
                 continue;
@@ -178,10 +216,18 @@ bool SidechainClient::RefreshBMM(const CAmount& amount, std::string& strError, u
             block.nTime = nTime;
             block.hashMainchainBlock = u;
 
-            // Submit BMM block
-            if (SubmitBMMBlock(block)) {
+            // Submit BMM block. A block validation refuses for good (its parent invalidated, a timestamp at or below
+            // the median time past, ...) is an answer: this L1 block is recorded as checked below and the call goes on
+            // to bid. Returning here left the L1 block unchecked, and once the scan reached back past three L1 blocks
+            // (chain work) every later call found the same win and stopped here: the producer never bid again (the
+            // strict suite, 12-04). A failure that may pass later (the L1 can't tell yet) still returns, to retry.
+            bool fRefused = false;
+            if (SubmitBMMBlock(block, &fRefused)) {
                 hashConnected = block.GetHash();
                 hashConnectedMerkleRoot = block.hashMerkleRoot;
+            } else if (fRefused) {
+                LogPrintf("RefreshBMM: the won block %s (L1 block %s) was refused; not submitted again\n",
+                          block.GetHash().ToString(), u.ToString());
             } else {
                 strError = "Failed to submit block with valid BMM!";
                 return false;
@@ -194,7 +240,7 @@ bool SidechainClient::RefreshBMM(const CAmount& amount, std::string& strError, u
         fAnyUnknown |= fUnknown;
     }
 
-    // v0.2.17 C3: keep our bid blocks while an L1 block is still unanswered.
+    // Keep our bid blocks while an L1 block is still unanswered.
     // The L1 block that carries a won bid is usually the new L1 tip, and the
     // new-tip branch below clears the bid blocks: the won block would be gone
     // before the L1 could answer about it.
@@ -242,14 +288,14 @@ bool SidechainClient::RefreshBMM(const CAmount& amount, std::string& strError, u
                 bmmCache.GetBMMBlock(hashResendRoot, blockResend)) {
             if (MayBid()) {
                 nTxn = blockResend.vtx.size();
-                hashCreatedMerkleRoot = blockResend.hashMerkleRoot;   // (hashResendRoot is the bid's commitment, S5X-2)
+                hashCreatedMerkleRoot = blockResend.hashMerkleRoot;   // (hashResendRoot is the bid's commitment)
                 bool fNotSent = false, fConflict = false;
                 txid = SendBMMRequest(hashResendRoot, vHashMainBlock.back(), 0, amount, &fNotSent, &fConflict);
                 if (fConflict)
                     bmmCache.MarkBidResend(vHashMainBlock.back(), hashResendRoot);
                 else
                     bmmCache.ClearBidResend();
-                // Ultra s5 nit (UR5-7): a definitely refused RESEND leaves this tip claimed (its first bid may still
+                // A definitely refused RESEND leaves this tip claimed (its first bid may still
                 // be out), so say so instead of BidFailureText's "the next call bids again"
                 if (txid.IsNull())
                     strError = fNotSent ? "BMM resend refused, no bid sent; no new bid on this mainchain tip"
@@ -279,10 +325,14 @@ bool SidechainClient::CreateBMMBlock(CBlock& block, std::string& strError, CAmou
     return true;
 }
 
-bool SidechainClient::SubmitBMMBlock(const CBlock& block)
+bool SidechainClient::SubmitBMMBlock(const CBlock& block, bool* pfRefused)
 {
     std::shared_ptr<const CBlock> shared_pblock = std::make_shared<const CBlock>(block);
-    return ProcessNewBlock(Params(), shared_pblock, true, NULL);
+    CValidationState stateRefused;
+    const bool fOk = ProcessNewBlock(Params(), shared_pblock, true, NULL, false, &stateRefused);
+    if (pfRefused)
+        *pfRefused = !fOk && stateRefused.IsInvalid();
+    return fOk;
 }
 
 bool SidechainClient::GetAverageFees(int nBlocks, int nStartHeight, CAmount& nAverageFee)

@@ -8,6 +8,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
+
 std::unique_ptr<CConnman> g_connman;
 
 [[noreturn]] void Shutdown(void* parg)
@@ -15,12 +17,23 @@ std::unique_ptr<CConnman> g_connman;
   std::exit(EXIT_SUCCESS);
 }
 
-[[noreturn]] void StartShutdown()
+// A shutdown request is a flag, as in the node (init.cpp), not an exit (12-04, CR1-7). Until then StartShutdown exited
+// the binary with success, so a test that reached AbortNode ended the run there, silently, rc 0. BasicTestingSetup's
+// teardown fails a test that leaves the flag set; a test that stops the node on purpose checks ShutdownRequested() and
+// clears it with ClearTestShutdownRequest().
+static std::atomic<bool> g_fTestShutdownRequested{false};
+
+void StartShutdown()
 {
-  std::exit(EXIT_SUCCESS);
+  g_fTestShutdownRequested = true;
 }
 
 bool ShutdownRequested()
 {
-  return false;
+  return g_fTestShutdownRequested;
+}
+
+void ClearTestShutdownRequest()
+{
+  g_fTestShutdownRequested = false;
 }

@@ -16,6 +16,7 @@
 #include <token.h>
 
 #include <consensus/consensus.h>
+#include <consensus_ops.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <validation.h>
@@ -429,14 +430,14 @@ bool CTxMemPool::addUnchecked(const uint256& hash, const CTxMemPoolEntry &entry,
         setWithdrawalRefund.insert(entry.GetWITHDRAWALID());
     }
 
-    // Gold B N1: index a swap op by its hash lock (ATMP's swap-op-pending guard)
+    // Index a swap op by its hash lock (ATMP's swap-op-pending guard)
     uint256 hashLock;
     if (tx.nVersion == TRANSACTION_NOTE_VERSION && IsNoteSwapOp(tx.nNoteOp) && NoteSwapOpHashLock(tx, hashLock)) {
         mapSwapTxLock[hash] = hashLock;
         mapSwapLockCount[hashLock]++;
     }
 
-    // UR-ext-8: index the coins a FREEZE/UNFREEZE targets
+    // Index the coins a FREEZE/UNFREEZE targets
     if (tx.nVersion == TRANSACTION_TOKEN_VERSION &&
             (tx.nIssuedOp == ISSUED_OP_FREEZE || tx.nIssuedOp == ISSUED_OP_UNFREEZE)) {
         IssuedFreeze fz;
@@ -447,7 +448,7 @@ bool CTxMemPool::addUnchecked(const uint256& hash, const CTxMemPoolEntry &entry,
         }
     }
 
-    // S2X-1: index a MINT's units by token. ATMP admits a MINT only if the token's pooled sum stays within MAX_MONEY
+    // Index a MINT's units by token. ATMP admits a MINT only if the token's pooled sum stays within MAX_MONEY
     // minus its supply, so the sum can't wrap; it saturates anyway rather than trust that.
     if (tx.nVersion == TRANSACTION_TOKEN_VERSION && tx.nIssuedOp == ISSUED_OP_MINT) {
         IssuedMint mint;
@@ -459,10 +460,10 @@ bool CTxMemPool::addUnchecked(const uint256& hash, const CTxMemPoolEntry &entry,
         }
     }
 
-    // Stage 0 rule A: index its slots, and tag a FreeBank tx's outputs once
+    // Index its slots, and tag a FreeBank tx's outputs once (no admission step scans the pool)
     AddSlotIndex(tx);
 
-    // S1X-27: index the bill / REGISTER identity keys
+    // Index the bill / REGISTER identity keys
     std::vector<uint256> vIdKeys;
     PooledIdentityKeys(tx, vIdKeys);
     if (!vIdKeys.empty()) {
@@ -472,7 +473,7 @@ bool CTxMemPool::addUnchecked(const uint256& hash, const CTxMemPoolEntry &entry,
         mapTxIdentityKeys[hash] = std::move(vIdKeys);
     }
 
-    // UR-ext-9: index the withdrawal ids this tx creates
+    // Index the withdrawal ids this tx creates
     std::vector<uint256> vWID;
     GetTxWithdrawalIDs(tx, vWID);
     if (!vWID.empty()) {
@@ -533,7 +534,7 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
         }
         mapTxMintUnits.erase(itMint);
     }
-    RemoveSlotIndex(hash);   // Stage 0 rule A
+    RemoveSlotIndex(hash);   // the slot index and the admission-tagged coins
     const auto itIdKeys = mapTxIdentityKeys.find(hash);
     if (itIdKeys != mapTxIdentityKeys.end()) {
         for (const uint256& key : itIdKeys->second) {
@@ -1046,8 +1047,9 @@ uint256 TokenClaimIdentityKey(uint32_t nHouseID, const uint256& y)
 void PooledIdentityKeys(const CTransaction& tx, std::vector<uint256>& vKeys)
 {
     vKeys.clear();
-    if (tx.nVersion == TRANSACTION_BILL_VERSION) {
-        if (tx.nBillOp == BILL_OP_ISSUE) {
+    const OpIdKeys kind = GetOpRule(tx).idKeys;   // which ops have which keys is the op table's
+    if (kind == OpIdKeys::BILL_ISSUE || kind == OpIdKeys::BILL_ID) {
+        if (kind == OpIdKeys::BILL_ISSUE) {
             BillIssue issue;
             if (DecodeBillPayload(tx.vchBillPayload, issue)) {
                 CHashWriter hw(SER_GETHASH, 0);
@@ -1061,7 +1063,7 @@ void PooledIdentityKeys(const CTransaction& tx, std::vector<uint256>& vKeys)
             hw.write((const char*)tx.vchBillPayload.data(), 4);
             vKeys.push_back(hw.GetHash());
         }
-    } else if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_TOKEN_CLAIM) {
+    } else if (kind == OpIdKeys::TOKEN_CLAIM) {
         // The curve work (one hash-to-curve per entry) happens here once, at add, and once for the incomer.
         std::set<uint256> setY;
         uint32_t nHouseID = 0;
@@ -1069,11 +1071,11 @@ void PooledIdentityKeys(const CTransaction& tx, std::vector<uint256>& vKeys)
             for (const uint256& y : setY)
                 vKeys.push_back(TokenClaimIdentityKey(nHouseID, y));
         }
-    } else if (tx.nVersion == TRANSACTION_TOKEN_VERSION && IsIssuedPoolOp(tx.nIssuedOp) && tx.nIssuedOp != ISSUED_OP_POOL_SWAP) {
+    } else if (kind == OpIdKeys::TOKEN_LP) {
         CHashWriter hw(SER_GETHASH, 0);
         hw << std::string("fb-pool-token-lp") << IssuedPoolOpToken(tx);
         vKeys.push_back(hw.GetHash());
-    } else if (tx.nVersion == TRANSACTION_HOUSE_VERSION && IsHouseRegisterOp(tx.nHouseOp)) {
+    } else if (kind == OpIdKeys::HOUSE_REGISTER) {
         HouseRegister reg;
         uint8_t nFlags = 0;
         if (DecodeHouseRegisterAny(tx, reg, nFlags)) {
@@ -1085,7 +1087,7 @@ void PooledIdentityKeys(const CTransaction& tx, std::vector<uint256>& vKeys)
             vKeys.push_back(hwClass.GetHash());
         }
     }
-    // Stage 0 rule B2: the token slots the block rule enforces (TokenSlotKeys: the same keys), so the pool holds one op
+    // The token slots the block rule enforces (TokenSlotKeys: the same keys), so the pool holds one op
     // per slot and a template never two.
     TokenSlotKeys(tx, vKeys);
 }
@@ -1093,9 +1095,9 @@ void PooledIdentityKeys(const CTransaction& tx, std::vector<uint256>& vKeys)
 CCoinsViewMemPool::CCoinsViewMemPool(CCoinsView* baseIn, const CTxMemPool& mempoolIn) : CCoinsViewBacked(baseIn), mempool(mempoolIn) { }
 
 /** The coin output n of pooled tx makes, with the tags the mempool view gives it: the shared payload-pure taggers, so this
- *  view cannot drift from AddCoins. Stage 0 rule A: run once per output when a FreeBank tx enters the pool (the result is
+ *  view cannot drift from AddCoins. Run once per output when a FreeBank tx enters the pool (the result is
  *  kept, mapTxOutCoins), and for a plain pooled tx on each read (no payload to decode). */
-static Coin PooledOutputCoin(const CTransaction& tx, uint32_t n)
+Coin PooledOutputCoin(const CTransaction& tx, uint32_t n)
 {
     Coin coin;
     coin = Coin(tx.vout[n], MEMPOOL_HEIGHT, false, false, false, uint256());
@@ -1120,94 +1122,50 @@ static Coin PooledOutputCoin(const CTransaction& tx, uint32_t n)
     if (tx.nVersion == TRANSACTION_BILL_VERSION)
         ApplyBillCoinTags(tx, n, coin);
 
-    // House pledge outputs stay tagged while unconfirmed for the same
-    // reason as bills above: only the consensus spend guard protects
-    // the anyone-can-spend escrow script. Unconfirmed pledges carry
-    // id 0, so RECLAIM cannot chain off them - fails closed.
-    if (tx.nVersion == TRANSACTION_HOUSE_VERSION) {
-        if (IsHouseRegisterOp(tx.nHouseOp)) {
-            HouseRegister reg;
-            uint8_t nFlags = 0;
-            if (DecodeHouseRegisterAny(tx, reg, nFlags) &&
-                    n < reg.vPartnerPubKey.size())
-                coin.SetHouseEscrow(0);
-        } else if ((tx.nHouseOp == HOUSE_OP_TOPUP || tx.nHouseOp == HOUSE_OP_ADMIT ||
-                tx.nHouseOp == HOUSE_OP_DEFER || tx.nHouseOp == HOUSE_OP_ESCROW_MERGE) && n == 0) {   // S1X-18
-            // DEFER's vout[0] is the locked till (3.5) - escrow like any
-            // pledge, and it must stay tagged while unconfirmed or a
-            // plain tx could sweep it out of the mempool view.
-            coin.SetHouseEscrow(0);
-        }
-    }
+    // House escrow outputs (pledges, and DEFER's locked till) stay tagged while unconfirmed for the same reason as
+    // bills above: only the consensus spend guard protects the anyone-can-spend escrow script. Which outputs: the
+    // shared rule AddCoins uses (IsHouseEscrowOutput). Unconfirmed escrow carries id 0, so RECLAIM cannot chain off
+    // it - fails closed.
+    if (IsHouseEscrowOutput(tx, n))
+        coin.SetHouseEscrow(0);
 
     // Note outputs stay tagged while unconfirmed so a plain spend is
     // rejected by the guard: the same payload-pure tagger as AddCoins,
-    // so the two views cannot drift (v0.2.19; PROTEST was missing here,
-    // C6 protest-mempool-tag-gap). What is not knowable before connect
+    // so the two views cannot drift (PROTEST included). What is not
+    // knowable before connect
     // fails closed: see ApplyNoteCoinTags.
     ApplyNoteCoinTags(tx, n, coin, false /* fConnected */, 0);
 
-    // Term-deposit receipts (Phase 3.8) stay tagged while unconfirmed so
-    // a plain spend is rejected by the guard. A TRANSFER's payload carries
-    // the FULL immutable terms (including origination), so an unconfirmed
-    // TRANSFER receipt gets its REAL tag and TRANSFERs chain in the
-    // mempool. An ORIGINATE receipt's origination = the connect height,
-    // which is NOT known here, so it is tagged with origination 0 - a
-    // TRANSFER off it would declare a height that cannot match at connect,
-    // so ORIGINATE->TRANSFER chaining fails closed (like note DEMAND).
-    if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION) {
-        if (tx.nDepositOp == DEPOSIT_OP_ORIGINATE) {
-            DepositOriginate o;
-            if (DecodeDepositPayload(tx.vchDepositPayload, o) && n < o.vPrincipal.size())
-                coin.SetDeposit(o.nHouseID, o.vPrincipal[n], o.vRateBps[n],
-                                o.vMaturityHeight[n], 0);
-        } else if (tx.nDepositOp == DEPOSIT_OP_TRANSFER && n == 0) {
-            DepositTransfer x;
-            if (DecodeDepositPayload(tx.vchDepositPayload, x))
-                coin.SetDeposit(x.nHouseID, x.nPrincipal, x.nRateBps,
-                                x.nMaturityHeight, x.nOriginationHeight);
-        } else if (tx.nDepositOp == DEPOSIT_OP_CLAIM && n == 1) {
-            DepositClaim c;
-            if (DecodeDepositPayload(tx.vchDepositPayload, c) && c.fEscrowChange)
-                coin.SetHouseEscrow(0);
-        } else if (tx.nDepositOp == DEPOSIT_OP_DEMAND && n == 0) {
-            // v0.2.29: the demand height (the connect height) is not known here: the pre-auth bit alone. Nothing
-            // chains off it in the mempool - a PROTEST needs the height, and the deposit checks read confirmed
-            // coins only, so a DISCHARGE waits for the DEMAND to confirm.
-            DepositDemand d;
-            if (DecodeDepositPayload(tx.vchDepositPayload, d)) {
-                coin.SetDeposit(d.nHouseID, d.nPrincipal, d.nRateBps, d.nMaturityHeight, d.nOriginationHeight);
-                coin.nDemandHeight = NOTE_DEMAND_PREAUTH_BIT;
-            }
-        } else if (tx.nDepositOp == DEPOSIT_OP_PROTEST && n == 0) {
-            DepositProtest pr;
-            if (DecodeDepositPayload(tx.vchDepositPayload, pr)) {
-                coin.SetDeposit(pr.nHouseID, pr.nPrincipal, pr.nRateBps, pr.nMaturityHeight, pr.nOriginationHeight);
-                coin.nDemandHeight = pr.nDemandTag | NOTE_DEMAND_PROTESTED_BIT;
-            }
-        }
-    }
+    // Term-deposit receipts stay tagged while unconfirmed so a plain spend is rejected by the guard: the shared rule
+    // AddCoins uses (ApplyDepositCoinTags). A TRANSFER's payload carries the FULL immutable terms (including
+    // origination), so an unconfirmed TRANSFER receipt gets its REAL tag and TRANSFERs chain in the mempool. An
+    // ORIGINATE receipt's origination = the connect height, which is NOT known here, so it is tagged with origination 0 -
+    // a TRANSFER off it would declare a height that cannot match at connect, so ORIGINATE->TRANSFER chaining fails
+    // closed (like note DEMAND). A DEMAND's demand height (the connect height) isn't known either: the pre-auth bit
+    // alone. Nothing chains off it in the mempool - a PROTEST needs the height, and the deposit checks read confirmed
+    // coins only, so a DISCHARGE waits for the DEMAND to confirm.
+    ApplyDepositCoinTags(tx, n, coin, false /* fConnected */, 0);
 
-    // Pool outputs (Phase 3.7) stay tagged while unconfirmed so a plain
+    // Pool outputs stay tagged while unconfirmed so a plain
     // spend is rejected by the guard. Same shared payload-pure tagger as
     // AddCoins, so the unconfirmed coin gets its REAL tags. Chaining a
     // second pool op off it is separately blocked by the one-op-per-pool
     // ATMP guard, so real tags cannot enable a premature chain.
     if (tx.nVersion == TRANSACTION_POOL_VERSION)
         ApplyPoolCoinTags(tx, n, coin);
-    // Issued-token units (gram-notes release): an unconfirmed coin carries its annex's units, so a child can
+    // Issued-token units: an unconfirmed coin carries its annex's units, so a child can
     // spend it with its units counted.
     ApplyIssuedCoinTags(tx, n, coin);
     // A pool's unconfirmed custody pair stays tagged (the next swap can chain on it): the pool script is
     // anyone-can-spend and the tag its only protection. Untagged here, a plain tx spending it would pass ATMP
-    // and then fail at ConnectBlock, bricking every later template (the DR-2 class). Payload-pure like
+    // and then fail at ConnectBlock, bricking every later template. Payload-pure like
     // AddCoins, so the mempool view and the connect view agree by construction.
     if (tx.nVersion == TRANSACTION_TOKEN_VERSION && IsIssuedPoolOp(tx.nIssuedOp) && n < 2)
         coin.SetCustody();
     return coin;
 }
 
-// ---- Stage 0 rule A: the slot index and the coins tagged at admission ------------------------------------------------
+// ---- The slot index and the coins tagged at admission (no admission step scans the pool) ----------------------------
 
 static size_t SlotSetUsage(const std::set<uint256>& set) { return memusage::DynamicUsage(set); }
 
@@ -1310,7 +1268,7 @@ std::vector<uint256> CTxMemPool::HouseStateConflictTxs(const std::vector<uint32_
         if (it != m.end())
             setTx.insert(it->second.begin(), it->second.end());
     };
-    // TG-3 (security 11-27): readers conflict with nothing (HouseStateKeysConflict), so only the slot holders.
+    // Readers conflict with nothing (HouseStateKeysConflict), so only the slot holders.
     (void)nReader;
     for (const uint32_t n : vSlot)
         fnTake(mapHouseSlotTxs, n);     // both take house n's slot
@@ -1347,7 +1305,7 @@ bool CCoinsViewMemPool::GetCoin(const COutPoint &outpoint, Coin &coin) const {
     // If an entry in the mempool exists, always return that one, as it's guaranteed to never
     // conflict with the underlying cache, and it cannot have pruned entries (as it contains full)
     // transactions. First checking the underlying cache risks returning a pruned entry instead.
-    // Stage 0 rule A: a pooled FreeBank tx's outputs were tagged once at its admission.
+    // A pooled FreeBank tx's outputs were tagged once at its admission.
     if (mempool.GetPooledOutCoin(outpoint, coin))
         return true;
     CTransactionRef ptx = mempool.get(outpoint.hash);

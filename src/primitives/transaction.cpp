@@ -87,10 +87,9 @@ CTransaction::CTransaction(CMutableTransaction &&tx) : vin(std::move(tx.vin)), v
 
 CAmount CTransaction::GetValueOut() const
 {
-    // C6-A (A1): the BitAsset genesis (v10) carve-out that skipped vout[0..1]
-    // is removed. v10 is now rejected in CheckTransaction, so every output of
-    // every valid transaction is counted against inputs here — the money-in
-    // conservation hole (skipped-but-banked genesis nValue) is closed.
+    // Every output of every transaction is summed here, a BitAsset genesis
+    // (v10) included: no output is skipped, so none escapes value
+    // conservation (1 asset unit = 1 sat).
     CAmount nValueOut = 0;
     for (std::vector<CTxOut>::const_iterator it = vout.begin(); it != vout.end(); it++) {
         nValueOut += it->nValue;

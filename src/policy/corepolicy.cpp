@@ -63,7 +63,9 @@ bool CoreIsStandard(const CScript& scriptPubKey, txnouttype& whichType, std::str
             return false;
         }
     } else if (whichType == TX_NULL_DATA &&
-               (!fAcceptDatacarrier || scriptPubKey.size() > nMaxDatacarrierBytes)) {
+               // CR1-3: consensus reads this (withdrawal-bundle validity and its builder, payout scripts), so it uses the
+               // mainchain's default policy, fixed, never this node's -datacarrier / -datacarriersize.
+               (!DEFAULT_ACCEPT_DATACARRIER || scriptPubKey.size() > MAX_OP_RETURN_RELAY)) {
         reason = "null-data-nonstandard";
         return false;
     }

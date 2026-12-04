@@ -5,8 +5,7 @@
 #ifndef BITCOIN_ASSET_H
 #define BITCOIN_ASSET_H
 
-// BitAssets (tx v10), v0.2.18 (D-2026-10-03-1; layer-B review
-// docs-local/reviews/2026-10-02-layer-b/assets.md). One rule per concern,
+// BitAssets (tx v10; D-2026-10-03-1). One rule per concern,
 // shared by mempool acceptance, ConnectBlock and crash replay:
 //  - ComputeAssetTags decides every output's colour from the tx and the coins
 //    it spends. CheckTxInputs rejects with it; UpdateCoins and RollforwardBlock
@@ -60,7 +59,7 @@ bool IsValidAssetHeadline(const std::string& str);
 bool CheckAssetGenesisShape(const CTransaction& tx, std::string& strReason);
 
 /** The tx versions that may move asset coins: plain transfers (versions 1-9).
- *  A genesis (v10) may not spend them; every FreeBank op version (11-17) and
+ *  A genesis (v10) may not spend them; every FreeBank op version (11-18) and
  *  any other version refuses them. */
 bool IsAssetTransferVersion(int nVersion);
 

@@ -19,13 +19,14 @@ class CTxOut;
 /** Default for -blockmaxweight, which controls the range of block weights the mining code will create **/
 static const unsigned int DEFAULT_BLOCK_MAX_WEIGHT = MAX_BLOCK_WEIGHT - 4000;
 /** Default for -blockmintxfee, which sets the minimum feerate for a transaction in blocks created by mining code **/
-//! v0.2.17: 1 sat/kvB (0.001 sat/vB), as Bitcoin Core 29.1+ (was 1000)
+//! 1 sat/kvB (0.001 sat/vB), as Bitcoin Core 29.1+
 static const unsigned int DEFAULT_BLOCK_MIN_TX_FEE = 1;
 /** The maximum weight for transactions we're willing to relay/mine */
 static const unsigned int MAX_STANDARD_TX_WEIGHT = 400000;
-/** MM-1 (R1 cost): the most outputs a standard FreeBank tx (versions 11-18) may have. The tag step runs consensus's
- *  per-output taggers, and bill DISCOUNT and six note ops decode the op's payload for each output, so it costs outputs x
- *  payload. No FreeBank op needs more than ~130 (100 note or deposit outputs, 64 partners or issued outs, plus change). */
+/** The most outputs a standard FreeBank tx (versions 11-18) may have: it bounds the tag step's cost. The tag step runs
+ *  consensus's per-output taggers, and bill DISCOUNT and six note ops decode the op's payload for each output, so it
+ *  costs outputs x payload. No FreeBank op needs more than ~130 (100 note or deposit outputs, 64 partners or issued
+ *  outs, plus change). */
 static const unsigned int MAX_STANDARD_FREEBANK_OUTPUTS = 256;
 /** Maximum number of signature check operations in an IsStandard() P2SH script */
 static const unsigned int MAX_P2SH_SIGOPS = 15;
@@ -34,7 +35,7 @@ static const unsigned int MAX_STANDARD_TX_SIGOPS_COST = MAX_BLOCK_SIGOPS_COST/5;
 /** Default for -maxmempool, maximum megabytes of mempool memory usage */
 static const unsigned int DEFAULT_MAX_MEMPOOL_SIZE = 300;
 /** Default for -incrementalrelayfee, which sets the minimum feerate increase for mempool limiting or BIP 125 replacement **/
-//! v0.2.17: 100 sat/kvB (0.1 sat/vB), as Bitcoin Core 29.1+ (was 1000)
+//! 100 sat/kvB (0.1 sat/vB), as Bitcoin Core 29.1+
 static const unsigned int DEFAULT_INCREMENTAL_RELAY_FEE = 100;
 /** Default for -bytespersigop */
 static const unsigned int DEFAULT_BYTES_PER_SIGOP = 20;
@@ -95,8 +96,8 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
      * @return True if all inputs (scriptSigs) use only standard transaction forms
      */
 bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs);
-/** MM-1 (security 11-11): FreeBank script-family outputs carry their own family's consensus tag, and a FreeBank op's
- *  dust is a tagged base. Run after the inputs are known (MM1-R1: no per-output tagging for a tx with made-up inputs). */
+/** FreeBank script-family outputs carry their own family's consensus tag, and a FreeBank op's dust is a tagged base.
+ *  Run after the inputs are known (no per-output tagging for a tx with made-up inputs). */
 bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason);
     /**
      * Check if the transaction is over standard P2WSH resources limit:

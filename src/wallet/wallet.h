@@ -34,7 +34,7 @@
 #include <vector>
 
 typedef CWallet* CWalletRef;
-/** The loaded wallets. v0.2.19: loadwallet / createwallet add to it while RPC
+/** The loaded wallets. loadwallet / createwallet add to it while RPC
  *  threads read it, so it is guarded by cs_wallets: read it through GetWallets()
  *  (a copy) or HasWallets(), add through AddWallet(). Wallets are never removed
  *  while the node runs (no unloadwallet), so a CWalletRef stays valid. */
@@ -59,12 +59,12 @@ static const CAmount DEFAULT_TRANSACTION_FEE = 0;
 static const CAmount DEFAULT_FALLBACK_FEE = 20000;
 //! -m_discard_rate default
 static const CAmount DEFAULT_DISCARD_FEE = 10000;
-//! -mintxfee default. v0.2.17 keeps 1000 sat/kvB (1 sat/vB) although the node's
-//! relay floor dropped to 100: v0.2.16 nodes relay only >= 1000, so a lower
-//! wallet floor would make transactions that part of the network drops.
+//! -mintxfee default: 1000 sat/kvB (1 sat/vB), above the node's relay floor of
+//! 100: nodes of older releases relay only >= 1000, so a lower wallet floor
+//! would make transactions that part of the network drops.
 static const CAmount DEFAULT_TRANSACTION_MINFEE = 1000;
 
-/** v0.2.17 self-audit: the warning text for a wallet that is not encrypted
+/** Self-audit: the warning text for a wallet that is not encrypted
  * while it holds nHeld sats, or "" when there is nothing to warn about
  * (encrypted, or nothing held). A warning only: the node never refuses to
  * start, because unattended signers (the seed's BMM ticker) need an
@@ -98,10 +98,10 @@ class COutput;
 struct CBill;
 struct CHouse;
 struct NoteLock;
-#include <cashu.h>   // v0.2.21 token claim: CashuScalar
-#include <token.h>   // v0.2.21 token claim: TokenKey, TokenIssued
+#include <cashu.h>   // token claim: CashuScalar
+#include <token.h>   // token claim: TokenKey, TokenIssued
 
-/** v0.2.21: one token as a holder has it (a Cashu proof with its NUT-12 DLEQ, r included). */
+/** One token as a holder has it (a Cashu proof with its NUT-12 DLEQ, r included). */
 struct TokenProofIn {
     uint64_t nKeysetID;
     uint64_t nAmount;
@@ -707,7 +707,7 @@ private:
 class WalletRescanReserver; //forward declarations for ScanForWalletTransactions/RescanFromTime
 struct IssuedCreate;
 
-/** One of the wallet's issued-token coins (gram-notes release, issued.h). */
+/** One of the wallet's issued-token coins (issued.h). */
 struct CIssuedWalletCoin
 {
     COutPoint outpoint;
@@ -722,8 +722,8 @@ struct CIssuedWalletCoin
  * A CWallet is an extension of a keystore, which also maintains a set of transactions and balances,
  * and provides the ability to create new transactions.
  */
-/** SA-W6 (stage A; agreed with testing 2026-11-10): the margin a bill repayment names over the payer's ask, in basis
- *  points (retirebill, recoursebill: margin_bps). 0 names the ask exactly, as before. */
+/** The margin a bill repayment names over the payer's ask, in basis points (retirebill, recoursebill: margin_bps).
+ *  0 names the ask exactly. */
 static const uint32_t DEFAULT_BILL_RATE_MARGIN_BPS = 50;
 static const uint32_t MAX_BILL_RATE_MARGIN_BPS = 2500;
 /** nPrice x (1 + nMarginBps / 10000), rounded up. */
@@ -922,7 +922,7 @@ public:
     void AvailableCoins(std::vector<COutput>& vCoins, bool fOnlySafe=true, const CCoinControl *coinControl = nullptr, const CAmount& nMinimumAmount = 1, const CAmount& nMaximumAmount = MAX_MONEY, const CAmount& nMinimumSumAmount = MAX_MONEY, const uint64_t nMaximumCount = 0, const int nMinDepth = 0, const int nMaxDepth = 9999999) const;
 
     /** Confirmed, unspent asset coins (units or control) this wallet can spend,
-     *  optionally of one asset; colour read from the UTXO set (v0.2.18). */
+     *  optionally of one asset; colour read from the UTXO set. */
     void AvailableAssets(std::vector<std::pair<COutPoint, Coin>>& vOut, const uint256& assetID = uint256()) const;
     /** An unconfirmed asset tx (v10, or one spending a coloured coin): none of
      *  its outputs is ECX until it confirms. cs_main held. */
@@ -1045,8 +1045,8 @@ public:
     CAmount GetImmatureWatchOnlyBalance() const;
     CAmount GetLegacyBalance(const isminefilter& filter, int minDepth, const std::string* account) const;
     CAmount GetAvailableBalance(const CCoinControl* coinControl = nullptr) const;
-    //! v0.2.17: "" unless this wallet is unencrypted and holds funds
-    //! (confirmed + unconfirmed + immature balance > 0); see WalletEncryptionWarning.
+    //! "" unless this wallet is unencrypted and holds funds (confirmed + unconfirmed + immature balance, plus its
+    //! unspent credit-tagged coins, > 0); see WalletEncryptionWarning.
     std::string GetEncryptionWarning() const;
 
     OutputType TransactionChangeType(OutputType change_type, const std::vector<CRecipient>& vecSend);
@@ -1065,7 +1065,7 @@ public:
      */
     bool CreateTransaction(const std::vector<CRecipient>& vecSend, CWalletTx& wtxNew, CReserveKey& reservekey, CAmount& nFeeRet, int& nChangePosInOut,
                            std::string& strFailReason, const CCoinControl& coin_control, bool sign = true);
-    /** Asset ops (v0.2.18, D-2026-10-03-1). Each funds from plain coins only,
+    /** Asset ops (D-2026-10-03-1). Each funds from plain coins only,
      *  puts change last, and fails (abandoning the tx) when the mempool refuses. */
     bool CreateAsset(std::string& strFail, uint256& txidOut, const std::string& strTicker, const std::string& strHeadline,
                      const uint256& payload, uint8_t nDecimals, CAmount nSupply,
@@ -1088,16 +1088,16 @@ public:
      * consensus reject string. The AUTHORITY differs, though: op 3 and op 7 are
      * both the acceptor's, but op 4 is the holder's while op 8 is the owning
      * HOUSE's quorum - so a house-held claim runs from the house's wallet. */
-    /** v0.2.27: nNoteUnits > 0 on a house-held bill pays up to that many units of the owning house's own notes
+    /** nNoteUnits > 0 on a house-held bill pays up to that many units of the owning house's own notes
      *  (op 9, burned at par) and the rest in sECX; *pnUnitsBurned gets the units actually burned (whole coins). */
-    /** SA-W6: every repayment names the payer's ask times (1 + nMarginBps / 10000), rounded up (default 50 = 0.5%), so
+    /** Every repayment names the payer's ask times (1 + nMarginBps / 10000), rounded up (default 50 = 0.5%), so
      *  an ask raised before it confirms doesn't strand it; consensus takes any ask at or above the bound. */
     bool RetireBill(std::string& strFail, uint256& txidOut, const uint32_t nBillID, const CAmount& nFee,
                     uint64_t nNoteUnits = 0, uint64_t* pnUnitsBurned = nullptr,
                     uint32_t nMarginBps = DEFAULT_BILL_RATE_MARGIN_BPS);
     bool ClaimBillEscrow(std::string& strFail, uint256& txidOut, const uint32_t nBillID, const CAmount& nFee);
 
-    /** Discount ceremony (Phase 3.9, B1 T-d7). Three messages, because a discount
+    /** Discount ceremony. Three messages, because a discount
      * carries TWO authorities over ONE digest that binds both hashPrevouts and
      * hashOutputs: the seller's title and the buying house's issue. Neither side
      * can sign until the transaction is complete, and the house is the only side
@@ -1122,7 +1122,7 @@ public:
      * authority, no title spend, no holder cooperation - which is the whole point.
      * The payer key is chosen automatically: the first key of the liable set this
      * wallet holds. */
-    /** S1X-29: release the title coin of a bill that has ended (op 12) to a new key of this wallet; the fee comes out
+    /** Release the title coin of a bill that has ended (op 12) to a new key of this wallet; the fee comes out
      *  of the title's own value. */
     bool ReleaseBillTitle(std::string& strFail, uint256& txidOut, const uint32_t nBillID, const CAmount& nFee);
     bool RecourseBill(std::string& strFail, uint256& txidOut, const uint32_t nBillID, const CAmount& nFee,
@@ -1142,35 +1142,34 @@ public:
                                   const CAmount& nFee);
     bool HouseHeldClaimBillEscrow(std::string& strFail, uint256& txidOut, const CBill& bill, const CAmount& nFee);
 
-    // Discount houses (Phase 3.1). v1 is the single-wallet handshake (this
-    // wallet plays every partner) - the bills-issue precedent; multi-party
-    // coordination is a PSBT-era follow-up.
-    // Notes (Phase 3.2). Single-wallet v1: this wallet plays the house
-    // (partner keys) and the holders. MINT to a fresh holder key; TRANSFER /
-    // REDEEM spend a single holder's note coins.
+    // Discount houses: the single-wallet handshake (this wallet plays every
+    // partner), as for bills; multi-party coordination is not built here.
+    // Notes. Single-wallet: this wallet plays the house (partner keys) and the
+    // holders. MINT to a fresh holder key by default; TRANSFER / REDEEM spend a
+    // single holder's note coins.
     bool MintNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, const CScript& scriptRecipient = CScript());
     /** Transfer nUnits of a house's notes. scriptRecipient empty => self
-     * (fresh own key, the v1 default); otherwise pay the note to the supplied
+     * (a fresh own key, the default); otherwise pay the note to the supplied
      * P2PKH script (a note is a plain P2PKH coin, so any standard address
      * works as the payee — note-ness comes from the tx payload tagging). */
-    /** pFrom (v0.2.21, the mint's ask): spend only that holder's notes (change back to it). */
+    /** pFrom: spend only that holder's notes (change back to it). */
     bool TransferNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, const CScript& scriptRecipient = CScript(),
                       const CKeyID* pFrom = nullptr);
-    /** v0.2.20 token MINT RECORD (NOTE_OP_LOCK): lock nUnits of this wallet's undemanded notes of the house as the
+    /** Token MINT RECORD (NOTE_OP_LOCK): lock nUnits of this wallet's undemanded notes of the house as the
      *  backing of its Chaumian tokens; change returns to the same holder. The wallet must hold the notes' key AND
      *  the house's approver keys (both sign).
-     *  v0.2.21 one-step lock, the customer's half: with pmtxUnsent set, the house's approvals are left out and nothing
+     *  One-step lock, the customer's half: with pmtxUnsent set, the house's approvals are left out and nothing
      *  is sent; the holder-signed lock is returned in *pmtxUnsent for the house to approve (ApproveNoteLock). */
     bool LockNotes(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee,
                    CMutableTransaction* pmtxUnsent = nullptr, const CKeyID* pFrom = nullptr);
-    /** v0.2.21 (the mint's ask): this wallet's spendable note coins, one row each (nHouseID 0: every house). */
+    /** This wallet's spendable note coins, one row each (nHouseID 0: every house). */
     struct NoteCoinRow { uint32_t nHouseID; COutPoint outpoint; uint64_t units; CScript script; std::vector<unsigned char> vchHolderPubKey; uint32_t nDemandHeight; int nDepth; };
     void ListNoteCoins(uint32_t nHouseID, std::vector<NoteCoinRow>& vOut);
-    /** v0.2.21 one-step lock, the house's half: check a customer's holder-signed lock of this house's notes and add
+    /** One-step lock, the house's half: check a customer's holder-signed lock of this house's notes and add
      *  the partners' signatures from this wallet. Inputs' signatures don't cover the note payload, so the customer's
      *  input signatures stay valid. Returns the lock's payload in lockOut; nothing is sent. */
     bool ApproveNoteLock(std::string& strFail, CMutableTransaction& mtx, NoteLock& lockOut);
-    /** v0.2.21 token holders' claim at a failed house (token.h). Each funds its own fee from this wallet. */
+    /** Token holders' claim at a failed house (token.h). Each funds its own fee from this wallet. */
     bool RegisterTokenKeyset(std::string& strFail, uint256& txidOut, uint64_t& nKeysetIDOut, uint32_t nHouseID,
                              const std::vector<TokenKey>& vKey, const CPubKey& pubPosting, const CAmount& nFee);
     bool PostTokens(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nKeysetID,
@@ -1182,8 +1181,9 @@ public:
     bool SignTokenClaims(std::string& strFail, uint32_t nHouseID, const std::vector<TokenProofIn>& vProof,
                          const CScript& scriptPayout, uint16_t nFeeBps, const CScript& scriptRelayer,
                          std::vector<TokenClaimEntry>& vEntryOut);
-    /** A relayer's half: send signed entries (from any holders) as claims of at most 32 entries (relay policy, Stage 0
-     *  rule A), paying the fee for each. txidOut is the first; pvTxid gets every one. */
+    /** A relayer's half: send signed entries (from any holders) as claims relays take - at most 32 entries each,
+     *  within the hash-to-curve try budget (token.h) - paying the fee for each. txidOut is the first; pvTxid gets every
+     *  one. */
     bool RelayTokenClaims(std::string& strFail, uint256& txidOut, uint32_t nHouseID,
                           const std::vector<TokenClaimEntry>& vEntry, const CAmount& nFee, std::vector<uint256>* pvTxid = nullptr);
     bool CollectTokens(std::string& strFail, uint256& txidOut, uint32_t nHouseID, std::vector<uint256>& vY,
@@ -1193,18 +1193,18 @@ public:
      *  (the inputs are fixed by then, so it can sign over them). */
     bool SendFundedNoteOp(std::string& strFail, uint256& txidOut, CMutableTransaction& mtx, const CAmount& amountExtraIn,
                           const CAmount& nFee, const std::function<bool(CMutableTransaction&, std::string&)>& fnPayload);
-    /** v0.2.20 token BURN RECORD (NOTE_OP_UNLOCK): release nUnits of the house's token backing as new notes to the
+    /** Token BURN RECORD (NOTE_OP_UNLOCK): release nUnits of the house's token backing as new notes to the
      *  recipient (a P2PKH; default a fresh key of this wallet). House M-of-N approved; nUnits <= the backing. */
     bool UnlockNotes(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, const CScript& scriptRecipient = CScript());
     /** True if this wallet holds the key of one of the house's ACTIVE partners. A redeem and a matured deposit's
-     *  withdrawal pay from the house's own reserves (this wallet's coins in single-wallet v1), so a wallet
-     *  without the house's keys would burn its paper and pay itself (v0.2.26, the app's 2026-10-11 find). */
+     *  withdrawal pay from the house's own reserves (this wallet's coins, single-wallet), so a wallet
+     *  without the house's keys would burn its paper and pay itself. */
     bool HoldsHouseKey(const CHouse& house) const;
     bool RedeemNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee);
-    /** Gold B (GOLD_B.md §4): demand nUnits of the house's notes in a charter token by hash lock (NOTE_OP_SWAP). One
+    /** GOLD_B.md §4: demand nUnits of the house's notes in a charter token by hash lock (NOTE_OP_SWAP). One
      *  holder's plain coins that sum to exactly nUnits are handed in; the payout script receives an sECX payment if the
      *  swap is paid instead of delivered. */
-    /** SA-W5: only the holder may know a swap's secret s. NewSwapLock derives s from a fresh keypool key's private key
+    /** Only the holder may know a swap's secret s. NewSwapLock derives s from a fresh keypool key's private key
      *  (HMAC-SHA256, so it is as safe as the wallet's keys) and records only that key's address -> the hash lock
      *  (address-book data, not secret); GetSwapSecret re-derives s for a hash lock this wallet made (false otherwise). */
     bool NewSwapLock(std::string& strFail, uint256& hashLockOut);
@@ -1222,24 +1222,28 @@ public:
      *  escrow pot to the swap's payout script. Anyone may; this wallet pays the fee. */
     bool SwapClaimFromEscrow(std::string& strFail, uint256& txidOut, const uint256& hashLock, const CAmount& nFee,
                              CAmount& amountPaidOut, bool fClearBills = true);
-    /** DEMAND, one op two modes keyed on house status (B3):
-     * - Deferred: the 3.5 option-clause demand (plain; interest from demand).
-     * - Open/Stressed: the B3 formal demand - coins move onto the consensus-
+    /** DEMAND, one op whose mode is keyed on house status:
+     * - Deferred: the option clause's queue - by default a pre-auth queue
+     *   demand (the house can pay it alone and so end the interest), or plain
+     *   with fPlain (interest from demand; only the holder can redeem).
+     *   fUpgrade turns a plain demand into a pre-auth queue demand, keeping its
+     *   height.
+     * - Open/Stressed: the formal demand - coins move onto the consensus-
      *   custody script and carry a standing pre-authorisation so the house can
      *   discharge alone. scriptPayout empty => the holder's own P2PKH. */
     bool DemandNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, const CScript& scriptPayout = CScript(), bool fPlain = false, bool fUpgrade = false);
-    /** B3 PROTEST: mark the wallet's OLDEST lapsed (window-expired) unprotested
-     * pre-auth demand against the house - starts/joins the continuous
-     * insolvency clock (the D-v counter). */
+    /** PROTEST: mark the wallet's OLDEST lapsed (window-expired) unprotested
+     * pre-auth demand against the house - starts or joins its protest
+     * episode, whose insolvency clock only a real recovery resets. */
     bool ProtestNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, const CAmount& nFee);
-    /** B3 discharge (house side): find the OLDEST fully-collectable pre-auth
+    /** Discharge (house side): find the OLDEST fully-collectable pre-auth
      * demand against this house in the UTXO set and discharge it unilaterally
      * (pay the pre-authorised script the consensus floor). One tx per call -
      * a discharge takes the house slot, so batching would self-collide.
      * nRemainingOut = further dischargeable demands found after this one. */
     bool DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t& nRemainingOut, uint32_t nHouseID, const CAmount& nFee,
                           bool fFromCapital = false);
-    /** Insolvency waterfall (3.4): burn nUnits and take the pro-rata
+    /** Insolvency waterfall: burn nUnits and take the pro-rata
      * entitlement from the house's escrow pot. */
     bool ClaimNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee,
                    bool fClearBills = true);
@@ -1248,10 +1252,11 @@ public:
     struct WalletNoteHolding {
         uint64_t units = 0;         // total note units this wallet holds for the house
         uint64_t demandedUnits = 0; // subset stamped with a demand (any mode)
-        uint64_t preauthUnits = 0;  // subset on consensus custody (B3 formal demand)
+        uint64_t preauthUnits = 0;  // subset on consensus custody (formal demand)
         uint64_t protestedUnits = 0;// subset carrying the PROTESTED marker
         uint32_t oldestDemandHeight = 0; // earliest pre-auth demand height (0 = none)
         uint32_t coins = 0;         // number of note UTXOs
+        uint64_t pendingUnits = 0;  // subset in coins whose tx is still in the mempool (depth 0)
     };
     /** Aggregate this wallet's note holdings across every house (houses with units>0 only). */
     void CollectNoteHoldings(std::map<uint32_t, WalletNoteHolding>& out);
@@ -1264,20 +1269,21 @@ public:
     /** Aggregate this wallet's LP holdings across every pool (pools with units>0 only). */
     void CollectLpHoldings(std::map<uint32_t, WalletLpHolding>& out);
 
-    // Term deposits (Phase 3.8). Single-wallet v1: this wallet plays the house
+    // Term deposits. Single-wallet: this wallet plays the house
     // (partner keys) AND the savers/holders. ORIGINATE mints one receipt to a
     // fresh holder key (house M-of-N); TRANSFER/WITHDRAW/CLAIM each spend ONE
     // WHOLE receipt (atomic - no partial), selected by (house, principal).
     /** House issues one term-deposit receipt: nPrincipal locked at nRateBps/yr
-     * until nMaturityHeight, to a fresh holder key. Cap N + D + principal <=
-     * lambda*E (capital only - deposits are outside rho). */
+     * until nMaturityHeight, to a fresh holder key. Cap: N + D + principal <=
+     * the house's capital cap (WalletGoldCap: the ramped escrow capacity in mg,
+     * less what the house owes outside its notes); no till reserve proof. */
     bool OriginateDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal, uint32_t nRateBps, uint32_t nMaturityHeight, const CAmount& nFee, const CScript& scriptRecipient = CScript());
     /** Reassign a whole receipt (house, nPrincipal) to a fresh holder key. */
     bool TransferDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal, const CAmount& nFee, const CScript& scriptRecipient = CScript());
     /** At/after maturity and while the house is Open, burn a matured receipt
      * (house, nPrincipal) for principal + accrued interest (consensus floor). */
     bool WithdrawDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal, const CAmount& nFee);
-    /** v0.2.29 (FAILED_HOUSE_DESIGN.md D): a saver forces payment at maturity. DEMAND moves a matured receipt into
+    /** FAILED_HOUSE_DESIGN.md D: a saver forces payment at maturity. DEMAND moves a matured receipt into
      *  custody with a pre-authorized payout (default: the holder's own key); PROTEST, from the holder after the window;
      *  DISCHARGE, from anyone (the house, normally) - txidCustody is the tx whose vout 0 is the custody receipt. */
     bool DemandDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal,
@@ -1290,7 +1296,7 @@ public:
     bool ClaimDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal, const CAmount& nFee,
                       bool fClearBills = true);
 
-    // AMM pools (Phase 3.7). One pool per house (nPoolID == nHouseID); every
+    // AMM pools. One pool per house (nPoolID == nHouseID); every
     // op binds the pool's live priors, so a builder racing another pool op
     // loses at ATMP and must simply be re-run (fresh priors, fresh sigs).
     /** Charter the house's pool (M-of-N approved, effective-Open) and seed
@@ -1304,7 +1310,7 @@ public:
      * nMinOut is the consensus slippage guard. */
     bool SwapNote(std::string& strFail, uint256& txidOut, uint32_t nPoolID, bool fNoteToBtx, uint64_t nAmountIn, uint64_t nMinOut, const CAmount& nFee);
 
-    /** Settlement ceremony (Phase 3.7 pt2, T-s6). ProposeSettle: export the
+    /** Settlement ceremony. ProposeSettle: export the
      * round-1 blob presenting this wallet's counterparty-issued paper (largest
      * single-key holding; if fragmented, fires ONE consolidating TransferNote
      * toward the largest key and reports it via txidConsolidate - re-run once
@@ -1317,7 +1323,7 @@ public:
     bool SignSettle(std::string& strFail, std::string& strHexTxOut,
                     const std::string& strHexProposal, const CAmount& nFee);
     bool CompleteSettle(std::string& strFail, uint256& txidOut, const std::string& strHexTx);
-    /** v0.2.22 netting rounds (gateway/docs/freebank/NETTING_DESIGN.md s6), the round blob in settle.h.
+    /** Netting rounds (gateway/docs/freebank/NETTING_DESIGN.md s6), the round blob in settle.h.
      * CreateNetting starts a round among vHouseID and joins it. JoinNetting adds this house's bundles: the other
      * houses' undemanded notes it holds, on one presentment key; if they sit on several keys it sends consolidating
      * transfers (vConsolidate) and fails - re-run once they confirm. FundNetting adds the coins paying this house's
@@ -1346,7 +1352,7 @@ public:
     bool RetirePool(std::string& strFail, uint256& txidOut, uint32_t nPoolID, const CAmount& nFee);
 
     bool RegisterHouse(std::string& strFail, uint256& txidOut, uint8_t nTier, uint32_t nThresholdM, const std::string& strClassID, uint64_t nDenomMgGold, const std::vector<CAmount>& vPledge, const CAmount& nFee, uint8_t nFlags = 0);
-    /** v0.2.19: MEMBER_ADD / MEMBER_REMOVE / MEMBER_PURGE (nHouseOp) of a members-only house, approved with this
+    /** MEMBER_ADD / MEMBER_REMOVE / MEMBER_PURGE (nHouseOp) of a members-only house, approved with this
      *  wallet's partner keys; priors read from the confirmed records and checked here first. */
     bool HouseMembersOp(std::string& strFail, uint256& txidOut, uint8_t nHouseOp, uint32_t nHouseID, const std::vector<uint160>& vKeyID, const CAmount& nFee);
     bool TopupHouse(std::string& strFail, uint256& txidOut, const uint32_t nHouseID, const uint32_t nPartnerIndex, const CAmount& nAmount, const CAmount& nFee);
@@ -1355,30 +1361,30 @@ public:
     bool WinddownHouse(std::string& strFail, uint256& txidOut, const uint32_t nHouseID, const CAmount& nFee);
     bool ReclaimPledge(std::string& strFail, uint256& txidOut, const uint32_t nHouseID, const uint32_t nPartnerIndex, const CAmount& nFee,
                        bool fClearBills = true);
-    /** v0.2.28 CLOSE: anyone closes a failed house once its claim window has closed (FAILED_HOUSE_DESIGN.md E). Spends
+    /** CLOSE: anyone closes a failed house once its claim window has closed (FAILED_HOUSE_DESIGN.md E). Spends
      *  every live escrow coin; pays the partners' residual shares and the rest to the mutual fund; the fee and change
      *  come from this wallet's plain coins. */
     bool CloseHouse(std::string& strFail, uint256& txidOut, CAmount& amountFundOut, const uint32_t nHouseID,
                     const CAmount& nFee, bool fClearBills = true);
-    /** Publish a reserve attestation (Phase 3.4): proves the wallet's plain
+    /** Publish a reserve attestation: proves the wallet's plain
      * confirmed coins as the house's liquid till (up to MAX_ATTEST_PROOFS,
      * largest first; fee funded from coins OUTSIDE the proof set). */
     bool AttestHouse(std::string& strFail, uint256& txidOut, const uint32_t nHouseID, const CAmount& nFee,
                      bool fAllowZero = false);
-    /** Option clause (Phase 3.5): invoke the deferral. RenewDeferral is
-     * retired in v0.2.18 (always fails: a suspension has no end date). */
+    /** Option clause: invoke the deferral. RenewDeferral is retired (always
+     * fails: a suspension has no end date). */
     bool DeferHouse(std::string& strFail, uint256& txidOut, const uint32_t nHouseID, const CAmount& nFee);
     bool RenewDeferral(std::string& strFail, uint256& txidOut, const uint32_t nHouseID, const CAmount& nFee);
     bool BuildDeferOrRenew(std::string& strFail, uint256& txidOut, const uint32_t nHouseID, const CAmount& nFee, bool fRenew);
     /** Take the locked till back out of consensus custody, once the clause has
-     * been lifted (3.5 D11). */
+     * been lifted. */
     bool ReleaseReserves(std::string& strFail, uint256& txidOut, const uint32_t nHouseID, const CAmount& nFee);
-    /** S1X-18: merge up to MAX_HOUSE_ESCROW_MERGE_INPUTS coins of one of a house's escrow lists into one (anyone may;
+    /** Merge up to MAX_HOUSE_ESCROW_MERGE_INPUTS coins of one of a house's escrow lists into one (anyone may;
      *  the fee comes from this wallet's plain coins). nMergedOut = the coins merged. */
     bool MergeHouseEscrow(std::string& strFail, uint256& txidOut, size_t& nMergedOut, const uint32_t nHouseID, uint8_t nList,
                           const CAmount& nFee);
 
-    /** Gram-notes release: issued tokens (wallet/issued_wallet.cpp). CreateIssuedToken takes a new issuer key (and a
+    /** Issued tokens (wallet/issued_wallet.cpp). CreateIssuedToken takes a new issuer key (and a
      *  freeze key if asked) from the keypool and fills them into `create`. Each op funds its outputs and fee from
      *  plain ECX, puts plain change after the annex's outputs, signs the token key's payload signature once inputs and
      *  outputs are final, then the inputs. */
@@ -1397,7 +1403,7 @@ public:
                         const std::vector<CIssuedWalletCoin>& vTokenIn, const CAmount& nFee,
                         const std::function<bool(const CTransaction&)>& fnPayload,
                         const std::vector<std::pair<COutPoint, CTxOut>>& vEscrowIn = {});
-    /** Token pools (step 4): create, add or remove liquidity, swap ("sell" token units for sats, or buy). Each builds on
+    /** Token pools: create, add or remove liquidity, swap ("sell" token units for sats, or buy). Each builds on
      *  the pool's current custody pair, chaining on a pending pool op in the mempool. */
     bool CreateTokenPool(std::string& strFail, uint256& txidOut, const uint256& tokenID, uint64_t nUnits,
                          const CAmount& nSats, uint32_t nFeeBps, const CAmount& nFee);

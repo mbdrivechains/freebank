@@ -112,8 +112,8 @@ enum
     //
     SCRIPT_VERIFY_WITNESS_PUBKEYTYPE = (1U << 15),
 
-    // Credit transactions (v11-17): both input digests also bind the op and the payload minus its signature fields
-    // (v1.0.2, NEXT 40, creditbind.h). Mandatory from consensus.nCreditBindingHeight (genesis on mainnet).
+    // Credit transactions (v11-18): both input digests also bind the op and the payload minus its signature fields
+    // (creditbind.h). Mandatory from consensus.nCreditBindingHeight (genesis on mainnet).
     //
     SCRIPT_VERIFY_CREDIT_BINDING = (1U << 16),
 };

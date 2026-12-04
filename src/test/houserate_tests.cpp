@@ -21,6 +21,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <random>   // testing: run 4 properties (std::mt19937)
+#include <test/sidedb_test_access.h>
 
 BOOST_FIXTURE_TEST_SUITE(houserate_tests, BasicTestingSetup)
 
@@ -631,7 +632,7 @@ struct H2Chain {
         std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
         view.GetChanges(mapChange, mapBefore);
         const uint256 hash = uint256S(strprintf("%x", 0x48000 + nHeight));
-        BOOST_REQUIRE(db.WriteBlock(mapChange, mapBefore, hash));
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlock(db, mapChange, mapBefore, hash));
         vHash.push_back(hash);
         return fOk ? std::string() : (state.GetRejectReason().empty() ? std::string("(refused)") : state.GetRejectReason());
     }
@@ -639,7 +640,7 @@ struct H2Chain {
     {
         const uint256 hash = vHash.back();
         vHash.pop_back();
-        BOOST_REQUIRE(db.UndoBlock(hash, vHash.empty() ? uint256S("00") : vHash.back()));
+        BOOST_REQUIRE(SideDBTestAccess::UndoBlock(db, hash, vHash.empty() ? uint256S("00") : vHash.back()));
     }
 };
 
@@ -1134,6 +1135,153 @@ BOOST_AUTO_TEST_CASE(s1x_40_bid_at_active_ignores_a_same_block_post)
     BOOST_REQUIRE_GT(nChecks, 1000);
     BOOST_CHECK_MESSAGE(nDiff == 0, strprintf("S1X-40: %d of %d reads at a POST's height changed when the POST was "
                                               "applied first. First: %s", nDiff, nChecks, strFirst));
+}
+
+// ===========================================================================
+// testing (2026-12-02): S1X-59 (outside sample on v1.2.8; security 11-28: Low, upper end, consensus). A rate POST fills the replaced posting's day records (what ASK30 reads) through the clock day its block's
+// transactions see, which is the PARENT's: ConnectBlock connects a block's transactions before AdvanceChainClock steps
+// the clock to the block. When the POST sits in a block whose clock is k days past its parent's (the catch-up block
+// after a stall; k = 1 at an ordinary midnight), the replaced posting is missing from the day records of the k days up
+// to the block's own day, although it was the rate in effect until that block. These blocks follow ConnectBlock's order
+// (the op at the parent's clock, then the clock steps), unlike H2Chain::Block. The fix (OPEN.md, security's wording):
+// fill through the block's own clock day; consensus, so Michael's yes before it is built. The control (k = 0: the POST
+// in a block of the same day) passes on master; k = 1, 2 and 10 FAIL on master 8ae5976e. The gate
+// rate_catchup_day_roundtrip.sh shows the same on a real chain (median time past, BMM).
+// ===========================================================================
+namespace {
+struct S59Chain : H2Chain {
+    // One block in ConnectBlock's order: its op (if any) at the parent's clock, then the clock steps to nTime.
+    std::string BlockAsConnect(int64_t nTime, const CMutableTransaction* pmtx)
+    {
+        const uint32_t nHeight = vHash.size() + 1;
+        CUnitsView view(&db);
+        CValidationState state;
+        const bool fOk = !pmtx || ConnectIssuedTx(CTransaction(*pmtx), coins, view, (int)nHeight, state);
+        AdvanceChainClock(view, nHeight, nTime, Params().GetConsensus().GramAt(nHeight));
+        std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
+        view.GetChanges(mapChange, mapBefore);
+        const uint256 hash = uint256S(strprintf("%x", 0x59000 + nHeight));
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlock(db, mapChange, mapBefore, hash));
+        vHash.push_back(hash);
+        return fOk ? std::string() : (state.GetRejectReason().empty() ? std::string("(refused)") : state.GetRejectReason());
+    }
+    CMutableTransaction PostBidAsk(const CKey& key, uint64_t nBid, uint64_t nAsk)
+    {
+        HouseRate r;
+        r.nHouseID = H2_HOUSE;
+        r.nKind = HOUSE_RATE_POST;
+        r.nBid = nBid;
+        r.nAsk = nAsk;
+        r.nPrevSeq = RateSeq(false);
+        CMutableTransaction mtx = H2RateTx(r, nSeq++);
+        BOOST_REQUIRE(key.Sign(HouseRateSigHash(CTransaction(mtx)), r.vchRateSig));
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << r;
+        mtx.vchHousePayload.assign(ss.begin(), ss.end());
+        return mtx;
+    }
+    CChainClock Clock()
+    {
+        CUnitsView view(&db);
+        CChainClock clock;
+        BOOST_REQUIRE(GetChainClock(view, clock));
+        return clock;
+    }
+    // ASK30 as the next block's checks read it: HouseRateMaxForChecks' body, without the unit tests' rate override.
+    uint64_t Ask30()
+    {
+        CUnitsView view(&db);
+        uint64_t nBid = 0, nAsk = 0;
+        BOOST_REQUIRE(HouseRateWindowMax(view, H2_HOUSE, vHash.size() + 1, Clock().nMonoTime, 30, nBid, nAsk));
+        return nAsk;
+    }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(s1x_59_a_post_in_a_catch_up_block_keeps_the_replaced_ask_through_its_own_day)
+{
+    const int64_t T0 = 300 * DAY + DAY / 2;   // midday: the setup blocks share day D0
+    // k: the POST's block's clock is k days past its parent's. s: the 30-day window read later starts at day D0 + s
+    // (s = k: the POST block's own day, the window's edge; and for k = 10 also s = 5, its middle).
+    const std::pair<int, int> cases[] = {{0, 0}, {1, 1}, {2, 2}, {10, 10}, {10, 5}};
+    for (const std::pair<int, int>& ks : cases) {
+        const int k = ks.first, s = ks.second;
+        S59Chain c;
+        CKey keyA;
+        keyA.MakeNewKey(true);
+        BOOST_REQUIRE(c.BlockAsConnect(T0 - 1800, nullptr).empty());
+        const CMutableTransaction setkey = c.SetKey(keyA);
+        BOOST_REQUIRE(c.BlockAsConnect(T0 - 1200, &setkey).empty());
+        const CMutableTransaction high = c.PostBidAsk(keyA, 100000, 102000);   // ask at the 2% spread's top
+        BOOST_REQUIRE_EQUAL(c.BlockAsConnect(T0 - 600, &high), "");
+        BOOST_REQUIRE(c.BlockAsConnect(T0, nullptr).empty());
+        const uint32_t nD0 = RateDayOf(c.Clock().nMonoTime);
+        BOOST_REQUIRE_EQUAL(nD0, RateDayOf(T0 - 1800));
+        BOOST_REQUIRE_EQUAL(c.Ask30(), 102000u);
+        // The POST of ask 100,000, in a block whose clock is k days past its parent's (T0).
+        const CMutableTransaction low = c.PostBidAsk(keyA, 100000, 100000);
+        BOOST_REQUIRE_EQUAL(c.BlockAsConnect(T0 + k * DAY + 600, &low), "");
+        BOOST_REQUIRE_EQUAL(RateDayOf(c.Clock().nMonoTime), nD0 + k);
+        BOOST_REQUIRE(c.BlockAsConnect(T0 + k * DAY + 1200, nullptr).empty());   // the low post in effect
+        // Later, the window [D0 + s, D0 + s + 30]: the high ask was the rate in effect on day D0 + s (until the POST's
+        // block, whose own day is D0 + k >= D0 + s), so ASK30 must still be 102,000.
+        BOOST_REQUIRE(c.BlockAsConnect((int64_t)(nD0 + s + 30) * DAY + DAY / 2, nullptr).empty());
+        BOOST_REQUIRE_EQUAL(RateDayOf(c.Clock().nMonoTime), nD0 + s + 30);
+        const uint64_t nAsk30 = c.Ask30();
+        BOOST_CHECK_MESSAGE(nAsk30 == 102000u,
+                            strprintf("S1X-59 (POST block %d day(s) past its parent's clock, window from the POST's day "
+                                      "%s): ASK30 is %u, want 102000 (the replaced ask was in effect until the POST's "
+                                      "block, day D0+%d; its day records were filled only through the parent's day D0)",
+                                      k, s == k ? "D0+k (its own day)" : strprintf("D0+%d", s), nAsk30, k));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(s1x_59_a_raised_ask_from_a_catch_up_block_enters_the_day_records_from_its_own_day)
+{
+    // The other end of the interval: a POST in a catch-up block is in effect from its own block's day (D0 + k), not
+    // from its parent's (D0), so when the next POST replaces it, its ask is filled into the day records from D0 + k
+    // only. Days D0 .. D0 + k - 1 keep the replaced rate's ask, and a window that ends before D0 + k never sees it.
+    const int64_t T0 = 300 * DAY + DAY / 2;
+    for (const int k : {0, 1, 3}) {
+        S59Chain c;
+        CKey keyA;
+        keyA.MakeNewKey(true);
+        BOOST_REQUIRE(c.BlockAsConnect(T0 - 1800, nullptr).empty());
+        const CMutableTransaction setkey = c.SetKey(keyA);
+        BOOST_REQUIRE(c.BlockAsConnect(T0 - 1200, &setkey).empty());
+        const CMutableTransaction flat = c.PostBidAsk(keyA, 100000, 100000);
+        BOOST_REQUIRE_EQUAL(c.BlockAsConnect(T0 - 600, &flat), "");
+        BOOST_REQUIRE(c.BlockAsConnect(T0, nullptr).empty());
+        const uint32_t nD0 = RateDayOf(c.Clock().nMonoTime);
+        // The raise to ask 102,000 (bid unchanged), in a block whose clock is k days past its parent's (T0).
+        const CMutableTransaction raise = c.PostBidAsk(keyA, 100000, 102000);
+        BOOST_REQUIRE_EQUAL(c.BlockAsConnect(T0 + k * DAY + 600, &raise), "");
+        BOOST_REQUIRE_EQUAL(RateDayOf(c.Clock().nMonoTime), nD0 + k);
+        BOOST_REQUIRE(c.BlockAsConnect(T0 + k * DAY + 1200, nullptr).empty());
+        // Back to ask 100,000 in an ordinary block the same day: the raise's day records are written now.
+        const CMutableTransaction back = c.PostBidAsk(keyA, 100000, 100000);
+        BOOST_REQUIRE_EQUAL(c.BlockAsConnect(T0 + k * DAY + 1800, &back), "");
+        BOOST_REQUIRE_EQUAL(RateDayOf(c.Clock().nMonoTime), nD0 + k);
+        BOOST_REQUIRE(c.BlockAsConnect(T0 + k * DAY + 2400, nullptr).empty());
+        CUnitsView view(&c.db);
+        for (uint32_t d = nD0; d <= nD0 + k; d++) {
+            CRateDay day;
+            BOOST_REQUIRE_MESSAGE(view.Get(RateDayKey(H2_HOUSE, d), day),
+                                  strprintf("k=%d: no record for day D0+%u", k, d - nD0));
+            const uint64_t nWant = d < nD0 + k ? 100000u : 102000u;
+            BOOST_CHECK_MESSAGE(day.nMaxAsk == nWant,
+                                strprintf("S1X-59 start day (raise in a block %d day(s) past its parent's clock): day "
+                                          "D0+%u holds ask %u, want %u (the raise was in effect from day D0+%d)",
+                                          k, d - nD0, day.nMaxAsk, nWant, k));
+        }
+        // A window that ends on the parent's day (read at the tip, which holds the later ask) excludes the raise;
+        // the window that reaches D0 + k counts it.
+        const uint32_t nNext = c.vHash.size() + 1;
+        uint64_t nBid = 0, nAsk = 0;
+        BOOST_REQUIRE(HouseRateWindowMax(view, H2_HOUSE, nNext, T0, 3, nBid, nAsk));
+        BOOST_CHECK_EQUAL(nAsk, k == 0 ? 102000u : 100000u);
+        BOOST_CHECK_EQUAL(c.Ask30(), 102000u);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

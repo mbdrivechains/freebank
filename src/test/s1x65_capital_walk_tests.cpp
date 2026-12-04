@@ -24,6 +24,7 @@
 #include <limits>
 
 #include <boost/test/unit_test.hpp>
+#include <test/sidedb_test_access.h>
 
 namespace {
 
@@ -138,7 +139,7 @@ BOOST_AUTO_TEST_CASE(s1x65_one_pass_walk_matches_v128)
         }
         std::map<UnitsKey, UnitsSlot> mapChange, mapBefore;
         v.GetChanges(mapChange, mapBefore);
-        BOOST_REQUIRE(punitsdb->WriteBlock(mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlock(*punitsdb, mapChange, mapBefore, chainActive.Tip()->GetBlockHash()));
     }
 
     FastRandomContext rng(uint256S("5165"));   // fixed seed: a failure reproduces
