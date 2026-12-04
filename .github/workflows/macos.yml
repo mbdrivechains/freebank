@@ -3,6 +3,14 @@ name: macos
 on:
   push:
   workflow_dispatch:
+    inputs:
+      tag:
+        # A manual run can build an existing tag's source with this branch's workflow, e.g. when a tag's own run
+        # failed for a reason outside the source (v1.2.10: Homebrew disabled boost@1.85). Its attestation names
+        # this run and branch; the version stamp names the tag's commit.
+        description: "Build this existing tag's source (e.g. v1.2.10); empty builds the branch"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -33,11 +41,35 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Source
+        run: git log -1 --format='building %H (%D)'
 
       - name: Install build dependencies
         run: |
-          brew install automake libtool pkg-config boost@1.85 libevent gnu-tar
-          brew list --versions boost@1.85 libevent openssl@3 || true
+          brew install automake libtool pkg-config libevent gnu-tar
+          brew list --versions libevent openssl@3 || true
+
+      - name: Build static Boost 1.85 (from source)
+        # Homebrew disabled its boost@1.85 formula on 2026-04-05 (macos-15's brew refuses it since 2026-12), and
+        # Boost 1.89 drops the libboost_system that configure looks for. Build the six libraries from the release
+        # tarball, pinned by the sha256 Homebrew's formula used.
+        env:
+          BOOST_URL: https://github.com/boostorg/boost/releases/download/boost-1.85.0/boost-1.85.0-b2-nodocs.tar.xz
+          BOOST_SHA256: 09f0628bded81d20b0145b30925d7d7492fd99583671586525d5d66d4c28266a
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL --retry 3 -o boost.tar.xz "$BOOST_URL"
+          echo "$BOOST_SHA256  boost.tar.xz" | shasum -a 256 -c -
+          tar -xf boost.tar.xz
+          cd boost-1.85.0
+          ./bootstrap.sh --with-toolset=clang --with-libraries=system,filesystem,program_options,thread,chrono,test
+          ./b2 -q -j3 toolset=clang variant=release link=static threading=multi runtime-link=shared \
+            cxxflags=-std=c++17 cxxflags=-stdlib=libc++ linkflags=-stdlib=libc++ \
+            --stagedir="$RUNNER_TEMP/boost185" stage
+          ls "$RUNNER_TEMP/boost185/lib"
 
       - name: Build static BDB 4.8 (Core-standard, from source)
         # brew's berkeley-db ships no static archive, and 18.1 diverges from
@@ -58,11 +90,12 @@ jobs:
         run: |
           STATICROOT="$PWD/.staticdeps"
           mkdir -p "$STATICROOT/lib" "$STATICROOT/include"
-          for keg in boost@1.85 openssl@3 libevent; do
+          for keg in openssl@3 libevent; do
             cp -L "$(brew --prefix $keg)"/lib/*.a "$STATICROOT/lib/" 2>/dev/null || true
           done
+          cp -L "$RUNNER_TEMP"/boost185/lib/*.a "$STATICROOT/lib/"
           cp -L db4/lib/*.a "$STATICROOT/lib/"
-          ln -s "$(brew --prefix boost@1.85)/include/boost" "$STATICROOT/include/boost"
+          ln -s "$RUNNER_TEMP/boost-1.85.0/boost" "$STATICROOT/include/boost"
           for lib in libboost_system libboost_filesystem libboost_program_options \
                      libboost_thread libboost_chrono libboost_unit_test_framework \
                      libdb_cxx libssl libcrypto libevent libevent_pthreads; do
@@ -170,7 +203,7 @@ jobs:
       - name: Attest build provenance (tagged releases)
         # Records, signed by GitHub (Sigstore), that this tarball was built by this workflow from this
         # commit. Anyone can check it: gh attestation verify <tarball> --repo mbdrivechains/freebank
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || startsWith(inputs.tag, 'v')
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: ${{ env.PKG }}-*-${{ matrix.arch }}-apple-darwin.tar.gz
