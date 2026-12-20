@@ -4683,6 +4683,8 @@ UniValue collecttokens(const JSONRPCRequest& request)
             "\nAfter a failed house's claim window (v0.2.21): pay claims from the escrow - each its amount x\n"
             "min(1, backing / claimed) at a note's share of the pot, less its relayer fee. Anyone can send it; this\n"
             "wallet pays the fee. Default: up to 100 uncollected claims. With no claims made, it writes the backing off.\n"
+            "A payout under dust is topped up to dust from this wallet's coins when the claim pays this wallet or is\n"
+            "named in [\"Y\",...]; by default any other such claim is left for its holder to collect by id.\n"
             "\nResult:\n"
             "{ \"txid\": \"hex\", \"collected\": n }\n"
             + HelpExampleCli("collecttokens", "1")
@@ -5038,18 +5040,20 @@ UniValue dischargedemands(const JSONRPCRequest& request)
     if (!EnsureWalletIsAvailable(pwallet, request.fHelp))
         return NullUniValue;
 
-    if (request.fHelp || request.params.size() < 1 || request.params.size() > 3)
+    if (request.fHelp || request.params.size() < 1 || request.params.size() > 4)
         throw std::runtime_error(
             "dischargedemands\n"
             "\nArguments:\n"
             "1. \"id\"     (numeric, required) the house ID number (this wallet must fund its payouts)\n"
             "2. \"fee\"    (numeric or string, optional) default 0.001\n"
             "3. fromcapital (boolean, optional, default false) removed in v1.2.0 (no gold capital): refused if true\n"
-            "\nDischarge the OLDEST outstanding pre-auth demand against the house\n"
-            "(B3): pay the pre-authorised script the consensus floor in sECX - the units at the\n"
-            "higher of the bid at the demand and the bid now, plus the chain rate (10%/yr) after\n"
-            "the window: from window lapse for a B3\n"
-            "demand, from the demand for a queue demand filed while suspended - using the\n"
+            "4. max    (numeric, optional, default 0) pay at most this many demands (0 = up to 400)\n"
+            "\nDischarge the OLDEST outstanding pre-auth demands against the house\n"
+            "(B3), up to 400 in one transaction (as many as fit the standard weight): pay each\n"
+            "demand's pre-authorised script, at its own output, the consensus floor in sECX - its\n"
+            "units at the higher of the bid at its demand and the bid now, plus the chain rate\n"
+            "(10%/yr) after the window: from window lapse for a B3\n"
+            "demand, from the demand for a queue demand filed while suspended - using each\n"
             "holder's standing authorisation; no holder action is needed. One\n"
             "discharge per call (it takes the house slot); call again next block\n"
             "while \"remaining\" > 0. Discharging a protested demand retires its\n"
@@ -5058,7 +5062,11 @@ UniValue dischargedemands(const JSONRPCRequest& request)
             "\nResult:\n"
             "{\n"
             "  \"txid\": \"...\",     (string) the discharge transaction\n"
+            "  \"discharged\": n    (numeric) demands this transaction pays\n"
             "  \"remaining\": n     (numeric) further dischargeable demands found\n"
+            "  \"protective\": b    (boolean) true when this wallet holds the house's rate key and signed the\n"
+            "                     house's authorisation: only then is the discharge protective (no non-protective op\n"
+            "                     displaces it); without it the discharge is valid but meets the house's other ops by fee\n"
             "}\n"
             "\nExamples:\n"
             + HelpExampleCli("dischargedemands", "1")
@@ -5069,22 +5077,31 @@ UniValue dischargedemands(const JSONRPCRequest& request)
     const uint32_t nHouseID = request.params[0].get_int();
     CAmount nFee = 100000;
     if (request.params.size() >= 2 && !request.params[1].isNull()) nFee = AmountFromValue(request.params[1]);
-    const bool fFromCapital = request.params.size() >= 3 && request.params[2].get_bool();
+    const bool fFromCapital = request.params.size() >= 3 && !request.params[2].isNull() && request.params[2].get_bool();
+    int nMax = 0;
+    if (request.params.size() >= 4 && !request.params[3].isNull()) {
+        nMax = request.params[3].get_int();
+        if (nMax < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "max must be 0 (up to 400) or more");
+    }
 
     EnsureWalletIsUnlocked(pwallet);
     pwallet->BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, pwallet->cs_wallet);
 
     uint256 txid;
-    uint32_t nRemaining = 0;
+    uint32_t nRemaining = 0, nDischarged = 0;
+    bool fProtective = false;
     std::string strFail = "";
-    if (!pwallet->DischargeDemands(strFail, txid, nRemaining, nHouseID, nFee, fFromCapital)) {
+    if (!pwallet->DischargeDemands(strFail, txid, nRemaining, nDischarged, nHouseID, nFee, fFromCapital, (uint32_t)nMax,
+                                   &fProtective)) {
         LogPrintf("%s: %s\n", __func__, strFail);
         throw JSONRPCError(RPC_MISC_ERROR, strFail);
     }
     UniValue response(UniValue::VOBJ);
     response.pushKV("txid", txid.ToString());
+    response.pushKV("discharged", (uint64_t)nDischarged);
     response.pushKV("remaining", (uint64_t)nRemaining);
+    response.pushKV("protective", fProtective);
     return response;
 }
 
@@ -5533,30 +5550,54 @@ UniValue dischargedeposit(const JSONRPCRequest& request)
         return NullUniValue;
     if (request.fHelp || request.params.size() < 1 || request.params.size() > 2)
         throw std::runtime_error(
-            "dischargedeposit \"txid\" ( fee )\n"
-            "\nPay a demanded deposit receipt to its pre-authorized payout (v0.2.29): principal plus interest at its own\n"
-            "rate, funded from this wallet - the house's, normally. Paying a protested one lifts its protest.\n"
-            "While the house is open or stressed only.\n"
+            "dischargedeposit \"txid\"|[\"txid\",...] ( fee )\n"
+            "\nPay demanded deposit receipts to their pre-authorized payouts (v0.2.29): principal plus interest at each\n"
+            "one's own rate, funded from this wallet - the house's, normally. Paying a protested one lifts its protest.\n"
+            "While the house is open or stressed only. One transaction pays up to 400 receipts of one house.\n"
+            "At a stressed house whose till is below the floor, each receipt bears the spread a note pays there: it\n"
+            "comes out of the payout and goes into the house's escrow pot.\n"
             "\nArguments:\n"
-            "1. txid  (string, required) the transaction whose vout 0 is the demanded receipt (its demanddeposit, or\n"
-            "         its protestdeposit once protested)\n"
+            "1. txid  (string or array of strings, required) each the transaction whose vout 0 is a demanded receipt\n"
+            "         (its demanddeposit, or its protestdeposit once protested); listdepositdemands lists them\n"
             "2. fee   (numeric, optional) default 0.001\n"
-            "\nResult: { \"txid\": \"hex\", \"paid\": x.xxx }\n"
-            + HelpExampleCli("dischargedeposit", "\"txid\""));
+            "\nResult: { \"txid\": \"hex\", \"paid\": x.xxx, \"spread\": x.xxx, \"protective\": b }\n"
+            "(paid: the total to all the receipts; spread: what went into the escrow pot, 0 if none;\n"
+            "protective: this wallet holds the house's rate key and signed the house's authorisation, so the discharge\n"
+            "holds the house's slot; without it the discharge is valid but meets the house's other ops by fee)\n"
+            + HelpExampleCli("dischargedeposit", "\"txid\"")
+            + HelpExampleCli("dischargedeposit", "'[\"txid1\",\"txid2\"]'"));
     ObserveSafeMode();
-    const uint256 txidCustody = ParseHashV(request.params[0], "txid");
+    // One txid, or an array of them (from the CLI, a JSON array in one string: the first argument stays a string so a
+    // bare txid still works).
+    UniValue txids = request.params[0];
+    if (txids.isStr() && !txids.get_str().empty() && txids.get_str()[0] == '[') {
+        UniValue parsed;
+        if (!parsed.read(txids.get_str()) || !parsed.isArray())
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "txid: a txid, or a JSON array of txids");
+        txids = parsed;
+    }
+    std::vector<uint256> vTxidCustody;
+    if (txids.isArray()) {
+        for (size_t i = 0; i < txids.size(); i++)
+            vTxidCustody.push_back(ParseHashV(txids[i], "txid"));
+    } else {
+        vTxidCustody.push_back(ParseHashV(txids, "txid"));
+    }
     CAmount nFee = 100000;
     if (request.params.size() >= 2 && !request.params[1].isNull())
         nFee = AmountFromValue(request.params[1]);
     EnsureWalletIsUnlocked(pwallet);
     uint256 txid;
-    CAmount amountPaid = 0;
+    CAmount amountPaid = 0, amountSpread = 0;
+    bool fProtective = false;
     std::string strFail;
-    if (!pwallet->DischargeDeposit(strFail, txid, amountPaid, txidCustody, nFee))
+    if (!pwallet->DischargeDeposit(strFail, txid, amountPaid, vTxidCustody, nFee, &fProtective, &amountSpread))
         throw JSONRPCError(RPC_MISC_ERROR, strFail);
     UniValue r(UniValue::VOBJ);
     r.pushKV("txid", txid.ToString());
     r.pushKV("paid", ValueFromAmount(amountPaid));
+    r.pushKV("spread", ValueFromAmount(amountSpread));
+    r.pushKV("protective", fProtective);
     return r;
 }
 
@@ -7424,8 +7465,8 @@ UniValue completediscount(const JSONRPCRequest& request)
             "\nRound 3 (final), from the SELLER's wallet: re-verify every term against\n"
             "the chain - the custody key, the face, the maturity, and that the whole\n"
             "price reaches this wallet and nothing else in the transaction pays it -\n"
-            "then sign the endorsement link, the shared digest and the title input, and\n"
-            "broadcast. Returns the discount txid.\n"
+            "then sign the endorsement link, the shared digest with that link, and the\n"
+            "title input, and broadcast. Returns the discount txid.\n"
             "\nExamples:\n"
             + HelpExampleCli("completediscount", "\"<txhex>\"")
             + HelpExampleRpc("completediscount", "\"<txhex>\"")
@@ -8317,7 +8358,7 @@ static const CRPCCommand commands[] =
     { "notes",              "demandnote",                       &demandnote,                    {"id", "units", "fee", "payout", "plain"} },
     { "notes",              "upgradedemand",                    &upgradedemand,                 {"id", "units", "fee", "payout"} },
     { "notes",              "protestnote",                      &protestnote,                   {"id", "fee"} },
-    { "notes",              "dischargedemands",                 &dischargedemands,              {"id", "fee", "fromcapital"} },
+    { "notes",              "dischargedemands",                 &dischargedemands,              {"id", "fee", "fromcapital", "max"} },
     { "notes",              "listmynotes",                      &listmynotes,                   {} },
     { "deposits",           "originatedeposit",                 &originatedeposit,              {"id", "principal", "ratebps", "maturity", "fee", "address"} },
     { "deposits",           "transferdeposit",                  &transferdeposit,               {"id", "principal", "fee", "address"} },

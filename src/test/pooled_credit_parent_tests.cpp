@@ -711,4 +711,80 @@ BOOST_AUTO_TEST_CASE(mg1_1_an_incoming_merge_never_replaces_a_pooled_op)
     BOOST_CHECK(!mempool.exists(M.GetHash()));
 }
 
+// D-2026-12-18-1, security's build condition: a batched discharge retires many demands in one transaction, so a reorg
+// that puts ONE of those demands back in the pool must take the whole batch out with it (the batch can't be re-checked
+// against a demand that hasn't connected: its tag, and so the floor, is set only when it does). Here the batch burns a
+// confirmed demand's custody coin and the custody output of a pre-auth DEMAND the reorg restored to the pool;
+// UpdateMempoolForReorg must drop the batch with reason REORG and leave the restored DEMAND pooled.
+BOOST_AUTO_TEST_CASE(nt1_1_reorg_drops_a_batch_discharge_of_a_restored_demand)
+{
+    LOCK(cs_main);
+    const std::vector<unsigned char> vchPayout(25, 0x51);
+    // The restored DEMAND: one plain note coin into custody (its id: NoteDemandId over its own prevouts).
+    NoteDemand d;
+    d.nHouseID = OWN;
+    d.vUnits = {1000000};
+    d.vchHolderPubKey = pubHolder;
+    d.vchHolderSig = SIG;
+    d.fPreAuth = NOTE_DEMAND_MODE_PREAUTH;
+    d.vchPayoutScript = vchPayout;
+    d.vchPreAuthSig = SIG;
+    CMutableTransaction mDemand;
+    mDemand.nVersion = TRANSACTION_NOTE_VERSION;
+    mDemand.nNoteOp = NOTE_OP_DEMAND;
+    mDemand.vchNotePayload = Enc(d);
+    mDemand.vin.push_back(CTxIn(OwnNote(1000000, 0, NoteScriptForPubKey(pubHolder))));
+    mDemand.vin.push_back(CTxIn(Fee()));
+    const uint256 idA = NoteDemandId(CTransaction(mDemand), d.vUnits, d.vchPayoutScript);
+    mDemand.vout.push_back(CTxOut(NOTE_DUST_VALUE, NoteDemandCustodyScript(pubHolder, idA)));
+    Pool(mDemand);
+    BOOST_REQUIRE(ViewCoin(COutPoint(mDemand.GetHash(), 0)).fNote);
+    // A confirmed demand's custody coin (demand B), and a third's for the control.
+    const uint256 idB = uint256S("b0b0"), idC = uint256S("c0c0");
+    const COutPoint oB = OwnNote(500000, NoteDemandTag(50, NOTE_DEMAND_MODE_PREAUTH), NoteDemandCustodyScript(pubHolder, idB));
+    const COutPoint oC = OwnNote(700000, NoteDemandTag(50, NOTE_DEMAND_MODE_PREAUTH), NoteDemandCustodyScript(pubHolder, idC));
+    auto fnDischarge = [&](std::vector<std::pair<uint256, uint64_t>> vDem, const std::vector<COutPoint>& vIn) {
+        std::sort(vDem.begin(), vDem.end());
+        NoteRedeem r;
+        r.nHouseID = OWN;
+        r.fPreAuthDischarge = 1;
+        CMutableTransaction m;
+        m.nVersion = TRANSACTION_NOTE_VERSION;
+        m.nNoteOp = NOTE_OP_REDEEM;
+        for (const auto& dem : vDem) {
+            NoteDischargeEntry e;
+            e.demandId = dem.first;
+            e.vchHolderPubKey = pubHolder;
+            e.vPreAuthUnits = {dem.second};
+            e.vchPayoutScript = vchPayout;
+            e.vchPreAuthSig = SIG;
+            r.vDischarge.push_back(e);
+            m.vout.push_back(CTxOut((CAmount)dem.second, CScript(vchPayout.begin(), vchPayout.end())));
+        }
+        m.vchNotePayload = Enc(r);
+        for (const COutPoint& o : vIn) m.vin.push_back(CTxIn(o));
+        m.vin.push_back(CTxIn(Fee()));
+        return m;
+    };
+    const CMutableTransaction cBatch = fnDischarge({{idA, 1000000}, {idB, 500000}}, {oB, COutPoint(mDemand.GetHash(), 0)});
+    const CMutableTransaction cAlone = fnDischarge({{idC, 700000}}, {oC});   // the control: no restored demand in it
+    Pool(cBatch);
+    Pool(cAlone);
+    BOOST_REQUIRE(SpendsPooledCreditOutput(CTransaction(cBatch), mempool));
+    BOOST_REQUIRE(!SpendsPooledCreditOutput(CTransaction(cAlone), mempool));
+
+    std::map<uint256, MemPoolRemovalReason> mapRemoved;
+    boost::signals2::scoped_connection conn(mempool.NotifyEntryRemoved.connect(
+        [&mapRemoved](CTransactionRef ptx, MemPoolRemovalReason reason) { mapRemoved.emplace(ptx->GetHash(), reason); }));
+    DisconnectedBlockTransactions disconnectpool;
+    UpdateMempoolForReorg(disconnectpool, true);
+    auto fnDroppedForReorg = [&](const CMutableTransaction& m) {
+        auto it = mapRemoved.find(m.GetHash());
+        return it != mapRemoved.end() && it->second == MemPoolRemovalReason::REORG;
+    };
+    BOOST_CHECK_MESSAGE(fnDroppedForReorg(cBatch), "a batched discharge of a restored DEMAND was not dropped by the reorg");
+    BOOST_CHECK_MESSAGE(!fnDroppedForReorg(cAlone), "a discharge of confirmed demands only was dropped as a reorg orphan");
+    BOOST_CHECK(!fnDroppedForReorg(mDemand));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

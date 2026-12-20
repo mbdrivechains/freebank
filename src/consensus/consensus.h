@@ -15,8 +15,12 @@ static const unsigned int MAX_BLOCK_SERIALIZED_SIZE = 4000000;
 static const unsigned int MAX_BLOCK_WEIGHT = 4000000;
 /** The maximum allowed number of signature check operations in a block (network rule) */
 static const int64_t MAX_BLOCK_SIGOPS_COST = 80000;
-/** Coinbase transaction outputs can only be spent after this number of new blocks (network rule) */
-static const int COINBASE_MATURITY = 1;
+/** Coinbase transaction outputs can only be spent after this number of new blocks (network rule). Six on every
+ *  network: a deposit is paid in a coinbase, and the coinbase commits the L1 tip, so an L1 reorg that drops the
+ *  coinbase's block pays the deposit again under a new txid, and anything that spent the old output can never confirm.
+ *  There is at most one block per L1 block, so six blocks put the deposit's BMM block at least six L1 blocks deep
+ *  before anything can spend it: twice the deepest eCash fork seen (3 blocks, 968,002-987,036). */
+static const int COINBASE_MATURITY = 6;
 
 static const int WITNESS_SCALE_FACTOR = 4;
 

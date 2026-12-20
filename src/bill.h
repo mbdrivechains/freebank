@@ -392,9 +392,9 @@ struct BillDiscount {
                                                           // its stored sig is the CLASSIC
                                                           // BillEndorseSigHash, so the chain
                                                           // stays verifiable from CBill alone
-    std::vector<unsigned char> vchSellerSig;              // over BillDiscountSigHash (excluded)
+    std::vector<unsigned char> vchSellerSig;              // over BillDiscountSellerSigHash (excluded)
     std::vector<uint32_t> vApproverIndex;                 // strictly ascending (excluded)
-    std::vector<std::vector<unsigned char>> vApproverSig; // house M-of-N over the SAME digest
+    std::vector<std::vector<unsigned char>> vApproverSig; // house M-of-N over BillDiscountSigHash
 
     BillDiscount() : nBillID(0), nHouseID(0), amountPrice(0), amountFace(0),
                      nBillMaturityHeight(0), nNoteOutputs(0), nExpiryHeight(0),
@@ -448,6 +448,12 @@ struct BillRecourse {
     uint32_t nEscrowHouseID = 0;
     std::vector<unsigned char> vchPayerPubKey;            // in the liable set, != holder
     std::vector<unsigned char> vchPrevHolderPubKey;       // prior; == bill.vchHolderPubKey
+    // Priors on what the floor reads: the bill's status and bond as the payer saw them (== bill.status,
+    // bill.amountEscrow). The floor is max(face, bond) at ACTIVE and face - bond at DEFAULTED, so a RECOURSE paid for
+    // an ACTIVE bill must not connect once a CLAIM has defaulted it and taken the bond. Signed (CreditTxSigHash).
+    // 0 is no status: a builder that leaves it unset fails the shape check.
+    uint8_t nPrevStatus = 0;
+    CAmount amountPrevEscrow = -1;
     std::vector<unsigned char> vchPayerSig;               // over BillRecourseSigHash
 
     // The reference house's 30-day highest ask the sECX paid is valued at (sats per gram; the face is mg), or a
@@ -464,6 +470,8 @@ struct BillRecourse {
         READWRITE(nEscrowHouseID);
         READWRITE(vchPayerPubKey);
         READWRITE(vchPrevHolderPubKey);
+        READWRITE(nPrevStatus);
+        READWRITE(amountPrevEscrow);
         READWRITE(vchPayerSig);
         READWRITE(nRateNamed);
     }
@@ -711,10 +719,15 @@ uint256 BillHashPrevouts(const CTransaction& tx);
 // The digests of ops 5, 6, 9 and 10: CreditTxSigHash under each op's own domain - the whole
 // transaction with the payload's signature and approver-index fields stripped,
 // so signatures can land after transaction assembly. One shared digest per op
-// carries every authority: for DISCOUNT the seller AND the house quorum sign the
-// same bytes, so neither side can alter any term after the other signs.
+// carries every authority: for DISCOUNT the house quorum signs it and the seller
+// signs a digest taken over it, so neither side can alter any term after the
+// other signs.
 //
 uint256 BillDiscountSigHash(const CTransaction& tx, const uint256& billID, const uint256& houseID);   // + the house
+/** The DISCOUNT seller's digest: the shared one plus the link's height and signature. The binding strips those two
+ * (the seller sets them in round 3, after the house signed), so without them a link pair the seller published in one
+ * attempt could be pasted into another attempt with no key. */
+uint256 BillDiscountSellerSigHash(const uint256& sighashDiscount, const BillEndorsement& link);
 uint256 BillRecourseSigHash(const CTransaction& tx, const uint256& billID);   // CreditTxSigHash
 uint256 BillHRetireNotesSigHash(const CTransaction& tx, const uint256& billID);   // CreditTxSigHash
 /** Op 10's digest: op 9's fields under its own tag, so neither op's signature verifies as the other's. */

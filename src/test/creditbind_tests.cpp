@@ -144,7 +144,7 @@ BOOST_AUTO_TEST_CASE(binding_form_per_op)
     const int B = TRANSACTION_BILL_VERSION, H = TRANSACTION_HOUSE_VERSION, N = TRANSACTION_NOTE_VERSION,
               D = TRANSACTION_DEPOSIT_VERSION, P = TRANSACTION_POOL_VERSION, S = TRANSACTION_SETTLE_VERSION;
 
-    CheckOp<BillIssue>(B, BILL_OP_ISSUE, 32, [](BillIssue& p) { p.vchDrawerSig.clear(); p.vchAcceptorSig.clear(); }, "BILL ISSUE");
+    CheckOp<BillIssue>(B, BILL_OP_ISSUE, 32, [](BillIssue&) {}, "BILL ISSUE");
     // ENDORSE keeps its height bound: only the discount's link height is the seller's to set late.
     CheckOp<BillEndorse>(B, BILL_OP_ENDORSE, 14, [](BillEndorse& p) { p.endorsement.vchSig.clear(); }, "BILL ENDORSE");
     CheckOp<BillRetire>(B, BILL_OP_RETIRE, 14, [](BillRetire& p) { p.vchAcceptorSig.clear(); }, "BILL RETIRE");
@@ -159,7 +159,7 @@ BOOST_AUTO_TEST_CASE(binding_form_per_op)
         p.vchSellerSig.clear();
         ClearApprovers(p);
     }, "BILL DISCOUNT");
-    CheckOp<BillRecourse>(B, BILL_OP_RECOURSE, 22,   // R5-2: nEscrowHouseID (4 bytes, bound)
+    CheckOp<BillRecourse>(B, BILL_OP_RECOURSE, 31,   // R5-2: nEscrowHouseID (4 bytes); BL2-1: the priors (9): bound
             [](BillRecourse& p) { p.vchPayerSig.clear(); }, "BILL RECOURSE");
     CheckOp<BillHRetire>(B, BILL_OP_HRETIRE, 54, [](BillHRetire& p) { p.vchAcceptorSig.clear(); }, "BILL HRETIRE");
     CheckOp<BillHClaim>(B, BILL_OP_HCLAIM, 52, [](BillHClaim& p) { ClearApprovers(p); }, "BILL HCLAIM");
@@ -169,10 +169,10 @@ BOOST_AUTO_TEST_CASE(binding_form_per_op)
     CheckOp<BillTitleRelease>(B, BILL_OP_TITLE_RELEASE, 8,   // R5-2: nHClaimHouseID (4 bytes, bound)
             [](BillTitleRelease&) {}, "BILL TITLE_RELEASE");   // S1X-29
 
-    CheckOp<HouseRegister>(H, HOUSE_OP_REGISTER, 32, [](HouseRegister& p) { p.vPartnerSig.clear(); }, "HOUSE REGISTER");
+    CheckOp<HouseRegister>(H, HOUSE_OP_REGISTER, 32, [](HouseRegister&) {}, "HOUSE REGISTER");
     CheckOp<HouseTopup>(H, HOUSE_OP_TOPUP, 22, [](HouseTopup& p) { p.vchSig.clear(); }, "HOUSE TOPUP");
     // S1X-16: ADMIT +4 (nExpiryHeight, a bound field: the binding form keeps it)
-    CheckOp<HouseAdmit>(H, HOUSE_OP_ADMIT, 20, [](HouseAdmit& p) { p.vchNewSig.clear(); ClearApprovers(p); }, "HOUSE ADMIT");
+    CheckOp<HouseAdmit>(H, HOUSE_OP_ADMIT, 20, [](HouseAdmit&) {}, "HOUSE ADMIT");
     CheckOp<HouseExit>(H, HOUSE_OP_EXIT, 18, [](HouseExit& p) { p.vchPartnerSig.clear(); ClearApprovers(p); }, "HOUSE EXIT");
     CheckOp<HouseWinddown>(H, HOUSE_OP_WINDDOWN, 12, [](HouseWinddown& p) { ClearApprovers(p); }, "HOUSE WINDDOWN");
     CheckOp<HouseReclaim>(H, HOUSE_OP_RECLAIM, 10, [](HouseReclaim& p) { p.vchSig.clear(); }, "HOUSE RECLAIM");
@@ -183,8 +183,8 @@ BOOST_AUTO_TEST_CASE(binding_form_per_op)
     CheckOp<HouseDefer>(H, HOUSE_OP_DEFER, 26, [](HouseDefer& p) { ClearApprovers(p); }, "HOUSE DEFER");
     CheckOp<HouseRenew>(H, HOUSE_OP_RENEW, 12, [](HouseRenew& p) { ClearApprovers(p); }, "HOUSE RENEW");
     CheckOp<HouseRelease>(H, HOUSE_OP_RELEASE, 12, [](HouseRelease& p) { ClearApprovers(p); }, "HOUSE RELEASE");
-    // Members-only registration: its founders sign in the inner REGISTER (the open item in the spec's s3).
-    CheckOp<HouseRegisterMO>(H, HOUSE_OP_REGISTER_MO, 33, [](HouseRegisterMO& p) { p.reg.vPartnerSig.clear(); }, "HOUSE REGISTER_MO");
+    // Members-only registration: its founders sign in the inner REGISTER, whose signatures are bound.
+    CheckOp<HouseRegisterMO>(H, HOUSE_OP_REGISTER_MO, 33, [](HouseRegisterMO&) {}, "HOUSE REGISTER_MO");
     CheckOp<HouseMemberOp>(H, HOUSE_OP_MEMBER_ADD, 47, [](HouseMemberOp& p) { ClearApprovers(p); }, "HOUSE MEMBER_ADD");
     CheckOp<HouseMemberOp>(H, HOUSE_OP_MEMBER_REMOVE, 47, [](HouseMemberOp& p) { ClearApprovers(p); }, "HOUSE MEMBER_REMOVE");
     CheckOp<HouseMemberOp>(H, HOUSE_OP_MEMBER_PURGE, 47, [](HouseMemberOp& p) { ClearApprovers(p); }, "HOUSE MEMBER_PURGE");
@@ -192,7 +192,7 @@ BOOST_AUTO_TEST_CASE(binding_form_per_op)
 
     CheckOp<NoteMint>(N, NOTE_OP_MINT, 66, [](NoteMint& p) { ClearProofs(p.vReserveProofs); ClearApprovers(p); }, "NOTE MINT");
     CheckOp<NoteTransfer>(N, NOTE_OP_TRANSFER, 21, [](NoteTransfer& p) { p.vchSenderSig.clear(); }, "NOTE TRANSFER");
-    CheckOp<NoteRedeem>(N, NOTE_OP_REDEEM, 31, [](NoteRedeem& p) { p.vchHolderSig.clear(); p.vchPreAuthSig.clear(); }, "NOTE REDEEM");
+    CheckOp<NoteRedeem>(N, NOTE_OP_REDEEM, 66, [](NoteRedeem& p) { p.vchHolderSig.clear(); }, "NOTE REDEEM");
     CheckOp<NoteLock>(N, NOTE_OP_LOCK, 33, [](NoteLock& p) { p.vchHolderSig.clear(); ClearApprovers(p); }, "NOTE LOCK");
     CheckOp<NoteUnlock>(N, NOTE_OP_UNLOCK, 21, [](NoteUnlock& p) { ClearApprovers(p); }, "NOTE UNLOCK");
     CheckOp<NoteClaim>(N, NOTE_OP_CLAIM, 9, [](NoteClaim& p) { p.vchHolderSig.clear(); }, "NOTE CLAIM");
@@ -200,7 +200,7 @@ BOOST_AUTO_TEST_CASE(binding_form_per_op)
     CheckOp<NoteProtest>(N, NOTE_OP_PROTEST, 33, [](NoteProtest& p) { p.vchHolderSig.clear(); }, "NOTE PROTEST");
     CheckOp<NoteTokenKeyset>(N, NOTE_OP_TOKEN_KEYSET, 18, [](NoteTokenKeyset& p) { ClearApprovers(p); }, "NOTE TOKEN_KEYSET");
     CheckOp<NoteTokenPost>(N, NOTE_OP_TOKEN_POST, 58, [](NoteTokenPost& p) { p.vchSig.clear(); }, "NOTE TOKEN_POST");
-    CheckOp<NoteTokenClaim>(N, NOTE_OP_TOKEN_CLAIM, 39, [](NoteTokenClaim& p) { for (TokenClaimEntry& e : p.vEntry) e.vchSig.clear(); }, "NOTE TOKEN_CLAIM");
+    CheckOp<NoteTokenClaim>(N, NOTE_OP_TOKEN_CLAIM, 39, [](NoteTokenClaim&) {}, "NOTE TOKEN_CLAIM");
     CheckOp<NoteTokenCollect>(N, NOTE_OP_TOKEN_COLLECT, 38, [](NoteTokenCollect&) {}, "NOTE TOKEN_COLLECT");
 
     CheckOp<DepositOriginate>(D, DEPOSIT_OP_ORIGINATE, 31, [](DepositOriginate& p) { ClearApprovers(p); }, "DEPOSIT ORIGINATE");
@@ -209,7 +209,11 @@ BOOST_AUTO_TEST_CASE(binding_form_per_op)
     CheckOp<DepositClaim>(D, DEPOSIT_OP_CLAIM, 9, [](DepositClaim& p) { p.vchHolderSig.clear(); }, "DEPOSIT CLAIM");
     CheckOp<DepositDemand>(D, DEPOSIT_OP_DEMAND, 30, [](DepositDemand& p) { p.vchPreAuthSig.clear(); }, "DEPOSIT DEMAND");
     CheckOp<DepositProtest>(D, DEPOSIT_OP_PROTEST, 48, [](DepositProtest& p) { p.vchPreAuthSig.clear(); p.vchHolderSig.clear(); }, "DEPOSIT PROTEST");
-    CheckOp<DepositDischarge>(D, DEPOSIT_OP_DISCHARGE, 22, [](DepositDischarge& p) { p.vchPreAuthSig.clear(); }, "DEPOSIT DISCHARGE");
+    CheckOp<DepositDischarge>(D, DEPOSIT_OP_DISCHARGE, 28, [](DepositDischarge& p) {
+        // The house's authorisation: its key, the spread's flag (BL1-9) and the entries' pre-auth signatures stay
+        // bound.
+        p.vchHouseSig.clear();
+    }, "DEPOSIT DISCHARGE");
 
     CheckOp<PoolCreate>(P, POOL_OP_CREATE, 44, [](PoolCreate& p) { p.vchCreatorSig.clear(); ClearApprovers(p); }, "POOL CREATE");
     CheckOp<PoolAddLiq>(P, POOL_OP_ADD_LIQ, 64, [](PoolAddLiq& p) { p.vchProviderSig.clear(); }, "POOL ADD_LIQ");
@@ -472,11 +476,186 @@ BOOST_AUTO_TEST_CASE(binding_height_per_network)
     BOOST_CHECK(easynet->GetConsensus().CreditBindingActive(0));
     // ...and credits treasury changes only from its deposit start (L1 2,058 for the v1.2.2 restart; 1,676 at v1.2.0,
     // 1,100 at v1.1.0); every other network from the start. Building the params also checks easynet's genesis hash.
-    BOOST_CHECK_EQUAL(easynet->GetConsensus().nDepositStartL1Height, 5199);   // v1.2.10 restart
-    BOOST_CHECK(easynet->GetConsensus().hashGenesisBlock == uint256S("0xf5b0ab6a027723756de6a7d28f04a65d3c42853bca68a816898a9b1d4f1fe6ef"));
-    BOOST_CHECK_EQUAL(easynet->MessageStart()[3], 0x10);   // a fresh chain's magic (v1.2.10, D-2026-11-23-1)
+    BOOST_CHECK_EQUAL(easynet->GetConsensus().nDepositStartL1Height, 7628);   // v1.2.11 restart
+    BOOST_CHECK(easynet->GetConsensus().hashGenesisBlock == uint256S("0x25db296f9755494420c8dbf62916cf2aaa285f55379deae8e8f7e56956be7a97"));
+    BOOST_CHECK_EQUAL(easynet->MessageStart()[3], 0x11);   // a fresh chain's magic (v1.2.11, D-2026-11-23-1)
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().nDepositStartL1Height, 0);
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().nDepositStartL1Height, 0);
+}
+
+// NT2-3 (notes pass 2 #3, Low; Michael 12-19 in the security session: fix it "before" switch-on, quoted in gateway
+// docs/security/reviews/2026-12-18-notes-run2-ratings.md under NT2-3). The binding strips every discharge entry's
+// pre-auth signature (creditbind.cpp Strip(NoteRedeem), Strip(DepositDischarge)) and every TOKEN_CLAIM entry signature
+// (Strip(NoteTokenClaim)), and consensus accepts any valid signature by the entry's key. So an entry's own signer can
+// swap in a fresh signature (a new nonce: strict DER and low S leave a third party nothing to change) and give the
+// discharge a new txid, while the payer's input signatures and the house's authorisation (CreditTxSigHash, built on the
+// binding) still hold. Funds and effects are unchanged; the house's unconfirmed children of the discharge break.
+// The rule these cases test (security's suggestion, 12-18): each entry's pre-auth signature is bound. It exists at
+// DEMAND, before the house signs the discharge, so binding it costs the house nothing. They fail until the fix.
+namespace {
+
+/** Two different signatures by one key over one digest, both passing the consensus check: what an entry's signer can
+ *  always make (RFC 6979 with and without extra entropy). */
+void TwoValidSigs(const CKey& k, const uint256& h, std::vector<unsigned char>& a, std::vector<unsigned char>& b)
+{
+    BOOST_REQUIRE(k.Sign(h, a));
+    BOOST_REQUIRE(k.Sign(h, b, 1));
+    BOOST_REQUIRE(a != b);
+    BOOST_REQUIRE(FbVerifyStrict(k.GetPubKey(), h, a));
+    BOOST_REQUIRE(FbVerifyStrict(k.GetPubKey(), h, b));
+}
+
+/** c is a signed credit tx; d is c with one entry's signature re-made by its own signer. The binding must move, so
+ *  the inputs c signed no longer verify on d. */
+void CheckResignBreaksBinding(const SignedCredit& c, const SignedCredit& d, const char* name)
+{
+    BOOST_REQUIRE_MESSAGE(c.Verify(true), name);
+    const CTransaction tc(c.mtx), td(d.mtx);
+    BOOST_REQUIRE_MESSAGE(tc.GetHash() != td.GetHash(), name);   // the re-signed tx has its own txid
+    BOOST_CHECK_MESSAGE(CreditBindingHash(td) != CreditBindingHash(tc),
+                        strprintf("%s: a re-signed entry leaves the credit binding unchanged", name));
+    BOOST_CHECK_MESSAGE(!d.Verify(true),
+                        strprintf("%s: the payer's input signatures still hold under the re-signed entry's new txid", name));
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(nt2_3_resigned_note_discharge_entry_breaks_the_binding)
+{
+    const uint32_t nHouse = 7;
+    const uint256 houseID = uint256S("0707");
+    CKey kHouse, k1, k2;
+    kHouse.MakeNewKey(true);
+    k1.MakeNewKey(true);
+    k2.MakeNewKey(true);
+
+    // A house-authorised discharge of two holders' demands (D-2026-12-18-1's batch).
+    NoteRedeem r;
+    r.nHouseID = nHouse;
+    r.fPreAuthDischarge = 1;
+    r.nRateNamed = 1000;
+    r.vchHolderPubKey = ToByteVector(kHouse.GetPubKey());   // the house's authorisation key (bound)
+    std::vector<unsigned char> vchFresh;
+    for (int i = 0; i < 2; i++) {
+        const CKey& k = i ? k2 : k1;
+        NoteDischargeEntry e;
+        e.demandId = uint256S(i ? "d2" : "d1");   // ascending
+        e.vchHolderPubKey = ToByteVector(k.GetPubKey());
+        e.vPreAuthUnits = {5};
+        e.vchPayoutScript = ToByteVector(GetScriptForDestination(k.GetPubKey().GetID()));
+        // Made at DEMAND; the second holder can make another at any time.
+        const uint256 h = NotePreAuthSigHash(nHouse, e.vPreAuthUnits, e.vchPayoutScript, e.demandId);
+        std::vector<unsigned char> vchOther;
+        TwoValidSigs(k, h, e.vchPreAuthSig, vchOther);
+        if (i == 1)
+            vchFresh = vchOther;
+        r.vDischarge.push_back(e);
+    }
+    SignedCredit c(TRANSACTION_NOTE_VERSION, NOTE_OP_REDEEM, Enc(r));
+    c.Sign(true);
+    // The house signs its authorisation over the whole tx (NoteDischargeHouseSigHash); its signature is stripped.
+    BOOST_REQUIRE(kHouse.Sign(NoteDischargeHouseSigHash(CTransaction(c.mtx), houseID), r.vchHolderSig));
+    c.mtx.vchNotePayload = Enc(r);
+
+    // The second holder re-signs its entry.
+    NoteRedeem moved = r;
+    moved.vDischarge[1].vchPreAuthSig = vchFresh;
+    SignedCredit d = c;
+    d.mtx.vchNotePayload = Enc(moved);
+
+    CheckResignBreaksBinding(c, d, "NT2-3 NOTE REDEEM discharge");
+    BOOST_CHECK_MESSAGE(!FbVerifyStrict(kHouse.GetPubKey(), NoteDischargeHouseSigHash(CTransaction(d.mtx), houseID),
+                                        r.vchHolderSig),
+                        "NT2-3 NOTE REDEEM discharge: the house's authorisation still holds under the new txid");
+}
+
+BOOST_AUTO_TEST_CASE(nt2_3_resigned_deposit_discharge_entry_breaks_the_binding)
+{
+    const uint32_t nHouse = 7;
+    const uint256 houseID = uint256S("0707");
+    CKey kHouse, k1, k2;
+    kHouse.MakeNewKey(true);
+    k1.MakeNewKey(true);
+    k2.MakeNewKey(true);
+
+    DepositDischarge dc;
+    dc.nHouseID = nHouse;
+    dc.nPrevProtestOpen = 0;
+    dc.nRateNamed = 1000;
+    dc.vchHousePubKey = ToByteVector(kHouse.GetPubKey());
+    std::vector<unsigned char> vchFresh;
+    for (int i = 0; i < 2; i++) {
+        const CKey& k = i ? k2 : k1;
+        DepositDischargeEntry e;
+        e.vchHolderPubKey = ToByteVector(k.GetPubKey());
+        e.vchPayoutScript = ToByteVector(GetScriptForDestination(k.GetPubKey().GetID()));
+        // The receipt's terms and its custody script's demand id (validation_deposit.cpp's re-verification).
+        const uint256 h = DepositPreAuthSigHash(nHouse, 100000, 500, 2000, 1000, e.vchPayoutScript, uint256S(i ? "e2" : "e1"));
+        std::vector<unsigned char> vchOther;
+        TwoValidSigs(k, h, e.vchPreAuthSig, vchOther);
+        if (i == 1)
+            vchFresh = vchOther;
+        dc.vEntries.push_back(e);
+    }
+    SignedCredit c(TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_DISCHARGE, Enc(dc));
+    c.Sign(true);
+    BOOST_REQUIRE(kHouse.Sign(DepositDischargeHouseSigHash(CTransaction(c.mtx), houseID), dc.vchHouseSig));
+    c.mtx.vchDepositPayload = Enc(dc);
+
+    DepositDischarge moved = dc;
+    moved.vEntries[1].vchPreAuthSig = vchFresh;
+    SignedCredit d = c;
+    d.mtx.vchDepositPayload = Enc(moved);
+
+    CheckResignBreaksBinding(c, d, "NT2-3 DEPOSIT DISCHARGE");
+    BOOST_CHECK_MESSAGE(!FbVerifyStrict(kHouse.GetPubKey(), DepositDischargeHouseSigHash(CTransaction(d.mtx), houseID),
+                                        dc.vchHouseSig),
+                        "NT2-3 DEPOSIT DISCHARGE: the house's authorisation still holds under the new txid");
+}
+
+// TOKEN_CLAIM: the same shape (a relayer's inputs pay for entries each signed under its token's key P), so the same
+// rule is tested. Security (12-18) said TOKEN_CLAIM needs its own look: if its rule comes out differently, this case
+// follows that rule, not the discharges'.
+BOOST_AUTO_TEST_CASE(nt2_3_resigned_token_claim_entry_breaks_the_binding)
+{
+    const uint32_t nHouse = 7;
+    CKey kP1, kP2;
+    kP1.MakeNewKey(true);
+    kP2.MakeNewKey(true);
+    CKey kRelayer;
+    kRelayer.MakeNewKey(true);
+    const std::vector<unsigned char> vchRelayer = ToByteVector(GetScriptForDestination(kRelayer.GetPubKey().GetID()));
+
+    NoteTokenClaim tc;
+    tc.nHouseID = nHouse;
+    std::vector<unsigned char> vchFresh;
+    for (int i = 0; i < 2; i++) {
+        const CKey& k = i ? kP2 : kP1;
+        TokenClaimEntry e;
+        e.nKeysetID = 1;
+        e.nAmount = 8;
+        e.vchSecret = std::vector<unsigned char>(32, i ? 0x22 : 0x11);
+        e.vchPayoutScript = ToByteVector(GetScriptForDestination(k.GetPubKey().GetID()));
+        e.nFeeBps = 50;
+        e.vchRelayerScript = vchRelayer;
+        // Y comes from the secret (token.cpp); its value doesn't move the binding, so any fixed one does here.
+        const uint256 y = uint256S(i ? "f2" : "f1");
+        const uint256 h = TokenClaimSigHash(nHouse, y, e.vchPayoutScript, e.nFeeBps, e.vchRelayerScript);
+        std::vector<unsigned char> vchOther;
+        TwoValidSigs(k, h, e.vchSig, vchOther);
+        if (i == 1)
+            vchFresh = vchOther;
+        tc.vEntry.push_back(e);
+    }
+    SignedCredit c(TRANSACTION_NOTE_VERSION, NOTE_OP_TOKEN_CLAIM, Enc(tc));
+    c.Sign(true);
+
+    NoteTokenClaim moved = tc;
+    moved.vEntry[1].vchSig = vchFresh;
+    SignedCredit d = c;
+    d.mtx.vchNotePayload = Enc(moved);
+
+    CheckResignBreaksBinding(c, d, "NT2-3 NOTE TOKEN_CLAIM");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

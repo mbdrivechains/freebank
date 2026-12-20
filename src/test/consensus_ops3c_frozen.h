@@ -85,6 +85,14 @@ void F_AddCoins(CCoinsViewCache& cache, const CTransaction &tx, int nHeight, con
                     fDepEscrowChange = true;
                     nDepEscrowHouse = c.nHouseID;
                 }
+            } else if (tx.nDepositOp == DEPOSIT_OP_DISCHARGE) {
+                // BL1-9 (bills pass 1, a deliberate rule change after the freeze): the spread, when owed, is an escrow
+                // output at vout[1], as CLAIM's escrow change.
+                DepositDischarge dc;
+                if (DecodeDepositPayload(tx.vchDepositPayload, dc) && dc.fBrassage) {
+                    fDepEscrowChange = true;
+                    nDepEscrowHouse = dc.nHouseID;
+                }
             } else if (tx.nDepositOp == DEPOSIT_OP_DEMAND) {
                 // vout[0] is the receipt, now in custody, stamped with this height and the pre-auth bit.
                 DepositDemand d;
@@ -253,6 +261,10 @@ static Coin F_PooledOutputCoin(const CTransaction& tx, uint32_t n)
         } else if (tx.nDepositOp == DEPOSIT_OP_CLAIM && n == 1) {
             DepositClaim c;
             if (DecodeDepositPayload(tx.vchDepositPayload, c) && c.fEscrowChange)
+                coin.SetHouseEscrow(0);
+        } else if (tx.nDepositOp == DEPOSIT_OP_DISCHARGE && n == 1) {   // BL1-9, as above
+            DepositDischarge dc;
+            if (DecodeDepositPayload(tx.vchDepositPayload, dc) && dc.fBrassage)
                 coin.SetHouseEscrow(0);
         } else if (tx.nDepositOp == DEPOSIT_OP_DEMAND && n == 0) {
             // The demand height (the connect height) is not known here: the pre-auth bit alone. Nothing

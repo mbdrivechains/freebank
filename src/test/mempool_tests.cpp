@@ -809,7 +809,6 @@ BOOST_AUTO_TEST_CASE(house_slot_protective_tg3)
                                    HouseOpTx(TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP_CLAIM, H),
                                    HouseOpTx(TRANSACTION_NOTE_VERSION, NOTE_OP_TOKEN_COLLECT, H),
                                    HouseOpTx(TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_PROTEST, H),
-                                   HouseOpTx(TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_DISCHARGE, H),
                                    HouseOpTx(TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_CLAIM, H),
                                    HouseOpTx(TRANSACTION_BILL_VERSION, BILL_OP_HRETIRE, H),
                                    HouseOpTx(TRANSACTION_BILL_VERSION, BILL_OP_HCLAIM, H),
@@ -837,22 +836,46 @@ BOOST_AUTO_TEST_CASE(house_slot_protective_tg3)
                                    HouseOpTx(TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_ORIGINATE, H),
                                    HouseOpTx(TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_WITHDRAW, H),
                                    HouseOpTx(TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_DEMAND, H),
+                                   HouseOpTx(TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_DISCHARGE, H),   // no payload: no authorisation
                                    HouseOpTx(TRANSACTION_BILL_VERSION, BILL_OP_DISCOUNT, H),
                                    HouseOpTx(TRANSACTION_POOL_VERSION, POOL_OP_RETIRE, H),
                                    HouseOpTx(TRANSACTION_SETTLE_VERSION, SETTLE_OP_EXCHANGE, H, 6)})
         BOOST_CHECK_MESSAGE(!IsHouseSlotProtective(tx, nH), strprintf("v%d op non-protective", tx.nVersion));
-    // A note REDEEM is protective only as the pre-authorised DISCHARGE.
+    // A note REDEEM is protective only as a pre-authorised DISCHARGE the house authorised (its key in the holder fields,
+    // checked at connect: every pooled op's is real); a deposit DISCHARGE only with the house's key (NT3-2).
+    const std::vector<unsigned char> vchKey(33, 0x02);
     for (const uint8_t fPre : {(uint8_t)0, (uint8_t)1}) {
-        NoteRedeem r;
-        r.nHouseID = H;
-        r.fPreAuthDischarge = fPre;
+        for (const bool fAuth : {false, true}) {
+            NoteRedeem r;
+            r.nHouseID = H;
+            r.fPreAuthDischarge = fPre;
+            if (fAuth) {
+                r.vchHolderPubKey = vchKey;
+                r.vchHolderSig.assign(70, 0x30);
+            }
+            CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+            ss << r;
+            CMutableTransaction m;
+            m.nVersion = TRANSACTION_NOTE_VERSION;
+            m.nNoteOp = NOTE_OP_REDEEM;
+            m.vchNotePayload.assign(ss.begin(), ss.end());
+            BOOST_CHECK_EQUAL(IsHouseSlotProtective(CTransaction(m), nH), fPre == 1 && fAuth);
+        }
+    }
+    for (const bool fAuth : {false, true}) {
+        DepositDischarge d;
+        d.nHouseID = H;
+        if (fAuth) {
+            d.vchHousePubKey = vchKey;
+            d.vchHouseSig.assign(70, 0x30);
+        }
         CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-        ss << r;
+        ss << d;
         CMutableTransaction m;
-        m.nVersion = TRANSACTION_NOTE_VERSION;
-        m.nNoteOp = NOTE_OP_REDEEM;
-        m.vchNotePayload.assign(ss.begin(), ss.end());
-        BOOST_CHECK_EQUAL(IsHouseSlotProtective(CTransaction(m), nH), fPre == 1);
+        m.nVersion = TRANSACTION_DEPOSIT_VERSION;
+        m.nDepositOp = DEPOSIT_OP_DISCHARGE;
+        m.vchDepositPayload.assign(ss.begin(), ss.end());
+        BOOST_CHECK_EQUAL(IsHouseSlotProtective(CTransaction(m), nH), fAuth);
     }
 }
 

@@ -70,8 +70,6 @@
 uint64_t nLastBlockTx = 0;
 uint64_t nLastBlockWeight = 0;
 
-static const uint64_t nRefundOutputSize = 34;
-
 int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
     int64_t nOldTime = pblock->nTime;
@@ -138,15 +136,28 @@ std::vector<CTxOut> DepositCoinbaseOutputs(const SidechainDeposit& deposit)
     return vOut;
 }
 
-void DepositOutputsCost(const std::vector<CTxOut>& vOut, uint64_t& nWeight, int64_t& nSigOpsCost)
+// The weight and sigop cost of coinbase outputs as consensus counts them: GetLegacySigOpCount skips an unspendable
+// output (tx_verify.cpp), so its data bytes book nothing here either (SEC-12-10-3: an OP_RETURN record's 0xAE/0xAF
+// bytes booked 20 sigops each)
+static int64_t CoinbaseOutputSigOpsCost(const CTxOut& out)
+{
+    return out.scriptPubKey.IsUnspendable() ? 0 : WITNESS_SCALE_FACTOR * (int64_t)out.scriptPubKey.GetSigOpCount(false);
+}
+
+static void CoinbaseOutputsCost(std::vector<CTxOut>::const_iterator first, std::vector<CTxOut>::const_iterator last,
+                                uint64_t& nWeight, int64_t& nSigOpsCost)
 {
     nWeight = 0;
     nSigOpsCost = 0;
-    for (const CTxOut& o : vOut) {
-        nWeight += ::GetSerializeSize(o, SER_NETWORK, PROTOCOL_VERSION) * WITNESS_SCALE_FACTOR;
-        if (!o.scriptPubKey.IsUnspendable())
-            nSigOpsCost += (int64_t)o.scriptPubKey.GetSigOpCount(false) * WITNESS_SCALE_FACTOR;
+    for (auto it = first; it != last; ++it) {
+        nWeight += ::GetSerializeSize(*it, SER_NETWORK, PROTOCOL_VERSION) * WITNESS_SCALE_FACTOR;
+        nSigOpsCost += CoinbaseOutputSigOpsCost(*it);
     }
+}
+
+void DepositOutputsCost(const std::vector<CTxOut>& vOut, uint64_t& nWeight, int64_t& nSigOpsCost)
+{
+    CoinbaseOutputsCost(vOut.begin(), vOut.end(), nWeight, nSigOpsCost);
 }
 
 uint64_t DepositMaxWeight()
@@ -188,6 +199,12 @@ void BlockAssembler::resetBlock()
     nDepositReservedWeight = 0;
     nPackageWeightLimit = nBlockMaxWeight;   // set again once deposits are reserved (CreateNewBlockOnce)
     nBlockSigOpsCost = COINBASE_RESERVED_SIGOPS_COST;
+    nTxWeight = 0;
+    nTxSigOpsCost = 0;
+    mapRefundPayout.clear();
+    mapRefundChecked.clear();
+    setBlockRefundIDs.clear();
+    mapRefundPayoutVout.clear();
     fIncludeWitness = false;
 
     // These counters do not include coinbase tx
@@ -197,41 +214,35 @@ void BlockAssembler::resetBlock()
 
 // The first transaction of a failed template that the block cannot hold: the shortest prefix of the
 // block's transactions that fails TestBlockValidity ends with it. The template adds packages ancestors first, so
-// every prefix is a valid order. Each prefix keeps the refund requests and their in-block ancestors (the coinbase pays
-// their refunds) and gets a coinbase that claims exactly its fees, with the witness commitment made again. nullptr if
-// the block fails with only those kept transactions, so the fault is not one mempool transaction.
-static CTransactionRef FindFirstInvalidTx(const CBlock& block, const std::vector<CAmount>& vTxFees, CBlockIndex* pindexPrev,
+// every prefix is a valid order. Each prefix gets a coinbase that pays only the refunds inside it (mapRefundVout: a
+// refund tx's payout output in the coinbase) and claims exactly its fees, with the witness commitment made again, so
+// a refund is blamed like any other transaction: when it is invalid, or when its payout is what overflows the block
+// (MP1-3, MP1-8). nullptr if the block fails with no pool transactions at all, so the fault is not one of them.
+static CTransactionRef FindFirstInvalidTx(const CBlock& block, const std::vector<CAmount>& vTxFees,
+                                          const std::map<uint256, size_t>& mapRefundVout, CBlockIndex* pindexPrev,
                                           bool fCheckBMM, bool fReorg, const CChainParams& chainparams, CValidationState& stateOut)
 {
     const size_t n = block.vtx.size() - 1;
     if (n == 0 || vTxFees.size() != block.vtx.size())
         return nullptr;
 
-    std::vector<bool> vKeep(n + 1, false);
-    std::map<uint256, size_t> mapPos;
-    for (size_t i = 1; i <= n; i++) {
-        mapPos[block.vtx[i]->GetHash()] = i;
-        for (const CTxOut& o : block.vtx[i]->vout) {
-            uint256 id;
-            std::vector<unsigned char> vchSig;
-            if (o.scriptPubKey.IsWithdrawalRefundRequest(id, vchSig)) {
-                vKeep[i] = true;
-                break;
-            }
-        }
-    }
-    for (size_t i = n; i >= 1; i--) {   // parents come first, so one backward pass marks every ancestor
-        if (!vKeep[i]) continue;
-        for (const CTxIn& in : block.vtx[i]->vin) {
-            auto it = mapPos.find(in.prevout.hash);
-            if (it != mapPos.end()) vKeep[it->second] = true;
-        }
-    }
-
     CMutableTransaction cb(*block.vtx[0]);
     const int nCommitPos = GetWitnessCommitmentIndex(block);
     if (nCommitPos != -1)
         cb.vout.erase(cb.vout.begin() + nCommitPos);
+    // (block position, coinbase output) of each refund's payout
+    std::vector<std::pair<size_t, size_t>> vRefundAt;
+    for (size_t i = 1; i <= n; i++) {
+        auto it = mapRefundVout.find(block.vtx[i]->GetHash());
+        if (it == mapRefundVout.end())
+            continue;
+        size_t nVout = it->second;
+        if (nCommitPos != -1 && (size_t)nCommitPos < nVout)
+            nVout--;
+        if (nVout == 0 || nVout >= cb.vout.size())
+            return nullptr;   // not the template this map was made for
+        vRefundAt.push_back(std::make_pair(i, nVout));
+    }
     CAmount nTxFees = 0;
     for (size_t i = 1; i <= n; i++) nTxFees += vTxFees[i];
     const CAmount nOtherFees = cb.vout[0].nValue - nTxFees;   // deposit fees: not from block transactions
@@ -241,13 +252,18 @@ static CTransactionRef FindFirstInvalidTx(const CBlock& block, const std::vector
         b.fChecked = false;
         b.vtx.resize(1);
         CAmount nFees = nOtherFees;
-        for (size_t i = 1; i <= n; i++) {
-            if (i <= k || vKeep[i]) {
-                b.vtx.push_back(block.vtx[i]);
-                nFees += vTxFees[i];
-            }
+        for (size_t i = 1; i <= k; i++) {
+            b.vtx.push_back(block.vtx[i]);
+            nFees += vTxFees[i];
         }
         CMutableTransaction c(cb);
+        std::vector<size_t> vDrop;   // the payouts of refunds outside the prefix
+        for (const auto& r : vRefundAt)
+            if (r.first > k)
+                vDrop.push_back(r.second);
+        std::sort(vDrop.rbegin(), vDrop.rend());
+        for (size_t nVout : vDrop)
+            c.vout.erase(c.vout.begin() + nVout);
         c.vout[0].nValue = nFees;
         b.vtx[0] = MakeTransactionRef(std::move(c));
         GenerateCoinbaseCommitment(b, pindexPrev, chainparams.GetConsensus());
@@ -273,7 +289,239 @@ static CTransactionRef FindFirstInvalidTx(const CBlock& block, const std::vector
     return block.vtx[hi];
 }
 
-std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, bool fMineWitnessTx, bool fCheckBMM, const uint256& hashPrevBlock, CAmount* nFeesOut, const uint256& hashMainTip)
+/** The L1's answers one CreateNewBlock reads, asked once for all its tries (MP1-6), as of one L1 tip */
+struct TemplateL1Inputs {
+    bool fFilled = false;
+    uint256 hashMain;                              // hashMainTip, or the cache's L1 tip read once
+    std::vector<SidechainDeposit> vDepositSorted;  // the new deposits the L1 confirms
+    std::vector<CTxOut> vL1Commits;                // the current bundle's FAIL/SPENT mark, then unexpected payouts
+    // The bundle step asks the L1 whether its SCDB already tracks a bundle once the last one has settled (the steady
+    // state); its answer, like the sidechain DBs it reads under the same LOCK2, holds for every try
+    bool fBundleAsked = false;
+    bool fCreatedBundle = false;
+    CTransactionRef bundleTx;
+    CTransactionRef bundleDataTx;
+    // MP1-6: the L1's answers, asked before CreateNewBlock takes LOCK2 (PrefetchTemplateL1Inputs), as of hashMain, the
+    // sidechain tip hashPrefetchTip and the current bundle hashPrefetchBundle. Under the lock: the deposits are used
+    // as asked (an answer is about the deposit and hashMain; the recorded test runs again), and so are the shortfall
+    // window's peg events (hashMain only; filtered under the lock). The bundle's outcome and the SCDB answer are used
+    // only while the tip and the current bundle are the ones asked about; else they are asked again under the lock
+    // (rare: a block connected in between).
+    bool fPrefetched = false;
+    uint256 hashPrefetchTip;
+    uint256 hashPrefetchBundle;
+    std::vector<SidechainDeposit> vDepositAnswered;  // the new deposits the L1 confirms, before the recorded test
+    bool fOutcomeAsked = false;                      // GetBundleOutcomeOnL1, for a pending current bundle
+    L1Answer outcomeAnswer = L1Answer::UNKNOWN;
+    char cOutcome = 0;
+    bool fEventsAsked = false;                       // the shortfall window: hashMain's list position, its events
+    int nScanTip = -1;
+    bool fEventsKnown = false;
+    L1PegEvents events;
+    int nScdbTracksBundle = -1;                      // the bundle step's SCDB question: -1 not asked, else 0 or 1
+};
+
+// Every change to the treasury the L1 has, oldest first, each with what it credits (DEPOSITS_664_SPEC: what a
+// deposit added to the treasury, as the enforcer measured it; 0 for a withdrawal return); the new ones only. Asked
+// before the template's LOCK2 (MP1-6): cs_main is taken only for the sidechain DB's recorded test, never across an L1
+// read; TemplateDeposits runs that test again under the lock.
+static std::vector<SidechainDeposit> AskTemplateDeposits(const uint256& hashMainForDeposits)
+{
+    SidechainClient clientDeposits;
+    std::vector<SidechainDeposit> vDeposit = clientDeposits.UpdateDeposits(uint256(), 0);
+
+    // The new ones: an L1 treasury outpoint not recorded yet (DEPOSITS_664_SPEC
+    // R3). With L2L #664 the treasury is a set of outputs merged at the end of
+    // each L1 block, so records do not chain (R2): each stands alone, and one
+    // with a problem is left out without holding back the rest.
+    // Each is asked what the validator asks (CheckDepositWithL1, for an L1
+    // block at or before the one this block will be BMM'd in): one it would
+    // refuse, or that the L1 cannot answer for yet, waits outside this block,
+    // so the node never builds a block it would refuse itself.
+    std::vector<SidechainDeposit> vNew;
+    {
+        LOCK(cs_main);   // the sidechain DB
+        std::set<COutPoint> setNewDepositOutpoints;
+        for (const SidechainDeposit& d : vDeposit) {
+            if (d.nBurnIndex >= d.dtx.vout.size()) {
+                LogPrintf("%s: Error: new deposit has invalid burn index, left out:\n%s\n", __func__, d.ToString());
+                continue;
+            }
+            const COutPoint outpoint(d.dtx.GetHash(), d.nBurnIndex);
+            if (!setNewDepositOutpoints.insert(outpoint).second || psidechaintree->HaveDepositOutpoint(outpoint))
+                continue;
+            vNew.push_back(d);
+        }
+    }
+    std::vector<SidechainDeposit> vDepositSorted;
+    for (const SidechainDeposit& d : vNew) {
+        const COutPoint outpoint(d.dtx.GetHash(), d.nBurnIndex);
+        CAmount nCredit = 0;
+        std::string strWhy;
+        const L1Answer answer = CheckDepositWithL1(d, hashMainForDeposits, nCredit, strWhy);
+        if (answer != L1Answer::YES || nCredit != d.amtUserPayout) {
+            LogPrintf("%s: deposit %s:%u left out of this block: %s\n", __func__, outpoint.hash.ToString(), outpoint.n,
+                      answer != L1Answer::YES ? strWhy : strprintf("it credits %s, the L1 says %s",
+                                                                   FormatMoney(d.amtUserPayout), FormatMoney(nCredit)));
+            continue;
+        }
+        vDepositSorted.push_back(d);
+    }
+    return vDepositSorted;
+}
+
+// Under the template's lock: the answered deposits that no block recorded since they were asked (MP1-6)
+static std::vector<SidechainDeposit> TemplateDeposits(const std::vector<SidechainDeposit>& vAnswered)
+{
+    AssertLockHeld(cs_main);
+    std::vector<SidechainDeposit> vDeposit;
+    for (const SidechainDeposit& d : vAnswered)
+        if (!psidechaintree->HaveDepositOutpoint(COutPoint(d.dtx.GetHash(), d.nBurnIndex)))
+            vDeposit.push_back(d);
+    return vDeposit;
+}
+
+// The L1's answers for the coinbase's L1 commits, asked as of l1.hashMain (MP1-6: before the template's LOCK2, or
+// again under it when the tip or the current bundle moved since): the pending bundle's outcome, and (fEvents) the
+// peg events in the shortfall window. No lock is needed: the bundle and pindexPrev were read under cs_main, a block
+// index entry never changes, and bmmCache has its own lock.
+static void AskTemplateL1Commits(const SidechainWithdrawalBundle* pBundle, const CBlockIndex* pindexPrev,
+                                 TemplateL1Inputs& l1, bool fEvents)
+{
+    l1.fOutcomeAsked = false;
+    l1.outcomeAnswer = L1Answer::UNKNOWN;
+    l1.cOutcome = 0;
+    if (pBundle && pBundle->status == WITHDRAWAL_BUNDLE_CREATED) {
+        // Check if the Withdrawal Bundle has been paid out or failed.
+        // Decided exactly as ConnectBlock checks the mark
+        // (GetBundleOutcomeOnL1), as of the L1 tip this block's bid builds
+        // on; the check asks as of the L1 block that carries the bid, its
+        // child. A builder that decided any other way could mark what
+        // ConnectBlock refuses, and every block it built would be rejected.
+        l1.outcomeAnswer = GetBundleOutcomeOnL1(*pBundle, pindexPrev, l1.hashMain, l1.cOutcome);
+        l1.fOutcomeAsked = true;
+    }
+    if (!fEvents)
+        return;
+
+    // D-2026-11-13-3: count each L1 payout from slot 130 that is not the pending bundle's own payment
+    // (IsUnexpectedPayout) into the consensus shortfall. Each (m6id, L1 block) once; ConnectBlock checks each.
+    // A fixed look-back of 144 L1 blocks, so a payout one builder missed is added by a later one
+    // (HaveShortfall keeps each one counted once)
+    static const int SHORTFALL_LOOKBACK = 144;
+    uint256 hashScanFrom;
+    l1.nScanTip = l1.hashMain.IsNull() ? -1 : bmmCache.GetMainchainBlockHeight(l1.hashMain);
+    if (l1.nScanTip >= 0) {
+        std::vector<uint256> vFrom;
+        if (bmmCache.GetMainBlockHashesFrom(std::max(0, l1.nScanTip - SHORTFALL_LOOKBACK), 1, vFrom) && !vFrom.empty())
+            hashScanFrom = vFrom[0];
+    }
+    l1.events = L1PegEvents();
+    l1.fEventsKnown = !hashScanFrom.IsNull() &&
+                      GetL1Oracle().EventsInWindow(hashScanFrom, l1.hashMain, l1.events) == L1Answer::YES;
+    l1.fEventsAsked = true;
+}
+
+// The coinbase outputs that come from the L1, from its answers (AskTemplateL1Commits), under the template's lock:
+// the current bundle's FAIL or SPENT mark, then the unexpected-payout commits (D-2026-11-13-3)
+static std::vector<CTxOut> TemplateL1Commits(const SidechainWithdrawalBundle* pBundle, const uint256& hashBundle,
+                                             const TemplateL1Inputs& l1)
+{
+    AssertLockHeld(cs_main);
+    std::vector<CTxOut> vOut;
+    if (pBundle && pBundle->status == WITHDRAWAL_BUNDLE_CREATED && l1.fOutcomeAsked &&
+            l1.outcomeAnswer == L1Answer::YES) {
+        if (l1.cOutcome == 'F')
+            vOut.push_back(CTxOut(0, GenerateWithdrawalBundleFailCommit(hashBundle)));
+        else if (l1.cOutcome == 'S')
+            vOut.push_back(CTxOut(0, GenerateWithdrawalBundleSpentCommit(hashBundle)));
+    }
+
+    const int nScanTip = l1.nScanTip;
+    if (l1.fEventsKnown) {
+        const std::set<uint256> setPendingM6id = PendingBundleM6ids();
+        std::set<std::pair<uint256, uint256>> setAdded;
+        for (const L1WithdrawalEvent& ev : l1.events.vWithdrawal) {
+            if (ev.hashMainBlock.IsNull() || !IsUnexpectedPayout(ev, setPendingM6id) ||
+                    psidechaintree->HaveShortfall(ev.m6id, ev.hashMainBlock) ||
+                    !setAdded.insert(std::make_pair(ev.m6id, ev.hashMainBlock)).second)
+                continue;
+            // CR2-1: skip what ConnectBlock refuses, with the same floor function: an L1 block below the chain's
+            // start, or not on our list at or below this block's L1 block (the enforcer's window can run ahead of
+            // a stale list). A refused commit would waste the producer's won bid.
+            const int nEventPos = bmmCache.GetMainchainBlockHeight(ev.hashMainBlock);
+            if (L1BlockBelowDepositStart(ev.hashMainBlock) || nEventPos < 0 || nEventPos > nScanTip)
+                continue;
+            vOut.push_back(CTxOut(0, GenerateUnexpectedPayoutCommit(ev.m6id, ev.hashMainBlock,
+                                                                   UnexpectedPayoutAmount(ev))));
+        }
+    }
+    return vOut;
+}
+
+// MP1-6: what a template needs from the L1, asked before CreateNewBlock takes LOCK2, so a slow or unreachable L1 (the
+// enforcer) holds neither cs_main nor the mempool: the new deposits and their answers, the pending bundle's outcome, the
+// shortfall window's peg events and the bundle step's SCDB question, all as of one L1 tip (hashMainTip, or the cache's
+// tip read once). cs_main is taken briefly, for the sidechain tip and DB reads only. The caller holds no lock:
+// EnforcerL1Client::UpdateDeposits takes its window mutex, then cs_main.
+static void PrefetchTemplateL1Inputs(TemplateL1Inputs& l1, const uint256& hashMainTip)
+{
+    l1.hashMain = hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip;
+    const CBlockIndex* pindexTip = nullptr;
+    SidechainWithdrawalBundle bundle;
+    bool fHaveBundle = false;
+    {
+        LOCK(cs_main);
+        pindexTip = chainActive.Tip();
+        if (!pindexTip)
+            return;
+        l1.hashPrefetchTip = pindexTip->GetBlockHash();
+        psidechaintree->GetLastWithdrawalBundleHash(l1.hashPrefetchBundle);
+        fHaveBundle = psidechaintree->GetWithdrawalBundle(l1.hashPrefetchBundle, bundle);
+    }
+    l1.vDepositAnswered = AskTemplateDeposits(l1.hashMain);
+    AskTemplateL1Commits(fHaveBundle ? &bundle : nullptr, pindexTip, l1, true /* fEvents */);
+    // The bundle step's question (CreateWithdrawalBundleTx), asked when the last bundle has settled
+    if (fHaveBundle && bundle.status != WITHDRAWAL_BUNDLE_CREATED) {
+        SidechainClient client;
+        std::vector<uint256> vHashWithdrawalBundle;
+        l1.nScdbTracksBundle = client.ListWithdrawalBundleStatus(vHashWithdrawalBundle) ? 1 : 0;
+    }
+    l1.fPrefetched = true;
+}
+
+bool BlockAssembler::RefundPayoutFor(CTxMemPool::txiter iter, RefundPayout& payout)
+{
+    const uint256 txid = iter->GetTx().GetHash();
+    auto c = mapRefundChecked.find(txid);
+    if (c != mapRefundChecked.end()) {
+        if (!c->second)
+            return false;
+        payout = mapRefundPayout.at(txid);
+        return true;
+    }
+    bool fOk = false;
+    uint256 id;
+    std::vector<unsigned char> vchSig;
+    bool fFound = false;
+    for (const CTxOut& o : iter->GetTx().vout) {
+        if (o.scriptPubKey.IsWithdrawalRefundRequest(id, vchSig)) {
+            fFound = true;
+            break;
+        }
+    }
+    SidechainWithdrawal withdrawal;
+    if (fFound && !id.IsNull() && VerifyWithdrawalRefundRequest(id, vchSig, withdrawal)) {
+        payout.id = id;
+        payout.out = CTxOut(withdrawal.amount, GetScriptForDestination(DecodeDestination(withdrawal.strRefundDestination)));
+        mapRefundPayout[txid] = payout;
+        fOk = true;
+    }
+    mapRefundChecked[txid] = fOk;
+    return fOk;
+}
+
+std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, bool fMineWitnessTx, bool fCheckBMM, const uint256& hashPrevBlockIn, CAmount* nFeesOut, const uint256& hashMainTip)
 {
     // TODO
     // Usually this is called via RefreshBMM of the SidechainPage. SidechainPage
@@ -293,59 +541,87 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // the template is built again; after MAX_TEMPLATE_EVICTIONS drops, this
     // block is built from no mempool transactions, and the next template
     // carries on dropping.
-    LOCK2(cs_main, mempool.cs);
-    for (int nTry = 0; ; nTry++) {
-        const bool fNoMempoolTxs = nTry >= MAX_TEMPLATE_EVICTIONS;
-        bool fInvalid = false;
-        CValidationState state;
-        std::unique_ptr<CBlockTemplate> t = CreateNewBlockOnce(scriptPubKeyIn, hashPrevBlock, nFeesOut, hashMainTip,
-                                                               fCheckBMM, fNoMempoolTxs, fInvalid, state);
-        if (!fInvalid) {
-            // The inclusion log: what this template carries, and what it leaves in the pool.
-            if (t) {
-                std::vector<uint256> vIn;
-                std::set<uint256> setIn;
-                for (size_t i = 1; i < t->block.vtx.size(); i++) {
-                    vIn.push_back(t->block.vtx[i]->GetHash());
-                    setIn.insert(vIn.back());
+    // The inclusion log is written after the locks are released (MP1-1): what it needs is collected under them.
+    TemplateL1Inputs l1;
+    PrefetchTemplateL1Inputs(l1, hashMainTip);   // MP1-6: the L1's answers, before LOCK2
+    std::unique_ptr<CBlockTemplate> t;
+    int nLogHeight = 0;
+    bool fLogNoPool = false;
+    std::vector<uint256> vLogIn, vLogOut;
+    std::vector<std::pair<uint256, std::string>> vLogDrops;
+    {
+        LOCK2(cs_main, mempool.cs);
+        // CR1-17: a block is built on the tip only. Its coinbase (deposits, the bundle, the L1 commits) and its
+        // transactions follow the tip's sidechain DBs and coins, and only on the tip can TestBlockValidity connect it;
+        // a block off the tip (refreshbmm's third argument) would carry the tip's state on another branch, unchecked.
+        // A prevblock that is the tip is the tip.
+        if (!hashPrevBlockIn.IsNull() && (!chainActive.Tip() || hashPrevBlockIn != chainActive.Tip()->GetBlockHash())) {
+            LogPrintf("%s: refused: prevblock %s is not the tip (a block is built on the tip only)\n", __func__,
+                      hashPrevBlockIn.ToString());
+            return nullptr;
+        }
+        const uint256 hashPrevBlock;   // the tip
+        for (int nTry = 0; ; nTry++) {
+            const bool fNoMempoolTxs = nTry >= MAX_TEMPLATE_EVICTIONS;
+            bool fInvalid = false;
+            CValidationState state;
+            t = CreateNewBlockOnce(scriptPubKeyIn, hashPrevBlock, nFeesOut, hashMainTip, fCheckBMM, fNoMempoolTxs,
+                                   fInvalid, state, l1);
+            if (!fInvalid) {
+                // The inclusion log: what this template carries, and what it leaves in the pool.
+                if (t) {
+                    std::set<uint256> setIn;
+                    for (size_t i = 1; i < t->block.vtx.size(); i++) {
+                        vLogIn.push_back(t->block.vtx[i]->GetHash());
+                        setIn.insert(vLogIn.back());
+                    }
+                    vLogOut.reserve(mempool.mapTx.size());
+                    for (CTxMemPool::txiter mi = mempool.mapTx.begin(); mi != mempool.mapTx.end(); mi++)
+                        if (!setIn.count(mi->GetTx().GetHash()))
+                            vLogOut.push_back(mi->GetTx().GetHash());
+                    fLogNoPool = fNoMempoolTxs;
+                    CBlockIndex* pindexPrevLog = hashPrevBlock.IsNull() ? chainActive.Tip() : mapBlockIndex[hashPrevBlock];
+                    nLogHeight = pindexPrevLog ? pindexPrevLog->nHeight + 1 : 0;
                 }
-                std::vector<std::pair<uint256, std::string>> vOut;
-                for (CTxMemPool::txiter mi = mempool.mapTx.begin(); mi != mempool.mapTx.end(); mi++)
-                    if (!setIn.count(mi->GetTx().GetHash()))
-                        vOut.push_back(std::make_pair(mi->GetTx().GetHash(), fNoMempoolTxs ? "template-from-no-pool-txs" : "not-selected"));
-                CBlockIndex* pindexPrevLog = hashPrevBlock.IsNull() ? chainActive.Tip() : mapBlockIndex[hashPrevBlock];
-                InclusionLogTemplate(pindexPrevLog ? pindexPrevLog->nHeight + 1 : 0, vIn, vOut);
-                if (g_fReplayLog) {   // -replaylog (validation.h): every template's txids in block order
-                    std::string strTxids;
-                    for (const uint256& h : vIn)
-                        strTxids += (strTxids.empty() ? "" : ",") + h.GetHex();
-                    ReplayLogLine(strprintf("FBTPL h=%d txids=%s", pindexPrevLog ? pindexPrevLog->nHeight + 1 : 0,
-                                            strTxids.empty() ? std::string("-") : strTxids));
-                }
+                break;
             }
-            return t;
-        }
-        if (fNoMempoolTxs)
-            throw std::runtime_error(strprintf("%s: TestBlockValidity failed: %s", __func__, FormatStateMessage(state)));
+            if (fNoMempoolTxs) {
+                for (const auto& d : vLogDrops)
+                    InclusionLogDrop(d.first, d.second);
+                throw std::runtime_error(strprintf("%s: TestBlockValidity failed: %s", __func__, FormatStateMessage(state)));
+            }
 
-        CBlockIndex* pindexPrev = hashPrevBlock.IsNull() ? chainActive.Tip() : mapBlockIndex[hashPrevBlock];
-        CValidationState stateTx;
-        CTransactionRef ptxBad = FindFirstInvalidTx(t->block, t->vTxFees, pindexPrev, fCheckBMM, !hashPrevBlock.IsNull(),
-                                                    chainparams, stateTx);
-        if (!ptxBad) {
-            LogPrintf("%s: template failed (%s) and no single mempool transaction is at fault; building this block from no mempool transactions\n",
-                      __func__, FormatStateMessage(state));
-            nTry = MAX_TEMPLATE_EVICTIONS - 1;
-            continue;
+            CBlockIndex* pindexPrev = hashPrevBlock.IsNull() ? chainActive.Tip() : mapBlockIndex[hashPrevBlock];
+            CValidationState stateTx;
+            CTransactionRef ptxBad = FindFirstInvalidTx(t->block, t->vTxFees, mapRefundPayoutVout, pindexPrev, fCheckBMM,
+                                                        !hashPrevBlock.IsNull(), chainparams, stateTx);
+            if (!ptxBad) {
+                LogPrintf("%s: template failed (%s) and no single mempool transaction is at fault; building this block from no mempool transactions\n",
+                          __func__, FormatStateMessage(state));
+                nTry = MAX_TEMPLATE_EVICTIONS - 1;
+                continue;
+            }
+            LogPrintf("%s: template failed: dropping tx %s (%s) and its descendants from the mempool\n", __func__,
+                      ptxBad->GetHash().ToString(), FormatStateMessage(stateTx));
+            vLogDrops.push_back(std::make_pair(ptxBad->GetHash(), FormatStateMessage(stateTx)));
+            mempool.removeRecursive(*ptxBad, MemPoolRemovalReason::UNKNOWN);
         }
-        LogPrintf("%s: template failed: dropping tx %s (%s) and its descendants from the mempool\n", __func__,
-                  ptxBad->GetHash().ToString(), FormatStateMessage(stateTx));
-        InclusionLogDrop(ptxBad->GetHash(), FormatStateMessage(stateTx));
-        mempool.removeRecursive(*ptxBad, MemPoolRemovalReason::UNKNOWN);
     }
+    for (const auto& d : vLogDrops)
+        InclusionLogDrop(d.first, d.second);
+    if (t) {
+        InclusionLogTemplate(nLogHeight, vLogIn, vLogOut, fLogNoPool ? "template-from-no-pool-txs" : "not-selected");
+        if (g_fReplayLog) {   // -replaylog (validation.h): every template's txids in block order
+            std::string strTxids;
+            for (const uint256& h : vLogIn)
+                strTxids += (strTxids.empty() ? "" : ",") + h.GetHex();
+            ReplayLogLine(strprintf("FBTPL h=%d txids=%s", nLogHeight, strTxids.empty() ? std::string("-") : strTxids));
+        }
+    }
+    return t;
 }
 
-std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript& scriptPubKeyIn, const uint256& hashPrevBlock, CAmount* nFeesOut, const uint256& hashMainTip, bool fCheckBMM, bool fNoMempoolTxs, bool& fInvalid, CValidationState& state)
+std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript& scriptPubKeyIn, const uint256& hashPrevBlock, CAmount* nFeesOut, const uint256& hashMainTip, bool fCheckBMM, bool fNoMempoolTxs, bool& fInvalid, CValidationState& state, TemplateL1Inputs& l1)
 {
     int64_t nTimeStart = GetTimeMicros();
 
@@ -402,50 +678,71 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
     // Try to create a Withdrawal Bundle for this block. We want to know if a Withdrawal Bundle is going to
     // be generated because we will skip adding refund transactions to the
     // same block as a Withdrawal Bundle. We will add the Withdrawal Bundle to the block later if created.
-    CTransactionRef withdrawalBundleTx;
-    CTransactionRef withdrawalBundleDataTx;
-    bool fCreatedWithdrawalBundle = false;
-    if (CreateWithdrawalBundleTx(nHeight, withdrawalBundleTx, withdrawalBundleDataTx, false /* fReplicationCheck */,
-                true /* fCheckUnique */)) {
-        fCreatedWithdrawalBundle = true;
+    // Asked on the first try only (MP1-6), with the SCDB answer asked before the lock when the tip is the one it was
+    // asked for (else CreateWithdrawalBundleTx asks it here)
+    if (!l1.fBundleAsked) {
+        const bool fSameTip = l1.fPrefetched && pindexPrev->GetBlockHash() == l1.hashPrefetchTip;
+        l1.fCreatedBundle = CreateWithdrawalBundleTx(nHeight, l1.bundleTx, l1.bundleDataTx, false /* fReplicationCheck */,
+                                                     true /* fCheckUnique */, fSameTip ? l1.nScdbTracksBundle : -1);
+        l1.fBundleAsked = true;
     }
+    const CTransactionRef withdrawalBundleTx = l1.bundleTx;
+    const CTransactionRef withdrawalBundleDataTx = l1.bundleDataTx;
+    const bool fCreatedWithdrawalBundle = l1.fCreatedBundle;
 
-    // Get list of deposits from the mainchain: every change to the treasury the
-    // L1 has, oldest first, each with what it credits (DEPOSITS_664_SPEC: what
-    // a deposit added to the treasury, as the enforcer measured it; 0 for a
-    // withdrawal return).
-    SidechainClient clientDeposits;
-    std::vector<SidechainDeposit> vDeposit = clientDeposits.UpdateDeposits(uint256(), 0);
+    // The current Withdrawal Bundle: its status mark and hash commit go in the coinbase
+    SidechainWithdrawalBundle withdrawalBundle;
+    uint256 hashCurrentWithdrawalBundle;
+    psidechaintree->GetLastWithdrawalBundleHash(hashCurrentWithdrawalBundle);
+    const bool fHaveCurrentBundle = psidechaintree->GetWithdrawalBundle(hashCurrentWithdrawalBundle, withdrawalBundle);
 
-    // The new ones: an L1 treasury outpoint not recorded yet (DEPOSITS_664_SPEC
-    // R3). With L2L #664 the treasury is a set of outputs merged at the end of
-    // each L1 block, so records do not chain (R2): each stands alone, and one
-    // with a problem is left out without holding back the rest.
-    // Each is asked what the validator asks (CheckDepositWithL1, for an L1
-    // block at or before the one this block will be BMM'd in): one it would
-    // refuse, or that the L1 cannot answer for yet, waits outside this block,
-    // so the node never builds a block it would refuse itself.
-    const uint256 hashMainForDeposits = hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip;
-    std::vector<SidechainDeposit> vDepositSorted;
-    std::set<COutPoint> setNewDepositOutpoints;
-    for (const SidechainDeposit& d : vDeposit) {
-        if (d.nBurnIndex >= d.dtx.vout.size()) {
-            LogPrintf("%s: Error: new deposit has invalid burn index, left out:\n%s\n", __func__, d.ToString());
-            continue;
-        }
-        const COutPoint outpoint(d.dtx.GetHash(), d.nBurnIndex);
-        if (!setNewDepositOutpoints.insert(outpoint).second || psidechaintree->HaveDepositOutpoint(outpoint))
-            continue;
-        CAmount nCredit = 0;
-        std::string strWhy;
-        const L1Answer answer = CheckDepositWithL1(d, hashMainForDeposits, nCredit, strWhy);
-        if (answer != L1Answer::YES || nCredit != d.amtUserPayout) {
-            LogPrintf("%s: deposit %s:%u left out of this block: %s\n", __func__, outpoint.hash.ToString(), outpoint.n,
-                      answer != L1Answer::YES ? strWhy : strprintf("it credits %s, the L1 says %s",
-                                                                   FormatMoney(d.amtUserPayout), FormatMoney(nCredit)));
-            continue;
-        }
-        vDepositSorted.push_back(d);
+    // What the L1 says (new deposits, the bundle's mark, unexpected payouts): asked before LOCK2 (MP1-6,
+    // PrefetchTemplateL1Inputs), once for the whole template and as of one L1 tip (a caller that pinned the tip T,
+    // get_block_template, passes it in, so the commits cannot race a cache refresh on another thread). The bundle's
+    // outcome is asked again here if a block connected since (the tip or the current bundle moved); without a
+    // prefetch (no tip then) the outcome and the events are asked here, and the deposits wait for the next template.
+    if (!l1.fFilled) {
+        if (!l1.fPrefetched)
+            l1.hashMain = hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip;
+        const bool fSameState = l1.fPrefetched && pindexPrev->GetBlockHash() == l1.hashPrefetchTip &&
+                                hashCurrentWithdrawalBundle == l1.hashPrefetchBundle;
+        if (!fSameState)
+            AskTemplateL1Commits(fHaveCurrentBundle ? &withdrawalBundle : nullptr, pindexPrev, l1, !l1.fEventsAsked);
+        l1.vDepositSorted = TemplateDeposits(l1.vDepositAnswered);
+        l1.vL1Commits = TemplateL1Commits(fHaveCurrentBundle ? &withdrawalBundle : nullptr, hashCurrentWithdrawalBundle, l1);
+        l1.fFilled = true;
+    }
+    const std::vector<SidechainDeposit>& vDepositSorted = l1.vDepositSorted;
+
+    // The coinbase without its refunds and deposits, built before anything is budgeted, so its commits and any bundle
+    // data are booked before the packages (S5X-12). The reserve (COINBASE_RESERVED_WEIGHT / _SIGOPS_COST) covers the
+    // bare coinbase and the witness commitment.
+    CMutableTransaction coinbaseTx;
+    coinbaseTx.vin.resize(1);
+    coinbaseTx.vin[0].prevout.SetNull();
+    coinbaseTx.vin[0].scriptSig = CScript() << nHeight << OP_0;
+    coinbaseTx.vout.resize(1);
+    coinbaseTx.vout[0].scriptPubKey = scriptPubKeyIn;
+    for (const CTxOut& o : l1.vL1Commits)
+        coinbaseTx.vout.push_back(o);
+    // Previous sidechain block hash & previous mainchain block hash
+    coinbaseTx.vout.push_back(CTxOut(0, GeneratePrevBlockCommit(l1.hashMain, pindexPrev->GetBlockHash())));
+    // The current hashWithdrawalBundle
+    if (!hashCurrentWithdrawalBundle.IsNull())
+        coinbaseTx.vout.push_back(CTxOut(0, GenerateWithdrawalBundleHashCommit(hashCurrentWithdrawalBundle)));
+    // The block version
+    coinbaseTx.vout.push_back(CTxOut(0, GenerateBlockVersionCommit(pblock->nVersion)));
+    // The Withdrawal Bundle's data, if one was created above
+    if (fCreatedWithdrawalBundle) {
+        for (const CTxOut& out : withdrawalBundleDataTx->vout)
+            coinbaseTx.vout.push_back(out);
+    }
+    {
+        uint64_t nWeight;
+        int64_t nSigOpsCost;
+        CoinbaseOutputsCost(coinbaseTx.vout.begin() + 1, coinbaseTx.vout.end(), nWeight, nSigOpsCost);
+        nBlockWeight += nWeight;
+        nBlockSigOpsCost += nSigOpsCost;
     }
 
     // The sidechain's first deposit: logged per template that carries it (a
@@ -541,160 +838,62 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockOnce(const CScript
     nLastBlockTx = nBlockTx;
     nLastBlockWeight = nBlockWeight;
 
-    // Create coinbase transaction.
-    CMutableTransaction coinbaseTx;
-    coinbaseTx.vin.resize(1);
-    coinbaseTx.vin[0].prevout.SetNull();
-    coinbaseTx.vout.resize(1);
-    coinbaseTx.vout[0].scriptPubKey = scriptPubKeyIn;
-
-    // Create Withdrawal Bundle status updates
-    // Lookup the current Withdrawal Bundle
-    SidechainWithdrawalBundle withdrawalBundle;
-    uint256 hashCurrentWithdrawalBundle;
-    psidechaintree->GetLastWithdrawalBundleHash(hashCurrentWithdrawalBundle);
-    if (psidechaintree->GetWithdrawalBundle(hashCurrentWithdrawalBundle, withdrawalBundle)) {
-        if (withdrawalBundle.status == WITHDRAWAL_BUNDLE_CREATED) {
-            // Check if the Withdrawal Bundle has been paid out or failed.
-            // Decided exactly as ConnectBlock checks the mark
-            // (GetBundleOutcomeOnL1), as of the L1 tip this block's bid builds
-            // on; the check asks as of the L1 block that carries the bid, its
-            // child. A builder that decided any other way could mark what
-            // ConnectBlock refuses, and every block it built would be rejected.
-            const uint256 hashMainForMark = hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip;
-            char cOutcome = 0;
-            if (GetBundleOutcomeOnL1(withdrawalBundle, pindexPrev, hashMainForMark, cOutcome) == L1Answer::YES) {
-                if (cOutcome == 'F')
-                    coinbaseTx.vout.push_back(CTxOut(0, GenerateWithdrawalBundleFailCommit(hashCurrentWithdrawalBundle)));
-                else if (cOutcome == 'S')
-                    coinbaseTx.vout.push_back(CTxOut(0, GenerateWithdrawalBundleSpentCommit(hashCurrentWithdrawalBundle)));
-            }
+    // Refund payouts (none in a bundle block): each refund tx the packages added, in order, paid as RefundPayoutFor
+    // checked it and AddToBlock booked it
+    mapRefundPayoutVout.clear();
+    for (const CTxMemPool::txiter& it : vRefund) {
+        auto r = mapRefundPayout.find(it->GetTx().GetHash());
+        if (fCreatedWithdrawalBundle || r == mapRefundPayout.end()) {
+            LogPrintf("%s: Error: refund %s in the template has no checked payout\n", __func__, it->GetTx().GetHash().ToString());
+            return nullptr;
         }
+        mapRefundPayoutVout[r->first] = coinbaseTx.vout.size();
+        coinbaseTx.vout.push_back(r->second.out);
     }
 
-    // D-2026-11-13-3: count each L1 payout from slot 130 that is not the pending bundle's own payment
-    // (IsUnexpectedPayout) into the consensus shortfall. Each (m6id, L1 block) once; ConnectBlock checks each.
-    {
-        const uint256 hashMainForScan = hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip;
-        // A fixed look-back of 144 L1 blocks, so a payout one builder missed is added by a later one
-        // (HaveShortfall keeps each one counted once)
-        static const int SHORTFALL_LOOKBACK = 144;
-        uint256 hashScanFrom;
-        const int nScanTip = hashMainForScan.IsNull() ? -1 : bmmCache.GetMainchainBlockHeight(hashMainForScan);
-        if (nScanTip >= 0) {
-            std::vector<uint256> vFrom;
-            if (bmmCache.GetMainBlockHashesFrom(std::max(0, nScanTip - SHORTFALL_LOOKBACK), 1, vFrom) && !vFrom.empty())
-                hashScanFrom = vFrom[0];
+    // Add the deposits budgeted before the packages (above), then test the finished coinbase once, next to the block's
+    // transactions (MP2-16: the coinbase reserve and the deposits' and refunds' bookings only estimate it, so they
+    // are not counted on top of it). If it doesn't fit, drop the last deposit whose removal lowers what is over: a
+    // deposit with no sigops can't help a sigop overflow.
+    const CMutableTransaction coinbaseBase(coinbaseTx);
+    auto addDeposits = [&]() {
+        coinbaseTx = coinbaseBase;
+        nFeesAdded = 0;
+        for (const auto& v : vDepositPackages) {
+            for (const CTxOut& o : v)
+                coinbaseTx.vout.push_back(o);
+            // If this deposit has a payout output, it had to pay a fee
+            if (v.size() > 1)
+                nFeesAdded += SIDECHAIN_DEPOSIT_FEE;
         }
-        L1PegEvents events;
-        if (!hashScanFrom.IsNull() &&
-                GetL1Oracle().EventsInWindow(hashScanFrom, hashMainForScan, events) == L1Answer::YES) {
-            const std::set<uint256> setPendingM6id = PendingBundleM6ids();
-            std::set<std::pair<uint256, uint256>> setAdded;
-            for (const L1WithdrawalEvent& ev : events.vWithdrawal) {
-                if (ev.hashMainBlock.IsNull() || !IsUnexpectedPayout(ev, setPendingM6id) ||
-                        psidechaintree->HaveShortfall(ev.m6id, ev.hashMainBlock) ||
-                        !setAdded.insert(std::make_pair(ev.m6id, ev.hashMainBlock)).second)
-                    continue;
-                // CR2-1: skip what ConnectBlock refuses, with the same floor function: an L1 block below the chain's
-                // start, or not on our list at or below this block's L1 block (the enforcer's window can run ahead of
-                // a stale list). A refused commit would waste the producer's won bid.
-                const int nEventPos = bmmCache.GetMainchainBlockHeight(ev.hashMainBlock);
-                if (L1BlockBelowDepositStart(ev.hashMainBlock) || nEventPos < 0 || nEventPos > nScanTip)
-                    continue;
-                coinbaseTx.vout.push_back(CTxOut(0, GenerateUnexpectedPayoutCommit(ev.m6id, ev.hashMainBlock,
-                                                                                  UnexpectedPayoutAmount(ev))));
-            }
-        }
-    }
-
-    // Add previous sidechain block hash & previous mainchain block hash to
-    // the coinbase.
-    // A caller that pinned the mainchain tip T (get_block_template)
-    // passes it in, so the commit cannot race a cache refresh on another thread.
-    CScript scriptPrev = GeneratePrevBlockCommit(hashMainTip.IsNull() ? bmmCache.GetLastMainBlockHash() : hashMainTip,
-                                                 pindexPrev->GetBlockHash());
-    coinbaseTx.vout.push_back(CTxOut(0, scriptPrev));
-
-    // Add current hashWithdrawalBundle to coinbase output
-    if (!hashCurrentWithdrawalBundle.IsNull()) {
-        CScript scriptWithdrawalBundle = GenerateWithdrawalBundleHashCommit(hashCurrentWithdrawalBundle);
-        coinbaseTx.vout.push_back(CTxOut(0, scriptWithdrawalBundle));
-    }
-
-    // Add block version to coinbase output
-    CScript scriptVersion = GenerateBlockVersionCommit(pblock->nVersion);
-    coinbaseTx.vout.push_back(CTxOut(0, scriptVersion));
-
-    // Add Withdrawal Bundle to block if one was created earlier
-    if (fCreatedWithdrawalBundle) {
-        for (const CTxOut& out : withdrawalBundleDataTx->vout)
-            coinbaseTx.vout.push_back(out);
-    }
-
-    // Create refund payout output(s) unless there is a Withdrawal Bundle in this block.
-    //
-    // Don't add too many refunds.
-    //
-    if (!fCreatedWithdrawalBundle) {
-        uint64_t nRefundAdded = 0;
-        for (const CTxMemPool::txiter& it : vRefund) {
-            CTransactionRef tx = it->GetSharedTx();
-            if (tx == nullptr) continue;
-
-            // Find the refund script
-            uint256 id;
-            id.SetNull();
-            std::vector<unsigned char> vchSig;
-            for (const CTxOut& o : tx->vout) {
-                if (!o.scriptPubKey.IsWithdrawalRefundRequest(id, vchSig))
-                    continue;
+    };
+    addDeposits();
+    while (true) {
+        const size_t nScriptSig = coinbaseTx.vin[0].scriptSig.size();
+        const uint64_t nScriptSigGrowth = WITNESS_SCALE_FACTOR *
+            (nScriptSig < COINBASE_SCRIPTSIG_MAX_SIZE ? COINBASE_SCRIPTSIG_MAX_SIZE - nScriptSig : 0);   // the extra nonce
+        const uint64_t nWeight = GetTransactionWeight(coinbaseTx) + nScriptSigGrowth + COINBASE_COMMITMENT_MAX_WEIGHT + nTxWeight;
+        const int64_t nSigOpsCost = WITNESS_SCALE_FACTOR * (int64_t)GetLegacySigOpCount(CTransaction(coinbaseTx)) + nTxSigOpsCost;
+        const bool fWeightOver = nWeight > MAX_BLOCK_WEIGHT;
+        const bool fSigOpsOver = nSigOpsCost > MAX_BLOCK_SIGOPS_COST;
+        if (!fWeightOver && !fSigOpsOver)
+            break;
+        size_t nPick = vDepositPackages.size();
+        for (size_t i = vDepositPackages.size(); i-- > 0; ) {
+            uint64_t nDepWeight;
+            int64_t nDepSigOpsCost;
+            CoinbaseOutputsCost(vDepositPackages[i].begin(), vDepositPackages[i].end(), nDepWeight, nDepSigOpsCost);
+            if (fWeightOver || nDepSigOpsCost > 0) {
+                nPick = i;
                 break;
             }
-            if (id.IsNull())
-                continue;
-
-            // Verify refund request & get data
-            SidechainWithdrawal withdrawal;
-            if (!VerifyWithdrawalRefundRequest(id, vchSig, withdrawal)) {
-                LogPrintf("%s: Miner failed to verify withdrawal refund request! ID: %s\n", __func__, id.ToString());
-                return nullptr;
-            }
-
-            // Try to add the refund payout output - if we cannot then remove it
-            // and stop trying to process more refunds
-
-            // Figure out how much weight the refund payout will add
-            coinbaseTx.vout.push_back(CTxOut(withdrawal.amount, GetScriptForDestination(DecodeDestination(withdrawal.strRefundDestination))));
-            uint64_t nCoinbaseTxSize = GetVirtualTransactionSize(coinbaseTx);
-
-            nRefundAdded += nCoinbaseTxSize;
         }
-    }
-
-    // Add the deposits budgeted before the packages (above). The coinbase also carries the commits, any
-    // bundle data and refunds, so check the finished coinbase once more and drop deposits from the end until it fits.
-    // nBlockWeight / nBlockSigOpsCost already hold the deposits' reservation (and 4000 / 400 for the coinbase), while
-    // the coinbase's own weight and sigops now hold the deposits: count them once.
-    for (const auto& v : vDepositPackages) {
-        for (const CTxOut& o : v)
-            coinbaseTx.vout.push_back(o);
-        // If this deposit has a payout output, it had to pay a fee
-        if (v.size() > 1)
-            nFeesAdded += SIDECHAIN_DEPOSIT_FEE;
-    }
-    while (!vDepositPackages.empty()) {
-        const uint64_t nCoinbaseWeight = GetTransactionWeight(coinbaseTx);
-        const int64_t nCoinbaseSigOpsCost = WITNESS_SCALE_FACTOR * (int64_t)GetLegacySigOpCount(CTransaction(coinbaseTx));
-        if (nCoinbaseWeight + nBlockWeight - nDepositWeight <= MAX_BLOCK_WEIGHT &&
-                nCoinbaseSigOpsCost + nBlockSigOpsCost - nDepositSigOpsCost <= MAX_BLOCK_SIGOPS_COST)
-            break;
-        const std::vector<CTxOut>& v = vDepositPackages.back();
-        for (size_t i = 0; i < v.size(); i++)
-            coinbaseTx.vout.pop_back();
-        if (v.size() > 1)
-            nFeesAdded -= SIDECHAIN_DEPOSIT_FEE;
-        vDepositPackages.pop_back();
+        if (nPick == vDepositPackages.size())
+            break;   // no deposit left that helps: TestBlockValidity says what is wrong
+        LogPrintf("%s: a deposit left out of this block: the finished coinbase doesn't fit (%s)\n", __func__,
+                  fWeightOver ? "weight" : "sigops");
+        vDepositPackages.erase(vDepositPackages.begin() + nPick);
+        addDeposits();
     }
     if (vDepositPackages.size())
         LogPrintf("%s: Created deposit outputs for: %u deposits!\n", __func__, vDepositPackages.size());
@@ -930,14 +1129,21 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     pblocktemplate->vTxFees.push_back(iter->GetFee());
     pblocktemplate->vTxSigOpsCost.push_back(iter->GetSigOpCost());
     nBlockWeight += iter->GetTxWeight();
+    nTxWeight += iter->GetTxWeight();
 
-    // If we are adding a refund, also account for the payout coinbase output
+    // A refund's payout goes in the coinbase: book its real weight (4 x its size, MP1-3) and its sigops
     if (iter->IsWithdrawalRefund()) {
-        nBlockWeight += nRefundOutputSize;
+        RefundPayout payout;
+        if (RefundPayoutFor(iter, payout)) {
+            nBlockWeight += WITNESS_SCALE_FACTOR * ::GetSerializeSize(payout.out, SER_NETWORK, PROTOCOL_VERSION);
+            nBlockSigOpsCost += CoinbaseOutputSigOpsCost(payout.out);
+            setBlockRefundIDs.insert(payout.id);
+        }
     }
 
     ++nBlockTx;
     nBlockSigOpsCost += iter->GetSigOpCost();
+    nTxSigOpsCost += iter->GetSigOpCost();
     nFees += iter->GetFee();
     inBlock.insert(iter);
 
@@ -1189,7 +1395,6 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
     const int64_t MAX_CONSECUTIVE_FAILURES = 1000;
     int64_t nConsecutiveFailed = 0;
 
-    std::set<uint256> setRefund;
     while (mi != mempool.mapTx.get<ancestor_score>().end() || !mapModifiedTx.empty())
     {
         // Skip refunds if we don't want to include them. (mi may be at the end
@@ -1198,43 +1403,6 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
         if (fMapTxLeft && !fIncludeRefunds && mi->IsWithdrawalRefund()) {
             ++mi;
             continue;
-        }
-
-        // Very refund in the mempool again before adding it to a block
-        if (fMapTxLeft && mi->IsWithdrawalRefund()) {
-            CTransactionRef tx = mi->GetSharedTx();
-            if (tx == nullptr) {
-                ++mi;
-                continue;
-            }
-
-            // Find the refund script
-            uint256 id;
-            id.SetNull();
-            std::vector<unsigned char> vchSig;
-            for (const CTxOut& o : tx->vout) {
-                if (!o.scriptPubKey.IsWithdrawalRefundRequest(id, vchSig))
-                    continue;
-                break;
-            }
-            if (id.IsNull()) {
-                ++mi;
-                continue;
-            }
-
-            // Double check that we haven't already added another refund request
-            // txn for this same withdrawal ID (that would be invalid).
-            if (setRefund.count(id)) {
-                LogPrintf("%s: Invalid (duplicate withdrawal ID) refund in mempool!\n", __func__);
-                ++mi;
-                continue;
-            }
-
-            SidechainWithdrawal withdrawal;
-            if (!VerifyWithdrawalRefundRequest(id, vchSig, withdrawal)) {
-                ++mi;
-                continue;
-            }
         }
 
         // First try to find a new transaction in mapTx to evaluate.
@@ -1283,9 +1451,16 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
             packageSigOpsCost = modit->nSigOpCostWithAncestors;
         }
 
-        // Add the size of the refund payout that will be added to the coinbase
-        if (iter->IsWithdrawalRefund()) {
-            packageSize += nRefundOutputSize;
+        // A refund: its payout goes in the coinbase, so the package carries the payout's size and sigops (MP1-3). Only
+        // a refund met on its own from mapTx goes in (below). Checked once per template (MP2-27), one per withdrawal
+        // (the pool can hold two refunds for one id), at most MAX_BLOCK_REFUNDS a block.
+        if (iter->IsWithdrawalRefund() && !fUsingModified && fIncludeRefunds) {
+            RefundPayout payout;
+            if (!RefundPayoutFor(iter, payout) || setBlockRefundIDs.count(payout.id) ||
+                    setBlockRefundIDs.size() >= MAX_BLOCK_REFUNDS)
+                continue;   // mi has moved past it
+            packageSize += ::GetSerializeSize(payout.out, SER_NETWORK, PROTOCOL_VERSION);
+            packageSigOpsCost += CoinbaseOutputSigOpsCost(payout.out);
         }
 
         if (packageFees < blockMinFeeRate.GetFee(packageSize)) {
@@ -1546,9 +1721,9 @@ bool BlockAssembler::GenerateBMMBlock(CBlock& block, std::string& strError, CAmo
             strError = "Failed to get script for mining!\n";
             return false;
         }
-        pblocktemplate = BlockAssembler(Params()).CreateNewBlock(coinbaseScript->reserveScript, true, false, hashPrevBlock, nFeesOut, hashMainTip);
+        pblocktemplate = CreateNewBlock(coinbaseScript->reserveScript, true, false, hashPrevBlock, nFeesOut, hashMainTip);
     } else {
-        pblocktemplate = BlockAssembler(Params()).CreateNewBlock(scriptPubKey, true, false, hashPrevBlock, nFeesOut, hashMainTip);
+        pblocktemplate = CreateNewBlock(scriptPubKey, true, false, hashPrevBlock, nFeesOut, hashMainTip);
     }
 
     if (!pblocktemplate.get()) {
@@ -1580,19 +1755,37 @@ bool BlockAssembler::GenerateBMMBlock(CBlock& block, std::string& strError, CAmo
 
 namespace {
 std::mutex g_inclusionMutex;
-std::deque<UniValue> g_inclusionRecent;
+std::deque<std::pair<UniValue, size_t>> g_inclusionRecent;   // with each entry's size in bytes
+size_t g_inclusionRecentBytes = 0;
 uint256 g_inclusionLastTemplate;
+// Bounded in count and in bytes (MP1-1); the file is rotated to inclusion.log.1 past INCLUSION_LOG_FILE_MAX bytes
 static const size_t INCLUSION_LOG_KEEP = 1000;
+static const size_t INCLUSION_LOG_KEEP_BYTES = 8 * 1000 * 1000;
+static const uint64_t INCLUSION_LOG_FILE_MAX = 64 * 1000 * 1000;
+// A template entry lists at most this many left-out transactions; it always carries their count and a digest of all
+static const size_t INCLUSION_LOG_LEFT_OUT_LISTED = 100;
 
 void InclusionLogWrite(UniValue entry)
 {
     entry.pushKV("time", GetTime());
     const std::string strLine = entry.write() + "\n";
     std::lock_guard<std::mutex> lock(g_inclusionMutex);
-    g_inclusionRecent.push_back(entry);
-    while (g_inclusionRecent.size() > INCLUSION_LOG_KEEP)
+    g_inclusionRecent.push_back(std::make_pair(entry, strLine.size()));
+    g_inclusionRecentBytes += strLine.size();
+    while (g_inclusionRecent.size() > INCLUSION_LOG_KEEP ||
+           (g_inclusionRecent.size() > 1 && g_inclusionRecentBytes > INCLUSION_LOG_KEEP_BYTES)) {
+        g_inclusionRecentBytes -= g_inclusionRecent.front().second;
         g_inclusionRecent.pop_front();
-    FILE* file = fsbridge::fopen(GetDataDir() / "inclusion.log", "a");
+    }
+    const fs::path path = GetDataDir() / "inclusion.log";
+    boost::system::error_code ec;
+    const uintmax_t nSize = fs::file_size(path, ec);
+    if (!ec && nSize >= INCLUSION_LOG_FILE_MAX) {
+        fs::rename(path, GetDataDir() / "inclusion.log.1", ec);   // replaces the older one
+        if (ec)
+            LogPrintf("%s: could not rotate %s: %s\n", __func__, path.string(), ec.message());
+    }
+    FILE* file = fsbridge::fopen(path, "a");
     if (file) {
         fwrite(strLine.data(), 1, strLine.size(), file);
         fclose(file);
@@ -1600,16 +1793,23 @@ void InclusionLogWrite(UniValue entry)
 }
 } // namespace
 
-void InclusionLogTemplate(int nHeight, const std::vector<uint256>& vIncluded,
-                          const std::vector<std::pair<uint256, std::string>>& vLeftOut)
+void InclusionLogTemplate(int nHeight, const std::vector<uint256>& vIncluded, const std::vector<uint256>& vLeftOut,
+                          const std::string& strReason)
 {
-    // Logged when the template's height or transaction sets change, not on every BMM refresh.
+    // Logged when the template's height or transaction sets change, not on every BMM refresh. The left-out set is
+    // logged as its count and a digest (the sorted txids), with the first INCLUSION_LOG_LEFT_OUT_LISTED listed
+    // (MP1-1: a full list per template grew without bound with the pool).
+    std::vector<uint256> vSorted(vLeftOut);
+    std::sort(vSorted.begin(), vSorted.end());
+    CHashWriter hwOut(SER_GETHASH, 0);
+    for (const uint256& h : vSorted)
+        hwOut << h;
+    const uint256 hashLeftOut = hwOut.GetHash();
     CHashWriter hw(SER_GETHASH, 0);
-    hw << nHeight;
+    hw << nHeight << (uint64_t)vIncluded.size();
     for (const uint256& h : vIncluded)
         hw << h;
-    for (const std::pair<uint256, std::string>& p : vLeftOut)
-        hw << p.first;
+    hw << (uint64_t)vLeftOut.size() << hashLeftOut << strReason;
     const uint256 hSet = hw.GetHash();
     {
         std::lock_guard<std::mutex> lock(g_inclusionMutex);
@@ -1625,13 +1825,16 @@ void InclusionLogTemplate(int nHeight, const std::vector<uint256>& vIncluded,
         in.push_back(h.GetHex());
     e.pushKV("included", in);
     UniValue out(UniValue::VARR);
-    for (const std::pair<uint256, std::string>& p : vLeftOut) {
+    for (size_t i = 0; i < vLeftOut.size() && i < INCLUSION_LOG_LEFT_OUT_LISTED; i++) {
         UniValue o(UniValue::VOBJ);
-        o.pushKV("txid", p.first.GetHex());
-        o.pushKV("reason", p.second);
+        o.pushKV("txid", vLeftOut[i].GetHex());
+        o.pushKV("reason", strReason);
         out.push_back(o);
     }
     e.pushKV("left_out", out);
+    e.pushKV("left_out_count", (uint64_t)vLeftOut.size());
+    e.pushKV("left_out_digest", hashLeftOut.GetHex());
+    e.pushKV("left_out_truncated", vLeftOut.size() > INCLUSION_LOG_LEFT_OUT_LISTED);
     InclusionLogWrite(e);
 }
 
@@ -1650,6 +1853,6 @@ UniValue InclusionLogRecent(size_t nMax)
     UniValue arr(UniValue::VARR);
     const size_t nFrom = g_inclusionRecent.size() > nMax ? g_inclusionRecent.size() - nMax : 0;
     for (size_t i = nFrom; i < g_inclusionRecent.size(); i++)
-        arr.push_back(g_inclusionRecent[i]);
+        arr.push_back(g_inclusionRecent[i].first);
     return arr;
 }

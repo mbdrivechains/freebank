@@ -1919,8 +1919,8 @@ static bool IsFreeBankProofGoneRefusal(const CTransaction& tx, const std::string
 
 /** A wallet tx that spends an output of one of this wallet's own coinbases which a reorg has taken off the active
  *  chain can never confirm while that block stays off it
- *  (COINBASE_MATURITY is 1, so a coinbase one block deep is spendable: a deposit is credited in a coinbase, and a BMM
- *  reorg can drop its block). No conflicting tx exists, so the wallet never marks it conflicted, and the coins it spends
+ *  (a deposit is credited in a coinbase, and a BMM reorg deeper than COINBASE_MATURITY blocks can drop its block after
+ *  the coinbase is spendable). No conflicting tx exists, so the wallet never marks it conflicted, and the coins it spends
  *  (a holder's notes) stay hidden. Returns the orphaned coinbase's txid, or null. Abandoning it is safe if the block
  *  returns: an abandoned tx that confirms is taken back into the wallet. Caller holds cs_main and cs_wallet. */
 static uint256 OrphanedCoinbaseInput(const CWallet* pwallet, const CWalletTx& wtx)
@@ -4384,6 +4384,50 @@ static bool DropUnconfirmedIfSlotHeld(std::vector<COutput>& vCoins, uint32_t nHo
     return true;
 }
 
+/** SEC-12-10-4: an op that takes a free yield (the node evicts a pooled op for it without the BIP125 fee checks) is
+ *  refused while it has an in-pool parent, so fund it from confirmed coins then. Two free yields an honest wallet meets
+ *  are caught here: a pooled MERGE at an input the op already holds (an escrow coin), and a pooled rate POST of the
+ *  house under a SETKEY (nRateSetKeyHouse; a POST pools nearly every block). The house slot guard is
+ *  DropUnconfirmedIfSlotHeld's. A bill or swap guard is not caught: such an op funded from unconfirmed change waits
+ *  in the wallet for its parent to confirm and is resent. Returns whether coins were dropped. */
+bool DropUnconfirmedIfFreeYield(std::vector<COutput>& vCoins, const std::vector<COutPoint>& vFixedIn, uint32_t nRateSetKeyHouse)
+{
+    bool fYield = false;
+    {
+        LOCK(mempool.cs);
+        for (const COutPoint& out : vFixedIn) {
+            const auto it = mempool.mapNextTx.find(out);
+            if (it != mempool.mapNextTx.end() && IsHouseEscrowMergeTx(*it->second)) {
+                fYield = true;
+                break;
+            }
+        }
+        if (!fYield && nRateSetKeyHouse != 0) {
+            for (const CTxMemPoolEntry& e : mempool.mapTx) {
+                uint32_t nRateHouse = 0;
+                bool fSetKey = false;
+                if (HouseRateOpOf(e.GetTx(), nRateHouse, fSetKey) && !fSetKey && nRateHouse == nRateSetKeyHouse) {
+                    fYield = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!fYield)
+        return false;
+    vCoins.erase(std::remove_if(vCoins.begin(), vCoins.end(), [](const COutput& out) { return out.nDepth < 1; }),
+                 vCoins.end());
+    return true;
+}
+
+static std::vector<COutPoint> InputsOf(const CMutableTransaction& mtx)
+{
+    std::vector<COutPoint> v;
+    for (const CTxIn& in : mtx.vin)
+        v.push_back(in.prevout);
+    return v;
+}
+
 /** The house whose slot a wallet-built op takes, by the payload layouts GetHouseSlotIDs reads: the house id leads a
  *  note, deposit, pool or house payload; a bill payload leads with the bill id, the house id follows. */
 static uint32_t WalletOpHouseID(const CMutableTransaction& mtx)
@@ -5223,6 +5267,7 @@ bool CWallet::SendFundedNoteOp(std::string& strFail, uint256& txidOut, CMutableT
     AvailableCoins(vCoins, true);
     // A displacing op spends confirmed coins only.
     DropUnconfirmedIfSlotHeld(vCoins, WalletOpHouseID(mtx), !GetHouseStateKeys(CTransaction(mtx)).vSlot.empty());
+    DropUnconfirmedIfFreeYield(vCoins, InputsOf(mtx), 0);
     std::set<CInputCoin> setCoins;
     CAmount nAmountRet = 0;
     if (!SelectCoins(vCoins, nTarget + nMinPlain, setCoins, nAmountRet)) { strFail = "Could not fund the fee!"; return false; }
@@ -5490,14 +5535,14 @@ bool CWallet::CollectTokens(std::string& strFail, uint256& txidOut, uint32_t nHo
     // and wait for it, as the other payouts do (past the backstop too).
     if (!HousePayoutReady(this, house, chainActive.Height() + 1, nFee, strFail, fClearBills))
         return false;
+    const bool fNamed = !vY.empty();   // the caller named these claims: each is paid, a sub-dust payout topped up
     if (vY.empty()) {
-        // Every uncollected claim, up to the per-tx limit.
-        const size_t nMax = MAX_TOKEN_COLLECT_ENTRIES;
+        // Every uncollected claim as a candidate; the loop below takes the first MAX_TOKEN_COLLECT_ENTRIES it will pay,
+        // so claims it leaves for their holders (sub-dust, another's script) never fill the selection (SEC-12-10-2:
+        // 100 of them at the front would stall every default collect)
         for (const auto& kv : phousetree->ListTokenClaims(nHouseID, uint256(), 100000)) {
             if (kv.second.nCollectHeight == 0)
                 vY.push_back(kv.first);
-            if (vY.size() >= nMax)
-                break;
         }
     }
     // The snapshot this collect pays from: the stored one, or exactly what it will materialize (consensus
@@ -5531,19 +5576,48 @@ bool CWallet::CollectTokens(std::string& strFail, uint256& txidOut, uint32_t nHo
     mtx.nNoteOp = NOTE_OP_TOKEN_COLLECT;
     std::vector<std::pair<CTxOut, CIssuedOut>> vPay;   // an annex entry with a null token = a plain ECX output
     CAmount amountDue = 0;
+    std::vector<uint256> vYKept;
+    size_t nSkipped = 0;
     for (const uint256& y : vY) {
+        if (!fNamed && vYKept.size() >= MAX_TOKEN_COLLECT_ENTRIES)
+            break;   // the per-tx limit
         CTokenClaim c;
         if (!phousetree->GetTokenClaim(nHouseID, y, c) || c.nCollectHeight != 0) { strFail = "A claim is unknown or already collected!"; return false; }
         const uint64_t u = TokenClaimUnits(c.nAmount, nBase, house.nTokenClaimed);
         const CAmount amountEnt = ClaimSatsEntitlement(u, 0, amountPot, nSnapshotUnits, nSnapPrice);
-        const CAmount amountFee = TokenRelayerFee(amountEnt, c.nFeeBps);
+        CAmount amountPay = 0, amountFee = 0;   // a sub-dust relayer fee folds into the payout (S1X-51)
+        TokenCollectSplit(amountEnt, c.nFeeBps, CScript(c.vchRelayerScript.begin(), c.vchRelayerScript.end()),
+                          amountPay, amountFee);
         const CScript scriptPay(c.vchPayoutScript.begin(), c.vchPayoutScript.end());
-        if (amountEnt - amountFee > 0)
-            vPay.push_back(std::make_pair(CTxOut(amountEnt - amountFee, scriptPay), CIssuedOut()));
+        if (amountPay > 0) {
+            // A sub-dust payout would make the whole collect non-standard (S1X-51). Consensus takes at least what is
+            // owed, so it is topped up to dust from this wallet's coins, but only for a claim paying this wallet or one
+            // the caller named (SEC-12-10-2: a holder could split a CLAIM into many 1-unit entries, ~20 sat each, and
+            // have a default collect pay ~546 sat for each). Any other is left for its holder, who can collect it by
+            // id and top it up; CLOSE runs past the claim window with it outstanding.
+            CTxOut outPay(amountPay, scriptPay);
+            const CAmount amountDust = GetDustThreshold(outPay, ::dustRelayFee);
+            if (amountPay < amountDust) {
+                if (!fNamed && !(IsMine(outPay) & ISMINE_SPENDABLE)) {
+                    nSkipped++;
+                    continue;
+                }
+                outPay.nValue = amountDust;
+            }
+            vPay.push_back(std::make_pair(outPay, CIssuedOut()));
+        }
         if (amountFee > 0)
             vPay.push_back(std::make_pair(CTxOut(amountFee, CScript(c.vchRelayerScript.begin(), c.vchRelayerScript.end())), CIssuedOut()));
         amountDue += amountEnt;
+        vYKept.push_back(y);
     }
+    if (vYKept.empty() && nSkipped) {   // none at all is the write-off: it goes ahead
+        strFail = strprintf("Each of the %u uncollected claims pays under dust to a script this wallet doesn't hold: their holders can collect them by id", (unsigned)nSkipped);   // all of them: the scan above stops only at the per-tx limit
+        return false;
+    }
+    if (nSkipped)
+        LogPrintf("CollectTokens: %u claim(s) left for their holders (a payout under dust to a script this wallet doesn't hold)\n", (unsigned)nSkipped);
+    vY = vYKept;
     // Escrow coins, largest first, until the payouts are covered; change back to escrow at vout[0].
     std::sort(vEscrowAll.begin(), vEscrowAll.end(),
               [](const std::pair<COutPoint, CAmount>& a, const std::pair<COutPoint, CAmount>& b) { return a.second > b.second; });
@@ -5808,10 +5882,8 @@ bool CWallet::ProtestNote(std::string& strFail, uint256& txidOut, uint32_t nHous
         if (tag & NOTE_DEMAND_PROTESTED_BIT)
             continue;                                  // already marked (idempotence)
         const uint32_t nDH = NoteDemandHeightOf(tag);
-        // Mirrors consensus: a queue demand's week starts at the reopen.
-        uint32_t nWindowStart = nDH;
-        if (NoteDemandIsQueue(tag) && house.nDeferEndedHeight >= nDH)
-            nWindowStart = house.nDeferEndedHeight;
+        // Mirrors consensus: every demand's week starts again at a recovery from suspension.
+        const uint32_t nWindowStart = std::max(nDH, house.nDeferEndedHeight);
         if ((uint32_t)nNextHeight < ClockDeadlineHeight(nWindowStart, W, nNextHeight))   // clock time (GOLD_B §6)
             continue;                                  // window still running
         if (spend.empty() || nDH < NoteDemandHeightOf(nTag)) { spend = kv.second; nTag = tag; }
@@ -5901,14 +5973,28 @@ bool CWallet::ProtestNote(std::string& strFail, uint256& txidOut, uint32_t nHous
     return true;
 }
 
-bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t& nRemainingOut, uint32_t nHouseID, const CAmount& nFee,
-                               bool fFromCapital)
+/** The house's rate key, when this wallet holds it: a discharge it builds then carries the house's authorisation and is
+ *  protective in the mempool. Without it the discharge is still valid, but meets the house's other ops by fee. */
+static bool WalletHouseDischargeKey(const CWallet* pwallet, uint32_t nHouseID, std::vector<unsigned char>& vchKey, CKey& key)
+{
+    LOCK2(cs_main, pwallet->cs_wallet);
+    return HouseRateKeyAtBlockStartForChecks(nHouseID, vchKey) && pwallet->GetKey(CPubKey(vchKey).GetID(), key);
+}
+
+bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t& nRemainingOut, uint32_t& nDischargedOut,
+                               uint32_t nHouseID, const CAmount& nFee,
+                               bool fFromCapital, uint32_t nMax, bool* pfProtectiveOut)
 {
     strFail = "Unknown error!";
     nRemainingOut = 0;
+    nDischargedOut = 0;
+    if (pfProtectiveOut) *pfProtectiveOut = false;
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    // A discharge is a REDEEM - it takes the house slot (fail fast).
-    if (HouseFailFastEnabled() && HouseStateChangePending(this, nHouseID, nFee, true, true)) {
+    std::vector<unsigned char> vchAuthKey;
+    CKey keyAuth;
+    const bool fAuth = WalletHouseDischargeKey(this, nHouseID, vchAuthKey, keyAuth);
+    // A discharge is a REDEEM - it takes the house slot (fail fast); protective only with the house's authorisation.
+    if (HouseFailFastEnabled() && HouseStateChangePending(this, nHouseID, nFee, true, fAuth)) {
         strFail = "A house-state-changing op for this house is already in the mempool - retry next block!" + HouseSlotFeeHint();
         return false;
     }
@@ -5970,6 +6056,8 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
     // needed. (Reading only the tag's block and the coin's block would miss a
     // protested upgrade's DEMAND, which is in neither.)
     const Consensus::Params& consensusParams = Params().GetConsensus();
+    // A backlog's demands sit in few blocks: read each once (bounded, so a scattered backlog can't hold many).
+    std::map<int, std::shared_ptr<const CBlock>> mapBlockCache;
     auto FindDemandTx = [&](const CustodyCoin& cc, CTransactionRef& ptxOut, int& nHeightOut, size_t& nPosOut) -> bool {
         uint256 txid = cc.out.hash;
         int nHeight = (int)cc.nCoinHeight;
@@ -5977,9 +6065,17 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
             if (nHeight < 0 || nHeight > chainActive.Height())
                 return false;
             const CBlockIndex* pindex = chainActive[nHeight];
-            CBlock block;
-            if (!ReadBlockFromDisk(block, pindex, consensusParams))
-                return false;
+            auto itBlock = mapBlockCache.find(nHeight);
+            if (itBlock == mapBlockCache.end()) {
+                auto pblockRead = std::make_shared<CBlock>();
+                if (!ReadBlockFromDisk(*pblockRead, pindex, consensusParams))
+                    return false;
+                if (mapBlockCache.size() >= 16)
+                    mapBlockCache.clear();
+                itBlock = mapBlockCache.emplace(nHeight, std::move(pblockRead)).first;
+            }
+            const std::shared_ptr<const CBlock> pblock = itBlock->second;
+            const CBlock& block = *pblock;
             size_t nPos = 0;
             while (nPos < block.vtx.size() && block.vtx[nPos]->GetHash() != txid)
                 nPos++;
@@ -6018,8 +6114,8 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
     };
 
     // Each demand whose full unit vector is still collectable is
-    // dischargeable; the oldest DEMAND tx (block, then position) goes first.
-    struct Candidate { int nHeight; size_t nPos; NoteDemand dem; std::vector<CustodyCoin> vGroup; uint32_t nTagHeight; };
+    // dischargeable; the oldest DEMAND txs (block, then position) go first.
+    struct Candidate { int nHeight; size_t nPos; NoteDemand dem; std::vector<CustodyCoin> vGroup; uint32_t nTagHeight; uint256 demandId; };
     std::vector<Candidate> vCandidates;
     for (const auto& group : mapGroups) {
         CTransactionRef ptx;
@@ -6031,7 +6127,8 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
         if (!DecodeNotePayload(ptx->vchNotePayload, dem) || dem.nHouseID != nHouseID || !dem.fPreAuth)
             continue;
         // The script binds the coins to THIS tx (its prevouts, vector and payout: NoteDemandId).
-        if (NoteDemandCustodyScript(dem.vchHolderPubKey, NoteDemandId(*ptx, dem.vUnits, dem.vchPayoutScript)) != group.first)
+        const uint256 demandId = NoteDemandId(*ptx, dem.vUnits, dem.vchPayoutScript);
+        if (NoteDemandCustodyScript(dem.vchHolderPubKey, demandId) != group.first)
             continue;
         // The height the coins' tag carries: the DEMAND's block for a fresh
         // demand, the preserved original for an upgrade.
@@ -6051,110 +6148,174 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
         // vector can't be this demand's coins alone: skip.
         if (vGroup.empty() || nTotal == 0 || nTotal > nNeeded)
             continue;
-        vCandidates.push_back(Candidate{nTxHeight, nPos, dem, vGroup, nTagHeight});
+        vCandidates.push_back(Candidate{nTxHeight, nPos, dem, vGroup, nTagHeight, demandId});
     }
     if (vCandidates.empty()) { strFail = "No pre-auth demand to discharge!"; return false; }
     std::sort(vCandidates.begin(), vCandidates.end(), [](const Candidate& a, const Candidate& b) {
         return a.nHeight != b.nHeight ? a.nHeight < b.nHeight : a.nPos < b.nPos;
     });
-    const NoteDemand demChosen = vCandidates.front().dem;
-    const std::vector<CustodyCoin> vBurn = vCandidates.front().vGroup;
-    const uint32_t nDemandHeight = vCandidates.front().nTagHeight;
-    nRemainingOut = (uint32_t)vCandidates.size() - 1;
 
-    uint64_t U = 0;
-    for (const CustodyCoin& cc : vBurn) U += cc.units;
+    // No payment from the partners' gold capital: FreeBank has no gold vaults, so the house pays its queue in sECX.
+    if (fFromCapital) { strFail = "There is no gold capital to pay from (Gold B): the house pays its queue in sECX"; return false; }
 
-    // The consensus floor, through the SAME helper consensus uses
+    // ONE discharge retires up to MAX_NOTE_DISCHARGE_ENTRIES of the oldest demands (D-2026-12-18-1), as many as fit
+    // the standard transaction weight so it relays: build, weigh, and build again with fewer if it is too heavy.
+    //
+    // Each entry's consensus floor, through the SAME helpers consensus uses
     // (NoteDemandInterest: accrual from window LAPSE, the reopen rule, the
     // rate schedule), priced at the confirmation margin: the
     // floor never falls as the payment height rises while the house state is
     // unchanged, so pricing at nNextHeight + margin covers every height up to
     // it (overpaying is safe, a shortfall is permanently unconfirmable).
     const uint32_t NOTE_REDEEM_INTEREST_MARGIN_BLOCKS = WalletClockMargin(6);   // clock blocks (GOLD_B §6)
-    // The burned coins' REAL tag (a queue demand accrues from the demand, a
-    // formal one from lapse); the demand group is uniform (tx_verify), and the
-    // helper ignores the protested bit.
-    (void)nDemandHeight;
-    const CAmount amountInterest = NoteDemandInterest(house, vBurn[0].tag, U,
-        (uint32_t)nNextHeight + NOTE_REDEEM_INTEREST_MARGIN_BLOCKS, Params().GetConsensus());
-
-    // Brassage incidence: the RUNNER bears the spread - it comes out
-    // of the payout, and the house's out-of-pocket stays U + interest.
-    const CAmount amountSpreadMg = GoldBrassageAmount(house, chainActive.Height() + 1, U);   // the consensus amount
-    const CAmount amountPayoutMg = (CAmount)U + amountInterest - amountSpreadMg;
-    // What's owed is mg, paid in sECX at the house's bid in effect,
-    uint64_t nPrice = 0;   // at least the bid recorded at the demand (GOLD_B §3)
-    if (!WalletHouseRate(house.nHouseID, false, nPrice, strFail, 30, 0, NoteDemandHeightOf(vBurn[0].tag)))
+    // The op names the bid in effect; each entry is paid at the higher of it and the bid at its own demand.
+    uint64_t nBid = 0;
+    if (!WalletHouseRate(house.nHouseID, false, nBid, strFail))
         return false;
-    const CScript scriptDemandPayout(demChosen.vchPayoutScript.begin(), demChosen.vchPayoutScript.end());
-    // Never a dust output, or relay refuses the discharge (consensus takes >= due).
-    // At a non-Open house the spread rounds up, so a 1 mg demand can owe the holder 0 mg.
-    CAmount amountPayout = WalletPayAtLeastDust(WalletMgToSats((uint64_t)std::max<CAmount>(amountPayoutMg, 0), nPrice),
-                                                scriptDemandPayout);
-    const CAmount amountSpread = amountSpreadMg > 0 ?
-        WalletPayAtLeastDust(WalletMgToSats((uint64_t)amountSpreadMg, nPrice), HouseEscrowScript(house.houseID)) : 0;
-
-    // No payment from the partners' gold capital: FreeBank has no gold vaults, so the house pays its queue in sECX.
-    if (fFromCapital) { strFail = "There is no gold capital to pay from (Gold B): the house pays its queue in sECX"; return false; }
-
-    CMutableTransaction mtx;
-    mtx.nVersion = TRANSACTION_NOTE_VERSION;
-    mtx.nNoteOp = NOTE_OP_REDEEM;
-    mtx.vout.push_back(CTxOut(amountPayout, scriptDemandPayout));
-    if (amountSpread > 0) {
-        // The brassage spread sits at vout[1] (AddCoins re-tags it as escrow).
-        mtx.vout.push_back(CTxOut(amountSpread, HouseEscrowScript(house.houseID)));
-    }
-
-    const CAmount nBurnedDust = (CAmount)vBurn.size() * NOTE_DUST_VALUE;
-    const CAmount nTarget = amountPayout + amountSpread + nFee;
-    const CAmount nRaise = nTarget > nBurnedDust ? nTarget - nBurnedDust : 0;
-    std::vector<COutput> vCoins;
-    AvailableCoins(vCoins, true);
-    std::set<CInputCoin> setCoins;
-    CAmount nAmountRet = 0;
-    if (nRaise > 0 && !SelectCoins(vCoins, nRaise, setCoins, nAmountRet)) { strFail = "House could not fund the discharge payout + fee!"; return false; }
-
     CReserveKey reserveKey(this);
-    const CAmount nChange = (nBurnedDust + nAmountRet) - nTarget;
-    if (nChange > 0) {
-        CPubKey vchPubKey;
-        if (!reserveKey.GetReservedKey(vchPubKey)) { strFail = "Keypool ran out!"; return false; }
-        CTxOut out(nChange, GetScriptForDestination(vchPubKey.GetID()));
-        if (!IsDust(out, ::dustRelayFee)) mtx.vout.push_back(out);
-    }
-
-    // The standing authorisation, re-supplied verbatim; the holder's fresh
-    // signature is exactly what a discharge does not need.
-    NoteRedeem redeem;
-    redeem.nHouseID = nHouseID;
-    redeem.fBrassage = amountSpread > 0 ? 1 : 0;
-    redeem.vchHolderPubKey = demChosen.vchHolderPubKey;
-    redeem.nRateNamed = nPrice;
-    redeem.fPreAuthDischarge = 1;
-    redeem.vPreAuthUnits = demChosen.vUnits;
-    redeem.vchPayoutScript = demChosen.vchPayoutScript;
-    redeem.vchPreAuthSig = demChosen.vchPreAuthSig;
-    CDataStream ssPayload(SER_NETWORK, PROTOCOL_VERSION);
-    ssPayload << redeem;
-    mtx.vchNotePayload = std::vector<unsigned char>(ssPayload.begin(), ssPayload.end());
-
-    // Custody inputs: empty scriptSig. Funding inputs: signed.
-    for (const CustodyCoin& cc : vBurn)
-        mtx.vin.push_back(CTxIn(cc.out, CScript()));
-    for (const auto& coin : setCoins)
-        mtx.vin.push_back(CTxIn(coin.outpoint.hash, coin.outpoint.n, CScript()));
-    const CTransaction txToSign = mtx;
-    int nIn = (int)vBurn.size();
-    for (const auto& coin : setCoins) {
-        SignatureData sigdata;
-        if (!ProduceSignature(TransactionSignatureCreator(this, &txToSign, nIn, coin.txout.nValue, SIGHASH_ALL), coin.txout.scriptPubKey, sigdata)) {
-            strFail = "Signing discharge funding inputs failed!"; return false;
+    std::vector<COutput> vCoinsAvail;
+    AvailableCoins(vCoinsAvail, true);
+    size_t nTake = std::min(vCandidates.size(), nMax > 0 ? std::min<size_t>(nMax, MAX_NOTE_DISCHARGE_ENTRIES)
+                                                          : MAX_NOTE_DISCHARGE_ENTRIES);
+    // The fee named is a floor: a batch near the standard weight needs more than a flat fee to relay.
+    CAmount nFeeUse = nFee;
+    CMutableTransaction mtx;
+    for (int nTry = 0; ; nTry++) {
+        // The chosen demands, in demand-id order (the payload's order; each entry's payout follows it).
+        std::vector<const Candidate*> vChosen;
+        for (size_t i = 0; i < nTake; i++)
+            vChosen.push_back(&vCandidates[i]);
+        std::sort(vChosen.begin(), vChosen.end(), [](const Candidate* a, const Candidate* b) { return a->demandId < b->demandId; });
+        std::vector<uint64_t> vUnits;
+        for (const Candidate* c : vChosen) {
+            uint64_t U = 0;
+            for (const CustodyCoin& cc : c->vGroup) U += cc.units;
+            vUnits.push_back(U);
         }
-        UpdateTransaction(mtx, nIn, sigdata);
-        nIn++;
+        // Brassage incidence: each RUNNER bears the spread on its own units - it comes out of its payout, and the
+        // house's out-of-pocket stays U + interest.
+        std::vector<CAmount> vSpreadMg;
+        GoldBrassageAmounts(house, nNextHeight, vUnits, vSpreadMg);   // the consensus amounts
+        std::vector<CAmount> vPayout;
+        CAmount amountSpread = 0;
+        for (size_t k = 0; k < vChosen.size(); k++) {
+            const Candidate& c = *vChosen[k];
+            // The burned coins' REAL tag (a queue demand accrues from the demand, a formal one from lapse); the
+            // demand group is uniform (tx_verify), and the helper ignores the protested bit.
+            const CAmount amountInterest = NoteDemandInterest(house, c.vGroup[0].tag, vUnits[k],
+                (uint32_t)nNextHeight + NOTE_REDEEM_INTEREST_MARGIN_BLOCKS, Params().GetConsensus());
+            const CAmount amountPayoutMg = (CAmount)vUnits[k] + amountInterest - vSpreadMg[k];
+            // What's owed is mg, paid in sECX at this entry's price (GOLD_B §3).
+            const uint64_t nPrice = DischargePriceAt(house.nHouseID, nBid, c.nTagHeight);
+            const CScript scriptPayout(c.dem.vchPayoutScript.begin(), c.dem.vchPayoutScript.end());
+            // Never a dust output, or relay refuses the discharge (consensus takes >= due).
+            // At a non-Open house the spread rounds up, so a 1 mg demand can owe the holder 0 mg.
+            vPayout.push_back(WalletPayAtLeastDust(WalletMgToSats((uint64_t)std::max<CAmount>(amountPayoutMg, 0), nPrice),
+                                                   scriptPayout));
+            if (vSpreadMg[k] > 0)
+                amountSpread += WalletMgToSats((uint64_t)vSpreadMg[k], nPrice);
+        }
+        if (amountSpread > 0)
+            amountSpread = WalletPayAtLeastDust(amountSpread, HouseEscrowScript(house.houseID));
+
+        mtx = CMutableTransaction();
+        mtx.nVersion = TRANSACTION_NOTE_VERSION;
+        mtx.nNoteOp = NOTE_OP_REDEEM;
+        // Entry k pays vout[NoteDischargePayoutVout(k)]; the brassage spread sits at vout[1] (AddCoins re-tags it as
+        // escrow).
+        CAmount amountPayouts = 0;
+        for (size_t k = 0; k < vChosen.size(); k++) {
+            if (k == 1 && amountSpread > 0)
+                mtx.vout.push_back(CTxOut(amountSpread, HouseEscrowScript(house.houseID)));
+            mtx.vout.push_back(CTxOut(vPayout[k], CScript(vChosen[k]->dem.vchPayoutScript.begin(), vChosen[k]->dem.vchPayoutScript.end())));
+            amountPayouts += vPayout[k];
+        }
+        if (vChosen.size() == 1 && amountSpread > 0)
+            mtx.vout.push_back(CTxOut(amountSpread, HouseEscrowScript(house.houseID)));
+
+        size_t nBurnCoins = 0;
+        for (const Candidate* c : vChosen) nBurnCoins += c->vGroup.size();
+        const CAmount nBurnedDust = (CAmount)nBurnCoins * NOTE_DUST_VALUE;
+        const CAmount nTarget = amountPayouts + amountSpread + nFeeUse;
+        const CAmount nRaise = nTarget > nBurnedDust ? nTarget - nBurnedDust : 0;
+        std::set<CInputCoin> setCoins;
+        CAmount nAmountRet = 0;
+        if (nRaise > 0 && !SelectCoins(vCoinsAvail, nRaise, setCoins, nAmountRet)) { strFail = "House could not fund the discharge payout + fee!"; return false; }
+        const CAmount nChange = (nBurnedDust + nAmountRet) - nTarget;
+        if (nChange > 0) {
+            CPubKey vchPubKey;
+            if (!reserveKey.GetReservedKey(vchPubKey)) { strFail = "Keypool ran out!"; return false; }
+            CTxOut out(nChange, GetScriptForDestination(vchPubKey.GetID()));
+            if (!IsDust(out, ::dustRelayFee)) mtx.vout.push_back(out);
+        }
+
+        // The standing authorisations, re-supplied verbatim; no holder's fresh
+        // signature is needed - that is what a discharge is.
+        NoteRedeem redeem;
+        redeem.nHouseID = nHouseID;
+        redeem.fBrassage = amountSpread > 0 ? 1 : 0;
+        redeem.nRateNamed = nBid;
+        redeem.fPreAuthDischarge = 1;
+        if (fAuth)
+            redeem.vchHolderPubKey = vchAuthKey;   // bound before the inputs sign; its signature is added after them
+        for (const Candidate* c : vChosen) {
+            NoteDischargeEntry e;
+            e.demandId = c->demandId;
+            e.vchHolderPubKey = c->dem.vchHolderPubKey;
+            e.vPreAuthUnits = c->dem.vUnits;
+            e.vchPayoutScript = c->dem.vchPayoutScript;
+            e.vchPreAuthSig = c->dem.vchPreAuthSig;
+            redeem.vDischarge.push_back(e);
+        }
+        CDataStream ssPayload(SER_NETWORK, PROTOCOL_VERSION);
+        ssPayload << redeem;
+        mtx.vchNotePayload = std::vector<unsigned char>(ssPayload.begin(), ssPayload.end());
+
+        // Custody inputs: empty scriptSig. Funding inputs: signed.
+        for (const Candidate* c : vChosen)
+            for (const CustodyCoin& cc : c->vGroup)
+                mtx.vin.push_back(CTxIn(cc.out, CScript()));
+        for (const auto& coin : setCoins)
+            mtx.vin.push_back(CTxIn(coin.outpoint.hash, coin.outpoint.n, CScript()));
+        const CTransaction txToSign = mtx;
+        int nIn = (int)nBurnCoins;
+        for (const auto& coin : setCoins) {
+            SignatureData sigdata;
+            if (!ProduceSignature(TransactionSignatureCreator(this, &txToSign, nIn, coin.txout.nValue, SIGHASH_ALL), coin.txout.scriptPubKey, sigdata)) {
+                strFail = "Signing discharge funding inputs failed!"; return false;
+            }
+            UpdateTransaction(mtx, nIn, sigdata);
+            nIn++;
+        }
+        if (fAuth) {
+            // The house's authorisation over the whole transaction except the signatures; the binding strips it, so the
+            // input signatures above stay valid.
+            if (!keyAuth.Sign(NoteDischargeHouseSigHash(CTransaction(mtx), house.houseID), redeem.vchHolderSig)) {
+                strFail = "Signing the house's authorisation failed!"; return false;
+            }
+            CDataStream ssAuth(SER_NETWORK, PROTOCOL_VERSION);
+            ssAuth << redeem;
+            mtx.vchNotePayload = std::vector<unsigned char>(ssAuth.begin(), ssAuth.end());
+        }
+        const int64_t nWeight = GetTransactionWeight(CTransaction(mtx));
+        if (nWeight <= (int64_t)MAX_STANDARD_TX_WEIGHT) {
+            // A margin over the size's minimum, so a funding input added by the rebuild still leaves it covered.
+            const CAmount nNeed = GetRequiredFee((unsigned int)GetVirtualTransactionSize(CTransaction(mtx)) + 1000);
+            if (nFeeUse >= nNeed)
+                break;
+            if (nTry >= 6) { strFail = "Could not cover the discharge's minimum fee!"; return false; }
+            nFeeUse = nNeed;
+            continue;
+        }
+        if (nTake <= 1 || nTry >= 4) {
+            strFail = strprintf("The discharge of the oldest demand alone weighs %d, over the standard %u!", nWeight, MAX_STANDARD_TX_WEIGHT);
+            return false;
+        }
+        // Too heavy: shrink in proportion, with a margin, and build again.
+        nTake = std::max<size_t>(1, std::min(nTake - 1, (size_t)((int64_t)nTake * (int64_t)MAX_STANDARD_TX_WEIGHT * 95 / 100 / nWeight)));
     }
+    nRemainingOut = (uint32_t)(vCandidates.size() - nTake);
+    nDischargedOut = (uint32_t)nTake;
 
     CWalletTx walletTx;
     walletTx.fTimeReceivedIsTxTime = true;
@@ -6168,6 +6329,7 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
     if (RefusedByPool(this, walletTx, state, strFail))
         return false;
     txidOut = walletTx.tx->GetHash();
+    if (pfProtectiveOut) *pfProtectiveOut = fAuth;
     return true;
 }
 
@@ -7015,7 +7177,8 @@ bool CWallet::WithdrawDeposit(std::string& strFail, uint256& txidOut, uint32_t n
 // sign those inputs; vin[0] is the receipt (signed here only when it is still on its P2PKH, i.e. for DEMAND).
 bool CWallet::FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CMutableTransaction& mtx,
                                       const CAmount& amountReceiptIn, const CAmount& amountOutPinned, const CAmount& nFee,
-                                      bool fSignReceipt, const CScript& scriptReceipt)
+                                      bool fSignReceipt, const CScript& scriptReceipt,
+                                      const std::function<bool(CMutableTransaction&)>& fnFinish)
 {
     CWallet* pwallet = this;
     const CAmount nTarget = amountOutPinned + nFee;
@@ -7024,6 +7187,7 @@ bool CWallet::FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CM
     pwallet->AvailableCoins(vCoins, true);
     // A displacing op spends confirmed coins only.
     DropUnconfirmedIfSlotHeld(vCoins, WalletOpHouseID(mtx), !GetHouseStateKeys(CTransaction(mtx)).vSlot.empty());
+    DropUnconfirmedIfFreeYield(vCoins, InputsOf(mtx), 0);
     std::set<CInputCoin> setCoins;
     CAmount nAmountRet = 0;
     if (nRaise > 0 && !pwallet->SelectCoins(vCoins, nRaise, setCoins, nAmountRet)) {
@@ -7037,6 +7201,7 @@ bool CWallet::FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CM
         CTxOut out(nChange, GetScriptForDestination(pubChange.GetID()));
         if (!IsDust(out, ::dustRelayFee)) mtx.vout.push_back(out);
     }
+    const unsigned int nFirstFunding = mtx.vin.size();   // after the receipt inputs (one, or a discharge's batch)
     for (const auto& coin : setCoins)
         mtx.vin.push_back(CTxIn(coin.outpoint.hash, coin.outpoint.n, CScript()));
     const CTransaction txToSign(mtx);
@@ -7046,7 +7211,7 @@ bool CWallet::FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CM
                 scriptReceipt, sigdata)) { strFail = "Signing the receipt input failed!"; return false; }
         UpdateTransaction(mtx, 0, sigdata);
     }
-    unsigned int nIn = 1;
+    unsigned int nIn = nFirstFunding;
     for (const auto& coin : setCoins) {
         SignatureData sigdata;
         if (!ProduceSignature(TransactionSignatureCreator(pwallet, &txToSign, nIn, coin.txout.nValue, SIGHASH_ALL),
@@ -7054,6 +7219,9 @@ bool CWallet::FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CM
         UpdateTransaction(mtx, nIn, sigdata);
         nIn++;
     }
+    // A payload signature over the final transaction (a discharge's house authorisation), which the binding strips,
+    // so the input signatures above stay valid.
+    if (fnFinish && !fnFinish(mtx)) { strFail = "Signing the payload failed!"; return false; }
     CWalletTx walletTx;
     walletTx.fTimeReceivedIsTxTime = true;
     walletTx.fFromMe = true;
@@ -7222,36 +7390,60 @@ bool CWallet::ProtestDeposit(std::string& strFail, uint256& txidOut, const uint2
     return true;
 }
 
-bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& amountPaidOut, const uint256& txidCustody,
-                               const CAmount& nFee)
+bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& amountPaidOut,
+                               const std::vector<uint256>& vTxidCustody, const CAmount& nFee, bool* pfProtectiveOut,
+                               CAmount* pamountSpreadOut)
 {
     strFail = "Unknown error!";
     amountPaidOut = 0;
+    if (pfProtectiveOut) *pfProtectiveOut = false;
+    if (pamountSpreadOut) *pamountSpreadOut = 0;
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
+    if (vTxidCustody.empty() || vTxidCustody.size() > MAX_DEPOSIT_DISCHARGE_ENTRIES) {
+        strFail = strprintf("Give 1 to %u demanded receipts (one discharge pays them all)!", (unsigned)MAX_DEPOSIT_DISCHARGE_ENTRIES);
+        return false;
+    }
     BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
-    const COutPoint out(txidCustody, 0);
-    Coin coin;
-    if (!pcoinsTip->GetCoin(out, coin) || coin.IsSpent() || !coin.fDeposit || !NoteDemandIsPreAuth(coin.nDemandHeight)) {
-        strFail = "That transaction's vout 0 is not a live demanded receipt (confirmed)!"; return false;
+    // One DISCHARGE pays every receipt given (D-2026-12-18-1): entry i is the i-th receipt input, paid at
+    // vout[DepositDischargePayoutVout(i)] (with a spread, vout[1] is the escrow output).
+    uint32_t nHouseID = 0;
+    std::set<uint256> setSeen;
+    std::vector<Coin> vCoin;
+    DepositDischarge dc;
+    for (const uint256& txidCustody : vTxidCustody) {
+        if (!setSeen.insert(txidCustody).second) { strFail = "Receipt " + txidCustody.GetHex() + " given twice!"; return false; }
+        const COutPoint out(txidCustody, 0);
+        Coin coin;
+        if (!pcoinsTip->GetCoin(out, coin) || coin.IsSpent() || !coin.fDeposit || !NoteDemandIsPreAuth(coin.nDemandHeight)) {
+            strFail = txidCustody.GetHex() + ": that transaction's vout 0 is not a live demanded receipt (confirmed)!"; return false;
+        }
+        if (nHouseID != 0 && coin.nHouseID != nHouseID) { strFail = "The receipts belong to different houses!"; return false; }
+        nHouseID = coin.nHouseID;
+        CTransactionRef txC;
+        if (!GetDepositCustodyTx(this, txidCustody, txC)) { strFail = "Could not read the demand or protest transaction!"; return false; }
+        DepositDischargeEntry e;
+        if (txC->nDepositOp == DEPOSIT_OP_DEMAND) {
+            DepositDemand d;
+            if (!DecodeDepositPayload(txC->vchDepositPayload, d)) { strFail = "Undecodable demand!"; return false; }
+            e.vchHolderPubKey = d.vchHolderPubKey; e.vchPayoutScript = d.vchPayoutScript; e.vchPreAuthSig = d.vchPreAuthSig;
+        } else if (txC->nDepositOp == DEPOSIT_OP_PROTEST) {
+            DepositProtest pr;
+            if (!DecodeDepositPayload(txC->vchDepositPayload, pr)) { strFail = "Undecodable protest!"; return false; }
+            e.vchHolderPubKey = pr.vchHolderPubKey; e.vchPayoutScript = pr.vchPayoutScript; e.vchPreAuthSig = pr.vchPreAuthSig;
+        } else { strFail = "That transaction is not a deposit demand or protest!"; return false; }
+        dc.vEntries.push_back(e);
+        vCoin.push_back(coin);
     }
-    CTransactionRef txC;
-    if (!GetDepositCustodyTx(this, txidCustody, txC)) { strFail = "Could not read the demand or protest transaction!"; return false; }
-    std::vector<unsigned char> vchKey, vchPayout, vchPreAuth;
-    if (txC->nDepositOp == DEPOSIT_OP_DEMAND) {
-        DepositDemand d;
-        if (!DecodeDepositPayload(txC->vchDepositPayload, d)) { strFail = "Undecodable demand!"; return false; }
-        vchKey = d.vchHolderPubKey; vchPayout = d.vchPayoutScript; vchPreAuth = d.vchPreAuthSig;
-    } else if (txC->nDepositOp == DEPOSIT_OP_PROTEST) {
-        DepositProtest pr;
-        if (!DecodeDepositPayload(txC->vchDepositPayload, pr)) { strFail = "Undecodable protest!"; return false; }
-        vchKey = pr.vchHolderPubKey; vchPayout = pr.vchPayoutScript; vchPreAuth = pr.vchPreAuthSig;
-    } else { strFail = "That transaction is not a deposit demand or protest!"; return false; }
-    if (HouseFailFastEnabled() && HouseStateChangePending(this, coin.nHouseID, nFee, true, true)) {
+    // A discharge takes the house slot; protective only with the house's authorisation (below).
+    std::vector<unsigned char> vchAuthKey;
+    CKey keyAuth;
+    const bool fAuth = WalletHouseDischargeKey(this, nHouseID, vchAuthKey, keyAuth);
+    if (HouseFailFastEnabled() && HouseStateChangePending(this, nHouseID, nFee, true, fAuth)) {
         strFail = "A house-state-changing op for this house is already in the mempool - retry next block!" + HouseSlotFeeHint(); return false;
     }
     CHouse house;
-    if (!phousetree->GetHouse(coin.nHouseID, house)) { strFail = "Unknown house!"; return false; }
+    if (!phousetree->GetHouse(nHouseID, house)) { strFail = "Unknown house!"; return false; }
     const int nNext = chainActive.Height() + 1;
     const char chEff = HouseEffectiveStatus(house, nNext);
     if (chEff != HOUSE_STATUS_OPEN && chEff != HOUSE_STATUS_STRESSED) {
@@ -7260,33 +7452,89 @@ bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& 
     }
     // WITHDRAW's floor, paid at a height a margin ahead (a later confirmation still clears it - the per-block clock).
     const uint32_t DISCHARGE_CONFIRM_MARGIN = WalletClockMargin(12);   // clock blocks (GOLD_B §6)
-    const uint32_t nPayHeight = (uint32_t)nNext + DISCHARGE_CONFIRM_MARGIN;
-    const uint32_t nBlocks = (uint32_t)ClockSince(coin.nDepositOriginationHeight, nNext) + DISCHARGE_CONFIRM_MARGIN;   // clock blocks
-    (void)nPayHeight;
-    // Principal + interest are mg, paid in sECX at the house's bid in effect (at least the bid at the demand).
-    uint64_t nPrice = 0;
-    if (!WalletHouseRate(coin.nHouseID, false, nPrice, strFail, 30, 0, NoteDemandHeightOf(coin.nDemandHeight)))
+    // The op names the bid in effect; each receipt is paid at the higher of it and the bid at its demand.
+    uint64_t nBid = 0;
+    if (!WalletHouseRate(nHouseID, false, nBid, strFail))
         return false;
-    amountPaidOut = WalletMgToSats((uint64_t)coin.nDepositPrincipal +
-                                   (uint64_t)DepositMaturityInterest(coin.nDepositPrincipal, nBlocks, coin.nDepositRateBps), nPrice);
-    amountPaidOut = WalletPayAtLeastDust(amountPaidOut, CScript(vchPayout.begin(), vchPayout.end()));   // never dust
-
-    DepositDischarge dc;
-    dc.nHouseID = coin.nHouseID;
-    dc.vchHolderPubKey = vchKey;
-    dc.vchPayoutScript = vchPayout;
-    dc.vchPreAuthSig = vchPreAuth;
+    dc.nHouseID = nHouseID;
     dc.nPrevProtestOpen = house.nProtestOpen;
-    dc.nRateNamed = nPrice;
+    dc.nRateNamed = nBid;
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_DEPOSIT_VERSION;
     mtx.nDepositOp = DEPOSIT_OP_DISCHARGE;
-    mtx.vin.push_back(CTxIn(out, CScript()));   // custody: no scriptSig
-    mtx.vout.push_back(CTxOut(amountPaidOut, CScript(vchPayout.begin(), vchPayout.end())));
+    // What each is owed (principal + interest, mg) at a height a margin ahead, and its price.
+    std::vector<uint64_t> vOwedMg, vSpreadBase, vPrice;
+    for (size_t i = 0; i < vCoin.size(); i++) {
+        const Coin& coin = vCoin[i];
+        const uint32_t nBlocks = (uint32_t)ClockSince(coin.nDepositOriginationHeight, nNext) + DISCHARGE_CONFIRM_MARGIN;   // clock blocks
+        vPrice.push_back(DischargePriceAt(nHouseID, nBid, NoteDemandHeightOf(coin.nDemandHeight)));
+        vOwedMg.push_back((uint64_t)coin.nDepositPrincipal +
+            (uint64_t)DepositMaturityInterest(coin.nDepositPrincipal, nBlocks, coin.nDepositRateBps));
+        vSpreadBase.push_back(std::min<uint64_t>(vOwedMg.back(), (uint64_t)MAX_MONEY));
+    }
+    // The spread a note pays at this house (the consensus amounts): each holder bears it on its own amount, out of its
+    // payout, and the house's outlay stays principal + interest. The interest's margin only raises both, so the
+    // payout and the escrow output still clear consensus's floors at a later block.
+    std::vector<CAmount> vSpreadMg;
+    GoldBrassageAmounts(house, nNext, vSpreadBase, vSpreadMg);
+    bool fSpread = false;
+    CAmount amountSpread = 0;
+    for (size_t i = 0; i < vCoin.size(); i++) {
+        if (vSpreadMg[i] > 0) {
+            fSpread = true;
+            amountSpread += WalletMgToSats((uint64_t)vSpreadMg[i], vPrice[i]);
+        }
+    }
+    const CScript scriptEscrow = HouseEscrowScript(house.houseID);
+    if (fSpread)
+        amountSpread = WalletPayAtLeastDust(amountSpread, scriptEscrow);   // never dust, never 0
+    dc.fBrassage = fSpread ? 1 : 0;
+    CAmount amountReceiptsIn = 0;
+    for (size_t i = 0; i < vCoin.size(); i++) {
+        const Coin& coin = vCoin[i];
+        const CScript scriptPayout(dc.vEntries[i].vchPayoutScript.begin(), dc.vEntries[i].vchPayoutScript.end());
+        const uint64_t nDueMg = vOwedMg[i] > (uint64_t)vSpreadMg[i] ? vOwedMg[i] - (uint64_t)vSpreadMg[i] : 0;
+        const CAmount amountPaid = WalletPayAtLeastDust(WalletMgToSats(nDueMg, vPrice[i]), scriptPayout);   // not dust
+        mtx.vin.push_back(CTxIn(COutPoint(vTxidCustody[i], 0), CScript()));   // custody: no scriptSig
+        if (i == 1 && fSpread)
+            mtx.vout.push_back(CTxOut(amountSpread, scriptEscrow));   // vout[1]: the spread, into the escrow pot
+        mtx.vout.push_back(CTxOut(amountPaid, scriptPayout));
+        amountPaidOut += amountPaid;
+        amountReceiptsIn += coin.out.nValue;
+    }
+    if (vCoin.size() == 1 && fSpread)
+        mtx.vout.push_back(CTxOut(amountSpread, scriptEscrow));
+    for (size_t i = 0; i < vCoin.size(); i++) {   // the layout consensus reads (DepositDischargePayoutVout)
+        if (mtx.vout[DepositDischargePayoutVout(i, fSpread)].scriptPubKey !=
+                CScript(dc.vEntries[i].vchPayoutScript.begin(), dc.vEntries[i].vchPayoutScript.end())) {
+            strFail = "Internal error: the discharge's payout layout!"; return false;
+        }
+    }
+    // The house's authorisation (protective in the mempool) when this wallet holds the house's rate key: the key is
+    // bound before the inputs sign, its signature added after them (the binding strips it).
+    if (fAuth)
+        dc.vchHousePubKey = vchAuthKey;
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << dc;
     mtx.vchDepositPayload = std::vector<unsigned char>(ss.begin(), ss.end());
-    return FundSignCommitDepositOp(strFail, txidOut, mtx, coin.out.nValue, amountPaidOut, nFee, false, CScript());
+    std::function<bool(CMutableTransaction&)> fnAuth;
+    if (fAuth) {
+        const uint256 houseID = house.houseID;
+        fnAuth = [&dc, &keyAuth, houseID](CMutableTransaction& m) {
+            if (!keyAuth.Sign(DepositDischargeHouseSigHash(CTransaction(m), houseID), dc.vchHouseSig))
+                return false;
+            CDataStream ssAuth(SER_NETWORK, PROTOCOL_VERSION);
+            ssAuth << dc;
+            m.vchDepositPayload = std::vector<unsigned char>(ssAuth.begin(), ssAuth.end());
+            return true;
+        };
+    }
+    if (!FundSignCommitDepositOp(strFail, txidOut, mtx, amountReceiptsIn, amountPaidOut + amountSpread, nFee, false,
+                                 CScript(), fnAuth))
+        return false;
+    if (pfProtectiveOut) *pfProtectiveOut = fAuth;
+    if (pamountSpreadOut) *pamountSpreadOut = amountSpread;
+    return true;
 }
 
 bool CWallet::ClaimDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal, const CAmount& nFee,
@@ -8025,15 +8273,22 @@ bool CWallet::RemovePoolLiquidity(std::string& strFail, uint256& txidOut, uint32
     // reserve for RETIRE to sweep.
     if (nNoteOut > 0)
         mtx.vout.push_back(CTxOut(POOL_DUST_VALUE, PoolScriptForPubKey(rem.vchProviderPubKey)));
-    if (amountBtxOut > 0)
-        mtx.vout.push_back(CTxOut(amountBtxOut, PoolScriptForPubKey(rem.vchProviderPubKey)));
+    // A sub-dust BTX payout is topped up to dust from this wallet's coins (consensus takes at least the amount;
+    // S1X-51's REMOVE_LIQ site), so the remove stays standard
+    CAmount amountBtxTopUp = 0;
+    if (amountBtxOut > 0) {
+        CTxOut outBtx(amountBtxOut, PoolScriptForPubKey(rem.vchProviderPubKey));
+        outBtx.nValue = std::max(amountBtxOut, GetDustThreshold(outBtx, ::dustRelayFee));
+        amountBtxTopUp = outBtx.nValue - amountBtxOut;
+        mtx.vout.push_back(outBtx);
+    }
     if (nLpChange > 0)
         mtx.vout.push_back(CTxOut(POOL_DUST_VALUE, PoolScriptForPubKey(rem.vchProviderPubKey)));
 
     // Fund the payout/change dusts + fee (the burned LP coins' dust helps but
     // is not counted - it becomes extra fee headroom). Only the note payout and
     // LP change are wallet-funded dusts; the BTX payout comes from the custody coin.
-    const CAmount nTarget = (CAmount)((nNoteOut > 0 ? 1 : 0) + (nLpChange > 0 ? 1 : 0)) * POOL_DUST_VALUE + nFee;
+    const CAmount nTarget = (CAmount)((nNoteOut > 0 ? 1 : 0) + (nLpChange > 0 ? 1 : 0)) * POOL_DUST_VALUE + amountBtxTopUp + nFee;
     std::vector<COutput> vCoins;
     AvailableCoins(vCoins, true);
     std::set<CInputCoin> setCoins;
@@ -10055,7 +10310,8 @@ bool CWallet::CompleteDiscount(std::string& strFail, uint256& txidOut, const std
 
     // -- our two signatures ---------------------------------------------------
     // The link first: the classic endorse digest, which the shared digest does
-    // NOT cover, so its height stays ours to set as late as possible.
+    // NOT cover, so its height stays ours to set as late as possible. Our
+    // discount signature then covers the link (BillDiscountSellerSigHash).
     d.endorsement.nAtHeight = (uint32_t)chainActive.Height();
     if (!keyHolder.Sign(BillEndorseSigHash(bill.billID, d.endorsement.vchFrom, d.endorsement.vchTo,
                                            d.endorsement.nAtHeight, (uint32_t)bill.vEndorsement.size()),   // no replay
@@ -10065,7 +10321,7 @@ bool CWallet::CompleteDiscount(std::string& strFail, uint256& txidOut, const std
     {
         WriteC1Payload(mtx.vchBillPayload, d);   // signed over the finished tx
         const uint256 sighash = BillDiscountSigHash(CTransaction(mtx), bill.billID, house.houseID);
-        if (!keyHolder.Sign(sighash, d.vchSellerSig)) {
+        if (!keyHolder.Sign(BillDiscountSellerSigHash(sighash, d.endorsement), d.vchSellerSig)) {
             strFail = "Failed to sign the discount!"; return false;
         }
     }
@@ -10246,6 +10502,8 @@ bool CWallet::RecourseBill(std::string& strFail, uint256& txidOut, const uint32_
     r.nEscrowHouseID = nEscrowHouseID;
     r.vchPayerPubKey = vchPayer;
     r.vchPrevHolderPubKey = bill.vchHolderPubKey;
+    r.nPrevStatus = (uint8_t)bill.status;      // the priors the floor reads: it is paid for the bill as it stands
+    r.amountPrevEscrow = bill.amountEscrow;
     r.nRateNamed = nPrice;
     {
         WriteC1Payload(mtx.vchBillPayload, r);   // signed over the finished tx

@@ -71,7 +71,8 @@ static constexpr unsigned int STANDARD_SCRIPT_VERIFY_FLAGS = MANDATORY_SCRIPT_VE
                                                              SCRIPT_VERIFY_WITNESS |
                                                              SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM |
                                                              SCRIPT_VERIFY_WITNESS_PUBKEYTYPE |
-                                                             SCRIPT_VERIFY_CREDIT_BINDING;
+                                                             SCRIPT_VERIFY_CREDIT_BINDING |
+                                                             SCRIPT_VERIFY_CONST_SCRIPTCODE;
 
 /** For convenience, standard but not mandatory verify flags. */
 static constexpr unsigned int STANDARD_NOT_MANDATORY_VERIFY_FLAGS = STANDARD_SCRIPT_VERIFY_FLAGS & ~MANDATORY_SCRIPT_VERIFY_FLAGS;
@@ -98,7 +99,9 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
 bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs);
 /** FreeBank script-family outputs carry their own family's consensus tag, and a FreeBank op's dust is a tagged base.
  *  Run after the inputs are known (no per-output tagging for a tx with made-up inputs). */
-bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason);
+/** nPinnedPayouts: the leading outputs consensus pins to exact values (CheckHouseOperation's count for a CLOSE or a
+ *  residual settle), which skip the dust rule */
+bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason, size_t nPinnedPayouts = 0);
     /**
      * Check if the transaction is over standard P2WSH resources limit:
      * 3600bytes witnessScript size, 80bytes per witness stack element, 100 witness stack elements

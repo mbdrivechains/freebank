@@ -323,5 +323,13 @@ uint64_t TokenClaimUnits(uint64_t nAmount, uint64_t nBase, uint64_t nClaimed);
 
 /** The payout split of one claim's escrow entitlement: the relayer's share, floored; the holder gets the rest. */
 CAmount TokenRelayerFee(const CAmount& amountEntitlement, uint16_t nFeeBps);
+/** A consensus payout's dust floor for script: policy's dust threshold at its default rate (DUST_RELAY_TX_FEE, 3,000 sat
+ *  per kB, so 3 sat a byte: 546 at P2PKH), fixed here because consensus can't read -dustrelayfee. */
+CAmount ConsensusDustFloor(const CScript& script);
+/** A COLLECT entry's split (S1X-51): the relayer's fee, unless it is below the relayer script's dust floor, when it
+ *  folds into the payout (a sub-dust fee output would make the collect non-standard, so nobody could relay it). The
+ *  payout output carries at least amountPay (consensus), so a collector may top up a sub-dust payout from its own coins. */
+void TokenCollectSplit(const CAmount& amountEntitlement, uint16_t nFeeBps, const CScript& scriptRelayer,
+                       CAmount& amountPay, CAmount& amountFee);
 
 #endif // FREEBANK_TOKEN_H

@@ -23,7 +23,8 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const std::string&)>& fnHaveClassID,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                          const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                         CHouse& houseOut, bool fMempool = false);
+                         CHouse& houseOut, bool fMempool = false,
+                         size_t* pnPinnedPayouts = nullptr);   // the leading outputs consensus pins (MP1-13)
 bool CheckHouseMemberOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                                       const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                                       const std::function<bool(uint32_t, const uint160&, CHouseMember&)>& fnGetMember,
@@ -40,7 +41,8 @@ bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
                          const TokenView& view, TokenEffects& eff,
                          CHouse& houseOut, bool& fHouseChanged, bool fMempool = false,
-                         const std::vector<CPubKey>* pvClaimY = nullptr);   // ATMP's budgeted Ys
+                         const std::vector<CPubKey>* pvClaimY = nullptr,   // ATMP's budgeted Ys
+                         bool fSkipStateFree = false);   // the sweep: only what the chain can change (MP2-5)
 bool CheckDepositOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                            const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                            const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
@@ -70,8 +72,8 @@ uint64_t TillCapUnits(const CHouse& house, int nHeight, CAmount amountTillSats);
 bool BoundHouseRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, HouseRateKind kind,
                            CValidationState& state, const std::string& strPrefix, uint64_t& nSatsPerGram,
                            int nAnchorHeight = 0, bool fBidFloor = false);
-bool BoundDischargeRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, uint32_t nDemandHeight,
-                               CValidationState& state, const std::string& strPrefix, uint64_t& nSatsPerGram);
+bool BoundDischargeRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, CValidationState& state,
+                        const std::string& strPrefix, uint64_t& nBidOut);
 CAmount MgToSats(uint64_t nMg, uint64_t nSatsPerGram);
 bool VerifyReserveProofs(const uint256& houseID, uint32_t nAsOfHeight,
     const std::vector<AttestProof>& vProofs, const std::vector<CTxIn>& vin, int nHeight,

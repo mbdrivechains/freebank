@@ -252,6 +252,12 @@ struct CNodeState {
         int nReasks{0};              //!< getheaders sent for it so far
     } m_stranded;
 
+    /** This peer connected while we were in initial block download: once we leave it, offer it our tip (once).
+     *  UpdatedBlockTip announces nothing connected in IBD, and since CR1-14 a restarted producer connects its won block
+     *  in IBD (the sync test reads synced only once it has); a peer that asked for headers before that block existed
+     *  heard of it only with the next block (nightly CI 12-13, the quiet-chain gate's leg 3). */
+    bool fOfferTipAfterIBD{false};
+
     CNodeState(CAddress addrIn, std::string addrNameIn) : address(addrIn), name(addrNameIn) {
         fCurrentlyConnected = false;
         nMisbehavior = 0;
@@ -591,7 +597,8 @@ void PeerLogicValidation::InitializeNode(CNode *pnode) {
     NodeId nodeid = pnode->GetId();
     {
         LOCK(cs_main);
-        mapNodeState.emplace_hint(mapNodeState.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(addr, std::move(addrName)));
+        auto it = mapNodeState.emplace_hint(mapNodeState.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(addr, std::move(addrName)));
+        it->second.fOfferTipAfterIBD = IsInitialBlockDownload();
     }
     if(!pnode->fInbound)
         PushNodeVersion(pnode, connman, GetTime());
@@ -3504,6 +3511,14 @@ bool PeerLogicValidation::SendMessages(CNode* pto, std::atomic<bool>& interruptM
         if (!fReindex && !fImporting && !IsInitialBlockDownload())
         {
             GetMainSignals().Broadcast(nTimeBestReceived, connman);
+        }
+
+        // A peer that connected during our IBD: offer our tip once IBD is over (CNodeState::fOfferTipAfterIBD). A peer
+        // that already has it gets nothing: the header and inv paths below skip blocks it is known to hold.
+        if (state.fOfferTipAfterIBD && !IsInitialBlockDownload()) {
+            state.fOfferTipAfterIBD = false;
+            if (chainActive.Tip())
+                pto->PushBlockHash(chainActive.Tip()->GetBlockHash());
         }
 
         //

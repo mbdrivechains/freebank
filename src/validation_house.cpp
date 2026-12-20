@@ -163,9 +163,11 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const std::string&)>& fnHaveClassID,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                          const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                         CHouse& houseOut, bool fMempool)
+                         CHouse& houseOut, bool fMempool, size_t* pnPinnedPayouts)
 {
     const MempoolRefusalScoresZero scoreZero(state, fMempool);   // no ban on the mempool path
+    if (pnPinnedPayouts)
+        *pnPinnedPayouts = 0;
     // Member-list ops change no house record; their callers route them to CheckHouseMemberOperation
     if (IsHouseMemberOp(tx.nHouseOp))
         return state.DoS(100, false, REJECT_INVALID, "bad-house-member-op-route");
@@ -175,6 +177,13 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         uint8_t nFlags = 0;
         if (!DecodeHouseRegisterAny(tx, reg, nFlags))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-register-payload");
+        // Each key a real point: the shape check reads bytes only. State-free, so it keeps its score.
+        if (!CPubKey(reg.vchRedemptionDestPK).IsFullyValid())
+            return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-register-redemptionpk");
+        for (const std::vector<unsigned char>& vchKey : reg.vPartnerPubKey) {
+            if (!CPubKey(vchKey).IsFullyValid())
+                return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-register-pubkey");
+        }
 
         const uint256 houseID = HouseIDFromDeclaration(reg, nFlags);
         if (fnHaveHouseHash(houseID))
@@ -296,6 +305,8 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         HouseAdmit admit;
         if (!DecodeHousePayload(tx.vchHousePayload, admit))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-admit-payload");
+        if (!CPubKey(admit.vchNewPubKey).IsFullyValid())   // a real point
+            return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-admit-pubkey");
 
         CHouse house;
         if (!fnGetHouse(admit.nHouseID, house))
@@ -527,6 +538,8 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         const size_t nPinned = vShare.size() + (amountFund > 0 ? 1 : 0);
         if (tx.vout.size() < nPinned)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-close-vout");
+        if (pnPinnedPayouts)
+            *pnPinnedPayouts = nPinned;   // policy's dust waiver covers these alone (MP1-13)
         for (size_t k = 0; k < vShare.size(); k++) {
             const CScript expected = NoteScriptForPubKey(house.vPartner[vShare[k].first].vchPubKey);
             if (tx.vout[k].scriptPubKey != expected || tx.vout[k].nValue != vShare[k].second)
@@ -664,6 +677,8 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
             const size_t nPinned = vShare.size() + (amountFund > 0 ? 1 : 0);
             if (tx.vout.size() < nPinned)
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-settle-vout");
+            if (pnPinnedPayouts)
+                *pnPinnedPayouts = nPinned;   // as at CLOSE (MP1-13)
             for (size_t k = 0; k < vShare.size(); k++) {
                 const CScript expected = NoteScriptForPubKey(house.vPartner[vShare[k].first].vchPubKey);
                 if (tx.vout[k].scriptPubKey != expected || tx.vout[k].nValue != vShare[k].second)
@@ -773,6 +788,10 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         HouseAttest att;
         if (!DecodeHousePayload(tx.vchHousePayload, att))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-attest-payload");
+        for (const AttestProof& p : att.vProofs) {   // real points (the shape check reads bytes only)
+            if (!CPubKey(p.vchPubKey).IsFullyValid())
+                return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-attest-proof-pubkey");
+        }
 
         CHouse house;
         if (!fnGetHouse(att.nHouseID, house))
@@ -1026,6 +1045,8 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         HouseRate rate;
         if (!DecodeHousePayload(tx.vchHousePayload, rate))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-rate-payload");
+        if (rate.nKind == HOUSE_RATE_SETKEY && !CPubKey(rate.vchRatePubKey).IsFullyValid())   // a real point
+            return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-rate-setkey");
         CHouse house;
         if (!fnGetHouse(rate.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");

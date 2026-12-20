@@ -110,6 +110,10 @@ public:
 
     int GetMainchainBlockHeight(const uint256& hash) const;
 
+    // GetMainchainBlockHeight of two blocks, read under ONE lock (PB1-11): -1 for a block not in the list. Two
+    // separate calls can straddle a list refresh and pair positions from two different lists.
+    void GetMainchainBlockHeights(const uint256& hashA, const uint256& hashB, int& nA, int& nB) const;
+
     // Positions of two blocks in the list, read under ONE lock (the
     // list changes under refreshbmm between separate calls). False unless both
     // are in the list.

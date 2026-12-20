@@ -364,6 +364,10 @@ bool CheckTokenOperationAtTip(const CTransaction& tx, CValidationState& state);
 bool TokenClaimConflictsMempool(const CTransaction& tx);
 /** The tokens (Y ids) a NOTE_OP_TOKEN_CLAIM claims, and its house; false on a bad payload or secret. */
 bool TokenClaimYs(const CTransaction& tx, uint32_t& nHouseID, std::set<uint256>& setY);
+/** Tests only (MP5-2): the stale sweep's cache of pooled CLAIMs' Ys - its entry count, and whether txid has one.
+ *  Under cs_main. */
+size_t PooledClaimYEntriesForTest();
+bool HasPooledClaimYForTest(const uint256& txid);
 
 /** Is mtx a house rate POST (HOUSE_OP_RATE, kind POST)? A pooled POST yields to any other op
  *  on its house: ATMP evicts it rather than refuse the op, and the wallet's fail-fast doesn't count it. */
@@ -854,7 +858,7 @@ static const int MAIN_BLOCK_CACHE_PIN_MIN_VERSION = 22500;
 //! version; a file that requires less (v1.2.3 and older, and builds whose bid
 //! was the merkle root) keeps its withdrawal-bundle and deposit entries but
 //! loses its verified-BMM ones, so those blocks are checked again.
-static const int BMM_CACHE_S5X2_MIN_VERSION = 1021000;
+static const int BMM_CACHE_S5X2_MIN_VERSION = 1021100;
 
 void DumpMainBlockCache();
 
@@ -868,7 +872,9 @@ void DumpWithdrawalIDCache();
 void LoadWithdrawalIDCache();
 
 /** Create joined Withdrawal Bundle to be sent to the mainchain */
-bool CreateWithdrawalBundleTx(int nHeight, CTransactionRef& withdrawalBundleTx, CTransactionRef& withdrawalBundleDataTx, bool fReplicationCheck = false, bool fCheckUnique = false);
+/** nL1TracksBundle: the template's answer to "does the L1 SCDB already track a bundle?", asked before its lock (MP1-6);
+ *  -1 asks the L1 here. Replication (fReplicationCheck) never asks. */
+bool CreateWithdrawalBundleTx(int nHeight, CTransactionRef& withdrawalBundleTx, CTransactionRef& withdrawalBundleDataTx, bool fReplicationCheck = false, bool fCheckUnique = false, int nL1TracksBundle = -1);
 
 /**
  * If there are any Withdrawal Bundle (s) (note the limit per block is 1) verify

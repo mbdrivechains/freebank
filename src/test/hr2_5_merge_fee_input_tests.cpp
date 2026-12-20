@@ -293,4 +293,141 @@ BOOST_AUTO_TEST_CASE(hr2_5_a_merge_yields_only_at_its_escrow_inputs)
     }
 }
 
+// ===========================================================================
+// testing (2026-12-10), MP1-4 (mempool max pass 1 #4, re-found by passes 2-4; security 12-07: Medium, HR2-5's
+// mechanism; mempool batch, Michael 12-10 "Lets just do the fixes now"). The free yields (the slot guard,
+// validation.cpp:2776; the per-bill guard 2417; the swap guard 2599; the MERGE yield 1816, added by pass 4) evict a
+// pooled op for an incoming protective op with no BIP125 accounting, and nothing asks whether the incomer itself can
+// be replaced. So its author evicts the house's op for free, then replaces their own incomer away through BIP125 (it
+// signals), and does it again every round. Fix (security): refuse an RBF-signalling incomer, or one with an
+// RBF-signalling in-pool ancestor, at every free yield. This fixture's protective incomer is the failed house's CLOSE
+// (no signature; its fee coin is the author's own), so it reaches two of the sites:
+//   the MERGE yield:  the MERGE of C1 + C2 is pooled; a CLOSE spending them whose fee input signals (nSequence
+//                     0xfffffffd) must be refused, and the MERGE stays. Master accepts it, and the CLOSE's author then
+//                     replaces the CLOSE with a plain spend of the fee coin: the MERGE is gone for one relay fee.
+//   the slot guard:   a non-protective op on the house's slot (an ATTEST, pooled directly) and the same signalling
+//                     CLOSE: refused, the ATTEST stays. Control: the CLOSE with final sequences still takes the slot
+//                     (the designed yield) and the ATTEST leaves.
+// ===========================================================================
+namespace {
+CMutableTransaction Mp14Close(Hr25Setup& f, const CHouse& h, const COutPoint& outPledge, const COutPoint& outC1,
+                              const COutPoint& outC2, uint32_t nSequenceFee, COutPoint& outFee)
+{
+    const CAmount amountLive = 12 * COIN;
+    const CAmount amountSenior = SeniorSatsReserved(h.nInsolventUnits + h.nInsolventDepositPrincipal, h.nInsolventGoldMg,
+                                                    h.amountInsolventPot, h.nInsolventSatsPerGram);
+    const CAmount amountResidual = h.amountInsolventPot > amountSenior ? h.amountInsolventPot - amountSenior : 0;
+    const CAmount amountResidualPaid = std::min(amountResidual, amountLive);
+    HouseClose cl;
+    cl.nHouseID = h.nHouseID;
+    CMutableTransaction close;
+    close.nVersion = TRANSACTION_HOUSE_VERSION;
+    close.nHouseOp = HOUSE_OP_CLOSE;
+    close.vchHousePayload = Hr25Enc(cl);
+    outFee = f.Fund();
+    for (const COutPoint& o : {outPledge, outC1, outC2, outFee})
+        close.vin.push_back(CTxIn(o));
+    close.vin[3].nSequence = nSequenceFee;   // the author's own fee coin
+    std::vector<std::pair<size_t, CAmount>> vShare;
+    CAmount amountShareSum = 0;
+    HouseResidualShares(h, amountResidualPaid, vShare, amountShareSum);
+    for (const auto& sh : vShare)
+        close.vout.emplace_back(sh.second, NoteScriptForPubKey(h.vPartner[sh.first].vchPubKey));
+    if (amountLive - amountShareSum > 0)
+        close.vout.emplace_back(amountLive - amountShareSum, MutualFundScript());
+    close.vout.emplace_back(COIN - OP_FEE, Hr25P2PKH(0x43));
+    f.SignOwned(close);
+    return close;
+}
+const uint32_t MP14_SIGNALS = 0xfffffffd;   // BIP125: any input below 0xfffffffe opts in
+} // namespace
+
+BOOST_AUTO_TEST_CASE(mp1_4_merge_yield_refuses_a_replaceable_incomer)
+{
+    const uint32_t nNoCure = 2;
+    MineEmpty((int)(nNoCure + Params().GetConsensus().nInsolventClaimWindow) - chainActive.Height() + 2);
+    LOCK(cs_main);
+    COutPoint outPledge, outC1, outC2;
+    const CHouse h = SeedHouse(252, nNoCure, outPledge, outC1, outC2);
+    const CMutableTransaction M = Merge(h, outC1, outC2);
+    {
+        const Verdict v = Atmp(M);
+        BOOST_REQUIRE_MESSAGE(v.fAccepted, "MP1-4 setup: the MERGE was refused: " + v.strReason);
+    }
+    COutPoint outFee;
+    const CMutableTransaction close = Mp14Close(*this, h, outPledge, outC1, outC2, MP14_SIGNALS, outFee);
+    BOOST_REQUIRE(SignalsOptInRBF(CTransaction(close)));
+    const Verdict v = Atmp(close);
+    const bool fMergePooled = mempool.exists(M.GetHash());
+    BOOST_TEST_MESSAGE("MP1-4 (MERGE yield): a CLOSE on the MERGE's escrow coins whose fee input signals BIP125: "
+                       << v.strReason << "; the MERGE " << (fMergePooled ? "still pooled" : "EVICTED"));
+    BOOST_CHECK_MESSAGE(!v.fAccepted, "MP1-4: a replaceable CLOSE took the MERGE's yield (free, and its author can "
+                        "replace it away next)");
+    BOOST_CHECK_MESSAGE(fMergePooled, "MP1-4: the MERGE left the pool for a replaceable incomer");
+    if (v.fAccepted) {
+        // The attack's second half, for the record: the author replaces the CLOSE with a plain spend of the fee coin
+        CMutableTransaction spendFee;
+        spendFee.vin.push_back(CTxIn(outFee));
+        spendFee.vout.emplace_back(COIN - 2 * OP_FEE, Hr25P2PKH(0x46));
+        SignOwned(spendFee);
+        const Verdict vR = Atmp(spendFee);
+        BOOST_TEST_MESSAGE("MP1-4: then a plain spend of the CLOSE's fee coin: " << vR.strReason << "; CLOSE "
+                           << (mempool.exists(close.GetHash()) ? "pooled" : "gone") << ", MERGE "
+                           << (mempool.exists(M.GetHash()) ? "pooled" : "gone"));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(mp1_4_slot_guard_yield_refuses_a_replaceable_incomer)
+{
+    const uint32_t nNoCure = 2;
+    MineEmpty((int)(nNoCure + Params().GetConsensus().nInsolventClaimWindow) - chainActive.Height() + 2);
+    LOCK(cs_main);
+    COutPoint outPledge, outC1, outC2;
+    const CHouse h = SeedHouse(253, nNoCure, outPledge, outC1, outC2);
+    // A non-protective op on the house's slot, pooled directly (the guard reads only its keys)
+    auto fnPoolAttest = [&](int n) {
+        HouseAttest att;
+        att.nHouseID = h.nHouseID;
+        att.nSchemaVersion = 1;
+        att.nAsOfHeight = 1;
+        att.vApproverIndex = {0};
+        att.vApproverSig = {std::vector<unsigned char>(71, 0x30)};
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+        mtx.nHouseOp = HOUSE_OP_ATTEST;
+        mtx.nLockTime = (uint32_t)n;
+        mtx.vin.push_back(CTxIn(Fund()));
+        mtx.vout.emplace_back(COIN - OP_FEE, Hr25P2PKH(0x41));
+        mtx.vchHousePayload = Hr25Enc(att);
+        const CTransaction tx(mtx);
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(tx.GetHash(), entry.Fee(OP_FEE).FromTx(tx));
+        BOOST_REQUIRE(mempool.exists(tx.GetHash()));
+        return tx.GetHash();
+    };
+    const uint256 hashAttest = fnPoolAttest(1);
+    {
+        BOOST_REQUIRE(!IsHouseSlotProtective(*mempool.get(hashAttest), chainActive.Height() + 1));
+        COutPoint outFee;
+        const CMutableTransaction close = Mp14Close(*this, h, outPledge, outC1, outC2, MP14_SIGNALS, outFee);
+        BOOST_REQUIRE(IsHouseSlotProtective(CTransaction(close), chainActive.Height() + 1));
+        const Verdict v = Atmp(close);
+        const bool fAttestPooled = mempool.exists(hashAttest);
+        BOOST_TEST_MESSAGE("MP1-4 (slot guard): a CLOSE whose fee input signals BIP125, against the house's pooled ATTEST: "
+                           << v.strReason << "; the ATTEST " << (fAttestPooled ? "still pooled" : "EVICTED"));
+        BOOST_CHECK_MESSAGE(!v.fAccepted, "MP1-4: a replaceable protective incomer took the slot guard's free yield");
+        BOOST_CHECK_MESSAGE(fAttestPooled, "MP1-4: the house's ATTEST left the pool for a replaceable incomer");
+        if (v.fAccepted)
+            Remove(close);
+    }
+    // The control: the same CLOSE with final sequences still takes the slot for free (the designed yield)
+    const uint256 hashAttest2 = mempool.exists(hashAttest) ? hashAttest : fnPoolAttest(2);
+    COutPoint outFee2;
+    const CMutableTransaction closeFinal = Mp14Close(*this, h, outPledge, outC1, outC2, CTxIn::SEQUENCE_FINAL, outFee2);
+    BOOST_REQUIRE(!SignalsOptInRBF(CTransaction(closeFinal)));
+    const Verdict v = Atmp(closeFinal);
+    BOOST_CHECK_MESSAGE(v.fAccepted, "MP1-4 control: a final CLOSE was refused (the slot guard's yield must stand): " + v.strReason);
+    BOOST_CHECK_MESSAGE(!mempool.exists(hashAttest2), "MP1-4 control: the ATTEST stayed pooled beside the CLOSE");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

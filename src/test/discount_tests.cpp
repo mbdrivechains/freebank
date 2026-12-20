@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <bill.h>
+#include <creditbind.h>  // BL2-4: CreditBindingHashUncached
 #include <deposit.h>     // S1X-63: a real ORIGINATE before the DISCOUNT
 #include <house.h>
 #include <houserate.h>   // SwapPendingKey (UR-ext-11)
@@ -218,10 +219,10 @@ static CMutableTransaction MakeDiscount(const Scene& s, BillDiscount& dOut,
                                (uint32_t)s.bill.vEndorsement.size()),
             d.endorsement.vchSig));
 
-    // One shared digest carries both authorities.
+    // One shared digest carries both authorities: the quorum signs it, the seller signs it with the link.
     SetPayload(mtx, d);
     const uint256 sighash = BillDiscountSigHash(CTransaction(mtx), s.bill.billID, s.house.houseID);
-    BOOST_REQUIRE(s.seller.Sign(sighash, d.vchSellerSig));
+    BOOST_REQUIRE(s.seller.Sign(BillDiscountSellerSigHash(sighash, d.endorsement), d.vchSellerSig));
     d.vApproverIndex.push_back(0);
     std::vector<unsigned char> vchApprover;
     BOOST_REQUIRE(s.partner.Sign(sighash, vchApprover));
@@ -1431,6 +1432,8 @@ static CMutableTransaction MakeRecourse(const Scene& s, const CKey& payer, CAmou
     r.nBillID = BILL_ID;
     r.vchPayerPubKey = Pub(payer);
     r.vchPrevHolderPubKey = pPrevHolder ? *pPrevHolder : s.bill.vchHolderPubKey;
+    r.nPrevStatus = (uint8_t)s.bill.status;
+    r.amountPrevEscrow = s.bill.amountEscrow;
 
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_BILL_VERSION;
@@ -1912,6 +1915,8 @@ BOOST_AUTO_TEST_CASE(recourse_floor_is_a_minimum_not_an_equality)
         r.nBillID = BILL_ID;
         r.vchPayerPubKey = Pub(keyA);
         r.vchPrevHolderPubKey = s.bill.vchHolderPubKey;
+        r.nPrevStatus = (uint8_t)s.bill.status;
+        r.amountPrevEscrow = s.bill.amountEscrow;
 
         CMutableTransaction mtx;
         mtx.nVersion = TRANSACTION_BILL_VERSION;
@@ -2331,6 +2336,23 @@ BOOST_AUTO_TEST_CASE(discount_digest_is_the_ceremony_contract)
     BOOST_CHECK(BillDiscountSigHash(C1BillTx(BILL_OP_DISCOUNT, d, hashPrev, hashOut), uint256S("b112"), s.house.houseID) != base);
     BOOST_CHECK(BillDiscountSigHash(C1BillTx(BILL_OP_DISCOUNT, d, uint256S("aaaa"), hashOut), s.bill.billID, s.house.houseID) != base);
     BOOST_CHECK(BillDiscountSigHash(C1BillTx(BILL_OP_DISCOUNT, d, hashPrev, uint256S("bbbb")), s.bill.billID, s.house.houseID) != base);
+
+    // --- The seller's digest: the shared one plus the link (BL2-4) ---------
+    // The seller signs in round 3 after setting the link, so its digest covers the link's height and signature, which
+    // the shared digest (the quorum's, signed in round 2) leaves out.
+    const uint256 seller = BillDiscountSellerSigHash(base, d.endorsement);
+    BOOST_CHECK(seller != base);
+    {
+        BillEndorsement x = d.endorsement;
+        x.nAtHeight += 1;
+        BOOST_CHECK(BillDiscountSellerSigHash(base, x) != seller);
+    }
+    {
+        BillEndorsement x = d.endorsement;
+        x.vchSig[10] ^= 0x01;
+        BOOST_CHECK(BillDiscountSellerSigHash(base, x) != seller);
+    }
+    BOOST_CHECK(BillDiscountSellerSigHash(uint256S("abcd"), d.endorsement) != seller);   // and every term above
 }
 
 /** The same contract for RECOURSE. One party, but still assemble-then-sign:
@@ -2356,6 +2378,10 @@ BOOST_AUTO_TEST_CASE(recourse_digest_excludes_the_payer_signature)
     x = r; x.vchPayerPubKey[1] ^= 0x01;
     BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, x, hashPrev, hashOut), s.bill.billID) != base);
     x = r; x.vchPrevHolderPubKey[1] ^= 0x01;
+    BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, x, hashPrev, hashOut), s.bill.billID) != base);
+    x = r; x.nPrevStatus ^= 0x01;   // BL2-1's priors
+    BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, x, hashPrev, hashOut), s.bill.billID) != base);
+    x = r; x.amountPrevEscrow += 1;
     BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, x, hashPrev, hashOut), s.bill.billID) != base);
     BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, r, uint256S("3333"), hashOut), s.bill.billID) != base);
     BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, r, hashPrev, uint256S("4444")), s.bill.billID) != base);
@@ -3203,6 +3229,70 @@ BOOST_AUTO_TEST_CASE(s1x_63_match_funding_counts_terms_on_the_clock)
                                       "may already withdraw");
             BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-discount-match-funding");
         }
+    }
+}
+
+
+// BL2-4 (bills pass 2 #4, Low; Michael 2026-12-21 in the testing session: "yes , fix bl2-4 and 16", before switch-on
+// like NT2-3; quoted in gateway docs/testing/ultra/claude-max-bills-run2-triage-2026-12-20.md, last section). The
+// binding strips the DISCOUNT link's height and signature (creditbind.cpp Strip(BillDiscount)), and the seller's and
+// the quorum's shared digest is taken over the binding (BillDiscountSigHash = CreditTxSigHash), so neither covers them.
+// A seller who published one attempt and then rebuilt the DISCOUNT with a new link height (a fee bump) leaves the first
+// attempt's (height, signature) pair public. While it is inside BILL_ENDORSE_HEIGHT_SLACK, anyone can paste it into the
+// rebuilt one: a new txid made with no key, the same effects, the house's and the seller's unconfirmed children broken,
+// and the bill records the old link height.
+// The rule this case tests: a pasted link pair must not leave a valid transaction. It failed on master 05304d27 (2
+// checks). The fix takes security's shape (12-20): the seller's signature also covers the link's height and signature
+// (BillDiscountSellerSigHash), and the binding keeps its strip. So the binding is unchanged and the pasted DISCOUNT is
+// refused as bad-bill-discount-seller-sig on both paths.
+BOOST_AUTO_TEST_CASE(bl2_4_a_published_link_pasted_into_a_rebuilt_discount_breaks_it)
+{
+    const Scene s = MakeScene();
+    const uint32_t hFirst = (uint32_t)H - 2;   // the first attempt's link height, inside the slack at H
+
+    // The seller's first attempt: link at H - 2. It was published (it reached the pool) and never confirmed.
+    BillDiscount dFirst;
+    const CMutableTransaction mtxFirst = MakeDiscount(s, dFirst, [&](BillDiscount& d, CMutableTransaction&) {
+        d.endorsement.nAtHeight = hFirst;
+    });
+    // The rebuilt one: a fee bump (another funding coin) and a new link at H; the seller and the house sign it again.
+    BillDiscount dRebuilt;
+    const CMutableTransaction mtxRebuilt = MakeDiscount(s, dRebuilt, [](BillDiscount& d, CMutableTransaction& mtx) {
+        d.endorsement.nAtHeight = (uint32_t)H;
+        mtx.vin[1] = CTxIn(COutPoint(uint256S("0003"), 0));
+    });
+    BOOST_REQUIRE(dFirst.endorsement.vchSig != dRebuilt.endorsement.vchSig);
+
+    // Controls: each is a valid DISCOUNT at H.
+    for (const CMutableTransaction* p : {&mtxFirst, &mtxRebuilt}) {
+        CValidationState state;
+        CBill billOut; CHouse houseOut; bool fChanged = false;
+        BOOST_REQUIRE_MESSAGE(RunOp(s, *p, state, billOut, houseOut, fChanged), state.GetRejectReason());
+    }
+
+    // A third party, holding no key, pastes the first attempt's published (height, signature) into the rebuilt one.
+    BillDiscount dPasted = dRebuilt;
+    dPasted.endorsement.nAtHeight = dFirst.endorsement.nAtHeight;
+    dPasted.endorsement.vchSig = dFirst.endorsement.vchSig;
+    CMutableTransaction mtxPasted = mtxRebuilt;
+    SetPayload(mtxPasted, dPasted);
+    const CTransaction txRebuilt(mtxRebuilt), txPasted(mtxPasted);
+    BOOST_REQUIRE(txPasted.GetHash() != txRebuilt.GetHash());
+
+    // The strip stays, so the binding (and the house's funding signatures over it) doesn't move.
+    BOOST_CHECK(CreditBindingHashUncached(txPasted) == CreditBindingHashUncached(txRebuilt));
+    const Resolvers r = MakeResolvers(s);
+    for (bool fMempool : {false, true}) {
+        CValidationState state;
+        CBill billOut; CHouse houseOut; bool fChanged = false;
+        const bool fAccepted = CheckBillOperation(txPasted, state, H, 100000, r.getBill, r.haveHash, r.getHouse,
+                                                  r.getProofCoin, r.getBlockHash, billOut, houseOut, fChanged, fMempool);
+        const uint32_t nRecorded = (fAccepted && !billOut.vEndorsement.empty()) ? billOut.vEndorsement.back().nAtHeight : 0;
+        BOOST_CHECK_MESSAGE(!fAccepted,
+            std::string("BL2-4 (") + (fMempool ? "mempool path" : "block path") + "): the rebuilt DISCOUNT with the "
+            "first attempt's link pasted in (no key used) is ACCEPTED under a new txid; the bill records link height " +
+            std::to_string(nRecorded) + " (the rebuilt DISCOUNT named " + std::to_string(H) + ")");
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-discount-seller-sig");
     }
 }
 

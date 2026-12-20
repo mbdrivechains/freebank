@@ -3,7 +3,9 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <deposit.h>
+#include <houserate.h>       // RateKeyKey
 #include <issued.h>   // CreditHashOutputs
+#include <units.h>          // CUnitsView
 
 #include <bill.h>           // BillHashOutputs
 #include <coins.h>
@@ -34,6 +36,8 @@ bool CheckDepositOperation(const CTransaction& tx, CValidationState& state, int 
                            const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                            const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
                            CHouse& houseOut, bool& fHouseChanged, bool fMempool = false);
+// mg -> sats at a price, rounded up (validation_credit.cpp; its header clashes here). BL1-9.
+CAmount MgToSats(uint64_t nMg, uint64_t nSatsPerGram);
 
 BOOST_FIXTURE_TEST_SUITE(deposit_tests, BasicTestingSetup)
 
@@ -847,8 +851,11 @@ static CMutableTransaction MakeDischargeTx(const DemandScene& sc, const CHouse& 
                                           const std::vector<unsigned char>& vchPayout = {})
 {
     DepositDischarge dc;
-    dc.nHouseID = sc.H; dc.vchHolderPubKey = sc.pub; dc.vchPayoutScript = vchPayout.empty() ? sc.payout : vchPayout;
-    dc.vchPreAuthSig = vchPreAuth;
+    dc.nHouseID = sc.H;
+    DepositDischargeEntry e;
+    e.vchHolderPubKey = sc.pub; e.vchPayoutScript = vchPayout.empty() ? sc.payout : vchPayout;
+    e.vchPreAuthSig = vchPreAuth;
+    dc.vEntries.push_back(e);
     dc.nPrevProtestOpen = h.nProtestOpen;
     CMutableTransaction mtx; mtx.nVersion = TRANSACTION_DEPOSIT_VERSION; mtx.nDepositOp = DEPOSIT_OP_DISCHARGE;
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << dc;
@@ -917,6 +924,117 @@ BOOST_AUTO_TEST_CASE(deposit_protest_gate)
     // A demand tag with no height (the mempool view's) can never be protested.
     BOOST_CHECK_EQUAL(RunDeposit(MakeProtestTx(sc, NOTE_DEMAND_PREAUTH_BIT, house, preauth), nAt, house,
                       sc.Receipt(NOTE_DEMAND_PREAUTH_BIT)), "bad-deposit-protest-no-demand-height");
+}
+
+// freebankd (2026-12-19), NT3-1's deposit form. A house whose last protest episode began at P0 and ended at E (every
+// protest paid): a receipt whose week ran out by E is a claim of that episode, so its protest continues it (no no-cure,
+// the cure still from P0); one whose week ran out after E starts a fresh episode, which inside the cure spacing finds no
+// cure. Once the first cure has run, the owed one takes the fresh-episode rule (no cure inside the spacing, dated from
+// its next block; past the spacing a fresh cure), as before the fix.
+BOOST_AUTO_TEST_CASE(nt3_1_deposit_protest_continues_the_episode_its_lapse_belongs_to)
+{
+    const DemandScene sc;
+    const uint32_t W = Params().GetConsensus().nDemandWindow;
+    const uint32_t D = 1100, P0 = D + W + 2, E = P0 + 3;
+    const std::vector<unsigned char> preauth = sc.PreAuth(sc.payout);
+    CHouse house = MakeOpenDepositHouse(sc.H);
+    house.nDepositUnits = sc.P;
+    house.nProtestHeight = P0;
+    house.nProtestDemandHeight = D;
+    house.nEpisodeEndHeight = E;
+    const int nAt = (int)E + 2;
+    house.nLastAttestHeight = (uint32_t)nAt - 5;   // Open at the protest
+    BOOST_REQUIRE(HouseEffectiveStatus(house, nAt) == HOUSE_STATUS_OPEN);
+
+    const uint32_t nTagOwed = D | NOTE_DEMAND_PREAUTH_BIT;   // its week ran out at D + W <= E
+    CHouse out;
+    BOOST_REQUIRE_EQUAL(RunDeposit(MakeProtestTx(sc, nTagOwed, house, preauth), nAt, house, sc.Receipt(nTagOwed), &out), "OK");
+    BOOST_CHECK_EQUAL(out.nNoCureHeight, 0U);
+    BOOST_CHECK_EQUAL(out.nProtestOpen, 1U);
+    BOOST_CHECK_EQUAL(out.nProtestHeight, P0);
+    BOOST_CHECK(HouseEffectiveStatus(out, nAt + 1) == HOUSE_STATUS_STRESSED);
+    const uint32_t nCureEnd = P0 + HOUSE_STRESSED_WINDOW;   // unpaid, insolvent at the cure's end, after the protest
+    BOOST_CHECK_EQUAL(HouseInsolventSince(out, (int)nCureEnd + 1), nCureEnd);
+    BOOST_CHECK_GT(nCureEnd, (uint32_t)nAt);
+
+    // The same receipt protested once that cure has run: the fresh-episode rule (no cure inside the spacing), dated
+    // from the protest's next block, not back to the cure's end.
+    {
+        CHouse houseRun = house;
+        houseRun.nLastAttestHeight = nCureEnd - 5;
+        CHouse outRun;
+        BOOST_REQUIRE_EQUAL(RunDeposit(MakeProtestTx(sc, nTagOwed, houseRun, preauth), (int)nCureEnd, houseRun,
+                                       sc.Receipt(nTagOwed), &outRun), "OK");
+        BOOST_CHECK_EQUAL(outRun.nNoCureHeight, nCureEnd + 1);
+        BOOST_CHECK_EQUAL(HouseInsolventSince(outRun, (int)nCureEnd + 1), nCureEnd + 1);
+    }
+
+    const uint32_t D2 = E - W + 1;                            // its week ran out at E + 1: after the end
+    const uint32_t nTagLate = D2 | NOTE_DEMAND_PREAUTH_BIT;
+    CHouse outLate;
+    BOOST_REQUIRE_EQUAL(RunDeposit(MakeProtestTx(sc, nTagLate, house, preauth), nAt, house, sc.Receipt(nTagLate), &outLate),
+                        "OK");
+    BOOST_CHECK_EQUAL(outLate.nNoCureHeight, (uint32_t)nAt + 1);
+    BOOST_CHECK_EQUAL(outLate.nProtestHeight, (uint32_t)nAt);
+    BOOST_CHECK(HouseEffectiveStatus(outLate, nAt + 1) == HOUSE_STATUS_INSOLVENT);
+
+    // The owed receipt protested past the cure spacing: a fresh episode with its own cure, as before the fix.
+    const int nFar = (int)E + (int)HOUSE_CURE_SPACING_BLOCKS;
+    CHouse houseFar = house;
+    houseFar.nLastAttestHeight = (uint32_t)nFar - 5;
+    CHouse outFar;
+    BOOST_REQUIRE_EQUAL(RunDeposit(MakeProtestTx(sc, nTagOwed, houseFar, preauth), nFar, houseFar, sc.Receipt(nTagOwed),
+                                   &outFar), "OK");
+    BOOST_CHECK_EQUAL(outFar.nNoCureHeight, 0U);
+    BOOST_CHECK_EQUAL(outFar.nProtestHeight, (uint32_t)nFar);
+    BOOST_CHECK(HouseEffectiveStatus(outFar, nFar + 1) == HOUSE_STATUS_STRESSED);
+}
+
+// freebankd (2026-12-19), NT3-2's fix, the deposit form: a receipt discharge carrying the house's authorisation must
+// name the house's rate key as of the block's start and carry its signature over the whole transaction.
+BOOST_AUTO_TEST_CASE(nt3_2_a_deposit_discharges_house_authorisation_is_the_rate_key)
+{
+    const DemandScene sc;
+    CHouse house = MakeOpenDepositHouse(sc.H);
+    house.nDepositUnits = sc.P;
+    house.SetDepositWtMaturity((unsigned __int128)sc.P * sc.MAT);
+    const std::vector<unsigned char> preauth = sc.PreAuth(sc.payout);
+    const CScript scriptPay(sc.payout.begin(), sc.payout.end());
+    const int nAt = 1100;
+    const CAmount due = (CAmount)sc.P + DepositMaturityInterest(sc.P, (uint32_t)nAt - sc.ORIG, sc.R);
+    const Coin demanded = sc.Receipt(1000 | NOTE_DEMAND_PREAUTH_BIT);
+    CKey keyRate, keyOther;
+    keyRate.MakeNewKey(true);
+    keyOther.MakeNewKey(true);
+    const CPubKey pubRate = keyRate.GetPubKey(), pubOther = keyOther.GetPubKey();
+    const std::vector<unsigned char> vchRate(pubRate.begin(), pubRate.end()), vchOther(pubOther.begin(), pubOther.end());
+    const CMutableTransaction base = MakeDischargeTx(sc, house, due, preauth, scriptPay);
+    auto authed = [&](const std::vector<unsigned char>& vchNamed, const CKey& keySigns, bool fSignOther) {
+        DepositDischarge dc;
+        BOOST_REQUIRE(DecodeDepositPayload(base.vchDepositPayload, dc));
+        dc.vchHousePubKey = vchNamed;
+        CMutableTransaction m = base;
+        { CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << dc; m.vchDepositPayload.assign(ss.begin(), ss.end()); }
+        CMutableTransaction mSigned = m;
+        if (fSignOther)
+            mSigned.nLockTime = 7;
+        BOOST_REQUIRE(keySigns.Sign(DepositDischargeHouseSigHash(CTransaction(mSigned), house.houseID), dc.vchHouseSig));
+        { CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << dc; m.vchDepositPayload.assign(ss.begin(), ss.end()); }
+        return m;
+    };
+    auto run = [&](const CMutableTransaction& m, bool fHouseHasKey) {
+        CUnitsView units(nullptr);
+        if (fHouseHasKey)
+            units.Put(RateKeyKey(sc.H), vchRate);
+        UnitsCheckScope scope(&units);
+        return RunDeposit(m, nAt, house, demanded);
+    };
+    BOOST_CHECK_EQUAL(run(base, true), "OK");
+    BOOST_CHECK_EQUAL(run(authed(vchRate, keyRate, false), true), "OK");
+    BOOST_CHECK_EQUAL(run(authed(vchOther, keyOther, false), true), "bad-deposit-discharge-house-key");
+    BOOST_CHECK_EQUAL(run(authed(vchRate, keyOther, false), true), "bad-deposit-discharge-house-auth");
+    BOOST_CHECK_EQUAL(run(authed(vchRate, keyRate, true), true), "bad-deposit-discharge-house-auth");
+    BOOST_CHECK_EQUAL(run(authed(vchRate, keyRate, false), false), "bad-deposit-discharge-house-key");
 }
 
 BOOST_AUTO_TEST_CASE(deposit_discharge_gate)
@@ -1109,17 +1227,42 @@ BOOST_AUTO_TEST_CASE(deposit_demand_shape)
     const CMutableTransaction discharge = MakeDischargeTx(sc, house, 200000, preauth, DepositScriptForPubKey(sc.pub));
     BOOST_CHECK_EQUAL(shape(discharge), "OK");
     BOOST_CHECK_EQUAL(shape(Garbled(discharge)), "bad-deposit-discharge-payload");
-    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vchHolderPubKey = {0x02}; })),
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vEntries[0].vchHolderPubKey = {0x02}; })),
                       "bad-deposit-discharge-fields");
-    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vchPayoutScript.clear(); })),
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vEntries[0].vchPayoutScript.clear(); })),
                       "bad-deposit-discharge-fields");
-    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vchPayoutScript.assign(129, 0x51); })),
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vEntries[0].vchPayoutScript.assign(129, 0x51); })),
                       "bad-deposit-discharge-fields");
-    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vchPreAuthSig.clear(); })),
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vEntries[0].vchPreAuthSig.clear(); })),
                       "bad-deposit-discharge-fields");
+    // The house's authorisation: both fields or neither, a key's shape, a signature's bound (checked at connect).
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [&](DepositDischarge& d) { d.vchHousePubKey = sc.pub; })),
+                      "bad-deposit-discharge-house-auth");
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vchHouseSig.assign(70, 0x30); })),
+                      "bad-deposit-discharge-house-auth");
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) {
+                          d.vchHousePubKey = {0x02}; d.vchHouseSig.assign(70, 0x30); })), "bad-deposit-discharge-house-auth");
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [&](DepositDischarge& d) {
+                          d.vchHousePubKey = sc.pub; d.vchHouseSig.assign(81, 0x30); })), "bad-deposit-discharge-house-auth");
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [&](DepositDischarge& d) {
+                          d.vchHousePubKey = sc.pub; d.vchHouseSig.assign(70, 0x30); })), "OK");
     {
         CMutableTransaction m = discharge; m.vout.clear();
         BOOST_CHECK_EQUAL(shape(m), "bad-deposit-discharge-vout");
+    }
+    // D-2026-12-18-1: a batch of receipts. Bounded before anything is read; one output per entry.
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vEntries.clear(); })),
+                      "bad-deposit-discharge-count");
+    BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) {
+                          d.vEntries.assign(MAX_DEPOSIT_DISCHARGE_ENTRIES + 1, d.vEntries[0]); })),
+                      "bad-deposit-discharge-count");
+    {
+        CMutableTransaction m = Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vEntries.push_back(d.vEntries[0]); });
+        BOOST_CHECK_EQUAL(shape(m), "bad-deposit-discharge-vout");   // two entries, one output
+        m.vout.push_back(m.vout[0]);
+        BOOST_CHECK_EQUAL(shape(m), "OK");
+        BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(m, [](DepositDischarge& d) { d.vEntries[1].vchPreAuthSig.clear(); })),
+                          "bad-deposit-discharge-fields");
     }
 }
 
@@ -1547,6 +1690,573 @@ BOOST_AUTO_TEST_CASE(s1x_54_a_deposit_protest_signature_protests_only_its_own_re
     const std::string r = run(mtxR2);
     BOOST_CHECK_MESSAGE(r != "OK", "S1X-54: K's protest signature for receipt R1, re-funded on R2 (same terms and tag), "
                                    "was accepted: a protest K never made");
+}
+
+// D-2026-12-18-1: one DISCHARGE pays several demanded receipts (a house can change its state once a block, while savers
+// can demand any number at once). Entry i is the i-th receipt input and is paid at vout[i], to its own holder's payout,
+// at its own floor; each protested receipt takes one off the count. The input layer pins each receipt to its entry's key.
+namespace {
+struct BatchReceipt {
+    const DemandScene& sc;
+    COutPoint out;
+    uint256 id;
+    BatchReceipt(const DemandScene& scIn, const COutPoint& o) : sc(scIn), out(o)
+    {
+        DepositDemand d;
+        d.nHouseID = sc.H; d.nPrincipal = sc.P; d.nRateBps = sc.R; d.nMaturityHeight = sc.MAT; d.nOriginationHeight = sc.ORIG;
+        d.vchPayoutScript = sc.payout;
+        id = DepositDemandId(out, d);
+    }
+    DepositDischargeEntry Entry() const
+    {
+        DepositDischargeEntry e;
+        e.vchHolderPubKey = sc.pub;
+        e.vchPayoutScript = sc.payout;
+        BOOST_REQUIRE(sc.key.Sign(DepositPreAuthSigHash(sc.H, sc.P, sc.R, sc.MAT, sc.ORIG, sc.payout, id), e.vchPreAuthSig));
+        return e;
+    }
+    Coin Receipt(uint32_t nTag) const
+    {
+        Coin c(CTxOut(DEPOSIT_DUST_VALUE, NoteDemandCustodyScript(sc.pub, id)), 60, false, false, false, uint256());
+        c.SetDeposit(sc.H, sc.P, sc.R, sc.MAT, sc.ORIG);
+        c.nDemandHeight = nTag;
+        return c;
+    }
+};
+CMutableTransaction MakeBatchDischargeTx(const std::vector<DepositDischargeEntry>& vEntries, const std::vector<COutPoint>& vIn,
+                                         const std::vector<CTxOut>& vOut, uint32_t nHouseID, uint32_t nPrevProtestOpen)
+{
+    DepositDischarge dc;
+    dc.nHouseID = nHouseID;
+    dc.vEntries = vEntries;
+    dc.nPrevProtestOpen = nPrevProtestOpen;
+    CMutableTransaction mtx; mtx.nVersion = TRANSACTION_DEPOSIT_VERSION; mtx.nDepositOp = DEPOSIT_OP_DISCHARGE;
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << dc;
+    mtx.vchDepositPayload = std::vector<unsigned char>(ss.begin(), ss.end());
+    for (const COutPoint& o : vIn) mtx.vin.push_back(CTxIn(o));
+    mtx.vin.push_back(CTxIn(COutPoint(uint256S("ff"), 0)));   // the payer's funding
+    mtx.vout = vOut;
+    return mtx;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(nt1_1_deposit_discharge_pays_a_batch_each_at_its_own_output)
+{
+    const DemandScene sa, sb;   // two savers (two keys), the same terms
+    const BatchReceipt a(sa, COutPoint(uint256S("bc01"), 0)), b(sb, COutPoint(uint256S("bc02"), 0));
+    const uint32_t nTag = 1000 | NOTE_DEMAND_PREAUTH_BIT;
+    const Coin rA = a.Receipt(nTag), rB = b.Receipt(nTag | NOTE_DEMAND_PROTESTED_BIT);   // b's is protested
+    CHouse house = MakeOpenDepositHouse(sa.H);
+    house.nDepositUnits = 2 * sa.P;
+    house.SetDepositWtMaturity((unsigned __int128)2 * sa.P * sa.MAT);
+    house.nProtestOpen = 1; house.nProtestHeight = 1090;
+    const int nAt = 1100;
+    const CAmount due = (CAmount)sa.P + DepositMaturityInterest(sa.P, (uint32_t)nAt - sa.ORIG, sa.R);
+    const CScript payA(sa.payout.begin(), sa.payout.end()), payB(sb.payout.begin(), sb.payout.end());
+    auto run = [&](const CMutableTransaction& mtx, CHouse* pOut = nullptr) {
+        auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
+        auto fnGetCoin = [&](const COutPoint& o, Coin& c) {
+            if (o == a.out) { c = rA; return true; }
+            if (o == b.out) { c = rB; return true; }
+            return false;
+        };
+        CValidationState state; CHouse houseOut; bool fChanged = false;
+        const bool f = CheckDepositOperation(CTransaction(mtx), state, nAt, fnGetHouse, fnGetCoin, houseOut, fChanged);
+        if (pOut) *pOut = houseOut;
+        return f ? std::string("OK") : state.GetRejectReason();
+    };
+    const std::vector<DepositDischargeEntry> vAB{a.Entry(), b.Entry()};
+    {
+        CHouse out;
+        BOOST_CHECK_EQUAL(run(MakeBatchDischargeTx(vAB, {a.out, b.out}, {CTxOut(due, payA), CTxOut(due, payB)}, sa.H, 1), &out),
+                          "OK");
+        BOOST_CHECK_EQUAL(out.nDepositUnits, 0U);
+        BOOST_CHECK(out.DepositWtMaturity() == 0);
+        BOOST_CHECK_EQUAL(out.nProtestOpen, 0U);   // the protested one paid
+    }
+    // One short and the other far over: no output meets another entry's floor.
+    BOOST_CHECK_EQUAL(run(MakeBatchDischargeTx(vAB, {a.out, b.out}, {CTxOut(due + 1000000, payA), CTxOut(due - 1, payB)}, sa.H, 1)),
+                      "bad-deposit-discharge-underpaid");
+    // The outputs in the other order: each entry is paid at its own position.
+    BOOST_CHECK_EQUAL(run(MakeBatchDischargeTx(vAB, {a.out, b.out}, {CTxOut(due, payB), CTxOut(due, payA)}, sa.H, 1)),
+                      "bad-deposit-discharge-underpaid");
+    // The entries in the other order from the receipts: each is checked against its own position's receipt.
+    BOOST_CHECK_EQUAL(run(MakeBatchDischargeTx({b.Entry(), a.Entry()}, {a.out, b.out}, {CTxOut(due, payB), CTxOut(due, payA)},
+                                               sa.H, 1)),
+                      "bad-deposit-discharge-preauth-sig");
+    // One receipt per entry, no more and no fewer.
+    BOOST_CHECK_EQUAL(run(MakeBatchDischargeTx(vAB, {a.out}, {CTxOut(due, payA), CTxOut(due, payB)}, sa.H, 1)),
+                      "bad-deposit-discharge-no-receipt");
+
+    // The input layer: entry i's key pins the i-th receipt.
+    auto inputs = [&](const CMutableTransaction& mtx) {
+        CCoinsView base; CCoinsViewCache cache(&base);
+        cache.AddCoin(a.out, Coin(rA), false);
+        cache.AddCoin(b.out, Coin(rB), false);
+        cache.AddCoin(COutPoint(uint256S("ff"), 0),
+                      Coin(CTxOut(10 * COIN, DepositScriptForPubKey(FreshPubKey())), 60, false, false, false, uint256()), false);
+        CValidationState state; CAmount fee = 0;
+        if (Consensus::CheckTxInputs(CTransaction(mtx), state, cache, 2000, fee))
+            return std::string("OK");
+        return state.GetRejectReason();
+    };
+    BOOST_CHECK_EQUAL(inputs(MakeBatchDischargeTx(vAB, {a.out, b.out}, {CTxOut(due, payA), CTxOut(due, payB)}, sa.H, 1)), "OK");
+    BOOST_CHECK_EQUAL(inputs(MakeBatchDischargeTx(vAB, {b.out, a.out}, {CTxOut(due, payA), CTxOut(due, payB)}, sa.H, 1)),
+                      "bad-deposit-input-not-holder");
+    BOOST_CHECK_EQUAL(inputs(MakeBatchDischargeTx(vAB, {a.out}, {CTxOut(due, payA), CTxOut(due, payB)}, sa.H, 1)),
+                      "bad-deposit-demand-inputs");
+    BOOST_CHECK_EQUAL(inputs(MakeBatchDischargeTx({a.Entry()}, {a.out, b.out}, {CTxOut(due, payA)}, sa.H, 1)),
+                      "bad-deposit-demand-inputs");
+}
+
+// NT2-4 (notes pass 2 #4; fixed 12-18): the deposit DISCHARGE's twin of the note case. CheckTransaction runs the
+// shape check on up to MAX_DEPOSIT_DISCHARGE_ENTRIES entry keys before any input, fee or signature, so they are bytes only
+// there; the contextual check still verifies each entry's signature against its key, which refuses an off-curve key.
+// Fails before the fix: deposit.cpp's entry loop runs IsValidDepositPubKey (IsFullyValid) at shape.
+BOOST_AUTO_TEST_CASE(nt2_4_deposit_discharge_entry_keys_are_bytes_only_at_shape)
+{
+    std::vector<unsigned char> vchOffCurve(CPubKey::COMPRESSED_PUBLIC_KEY_SIZE, 0);   // 0x02 || 5: no point has x = 5
+    vchOffCurve[0] = 0x02;
+    vchOffCurve.back() = 0x05;
+    BOOST_REQUIRE(!CPubKey(vchOffCurve).IsFullyValid());
+
+    auto shape = [](const CMutableTransaction& mtx) {
+        CValidationState state;
+        return CheckDepositTransactionShape(CTransaction(mtx), state) ? std::string("OK") : state.GetRejectReason();
+    };
+    const DemandScene sa, sb;
+    const BatchReceipt a(sa, COutPoint(uint256S("bc11"), 0)), b(sb, COutPoint(uint256S("bc12"), 0));
+    const uint32_t nTag = 1000 | NOTE_DEMAND_PREAUTH_BIT;
+    const Coin rA = a.Receipt(nTag), rB = b.Receipt(nTag | NOTE_DEMAND_PROTESTED_BIT);
+    CHouse house = MakeOpenDepositHouse(sa.H);
+    house.nDepositUnits = 2 * sa.P;
+    house.SetDepositWtMaturity((unsigned __int128)2 * sa.P * sa.MAT);
+    house.nProtestOpen = 1; house.nProtestHeight = 1090;
+    const int nAt = 1100;
+    const CAmount due = (CAmount)sa.P + DepositMaturityInterest(sa.P, (uint32_t)nAt - sa.ORIG, sa.R);
+    const CScript payA(sa.payout.begin(), sa.payout.end()), payB(sb.payout.begin(), sb.payout.end());
+    auto ctx = [&](const CMutableTransaction& mtx) {
+        auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
+        auto fnGetCoin = [&](const COutPoint& o, Coin& c) {
+            if (o == a.out) { c = rA; return true; }
+            if (o == b.out) { c = rB; return true; }
+            return false;
+        };
+        CValidationState state; CHouse houseOut; bool fChanged = false;
+        return CheckDepositOperation(CTransaction(mtx), state, nAt, fnGetHouse, fnGetCoin, houseOut, fChanged)
+            ? std::string("OK") : state.GetRejectReason();
+    };
+    const std::vector<DepositDischargeEntry> vAB{a.Entry(), b.Entry()};
+    const std::vector<CTxOut> vOut{CTxOut(due, payA), CTxOut(due, payB)};
+    const CMutableTransaction good = MakeBatchDischargeTx(vAB, {a.out, b.out}, vOut, sa.H, 1);
+    BOOST_REQUIRE_EQUAL(shape(good), "OK");
+    BOOST_REQUIRE_EQUAL(ctx(good), "OK");
+
+    std::vector<DepositDischargeEntry> vBad = vAB;
+    vBad[0].vchHolderPubKey = vchOffCurve;
+    const CMutableTransaction bad = MakeBatchDischargeTx(vBad, {a.out, b.out}, vOut, sa.H, 1);
+    // Shape: bytes only.
+    BOOST_CHECK_EQUAL(shape(bad), "OK");
+    // Still refused at shape: not 33 bytes, or not a compressed prefix.
+    {
+        std::vector<DepositDischargeEntry> v = vAB;
+        v[0].vchHolderPubKey.resize(CPubKey::COMPRESSED_PUBLIC_KEY_SIZE - 1);
+        BOOST_CHECK_EQUAL(shape(MakeBatchDischargeTx(v, {a.out, b.out}, vOut, sa.H, 1)), "bad-deposit-discharge-fields");
+        v = vAB;
+        v[0].vchHolderPubKey[0] = 0x04;
+        BOOST_CHECK_EQUAL(shape(MakeBatchDischargeTx(v, {a.out, b.out}, vOut, sa.H, 1)), "bad-deposit-discharge-fields");
+    }
+    // Contextual: refused at the entry's signature, the check that parses the point.
+    BOOST_CHECK_EQUAL(ctx(bad), "bad-deposit-discharge-preauth-sig");
+}
+
+
+// NT2-4 (testing's suggestion 12-18): the deposit twin of the full-batch check. MAX_DEPOSIT_DISCHARGE_ENTRIES entries, each
+// naming an off-curve key, pass CheckTransaction: no context-free step parses an entry key. Prints the median time.
+BOOST_AUTO_TEST_CASE(nt2_4_deposit_full_batch_of_off_curve_keys_passes_checktransaction)
+{
+    std::vector<unsigned char> vchOffCurve(CPubKey::COMPRESSED_PUBLIC_KEY_SIZE, 0);   // 0x02 || 5: no point has x = 5
+    vchOffCurve[0] = 0x02;
+    vchOffCurve.back() = 0x05;
+    BOOST_REQUIRE(!CPubKey(vchOffCurve).IsFullyValid());
+    const CScript payout = GetScriptForDestination(CKeyID(uint160(std::vector<unsigned char>(20, 0x11))));
+    std::vector<DepositDischargeEntry> vEntries;
+    std::vector<CTxOut> vOut;
+    for (size_t i = 0; i < MAX_DEPOSIT_DISCHARGE_ENTRIES; i++) {
+        DepositDischargeEntry e;
+        e.vchHolderPubKey = vchOffCurve;
+        e.vchPayoutScript.assign(payout.begin(), payout.end());
+        e.vchPreAuthSig.assign(71, 0x30);
+        vEntries.push_back(e);
+        vOut.push_back(CTxOut(1000, payout));
+    }
+    const CTransaction tx(MakeBatchDischargeTx(vEntries, {}, vOut, 1, 0));
+    std::vector<int64_t> vT;
+    std::string strReason;
+    for (int i = 0; i < 9; i++) {
+        CValidationState state;
+        const int64_t t0 = GetTimeMicros();
+        const bool fOk = CheckTransaction(tx, state);
+        vT.push_back(GetTimeMicros() - t0);
+        strReason = fOk ? "passes" : state.GetRejectReason();
+    }
+    std::sort(vT.begin(), vT.end());
+    BOOST_TEST_MESSAGE(strprintf("NT2-4 deposit discharge: CheckTransaction on %u off-curve entry keys (%u bytes, %s): median %d us",
+                                 (unsigned)MAX_DEPOSIT_DISCHARGE_ENTRIES,
+                                 (unsigned)::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION), strReason, vT[vT.size() / 2]));
+    BOOST_CHECK_EQUAL(strReason, "passes");
+}
+
+// ===========================================================================
+// testing (2026-12-20): BL1-9 (bills pass 1 #9; security 12-19: Medium; fixed 12-20). Michael 12-20, testing
+// session, "yes" to security's question "Should a Stressed house's deposit payouts pay the same spread into the pot as
+// its note payouts?" (gateway docs/testing/ultra/claude-max-bills-run1-triage-2026-12-19.md, last section). The rule as
+// security drafted it 12-20: at an effectively Stressed house each DEPOSIT_OP_DISCHARGE entry owes the note curve
+// (GoldBrassageAmounts) on its principal plus interest, at its own price; the sum goes into the house's escrow, and each
+// holder's floor falls by its own entry's spread. Today the discharge checks only principal plus interest
+// (validation_deposit.cpp:455-463), so a Stressed house below the till floor pays a matured receipt out whole while its
+// noteholders pay up to 4% (S1X-31's harm by another op).
+// The layout and the reasons are freebankd's plan of 12-20 (security's review pending), mirroring the note discharge: a
+// uint8_t fBrassage after nRateNamed; with it, the escrow at vout[1], entry 0 at vout[0] and entry k >= 1 at vout[k+1]
+// (NoteDischargePayoutVout); entry floor MgToSats(P + I - S, price); the escrow at least the sum of MgToSats(S, price).
+//  - Stressed, thin till: the holder paid in full, no spread: bad-deposit-discharge-brassage-missing. FAILS on master
+//    f6cd6275 (accepted), as does the batch of two.
+//  - Stressed, thin till: the holder paid its floor less the spread, the escrow paid the spread: accepted, and the same
+//    for a batch of two with the sum. FAIL on master, which reads the flag's byte as a house key (-house-key).
+//  - The pot a sat short: -brassage-short; the holder a sat short: -underpaid; the flag where nothing is owed:
+//    -brassage-unexpected. On master all three are -house-key, as above.
+//  - Controls, before and after the fix: the same full payment is accepted at Open, and at a Stressed house whose till
+//    is at or above the 2% floor (no spread owed; refusing every Stressed discharge is no fix: a protested receipt could
+//    then never be cured). A house with no notes out owes no spread either (GoldBrassageAmounts), so the Stressed cases
+//    in deposit_discharge_gate and nt1_1 keep their full payments.
+// ===========================================================================
+namespace {
+// The thin-till house of S1X-65 (note_tests), with deposits: 10 M mg of notes out against a 1,000-sat till.
+CHouse MakeBl19House(uint32_t nHouseID, uint64_t nDepositUnits, unsigned __int128 nWtMaturity, bool fStressed,
+                     CAmount amountTill)
+{
+    CHouse h = MakeOpenDepositHouse(nHouseID);
+    h.nDenomMgGold = 1000;
+    h.nMintedUnits = 10000000;
+    h.nLastAttestHeight = 1090;
+    h.amountLastAttestReserves = amountTill;
+    h.nDepositUnits = nDepositUnits;
+    h.SetDepositWtMaturity(nWtMaturity);
+    if (fStressed) {   // an unpaid protest a few blocks ago: Stressed, its cure running
+        h.nProtestOpen = 1;
+        h.nProtestHeight = 1095;
+        h.nProtestDemandHeight = 1050;
+    }
+    return h;
+}
+// DepositDischarge::fBrassage (uint8_t, serialized after nRateNamed, before vchHousePubKey and vchHouseSig), set.
+void WithBrassageFlag(CMutableTransaction& mtx)
+{
+    DepositDischarge dc;
+    BOOST_REQUIRE(DecodeDepositPayload(mtx.vchDepositPayload, dc));
+    dc.fBrassage = 1;
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << dc;
+    mtx.vchDepositPayload.assign(ss.begin(), ss.end());
+}
+// The spread to the house's escrow at vout[1] (the entries after the first move up one), flagged.
+void SpreadOut(CMutableTransaction& mtx, const CHouse& h, CAmount amountSpread)
+{
+    mtx.vout.insert(mtx.vout.begin() + 1, CTxOut(amountSpread, HouseEscrowScript(h.houseID)));
+    WithBrassageFlag(mtx);
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(bl1_9_deposit_discharge_at_a_stressed_house_pays_the_note_spread)
+{
+    // At 1000 sats per gram (the unit tests' rate) a mg is a sat, so no rounding choice changes the amounts below.
+    BOOST_REQUIRE_EQUAL(g_nHouseRateTestOverride, 1000U);
+    const DemandScene sc;
+    const int nAt = 1100;
+    const uint64_t nDueMg = sc.P + DepositMaturityInterest(sc.P, (uint32_t)nAt - sc.ORIG, sc.R);
+    const CAmount due = (CAmount)nDueMg;
+    const std::vector<unsigned char> preauth = sc.PreAuth(sc.payout);
+    const CScript scriptPay(sc.payout.begin(), sc.payout.end());
+    const Coin demanded = sc.Receipt(1000 | NOTE_DEMAND_PREAUTH_BIT);   // demanded, not protested
+    const unsigned __int128 nWt = (unsigned __int128)sc.P * sc.MAT;
+
+    const CHouse hOpen = MakeBl19House(sc.H, sc.P, nWt, false, 1000);
+    const CHouse hStressed = MakeBl19House(sc.H, sc.P, nWt, true, 1000);
+    const CHouse hStressedRich = MakeBl19House(sc.H, sc.P, nWt, true, 10000000);   // till 100% of the notes
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(hOpen, nAt), HOUSE_STATUS_OPEN);
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(hStressed, nAt), HOUSE_STATUS_STRESSED);
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(hStressedRich, nAt), HOUSE_STATUS_STRESSED);
+    const CAmount spread = GoldBrassageAmount(hStressed, nAt, nDueMg);
+    BOOST_REQUIRE_MESSAGE(spread > 1, "BL1-9 setup: the Stressed thin-till house owes no spread");
+    BOOST_REQUIRE_MESSAGE(spread < due, "BL1-9 setup: the spread is not below the payout");
+    BOOST_REQUIRE_EQUAL(GoldBrassageAmount(hStressedRich, nAt, nDueMg), 0);
+    BOOST_REQUIRE_EQUAL(GoldBrassageAmount(hOpen, nAt, nDueMg), 0);
+
+    // Controls: in full at Open, and at Stressed with the till at or above the floor.
+    BOOST_CHECK_EQUAL(RunDeposit(MakeDischargeTx(sc, hOpen, due, preauth, scriptPay), nAt, hOpen, demanded), "OK");
+    BOOST_CHECK_EQUAL(RunDeposit(MakeDischargeTx(sc, hStressedRich, due, preauth, scriptPay), nAt, hStressedRich, demanded),
+                      "OK");
+
+    // The holder paid in full at the Stressed thin-till house, nothing to the pot: the spread waived.
+    BOOST_CHECK_EQUAL(RunDeposit(MakeDischargeTx(sc, hStressed, due, preauth, scriptPay), nAt, hStressed, demanded),
+                      "bad-deposit-discharge-brassage-missing");
+    // The holder bears the spread, and the pot gets it.
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, hStressed, due - spread, preauth, scriptPay);
+        SpreadOut(m, hStressed, spread);
+        CHouse out;
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, hStressed, demanded, &out), "OK");
+        BOOST_CHECK_EQUAL(out.nDepositUnits, 0U);
+    }
+    // Not a sat less to either.
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, hStressed, due - spread, preauth, scriptPay);
+        SpreadOut(m, hStressed, spread - 1);
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, hStressed, demanded), "bad-deposit-discharge-brassage-short");
+    }
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, hStressed, due - spread - 1, preauth, scriptPay);
+        SpreadOut(m, hStressed, spread);
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, hStressed, demanded), "bad-deposit-discharge-underpaid");
+    }
+    // Where nothing is owed, no spread is taken: the flag and an escrow output are refused at Open and at the rich house.
+    for (const CHouse* ph : {&hOpen, &hStressedRich}) {
+        CMutableTransaction m = MakeDischargeTx(sc, *ph, due, preauth, scriptPay);
+        SpreadOut(m, *ph, spread);
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, *ph, demanded), "bad-deposit-discharge-brassage-unexpected");
+    }
+
+    // A batch of two (D-2026-12-18-1): each entry bears its own spread, the pot carries the sum.
+    {
+        const DemandScene sb;   // a second saver, the same terms
+        const BatchReceipt a(sc, COutPoint(uint256S("b19a"), 0)), b(sb, COutPoint(uint256S("b19b"), 0));
+        const Coin rA = a.Receipt(1000 | NOTE_DEMAND_PREAUTH_BIT), rB = b.Receipt(1000 | NOTE_DEMAND_PREAUTH_BIT);
+        const CHouse h2 = MakeBl19House(sc.H, 2 * sc.P, 2 * nWt, true, 1000);
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(h2, nAt), HOUSE_STATUS_STRESSED);
+        std::vector<CAmount> vSpread;
+        GoldBrassageAmounts(h2, nAt, std::vector<uint64_t>{nDueMg, nDueMg}, vSpread);
+        BOOST_REQUIRE(vSpread.size() == 2 && vSpread[0] > 0 && vSpread[1] > 0);
+        const CScript payA(sc.payout.begin(), sc.payout.end()), payB(sb.payout.begin(), sb.payout.end());
+        auto run = [&](const CMutableTransaction& mtx) {
+            auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == h2.nHouseID) { out = h2; return true; } return false; };
+            auto fnGetCoin = [&](const COutPoint& o, Coin& c) {
+                if (o == a.out) { c = rA; return true; }
+                if (o == b.out) { c = rB; return true; }
+                return false;
+            };
+            CValidationState state; CHouse houseOut; bool fChanged = false;
+            const bool f = CheckDepositOperation(CTransaction(mtx), state, nAt, fnGetHouse, fnGetCoin, houseOut, fChanged);
+            return f ? std::string("OK") : state.GetRejectReason();
+        };
+        const std::vector<DepositDischargeEntry> vAB{a.Entry(), b.Entry()};
+        BOOST_CHECK_EQUAL(run(MakeBatchDischargeTx(vAB, {a.out, b.out}, {CTxOut(due, payA), CTxOut(due, payB)}, sc.H, 1)),
+                          "bad-deposit-discharge-brassage-missing");
+        auto batch = [&](CAmount amountPot) {
+            CMutableTransaction m = MakeBatchDischargeTx(vAB, {a.out, b.out},
+                                                         {CTxOut(due - vSpread[0], payA), CTxOut(due - vSpread[1], payB)}, sc.H, 1);
+            SpreadOut(m, h2, amountPot);   // vout = {A, the pot, B}
+            return m;
+        };
+        BOOST_CHECK_EQUAL(run(batch(vSpread[0] + vSpread[1])), "OK");
+        BOOST_CHECK_EQUAL(run(batch(vSpread[0] + vSpread[1] - 1)), "bad-deposit-discharge-brassage-short");
+    }
+}
+
+// BL1-9, the rounding (security 12-20). Below 1,000 sats per gram, a 1-mg spread is worth less than a sat. The payer's
+// side rounds up (MgToSats), so the pot still gets a sat, and a 0-sat pot is refused as the note's is (an escrow output
+// carries value: D-2026-12-02-1/-2). At 500 sats per gram, a 20-mg receipt at the thin-till Stressed house owes 1 mg (4%,
+// rounded up). The holder gets MgToSats(due - 1 mg).
+//  - The pot at 0 sats: refused (on master too: -house-key, as above).
+//  - The pot at 1 sat: accepted. FAILS on master (-house-key).
+namespace {
+struct Bl19RateOverride {
+    const uint64_t nPrev;
+    explicit Bl19RateOverride(uint64_t n) : nPrev(g_nHouseRateTestOverride) { g_nHouseRateTestOverride = n; }
+    ~Bl19RateOverride() { g_nHouseRateTestOverride = nPrev; }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(bl1_9_a_spread_under_a_sat_still_pays_the_pot_a_sat)
+{
+    BOOST_REQUIRE_EQUAL(g_nHouseRateTestOverride, 1000U);
+    const Bl19RateOverride rate(500);   // restored on any exit
+    DemandScene sc;
+    sc.P = 20;
+    const int nAt = 1100;
+    const uint64_t nDueMg = sc.P + DepositMaturityInterest(sc.P, (uint32_t)nAt - sc.ORIG, sc.R);
+    const CHouse h = MakeBl19House(sc.H, sc.P, (unsigned __int128)sc.P * sc.MAT, true, 1000);
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(h, nAt), HOUSE_STATUS_STRESSED);
+    BOOST_REQUIRE_EQUAL(GoldBrassageAmount(h, nAt, nDueMg), 1);
+    const CAmount amountHolder = MgToSats(nDueMg - 1, 500);
+    const std::vector<unsigned char> preauth = sc.PreAuth(sc.payout);
+    const CScript scriptPay(sc.payout.begin(), sc.payout.end());
+    const Coin demanded = sc.Receipt(1000 | NOTE_DEMAND_PREAUTH_BIT);
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, h, amountHolder, preauth, scriptPay);
+        SpreadOut(m, h, 0);
+        BOOST_CHECK_MESSAGE(RunDeposit(m, nAt, h, demanded) != "OK",
+                            "BL1-9: a 1-mg spread at 500 sats per gram went to the pot as a 0-sat output and was accepted");
+    }
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, h, amountHolder, preauth, scriptPay);
+        SpreadOut(m, h, 1);
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, h, demanded), "OK");
+    }
+}
+
+// The spread's layout around the BL1-9 rule (D-2026-12-20-1; fbd, with security's review points): the tagger marks
+// vout[1] as escrow only when the payload says the spread is there, so without the flag a batch's vout[1] (entry 1's
+// payout) stays the holder's coin; the flag is one encoding and needs its output; vout[1] must be the house's escrow
+// script; and no other output may carry it.
+BOOST_AUTO_TEST_CASE(bl1_9_spread_layout_tags_and_refusals)
+{
+    BOOST_REQUIRE_EQUAL(g_nHouseRateTestOverride, 1000U);
+    const DemandScene sc, sb;
+    const int nAt = 1100;
+    const uint64_t nDueMg = sc.P + DepositMaturityInterest(sc.P, (uint32_t)nAt - sc.ORIG, sc.R);
+    const CAmount due = (CAmount)nDueMg;
+    const unsigned __int128 nWt = (unsigned __int128)sc.P * sc.MAT;
+    const BatchReceipt a(sc, COutPoint(uint256S("b19c"), 0)), b(sb, COutPoint(uint256S("b19d"), 0));
+    const std::vector<DepositDischargeEntry> vAB{a.Entry(), b.Entry()};
+    const CScript payA(sc.payout.begin(), sc.payout.end()), payB(sb.payout.begin(), sb.payout.end());
+
+    // Tags. Unflagged, two entries: vout[1] is B's payout, untagged (connected and in the mempool).
+    {
+        const std::vector<CTxOut> vOut{CTxOut(due, payA), CTxOut(due, payB)};
+        const CTransaction tx(MakeBatchDischargeTx(vAB, {a.out, b.out}, vOut, sc.H, 0));
+        for (uint32_t n = 0; n < tx.vout.size(); n++) {
+            for (bool fConnected : {true, false}) {
+                Coin c(tx.vout[n], nAt, false, false, false, uint256());
+                ApplyDepositCoinTags(tx, n, c, fConnected, nAt);
+                BOOST_CHECK_MESSAGE(!c.fHouseEscrow && !c.fDeposit, strprintf("unflagged vout[%u] tagged", n));
+            }
+        }
+    }
+    // Flagged: vout[1] is the escrow (the house's id once connected), the payouts at vout[0] and vout[2] untagged.
+    const CHouse h2 = MakeBl19House(sc.H, 2 * sc.P, 2 * nWt, true, 1000);
+    {
+        const std::vector<CTxOut> vOut{CTxOut(due, payA), CTxOut(due, payB)};
+        CMutableTransaction m = MakeBatchDischargeTx(vAB, {a.out, b.out}, vOut, sc.H, 1);
+        SpreadOut(m, h2, 500);
+        const CTransaction tx(m);
+        BOOST_REQUIRE(tx.vout.size() == 3 && tx.vout[1].scriptPubKey == HouseEscrowScript(h2.houseID));
+        for (uint32_t n = 0; n < tx.vout.size(); n++) {
+            Coin cConn(tx.vout[n], nAt, false, false, false, uint256()), cPool = cConn;
+            ApplyDepositCoinTags(tx, n, cConn, true, nAt);
+            ApplyDepositCoinTags(tx, n, cPool, false, 0);
+            BOOST_CHECK_EQUAL(cConn.fHouseEscrow, n == 1);
+            BOOST_CHECK_EQUAL(cPool.fHouseEscrow, n == 1);
+            BOOST_CHECK(!cConn.fDeposit && !cPool.fDeposit);
+            if (n == 1)
+                BOOST_CHECK_EQUAL(cConn.nHouseID, sc.H);
+        }
+        BOOST_CHECK_EQUAL(DepositDischargePayoutVout(0, true), 0U);
+        BOOST_CHECK_EQUAL(DepositDischargePayoutVout(1, true), 2U);
+        BOOST_CHECK_EQUAL(DepositDischargePayoutVout(1, false), 1U);
+    }
+
+    // Shape: the flag is 0 or 1, and with it the escrow output is one more than the entries.
+    {
+        CValidationState state;
+        const std::vector<CTxOut> vOut{CTxOut(due, payA), CTxOut(due, payB)};
+        CMutableTransaction m = MakeBatchDischargeTx(vAB, {a.out, b.out}, vOut, sc.H, 1);
+        BOOST_CHECK(CheckDepositTransactionShape(CTransaction(m), state));
+        WithBrassageFlag(m);   // flagged, two outputs for two entries and the escrow
+        BOOST_CHECK(!CheckDepositTransactionShape(CTransaction(m), state));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-deposit-discharge-vout");
+        DepositDischarge dc;
+        BOOST_REQUIRE(DecodeDepositPayload(m.vchDepositPayload, dc));
+        dc.fBrassage = 2;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << dc;
+        m.vchDepositPayload.assign(ss.begin(), ss.end());
+        m.vout.push_back(CTxOut(500, HouseEscrowScript(h2.houseID)));
+        CValidationState state2;
+        BOOST_CHECK(!CheckDepositTransactionShape(CTransaction(m), state2));
+        BOOST_CHECK_EQUAL(state2.GetRejectReason(), "bad-deposit-discharge-brassage-flag");
+    }
+
+    // The single-receipt scene for the contextual refusals.
+    const std::vector<unsigned char> preauth = sc.PreAuth(sc.payout);
+    const CScript scriptPay(sc.payout.begin(), sc.payout.end());
+    const Coin demanded = sc.Receipt(1000 | NOTE_DEMAND_PREAUTH_BIT);
+    const CHouse hOpen = MakeBl19House(sc.H, sc.P, nWt, false, 1000);
+    const CHouse hStressed = MakeBl19House(sc.H, sc.P, nWt, true, 1000);
+    const CAmount spread = GoldBrassageAmount(hStressed, nAt, nDueMg);
+    BOOST_REQUIRE(spread > 0 && spread < due);
+    // Flagged, but vout[1] pays somewhere else: refused, whatever it carries.
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, hStressed, due - spread, preauth, scriptPay);
+        SpreadOut(m, hStressed, spread);
+        m.vout[1].scriptPubKey = scriptPay;
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, hStressed, demanded), "bad-deposit-discharge-brassage-script");
+    }
+    // A second escrow-script output beside the spread: refused (only vout[1] is tagged).
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, hStressed, due - spread, preauth, scriptPay);
+        SpreadOut(m, hStressed, spread);
+        m.vout.push_back(CTxOut(1000, HouseEscrowScript(hStressed.houseID)));
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, hStressed, demanded), "bad-deposit-discharge-stray-escrow");
+    }
+    // At an Open house, unflagged, an escrow-script output anywhere: refused.
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, hOpen, due, preauth, scriptPay);
+        m.vout.push_back(CTxOut(1000, HouseEscrowScript(hOpen.houseID)));
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, hOpen, demanded), "bad-deposit-discharge-stray-escrow");
+    }
+    // A 0-sat pot: an owed spread is at least a sat (MgToSats rounds up), so it is short.
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, hStressed, due - spread, preauth, scriptPay);
+        SpreadOut(m, hStressed, 0);
+        BOOST_CHECK_EQUAL(RunDeposit(m, nAt, hStressed, demanded), "bad-deposit-discharge-brassage-short");
+    }
+    // The spread joins the pot: the escrow output is listed on the house.
+    {
+        CMutableTransaction m = MakeDischargeTx(sc, hStressed, due - spread, preauth, scriptPay);
+        SpreadOut(m, hStressed, spread);
+        CHouse out;
+        BOOST_REQUIRE_EQUAL(RunDeposit(m, nAt, hStressed, demanded, &out), "OK");
+        BOOST_CHECK(out.EscrowListed(HOUSE_ESCROW_LIST_CHANGE, COutPoint(CTransaction(m).GetHash(), 1)));
+    }
+}
+
+// BL1-9 (security's review point): a full batch still relays with the spread. MAX_DEPOSIT_DISCHARGE_ENTRIES typical
+// entries (a 33-byte key, a P2PKH payout, a 72-byte pre-auth), each custody input empty-scripted, the escrow output at
+// vout[1], the house's authorisation, one funding input and a change output stay within MAX_STANDARD_TX_WEIGHT.
+BOOST_AUTO_TEST_CASE(bl1_9_full_deposit_batch_with_the_spread_fits_standard_weight)
+{
+    const CScript payout = GetScriptForDestination(CKeyID(uint160(std::vector<unsigned char>(20, 0x11))));
+    std::vector<DepositDischargeEntry> vEntries;
+    std::vector<COutPoint> vIn;
+    std::vector<CTxOut> vOut;
+    for (size_t i = 0; i < MAX_DEPOSIT_DISCHARGE_ENTRIES; i++) {
+        DepositDischargeEntry e;
+        e.vchHolderPubKey.assign(CPubKey::COMPRESSED_PUBLIC_KEY_SIZE, 0x02);
+        e.vchPayoutScript.assign(payout.begin(), payout.end());
+        e.vchPreAuthSig.assign(72, 0x30);
+        vEntries.push_back(e);
+        vIn.push_back(COutPoint(uint256S(strprintf("%x", i + 1)), 0));
+        vOut.push_back(CTxOut(1000000, payout));
+    }
+    const CHouse h = MakeOpenDepositHouse(1);
+    CMutableTransaction m = MakeBatchDischargeTx(vEntries, vIn, vOut, 1, 0);
+    DepositDischarge dc;
+    BOOST_REQUIRE(DecodeDepositPayload(m.vchDepositPayload, dc));
+    dc.fBrassage = 1;
+    dc.nRateNamed = 1000;
+    dc.vchHousePubKey.assign(CPubKey::COMPRESSED_PUBLIC_KEY_SIZE, 0x02);
+    dc.vchHouseSig.assign(72, 0x30);
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << dc;
+    m.vchDepositPayload.assign(ss.begin(), ss.end());
+    m.vout.insert(m.vout.begin() + 1, CTxOut(40000, HouseEscrowScript(h.houseID)));
+    m.vin.back().scriptSig = CScript() << std::vector<unsigned char>(72, 0x30) << std::vector<unsigned char>(33, 0x02);
+    m.vout.push_back(CTxOut(COIN, payout));   // change
+    const CTransaction tx(m);
+    CValidationState state;
+    BOOST_REQUIRE_MESSAGE(CheckDepositTransactionShape(tx, state), state.GetRejectReason());
+    const int64_t nWeight = GetTransactionWeight(tx);
+    BOOST_TEST_MESSAGE(strprintf("BL1-9: a full deposit discharge with the spread weighs %d WU (standard %u)", nWeight,
+                                 MAX_STANDARD_TX_WEIGHT));
+    BOOST_CHECK_LE(nWeight, (int64_t)MAX_STANDARD_TX_WEIGHT);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -16,6 +16,7 @@
 #include <consensus/validation.h>
 #include <creditbind.h>
 #include <key.h>
+#include <policy/policy.h>   // AreFreeBankOutputsStandard, GetDustThreshold (MP1-12)
 #include <script/standard.h>
 #include <streams.h>
 #include <arith_uint256.h>
@@ -456,6 +457,36 @@ BOOST_AUTO_TEST_CASE(issued_coin_tags_from_the_annex)
     Coin back;
     ss >> back;
     BOOST_CHECK(back.fIssued && back.assetID == token && back.nIssuedUnits == 9u && back.nIssuedFrozen == 4u);
+}
+
+// MP1-12 (security 12-07): consensus never fixes an issued-token output's value (ISSUED_COIN_VALUE is the wallet's), so
+// the policy dust rule applies to it like any plain output. Before the fix the issued tag exempted it.
+BOOST_AUTO_TEST_CASE(mp1_12_issued_outputs_meet_the_dust_rule)
+{
+    const uint256 token = uint256S("aa");
+    CKey k;
+    k.MakeNewKey(true);
+    const CScript p2pkh = GetScriptForDestination(k.GetPubKey().GetID());
+    CMutableTransaction mtx = TokenTx(ISSUED_OP_TRANSFER, 1, 1);
+    mtx.vIssuedOut = {Out(0, token, 9)};
+    const CAmount nDust = GetDustThreshold(CTxOut(0, p2pkh), ::dustRelayFee);
+    BOOST_REQUIRE(nDust > 1 && ISSUED_COIN_VALUE >= nDust);   // the wallet's value meets the rule
+    mtx.vout[0] = CTxOut(nDust - 1, p2pkh);
+    {
+        const CTransaction tx(mtx);
+        Coin c(tx.vout[0], 7, false, false, false, uint256());
+        ApplyIssuedCoinTags(tx, 0, c);
+        BOOST_REQUIRE(c.fIssued);   // the output carries the issued tag, as connect gives it
+    }
+    std::string reason;
+    BOOST_CHECK(!AreFreeBankOutputsStandard(CTransaction(mtx), reason));
+    BOOST_CHECK_EQUAL(reason, "dust");
+    mtx.vout[0].nValue = nDust;
+    reason.clear();
+    BOOST_CHECK_MESSAGE(AreFreeBankOutputsStandard(CTransaction(mtx), reason), "at the dust threshold: " + reason);
+    mtx.vout[0].nValue = ISSUED_COIN_VALUE;
+    reason.clear();
+    BOOST_CHECK_MESSAGE(AreFreeBankOutputsStandard(CTransaction(mtx), reason), "at the wallet's value: " + reason);
 }
 
 BOOST_AUTO_TEST_CASE(issued_token_pool_create_and_swap)

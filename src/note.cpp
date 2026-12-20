@@ -118,6 +118,12 @@ uint256 NoteRedeemSigHash(const CTransaction& tx)
     return CreditTxSigHash(tx, "FreeBankNote/redeem");
 }
 
+uint256 NoteDischargeHouseSigHash(const CTransaction& tx, const uint256& houseID)
+{
+    // The whole transaction except the signatures (issued.h CreditTxSigHash), for this house.
+    return CreditTxSigHash(tx, "FreeBankNote/discharge-house", houseID);
+}
+
 uint256 NoteClaimSigHash(const CTransaction& tx)
 {
     // The whole transaction except the signatures (issued.h CreditTxSigHash).
@@ -627,7 +633,9 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
     // 100 outputs x u64 + M approver sigs + (MINT) up to 64 reserve proofs
     // (~145 B each); bounded well above the worst case.
     // A token POST (2,000 entries of up to 42 bytes) and CLAIM (64 tokens) are larger by design.
-    const size_t nMaxPayload = (tx.nNoteOp == NOTE_OP_TOKEN_POST || tx.nNoteOp == NOTE_OP_TOKEN_CLAIM) ? 100000 : 32768;
+    // A REDEEM may be a discharge of up to MAX_NOTE_DISCHARGE_ENTRIES demands (~175 bytes each for the smallest).
+    const size_t nMaxPayload = (tx.nNoteOp == NOTE_OP_TOKEN_POST || tx.nNoteOp == NOTE_OP_TOKEN_CLAIM ||
+                                tx.nNoteOp == NOTE_OP_REDEEM) ? 100000 : 32768;
     if (tx.vchNotePayload.size() > nMaxPayload)
         return state.DoS(100, false, REJECT_INVALID, "bad-note-payload-oversize");
 
@@ -688,41 +696,59 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         if (!DecodeNotePayload(tx.vchNotePayload, redeem))
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-payload");
 
-        // A DISCHARGE carries no fresh holder signature - that is its
-        // entire point - so the holder-sig requirement applies only to the
-        // plain form. The holder KEY is always required: it is what the
-        // pre-auth digest verifies against, and what the burned inputs must
-        // hash to either way.
-        if (!IsValidNotePubKey(redeem.vchHolderPubKey))
-            return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-auth");
-        if (!redeem.fPreAuthDischarge &&
-                (redeem.vchHolderSig.empty() || redeem.vchHolderSig.size() > 80))
-            return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-auth");
         if (redeem.fBrassage > 1)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-flag");
         if (redeem.fPreAuthDischarge > 1)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-flag");
-        // Discharge fields are all-or-nothing, both directions (the pre-authorised
-        // DEMAND's rule, same reasoning): units+script+sig present iff discharging.
-        if (redeem.fPreAuthDischarge) {
-            uint64_t nAuthTotal = 0;
-            if (!SumNoteUnits(redeem.vPreAuthUnits, nAuthTotal))
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-units");
-            if (redeem.vchPayoutScript.empty() || redeem.vchPayoutScript.size() > MAX_NOTE_PAYOUT_SCRIPT)
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-script");
-            if (redeem.vchPreAuthSig.empty() || redeem.vchPreAuthSig.size() > 80)
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-sig");
-            if (!redeem.vchHolderSig.empty())
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-extra-sig");
-        } else if (!redeem.vPreAuthUnits.empty() || !redeem.vchPayoutScript.empty() ||
-                   !redeem.vchPreAuthSig.empty()) {
-            return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-unexpected");
+        if (!redeem.fPreAuthDischarge) {
+            // The plain form: the holder's key and fresh signature; no discharge entries.
+            if (!IsValidNotePubKey(redeem.vchHolderPubKey) ||
+                    redeem.vchHolderSig.empty() || redeem.vchHolderSig.size() > 80)
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-auth");
+            if (!redeem.vDischarge.empty())
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-unexpected");
+            // vout[0] = holder payout; vout[1] = the brassage escrow output when flagged. The spread AMOUNT, the
+            // escrow script and the >= U payout are contextual (they need the house record and the spent inputs'
+            // units).
+            if (tx.vout.empty() || (redeem.fBrassage && tx.vout.size() < 2))
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-vout");
+        } else {
+            // A DISCHARGE carries no holder signature - that is its entire point - and no top-level holder: each
+            // entry names its own. Everything here is a bound on the payload alone, checked before any coin or
+            // record is read: the entry count first, then the ids strictly ascending (no demand twice, and the
+            // input mapping can binary-search them), then each entry's fields. Every entry costs one signature
+            // check at connect, and is held to at least one burned coin and its own payout output there, so each
+            // check carries an entry's bytes plus an input and an output. Each entry key is checked here as bytes only
+            // (up to 400 of them, free to a peer inside CheckTransaction); the point is parsed by the entry's signature
+            // check at connect, and everything before it uses only the key's hash.
+            // The holder fields: both empty, or the house's authorisation (its rate key's bytes and a signature,
+            // checked at connect against the house's key).
+            if (redeem.vchHolderPubKey.empty() != redeem.vchHolderSig.empty() ||
+                    (!redeem.vchHolderPubKey.empty() &&
+                     (!IsNotePubKeyShape(redeem.vchHolderPubKey) || redeem.vchHolderSig.size() > 80)))
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-house-auth");
+            const size_t nEntries = redeem.vDischarge.size();
+            if (nEntries == 0 || nEntries > MAX_NOTE_DISCHARGE_ENTRIES)
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-count");
+            for (size_t i = 1; i < nEntries; i++) {
+                if (!(redeem.vDischarge[i - 1].demandId < redeem.vDischarge[i].demandId))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-order");
+            }
+            for (const NoteDischargeEntry& e : redeem.vDischarge) {
+                if (!IsNotePubKeyShape(e.vchHolderPubKey))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-auth");
+                uint64_t nAuthTotal = 0;
+                if (e.vPreAuthUnits.size() > MAX_NOTE_OUTPUTS || !SumNoteUnits(e.vPreAuthUnits, nAuthTotal))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-units");
+                if (e.vchPayoutScript.empty() || e.vchPayoutScript.size() > MAX_NOTE_PAYOUT_SCRIPT)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-script");
+                if (e.vchPreAuthSig.empty() || e.vchPreAuthSig.size() > 80)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-sig");
+            }
+            // Entry i pays vout[NoteDischargePayoutVout(i)]; the brassage output, when flagged, is vout[1].
+            if (tx.vout.size() < nEntries + (redeem.fBrassage ? 1 : 0))
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-vout");
         }
-        // vout[0] = holder payout; vout[1] = the brassage escrow output when
-        // flagged. The spread AMOUNT, the escrow script and the >= U payout are
-        // contextual (they need the house record and the spent inputs' units).
-        if (tx.vout.empty() || (redeem.fBrassage && tx.vout.size() < 2))
-            return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-vout");
     }
     else if (tx.nNoteOp == NOTE_OP_DEMAND) {
         NoteDemand dem;

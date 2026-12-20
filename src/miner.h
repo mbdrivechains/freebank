@@ -6,6 +6,7 @@
 #ifndef BITCOIN_MINER_H
 #define BITCOIN_MINER_H
 
+#include <consensus/consensus.h>
 #include <primitives/block.h>
 #include <txmempool.h>
 
@@ -130,6 +131,14 @@ static const unsigned int DEFAULT_BMM_BLOCK_MAX_WEIGHT = 300000;
 /** The weight and sigop cost every template reserves for its coinbase before anything else (BlockAssembler::resetBlock) */
 static const uint64_t COINBASE_RESERVED_WEIGHT = 4000;
 static const int64_t COINBASE_RESERVED_SIGOPS_COST = 400;
+/** What the witness commitment GenerateCoinbaseCommitment adds after the fit test may weigh: the output (8 + 1 + 38
+ *  bytes, x4) plus the marker, flag and the coinbase's witness stack (2 + 1 + 1 + 32) */
+static const uint64_t COINBASE_COMMITMENT_MAX_WEIGHT = WITNESS_SCALE_FACTOR * 47 + 36;
+/** The coinbase scriptSig's consensus maximum (bad-cb-length): IncrementExtraNonce writes the height, extra nonce and
+ *  tag after the template is built, so the final fit test books the scriptSig at this size */
+static const unsigned int COINBASE_SCRIPTSIG_MAX_SIZE = 100;
+/** At most this many withdrawal refunds in one block (MP1-3): each adds a payout output to the coinbase */
+static const size_t MAX_BLOCK_REFUNDS = 100;
 /** The outputs a deposit record adds to the coinbase: the payout GetDepositPayoutOutput owes, if any, then the record. */
 std::vector<CTxOut> DepositCoinbaseOutputs(const SidechainDeposit& deposit);
 /** The weight and (legacy, scaled) sigop cost of a set of coinbase outputs, as the builder budgets them. */
@@ -157,6 +166,10 @@ static const uint64_t RATE_PASS_MAX_RESERVED_WEIGHT = 16000;
  *  connected, else hand it back to the keypool. */
 void ReleaseMiningKey();
 
+/** The L1's answers one template build reads (deposits, the bundle mark, unexpected-payout commits): fetched once
+ *  per CreateNewBlock, not on every retry (MP1-6) */
+struct TemplateL1Inputs;
+
 class BlockAssembler
 {
 private:
@@ -182,6 +195,20 @@ private:
     uint64_t nBlockSigOpsCost;
     CAmount nFees;
     CTxMemPool::setEntries inBlock;
+    // The block's transactions alone, without the coinbase reserve, deposits or refund payouts: the final fit test
+    // counts the finished coinbase once, next to these (MP2-16)
+    uint64_t nTxWeight;
+    int64_t nTxSigOpsCost;
+    // The refund payouts the template holds: each refund tx's checked payout (by txid), its withdrawal id, and where
+    // the coinbase pays it (FindFirstInvalidTx strips the payouts of refunds outside a prefix)
+    struct RefundPayout {
+        uint256 id;
+        CTxOut out;
+    };
+    std::map<uint256, RefundPayout> mapRefundPayout;
+    std::map<uint256, bool> mapRefundChecked;   // txid -> payout checked and found (once per template, MP2-27)
+    std::set<uint256> setBlockRefundIDs;
+    std::map<uint256, size_t> mapRefundPayoutVout;
 
     // Chain context for the block
     int nHeight;
@@ -218,7 +245,9 @@ private:
       * transactions. A template that fails TestBlockValidity comes back with
       * fInvalid set and the failure in state, for CreateNewBlock to find and
       * drop the transaction at fault. Caller holds cs_main and mempool.cs. */
-    std::unique_ptr<CBlockTemplate> CreateNewBlockOnce(const CScript& scriptPubKeyIn, const uint256& hashPrevBlock, CAmount* nFeesOut, const uint256& hashMainTip, bool fCheckBMM, bool fNoMempoolTxs, bool& fInvalid, CValidationState& state);
+    std::unique_ptr<CBlockTemplate> CreateNewBlockOnce(const CScript& scriptPubKeyIn, const uint256& hashPrevBlock, CAmount* nFeesOut, const uint256& hashMainTip, bool fCheckBMM, bool fNoMempoolTxs, bool& fInvalid, CValidationState& state, struct TemplateL1Inputs& l1);
+    /** A pooled refund's coinbase payout, checked once per template (VerifyWithdrawalRefundRequest); false if it has none */
+    bool RefundPayoutFor(CTxMemPool::txiter iter, RefundPayout& payout);
 
     // utility functions
     /** Clear the block's state and prepare for assembling a new block */
@@ -326,10 +355,11 @@ bool CreateDepositTx(CMutableTransaction& depositTx);
 // The producer's inclusion log (GOLD_USD_SCOPE.md 7j: the producer shows it uses no discretion) -
 // node-side, not consensus. Each block template this node builds (its height, the pool transactions it carries and the
 // ones it leaves out, logged when that set changes) and each transaction a template had to drop. JSON lines appended to
-// <datadir>/inclusion.log; the last 1,000 entries also kept for getinclusionlog.
+// <datadir>/inclusion.log (rotated to inclusion.log.1 at 64 MB); the last 1,000 entries (at most about 8 MB) also kept for
+// getinclusionlog. A template entry carries its left-out set as a count and digest, with the first 100 listed (MP1-1).
 class UniValue;
-void InclusionLogTemplate(int nHeight, const std::vector<uint256>& vIncluded,
-                          const std::vector<std::pair<uint256, std::string>>& vLeftOut);
+void InclusionLogTemplate(int nHeight, const std::vector<uint256>& vIncluded, const std::vector<uint256>& vLeftOut,
+                          const std::string& strReason);
 void InclusionLogDrop(const uint256& txid, const std::string& strReason);
 UniValue InclusionLogRecent(size_t nMax);
 

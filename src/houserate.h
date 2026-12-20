@@ -340,8 +340,15 @@ bool HouseCharterTokenForChecks(uint32_t nHouseID, uint64_t nChainID, const std:
 bool HouseRateForChecks(uint32_t nHouseID, int nHeight, uint64_t& nBid, uint64_t& nAsk);
 bool HouseRateMaxForChecks(uint32_t nHouseID, int nHeight, uint32_t nDays, uint64_t& nMaxBid, uint64_t& nMaxAsk);
 bool ChainClockForChecks(CChainClock& clock);
+/** The active time block nHeight was judged on: its parent's clock record (a block's transactions see the parent's
+ *  clock, as ClockBlocksForChecks counts). 0 for the first blocks. For a connected block a missing record means a
+ *  damaged units DB: false, with g_fClockRecordMissing set, so a window is never judged on a made-up clock. */
+bool ClockActiveOfBlockForChecks(uint32_t nHeight, int64_t& nActive);
 /** The house's registered rate key (HOUSE_OP_RATE SETKEY), or false when none is set. */
 bool HouseRateKeyForChecks(uint32_t nHouseID, std::vector<unsigned char>& vchPubKey);
+/** The house's rate key as of the block's start (the mempool: the tip): what a discharge's house authorisation is checked
+ *  against, so a SETKEY in the same block can't make the discharge's validity depend on its place in the block. */
+bool HouseRateKeyAtBlockStartForChecks(uint32_t nHouseID, std::vector<unsigned char>& vchPubKey);
 /** The counts at the tip (0 before the first): what a SETKEY / a POST / a charter op names. */
 uint64_t HouseRateKeySeqForChecks(uint32_t nHouseID);
 uint64_t HouseRatePostSeqForChecks(uint32_t nHouseID);
@@ -352,6 +359,9 @@ bool HouseRateMaxAtForChecks(uint32_t nHouseID, int nAnchorHeight, uint32_t nDay
 /** The bid in effect when a demand of the house connected at nDemandHeight (0 if none recorded): a formal demand fixes
  *  the rate at the demand (GOLD_B §3), so a house-alone discharge pays at least that. */
 uint64_t DemandBidForChecks(uint32_t nHouseID, uint32_t nDemandHeight);
+/** The price (sats per gram) a discharge pays one demand at: the higher of the bid in effect it names
+ *  (BoundDischargeRate) and the bid recorded when that demand connected (GOLD_B §3). The wallet prices with it too. */
+uint64_t DischargePriceAt(uint32_t nHouseID, uint64_t nBid, uint32_t nDemandHeight);
 /** Record the bid in effect at a demand (once per house and height). */
 void RecordDemandBid(CUnitsView& units, uint32_t nHouseID, uint32_t nHeight);
 /** Has the house posted its rate within nMaxAgeSecs of the chain's monotone time (issuing needs a fresh rate)? */

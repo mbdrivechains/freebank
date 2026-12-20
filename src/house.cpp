@@ -589,6 +589,39 @@ void HouseProtestEpisodeStart(CHouse& house, uint32_t nHeight)
         house.nNoCureHeight = nHeight + 1;
 }
 
+bool HouseLastEpisodeCureRuns(const CHouse& house, uint32_t nHeight)
+{
+    if (house.nProtestOpen != 0 || house.nProtestHeight == 0 || house.nEpisodeEndHeight == 0)
+        return false;
+    // The house as a continuation would leave it: the protest live again, its origin the episode's start (or the
+    // recovery that re-armed it). Every protest form is refused unless the house is Open or Stressed, so no deferral
+    // applies here and Stressed is exactly "not Insolvent at this block".
+    CHouse houseCont = house;
+    houseCont.nProtestOpen = 1;
+    return HouseEffectiveStatus(houseCont, (int)nHeight) == HOUSE_STATUS_STRESSED;
+}
+
+void HouseRecordProtest(CHouse& house, uint32_t nHeight, uint32_t nMarks, uint32_t nDemandHeight, bool fOwedInLastEpisode)
+{
+    const bool fNoneOpen = house.nProtestOpen == 0;
+    // A continued episode keeps its start (nProtestHeight, never cleared by a discharge) and its counters; only a
+    // claim owed in an episode that existed continues one, and only while that episode's cure still runs at this block
+    // (HouseLastEpisodeCureRuns), so the insolvency it may lead to dates from a later block. Once the cure has run out
+    // a continuation would date the insolvency back to the cure's end, before this block (D-2026-11-27-2 (3)), so the
+    // protest takes the fresh-episode rule: no cure inside the spacing (insolvent from the next block), a cure past it.
+    const bool fContinues = fNoneOpen && fOwedInLastEpisode && HouseLastEpisodeCureRuns(house, nHeight);
+    const bool fFreshEpisode = fNoneOpen && !fContinues;
+    if (fFreshEpisode)
+        HouseProtestEpisodeStart(house, nHeight);   // one cure per 180 days (D-2026-11-07-3)
+    house.nProtestOpen += nMarks;   // bounded: <= MAX_NOTE_OUTPUTS per op, one op per house per block
+    // A FRESH episode overwrites the heights (any present are inert leftovers of a paid queue); a live or continued one
+    // takes sticky-earliest, so a later protest never advances the insolvency clock.
+    if (fFreshEpisode || nHeight < house.nProtestHeight)
+        house.nProtestHeight = nHeight;
+    if (fFreshEpisode || nDemandHeight < house.nProtestDemandHeight)
+        house.nProtestDemandHeight = nDemandHeight;
+}
+
 uint64_t HouseCapitalCapUnits(const CHouse& house)
 {
     const uint32_t nTierIdx = house.nTier <= MAX_HOUSE_TIER ? house.nTier : 0;
@@ -808,13 +841,12 @@ bool IsHouseEscrowOutput(const CTransaction& tx, uint32_t n, HouseTagCache* pCac
     }
 }
 
+/** The shape check's key test reads bytes only (Stage 0 rule A): a compressed key's length and prefix. That
+ *  each is a real point (a parse with a square root, up to 65 of them in a REGISTER) is checked in CheckHouseOperation,
+ *  after the mempool's fee floors, in the op's own arm (REGISTER, ADMIT, ATTEST, RATE SETKEY). */
 static bool IsValidHousePubKey(const std::vector<unsigned char>& vch)
 {
-    if (vch.size() != CPubKey::COMPRESSED_PUBLIC_KEY_SIZE)
-        return false;
-
-    CPubKey pubkey(vch);
-    return pubkey.IsFullyValid();
+    return vch.size() == CPubKey::COMPRESSED_PUBLIC_KEY_SIZE && (vch[0] == 0x02 || vch[0] == 0x03);
 }
 
 /** Approver lists must be strictly ascending (no duplicates), sized exactly M,
@@ -999,9 +1031,8 @@ bool CheckHouseTransactionShape(const CTransaction& tx, CValidationState& state)
                     !rate.vApproverIndex.empty() || !rate.vApproverSig.empty())
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-rate-post");
         } else if (rate.nKind == HOUSE_RATE_SETKEY) {
-            const CPubKey key(rate.vchRatePubKey);
             if (rate.nBid != 0 || rate.nAsk != 0 || !rate.vchRateSig.empty() ||
-                    rate.vchRatePubKey.size() != CPubKey::COMPRESSED_PUBLIC_KEY_SIZE || !key.IsFullyValid())
+                    !IsValidHousePubKey(rate.vchRatePubKey))   // on the curve: CheckHouseOperation
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-rate-setkey");
             if (!CheckApproverShape(rate.vApproverIndex, rate.vApproverSig) || rate.vApproverIndex.empty())
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-rate-approvers");

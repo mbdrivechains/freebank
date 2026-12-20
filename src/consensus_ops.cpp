@@ -88,7 +88,7 @@ constexpr OpRule kNote[] = {
     OP(0,  UNKNOWN, NONE,  NO,             false, false, NONE,   NONE,        NONE, false, 0,     NONE, ""),
     OP(1,  LIVE,    BYTE0, NO,             false, false, NONE,   NONE,        NONE, false, HS|CL, NONE, "MINT"),
     OP(2,  LIVE,    NONE,  NO,             false, false, NONE,   NONE,        NONE, false, CO,    NONE, "TRANSFER"),
-    OP(3,  LIVE,    BYTE0, REDEEM_PREAUTH, false, true,  NONE,   NONE,        NONE, false, HS,    NONE, "REDEEM"),
+    OP(3,  LIVE,    BYTE0, DISCHARGE_HOUSE_AUTH, false, true, NONE, NONE,     NONE, false, HS,    NONE, "REDEEM"),
     OP(4,  LIVE,    BYTE0, NO,             false, false, NONE,   NONE,        NONE, false, HS,    NONE, "LOCK"),
     OP(5,  LIVE,    BYTE0, NO,             false, false, NONE,   NONE,        NONE, false, HS,    NONE, "UNLOCK"),
     OP(6,  LIVE,    BYTE0, YES,            false, true,  NONE,   NONE,        NONE, false, HS,    NONE, "CLAIM"),
@@ -118,7 +118,8 @@ constexpr OpRule kDeposit[] = {
     OP(4, LIVE,    BYTE0, YES, false, true,  NONE, NONE, NONE, false, HS,    DEPOSIT_ESCROW_VOUT1, "CLAIM"),
     OP(5, LIVE,    NONE,  NO,  true,  true,  NONE, NONE, NONE, false, UN,    DEPOSIT_VOUT0,        "DEMAND"),
     OP(6, LIVE,    BYTE0, YES, false, true,  NONE, NONE, NONE, false, HS,    DEPOSIT_VOUT0,        "PROTEST"),
-    OP(7, LIVE,    BYTE0, YES, false, true,  NONE, NONE, NONE, false, HS,    NONE,                 "DISCHARGE"),
+    OP(7, LIVE,    BYTE0, DISCHARGE_HOUSE_AUTH, false, true, NONE, NONE, NONE, false, HS,
+       DEPOSIT_ESCROW_VOUT1, "DISCHARGE"),
 };
 constexpr OpRule kDepositDefault = OP(0, UNKNOWN, NONE, NO, false, false, NONE, NONE, NONE, false, 0, NONE, "");
 

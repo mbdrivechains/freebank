@@ -8,6 +8,10 @@
 
 #include <crypto/sha256.h>
 #include <hash.h>
+#include <consensus/consensus.h>   // WITNESS_SCALE_FACTOR
+#include <primitives/transaction.h>
+#include <script/script.h>
+#include <serialize.h>
 
 #include <string.h>
 
@@ -107,4 +111,28 @@ CAmount TokenRelayerFee(const CAmount& amountEntitlement, uint16_t nFeeBps)
     if (amountEntitlement <= 0 || nFeeBps == 0)
         return 0;
     return (CAmount)(((__int128)amountEntitlement * nFeeBps) / TOKEN_FEE_BPS_MAX);
+}
+
+CAmount ConsensusDustFloor(const CScript& script)
+{
+    // policy.cpp's GetDustThreshold at 3,000 sat/kB, written out so a policy change can't move a consensus rule
+    if (script.IsUnspendable())
+        return 0;
+    size_t nSize = ::GetSerializeSize(CTxOut(0, script), SER_DISK, 0);
+    int nWitnessVersion = 0;
+    std::vector<unsigned char> vchWitnessProgram;
+    if (script.IsWitnessProgram(nWitnessVersion, vchWitnessProgram))
+        nSize += 32 + 4 + 1 + (107 / WITNESS_SCALE_FACTOR) + 4;
+    else
+        nSize += 32 + 4 + 1 + 107 + 4;
+    return (CAmount)(3 * nSize);
+}
+
+void TokenCollectSplit(const CAmount& amountEntitlement, uint16_t nFeeBps, const CScript& scriptRelayer,
+                       CAmount& amountPay, CAmount& amountFee)
+{
+    amountFee = TokenRelayerFee(amountEntitlement, nFeeBps);
+    if (amountFee > 0 && amountFee < ConsensusDustFloor(scriptRelayer))
+        amountFee = 0;   // folds into the payout
+    amountPay = amountEntitlement - amountFee;
 }

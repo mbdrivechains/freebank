@@ -16,6 +16,7 @@
 #include <settle.h>     // SettleNet (testing: S1X-37)
 #include <bill.h>       // BillRetire (testing: family A)
 #include <deposit.h>    // DepositWithdraw (testing: family A)
+#include <policy/policy.h>   // GetDustThreshold (S1X-51)
 #include <random.h>
 #include <streams.h>
 #include <token.h>
@@ -27,6 +28,7 @@
 #include <txdb.h>       // HouseDB (s1x_27 under Stage 0 rule A: a live insolvent house)
 #include <keystore.h>   // s1x_37 under Stage 0 rule A: the NET signs its first input
 #include <script/sign.h>
+#include <malloc.h>     // mallinfo2: the heap in use (mempool pass 5 #2)
 #include <utiltime.h>
 #include <validation.h>
 #include <utilstrencodings.h>
@@ -47,7 +49,8 @@ bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
                          const TokenView& view, TokenEffects& eff,
                          CHouse& houseOut, bool& fHouseChanged, bool fMempool = false,
-                         const std::vector<CPubKey>* pvClaimY = nullptr);   // Stage 0 rule A
+                         const std::vector<CPubKey>* pvClaimY = nullptr,   // Stage 0 rule A
+                         bool fSkipStateFree = false);   // the sweep: only what the chain can change (MP2-5)
 bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state);
 
 namespace {
@@ -268,6 +271,29 @@ BOOST_AUTO_TEST_CASE(token_helpers)
     BOOST_CHECK_EQUAL(TokenRelayerFee(119600, 100), 1196);
     BOOST_CHECK_EQUAL(TokenRelayerFee(119600, 0), 0);
     BOOST_CHECK_EQUAL(TokenRelayerFee(99, 100), 0);
+    // S1X-51: the consensus dust floor is policy's default dust threshold, written out (a policy change can't move it)
+    {
+        CKey kd;
+        kd.MakeNewKey(true);
+        const CScript p2pkh = GetScriptForDestination(kd.GetPubKey().GetID());
+        const CScript p2wpkh = GetScriptForDestination(WitnessV0KeyHash(kd.GetPubKey().GetID()));
+        const CScript p2sh = GetScriptForDestination(CScriptID(p2pkh));
+        BOOST_CHECK_EQUAL(ConsensusDustFloor(p2pkh), 546);
+        BOOST_CHECK_EQUAL(ConsensusDustFloor(p2wpkh), 294);
+        for (const CScript& sc : {p2pkh, p2wpkh, p2sh, CScript() << OP_3})
+            BOOST_CHECK_EQUAL(ConsensusDustFloor(sc), GetDustThreshold(CTxOut(0, sc), CFeeRate(DUST_RELAY_TX_FEE)));
+        BOOST_CHECK_EQUAL(ConsensusDustFloor(CScript() << OP_RETURN), 0);
+        CAmount pay = 0, fee = 0;
+        TokenCollectSplit(119600, 100, p2pkh, pay, fee);   // 1,196 >= 546: paid to the relayer
+        BOOST_CHECK_EQUAL(pay, 118404);
+        BOOST_CHECK_EQUAL(fee, 1196);
+        TokenCollectSplit(50000, 100, p2pkh, pay, fee);    // 500 < 546: folds into the payout
+        BOOST_CHECK_EQUAL(pay, 50000);
+        BOOST_CHECK_EQUAL(fee, 0);
+        TokenCollectSplit(50000, 100, p2wpkh, pay, fee);   // 500 >= 294 at P2WPKH: paid
+        BOOST_CHECK_EQUAL(pay, 49500);
+        BOOST_CHECK_EQUAL(fee, 500);
+    }
 
     // NUT-10 secrets are JSON arrays.
     auto S = [](const std::string& s) { return std::vector<unsigned char>(s.begin(), s.end()); };
@@ -555,9 +581,15 @@ BOOST_AUTO_TEST_CASE(token_collect_pays_a_notes_share)
     BOOST_CHECK_EQUAL(eff.mapClaim.size(), 3U);
     // the window must have ended; the payouts are exact; the escrow taken never exceeds what is due
     BOOST_CHECK_EQUAL(Run(Collect(vPay, COIN - due), f.E + W - 1, f.Get(), rec, nullptr, nullptr, fnGetCoin), "bad-token-collect-window-open");
+    // S1X-51: a payout may carry more than is owed (the collector's own coins top it up), never less; the escrow still
+    // pays no more than the entitlement
     std::vector<CTxOut> vMore = vPay;
     vMore[0].nValue += 1;
-    BOOST_CHECK_EQUAL(Run(Collect(vMore, COIN - due - 1), f.E + W, f.Get(), rec, nullptr, nullptr, fnGetCoin), "bad-token-collect-payout");
+    BOOST_CHECK_EQUAL(Run(Collect(vMore, COIN - due - 1), f.E + W, f.Get(), rec, nullptr, nullptr, fnGetCoin), "bad-token-collect-over-entitlement");
+    BOOST_CHECK_EQUAL(Run(Collect(vMore, COIN - due), f.E + W, f.Get(), rec, nullptr, nullptr, fnGetCoin), "OK");
+    std::vector<CTxOut> vLess = vPay;
+    vLess[0].nValue -= 1;
+    BOOST_CHECK_EQUAL(Run(Collect(vLess, COIN - due + 1), f.E + W, f.Get(), rec, nullptr, nullptr, fnGetCoin), "bad-token-collect-payout");
     BOOST_CHECK_EQUAL(Run(Collect(vPay, COIN - due - 1), f.E + W, f.Get(), rec, nullptr, nullptr, fnGetCoin), "bad-token-collect-over-entitlement");
     // Backing nobody claimed is not written off (Michael 2026-10-08): with T = 196608 < B = 299000 every claim is paid
     // in full and the rest of the backing stays, like an unclaimed note.
@@ -1487,6 +1519,240 @@ BOOST_FIXTURE_TEST_CASE(family_a_zero_fee_ops_are_refused_at_the_fee_floor_first
         BOOST_CHECK_MESSAGE(Run4IsFeeFloor(r.second), "family A: a zero-fee " + r.first + " was refused \"" + r.second +
                                                       "\", not at the fee floor before its contextual checks");
     }
+}
+
+
+// MP5-2, mempool pass 5 #2 (security 12-10, reviews/2026-12-10-mempool-run5-ratings.md: Medium, a gap in MP2-5's fix;
+// fixed 12-10). ATMP remembers a token CLAIM's Ys (RememberPooledClaimYs, for the stale sweep) right after
+// CheckTokenOperation, before the fee, chain-limit, RBF and script checks. A valid claim refused after that point keeps a
+// global entry (up to 32 x 65-byte points, about 2.2 kB) until the next tip's sweep; 100,000 of them (about 220 MB,
+// outside -maxmempool) clear the map, the entries of claims really in the pool too. Free: the refusals are DoS 0. The
+// precondition is unclaimed tokens of an insolvent house inside its claim window.
+// Route (security's): the claim double-spends the sender's own RBF-signalling pooled tx at a lower fee rate, refused
+// "insufficient fee" at the RBF stage. Each probe changes only its fund input's nSequence (a new txid); the holder
+// signatures and proofs are the same, so ATMP's caches serve them. Measured as the main arena's heap in use (mallinfo2)
+// over the refused probes, after warm-up probes fill those caches: once only pooled claims are remembered, a refused
+// probe keeps nothing.
+BOOST_FIXTURE_TEST_CASE(mempool_pass5_2_refused_claims_leave_no_claim_y_entries, TokenPoolSetup)
+{
+    LOCK(cs_main);
+    CHouse house = SeedInsolventHouse5();
+    TestMint mint;
+    mint.k[0] = RandScalar();   // amount 1
+    const std::vector<TokenKey> vKey = mint.Keys();
+    const uint64_t id = TokenKeysetID(vKey);
+    CTokenKeyset ks;
+    ks.nHeight = 0;
+    ks.vchPostingPubKey = vchPoint;
+    ks.vKey = vKey;
+    TokenEffects eff;
+    eff.mapKeyset[std::make_pair((uint32_t)5, id)] = ks;
+    std::vector<TestMint::Token> vTok;
+    while (vTok.size() < MAX_TOKEN_CLAIM_ENTRIES_RELAY) {
+        const std::string str = HexStr(GetRandHash());
+        if (!MapsInOneTry(str))
+            continue;
+        vTok.push_back(mint.Issue(0, str));
+        CTokenMark m;
+        m.nHeight = 0;
+        m.nKeysetID = id;
+        m.nAmount = vTok.back().amount;
+        eff.mapIssued[std::make_pair((uint32_t)5, V(vTok.back().B))] = m;
+    }
+    BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+
+    CKey keyFund;
+    keyFund.MakeNewKey(true);
+    CBasicKeyStore ksFund;
+    ksFund.AddKey(keyFund);
+    const CScript spkFund = GetScriptForDestination(keyFund.GetPubKey().GetID());
+    auto fnFund = [&]() {
+        const COutPoint o(uint256S(strprintf("%x", 0xee0000 + ++nNext)), 0);
+        pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, spkFund), chainActive.Height(), false, false, false, uint256()), false);
+        return o;
+    };
+    const CScript pay = CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 0x5a) << OP_EQUALVERIFY << OP_CHECKSIG;
+    std::vector<TokenClaimEntry> vEntry;
+    for (const TestMint::Token& t : vTok)
+        vEntry.push_back(Entry(5, id, t, pay));
+    const CAmount nClaimFee = 20000;
+    auto fnClaim = [&](const COutPoint& in, uint32_t nSequence) {
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_NOTE_VERSION;
+        mtx.nNoteOp = NOTE_OP_TOKEN_CLAIM;
+        mtx.vin.push_back(CTxIn(in, CScript(), nSequence));
+        mtx.vout.push_back(CTxOut(10000, pay));
+        mtx.vout.push_back(CTxOut(COIN - 10000 - nClaimFee, spkFund));
+        NoteTokenClaim c;
+        c.nHouseID = 5;
+        c.vEntry = vEntry;
+        SetPayload(mtx, c);
+        BOOST_REQUIRE(SignSignature(ksFund, spkFund, mtx, 0, COIN, SIGHASH_ALL));
+        return MakeTransactionRef(std::move(mtx));
+    };
+
+    // The sender's own pooled tx: spends the fund coin, signals RBF, pays a high fee.
+    const COutPoint fund = fnFund();
+    {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.vin.push_back(CTxIn(fund, CScript(), 0));
+        mtx.vout.push_back(CTxOut(COIN - COIN / 100, spkFund));
+        BOOST_REQUIRE(SignSignature(ksFund, spkFund, mtx, 0, COIN, SIGHASH_ALL));
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(AcceptToMemoryPool(mempool, state, MakeTransactionRef(std::move(mtx)), nullptr, nullptr, false, 0),
+                              "the sender's RBF-signalling tx was refused: " + state.GetRejectReason());
+    }
+
+    // Probes: the same valid claim on the fund coin at a lower fee rate, a new txid each.
+    uint32_t nSeq = 0;
+    std::string strReason;
+    int nDoS = -1;
+    auto fnProbe = [&]() {
+        CValidationState state;
+        const bool fOk = AcceptToMemoryPool(mempool, state, fnClaim(fund, CTxIn::SEQUENCE_LOCKTIME_DISABLE_FLAG | ++nSeq),
+                                             nullptr, nullptr, false, 0);   // final (no BIP68 lock), signals RBF
+        BOOST_REQUIRE_MESSAGE(!fOk, "a probe replaced the sender's tx");
+        strReason = state.GetRejectReason();
+        nDoS = -1;
+        state.IsInvalid(nDoS);
+    };
+    for (int i = 0; i < 20; i++)   // warm-up: ATMP's signature and proof caches, the coins and house reads
+        fnProbe();
+    BOOST_REQUIRE_MESSAGE(strReason.find("insufficient fee") != std::string::npos,
+                          "the probe was refused before the RBF stage: " + strReason);
+    BOOST_CHECK_EQUAL(nDoS, 0);
+    const int nProbes = 400;
+    const size_t nHeapBefore = mallinfo2().uordblks;
+    for (int i = 0; i < nProbes; i++)
+        fnProbe();
+    const size_t nHeapAfter = mallinfo2().uordblks;
+    const double dPerProbe = nHeapAfter >= nHeapBefore ? double(nHeapAfter - nHeapBefore) / nProbes : 0.0;
+    BOOST_TEST_MESSAGE(strprintf("mempool pass 5 #2: %d valid %u-entry claims refused \"%s\" (DoS %d) kept %.0f bytes of heap each "
+                                 "(%d bytes in all)", nProbes, (unsigned)vEntry.size(), strReason, nDoS, dPerProbe,
+                                 (long long)nHeapAfter - (long long)nHeapBefore));
+    BOOST_CHECK_MESSAGE(dPerProbe < 256, strprintf("mempool pass 5 #2: each refused claim kept %.0f bytes of heap (about 2.2 kB "
+                                                   "is its Ys in g_mapPooledClaimY): remember the Ys only for a claim the pool takes",
+                                                   dPerProbe));
+
+    // The control: the same claim on a fresh coin, no conflict, is taken (so the probes were valid up to the RBF test).
+    {
+        CValidationState state;
+        BOOST_CHECK_MESSAGE(AcceptToMemoryPool(mempool, state, fnClaim(fnFund(), CTxIn::SEQUENCE_FINAL), nullptr, nullptr, false, 0),
+                            "the control claim was refused: " + state.GetRejectReason());
+    }
+    mempool.clear();
+}
+
+
+// MP5-2's second half (security 12-10): a claim the pool keeps keeps its entry in the stale sweep's cache however many
+// valid claims are refused after their checks. Before the fix every refused claim added an entry (about 2.2 kB), and
+// at 100,000 entries the cache was cleared, the pooled claims' entries too. Reads the cache through the test-only
+// accessors the fix added (PooledClaimYEntriesForTest, HasPooledClaimYForTest).
+BOOST_FIXTURE_TEST_CASE(mp5_2_a_pooled_claims_entry_survives_refused_claims, TokenPoolSetup)
+{
+    LOCK(cs_main);
+    CHouse house = SeedInsolventHouse5();
+    TestMint mint;
+    mint.k[0] = RandScalar();   // amount 1
+    const std::vector<TokenKey> vKey = mint.Keys();
+    const uint64_t id = TokenKeysetID(vKey);
+    CTokenKeyset ks;
+    ks.nHeight = 0;
+    ks.vchPostingPubKey = vchPoint;
+    ks.vKey = vKey;
+    TokenEffects eff;
+    eff.mapKeyset[std::make_pair((uint32_t)5, id)] = ks;
+    // Two sets of tokens: one for the claim the pool keeps, one for the refused claims (a claim sharing a pooled
+    // claim's tokens is refused "token-claim-pending" before its checks, so it never reaches the cache).
+    std::vector<TestMint::Token> vTokPooled, vTokRefused;
+    while (vTokPooled.size() < MAX_TOKEN_CLAIM_ENTRIES_RELAY || vTokRefused.size() < MAX_TOKEN_CLAIM_ENTRIES_RELAY) {
+        const std::string str = HexStr(GetRandHash());
+        if (!MapsInOneTry(str))
+            continue;
+        std::vector<TestMint::Token>& v = vTokPooled.size() < MAX_TOKEN_CLAIM_ENTRIES_RELAY ? vTokPooled : vTokRefused;
+        v.push_back(mint.Issue(0, str));
+        CTokenMark m;
+        m.nHeight = 0;
+        m.nKeysetID = id;
+        m.nAmount = v.back().amount;
+        eff.mapIssued[std::make_pair((uint32_t)5, V(v.back().B))] = m;
+    }
+    BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+
+    CKey keyFund;
+    keyFund.MakeNewKey(true);
+    CBasicKeyStore ksFund;
+    ksFund.AddKey(keyFund);
+    const CScript spkFund = GetScriptForDestination(keyFund.GetPubKey().GetID());
+    auto fnFund = [&]() {
+        const COutPoint o(uint256S(strprintf("%x", 0xef0000 + ++nNext)), 0);
+        pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, spkFund), chainActive.Height(), false, false, false, uint256()), false);
+        return o;
+    };
+    const CScript pay = CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 0x5b) << OP_EQUALVERIFY << OP_CHECKSIG;
+    auto fnClaim = [&](const std::vector<TestMint::Token>& vTok, const COutPoint& in, uint32_t nSequence) {
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_NOTE_VERSION;
+        mtx.nNoteOp = NOTE_OP_TOKEN_CLAIM;
+        mtx.vin.push_back(CTxIn(in, CScript(), nSequence));
+        mtx.vout.push_back(CTxOut(10000, pay));
+        mtx.vout.push_back(CTxOut(COIN - 10000 - 20000, spkFund));
+        NoteTokenClaim c;
+        c.nHouseID = 5;
+        for (const TestMint::Token& t : vTok)
+            c.vEntry.push_back(Entry(5, id, t, pay));
+        SetPayload(mtx, c);
+        BOOST_REQUIRE(SignSignature(ksFund, spkFund, mtx, 0, COIN, SIGHASH_ALL));
+        return MakeTransactionRef(std::move(mtx));
+    };
+
+    // The claim the pool keeps.
+    const size_t nBefore = PooledClaimYEntriesForTest();
+    const CTransactionRef ptxPooled = fnClaim(vTokPooled, fnFund(), CTxIn::SEQUENCE_FINAL);
+    {
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(AcceptToMemoryPool(mempool, state, ptxPooled, nullptr, nullptr, false, 0),
+                              "the claim to pool was refused: " + state.GetRejectReason());
+    }
+    BOOST_CHECK_MESSAGE(HasPooledClaimYForTest(ptxPooled->GetHash()), "the pooled claim's Ys were not remembered (MP2-5's cache)");
+    BOOST_CHECK_EQUAL(PooledClaimYEntriesForTest(), nBefore + 1);
+
+    // The sender's own RBF-signalling pooled tx on another coin, then valid claims of the other tokens double-spending
+    // it at a lower fee rate: refused "insufficient fee" (DoS 0) after their checks, a new txid each.
+    const COutPoint fund = fnFund();
+    {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.vin.push_back(CTxIn(fund, CScript(), 0));
+        mtx.vout.push_back(CTxOut(COIN - COIN / 100, spkFund));
+        BOOST_REQUIRE(SignSignature(ksFund, spkFund, mtx, 0, COIN, SIGHASH_ALL));
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(AcceptToMemoryPool(mempool, state, MakeTransactionRef(std::move(mtx)), nullptr, nullptr, false, 0),
+                              "the sender's RBF-signalling tx was refused: " + state.GetRejectReason());
+    }
+    const int nProbes = 400;
+    uint256 hashLastRefused;
+    std::string strReason;
+    int nDoS = -1;
+    for (int i = 0; i < nProbes; i++) {
+        const CTransactionRef ptx = fnClaim(vTokRefused, fund, CTxIn::SEQUENCE_LOCKTIME_DISABLE_FLAG | (uint32_t)(i + 1));
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(!AcceptToMemoryPool(mempool, state, ptx, nullptr, nullptr, false, 0), "a refused-claim probe replaced the sender's tx");
+        hashLastRefused = ptx->GetHash();
+        strReason = state.GetRejectReason();
+        nDoS = -1;
+        state.IsInvalid(nDoS);
+    }
+    BOOST_REQUIRE_MESSAGE(strReason.find("insufficient fee") != std::string::npos, "the probes were refused before the RBF stage: " + strReason);
+    BOOST_CHECK_EQUAL(nDoS, 0);
+    BOOST_TEST_MESSAGE(strprintf("MP5-2 second half: after %d valid claims refused \"%s\", the cache holds %u entries (%u before the "
+                                 "pooled claim); the pooled claim's entry %s", nProbes, strReason, (unsigned)PooledClaimYEntriesForTest(),
+                                 (unsigned)nBefore, HasPooledClaimYForTest(ptxPooled->GetHash()) ? "stays" : "is gone"));
+    BOOST_CHECK_MESSAGE(!HasPooledClaimYForTest(hashLastRefused), "MP5-2: a refused claim's Ys are in the sweep's cache");
+    BOOST_CHECK_EQUAL(PooledClaimYEntriesForTest(), nBefore + 1);
+    BOOST_CHECK_MESSAGE(HasPooledClaimYForTest(ptxPooled->GetHash()), "MP5-2: the pooled claim's entry did not survive the refused claims");
+    mempool.clear();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -1258,7 +1258,8 @@ UniValue refreshbmm(const JSONRPCRequest& request)
             "\nArguments:\n"
             "1. \"amount\"                (numeric) Amount to pay mainchain miner for including BMM request (required)\n"
             "2. \"createnew\" true|false  (bool) Create a new BMM block if possible\n (optional, default: true)\n"
-            "3. \"prevblock\"             (string) Hash of sidechain block to build on (optional, default: chaintip)\n"
+            "3. \"prevblock\"             (string) Hash of sidechain block to build on: the tip only, so a script can pin it\n"
+            "                           (optional, default: chaintip; any other block is refused)\n"
             "\nResult:\n"
             "hash_last_main_block  (string) Hash of mainchain tip.\n"
             "bmm_block_created     (string) Merkle root of the new BMM block (its hash is fixed only when it connects).\n"
@@ -1318,6 +1319,10 @@ UniValue refreshbmm(const JSONRPCRequest& request)
         // Check if the prevblock is in the side: chain
         if (mapBlockIndex.count(hashPrevBlock) == 0)
             throw JSONRPCError(RPC_MISC_ERROR, "Prev block does not exist!");
+
+        // CR1-17: the block's coinbase and transactions follow the tip's state, so a block is built on the tip only
+        if (!chainActive.Tip() || hashPrevBlock != chainActive.Tip()->GetBlockHash())
+            throw JSONRPCError(RPC_MISC_ERROR, "Prev block is not the tip: a block is built on the tip only (its coinbase and transactions follow the tip's state)");
     }
 
     if (!CheckMainchainConnection())
@@ -1827,14 +1832,18 @@ UniValue formatdepositaddress(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_MISC_ERROR, "Input is blank!");
     // The same decode the deposit path uses (sidechain.cpp), so whatever this
     // returns is an address a deposit can pay.
-    if (!IsValidDestination(DecodeDestination(strAddress)))
+    const CTxDestination dest = DecodeDestination(strAddress);
+    if (!IsValidDestination(dest))
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                            "Not a valid FreeBank address - a deposit to it would be burned with no payout");
 
-    std::string strDepositAddress = GenerateDepositAddress(strAddress);
-    std::string strAddressOut = "";
-    unsigned int nSidechainOut;
-    if (!ParseDepositAddress(strDepositAddress, strAddressOut, nSidechainOut))
+    // PB1-14: wrap the address's one canonical spelling, never the input as typed. The decode accepts other
+    // spellings (uppercase bech32, base58 with spaces), but the deposit path pays only EncodeDestination's
+    // (ParseFullDepositAddress), so a deposit to the input as typed would be burned.
+    std::string strDepositAddress = GenerateDepositAddress(EncodeDestination(dest));
+    // Checked by the parser the deposit path itself uses, so this command can never hand out a form the chain won't pay
+    std::string strAddressOut;
+    if (!ParseFullDepositAddress(strDepositAddress, strAddressOut) || !(DecodeDestination(strAddressOut) == dest))
         throw JSONRPCError(RPC_MISC_ERROR, "Failed to verify deposit address!");
 
     return strDepositAddress;

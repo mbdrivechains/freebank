@@ -8,6 +8,9 @@
 
 #include <script/script_error.h>
 #include <primitives/transaction.h>
+#include <hash.h>
+
+#include <memory>
 
 #include <vector>
 #include <stdint.h>
@@ -116,6 +119,11 @@ enum
     // (creditbind.h). Mandatory from consensus.nCreditBindingHeight (genesis on mainnet).
     //
     SCRIPT_VERIFY_CREDIT_BINDING = (1U << 16),
+
+    // Making OP_CODESEPARATOR and FindAndDelete fail any non-segwit scripts (Core's CONST_SCRIPTCODE, policy only;
+    // SEC-12-10-1: a P2SH redeem script whose CHECKSIGs see different script codes defeats the legacy sighash cache)
+    //
+    SCRIPT_VERIFY_CONST_SCRIPTCODE = (1U << 17),
 };
 
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned int flags, ScriptError* serror);
@@ -137,9 +145,28 @@ enum SigVersion
     SIGVERSION_WITNESS_V0 = 1,
 };
 
+/** The legacy sighash's midstate for one input (Core #32473; SEC-12-09-1, CVE-2025-46598): the hash state after the
+ *  transaction is serialised with a given script code, kept per hash-type class (the three flags the serialiser reads:
+ *  ANYONECANPAY, SINGLE, NONE), so the CHECKSIGs of one input that share a script code serialise the transaction once,
+ *  not once each. The digest is unchanged: only the hashing is shared. Held by one input's checker, so one thread. */
+class SigHashCache
+{
+    struct Entry {
+        CScript scriptCode;
+        std::unique_ptr<CHashWriter> pWriter;
+    };
+    Entry m_entries[6];
+    static int Index(int nHashType);
+
+public:
+    /** The midstate stored for this hash-type class and script code, or null */
+    const CHashWriter* Load(int nHashType, const CScript& scriptCode) const;
+    void Store(int nHashType, const CScript& scriptCode, const CHashWriter& writer);
+};
+
 /** fCreditBinding: bind a credit transaction's op and payload (SCRIPT_VERIFY_CREDIT_BINDING). Signers always do;
- * only a block below the binding height verifies without it. */
-uint256 SignatureHash(const CScript &scriptCode, const CTransaction& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr, bool fCreditBinding = true);
+ * only a block below the binding height verifies without it. pSigHashCache: the legacy midstate cache (verifiers). */
+uint256 SignatureHash(const CScript &scriptCode, const CTransaction& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr, bool fCreditBinding = true, SigHashCache* pSigHashCache = nullptr);
 
 class BaseSignatureChecker
 {
@@ -170,6 +197,7 @@ private:
     const CAmount amount;
     const PrecomputedTransactionData* txdata;
     const bool fCreditBinding;
+    mutable SigHashCache m_sighashCache;   // this input's legacy midstates (SEC-12-09-1)
 
 protected:
     virtual bool VerifySignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;

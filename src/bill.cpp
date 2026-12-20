@@ -117,8 +117,19 @@ uint256 BillDiscountSigHash(const CTransaction& tx, const uint256& billID, const
 {
     // The seller and the house's approvers sign the whole transaction (CreditTxSigHash). The reserve proofs carry their
     // own per-coin challenge signatures, and the endorsement link carries its standing BillEndorseSigHash; the binding
-    // form strips their signature fields and the link's height (bound by the link's own signature), nothing else.
+    // form strips their signature fields and the link's height (bound by the link's own signature), nothing else. The
+    // seller signs this extended by the link (BillDiscountSellerSigHash).
     return CreditTxSigHash(tx, "FreeBankBill/discount", BillHouseBindID(billID, houseID));   // the house too
+}
+
+uint256 BillDiscountSellerSigHash(const uint256& sighashDiscount, const BillEndorsement& link)
+{
+    // The seller signs after setting the link, so its signature covers the link's height and signature too. The
+    // quorum signs the shared digest alone: it signs in round 2, before the link exists. From and to are in the
+    // binding already.
+    CHashWriter ss(SER_GETHASH, 0);
+    ss << std::string("FreeBankBill/discount-seller") << sighashDiscount << link.nAtHeight << link.vchSig;
+    return ss.GetHash();
 }
 
 uint256 BillRecourseSigHash(const CTransaction& tx, const uint256& billID)
@@ -489,7 +500,9 @@ bool CheckBillTransactionShape(const CTransaction& tx, CValidationState& state)
 
         if (r.nBillID == 0 ||
                 !IsValidBillPubKey(r.vchPayerPubKey) ||
-                !IsValidBillPubKey(r.vchPrevHolderPubKey))
+                !IsValidBillPubKey(r.vchPrevHolderPubKey) ||
+                (r.nPrevStatus != (uint8_t)BILL_STATUS_ACTIVE && r.nPrevStatus != (uint8_t)BILL_STATUS_DEFAULTED) ||
+                !MoneyRange(r.amountPrevEscrow))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-fields");
         // One key paying itself is not a cure, it is a way to strip a bill out
         // of a loan book without the house quorum HCLAIM requires. The other

@@ -861,22 +861,49 @@ bool TokenClaimYs(const CTransaction& tx, uint32_t& nHouseID, std::set<uint256>&
     return true;
 }
 
-/** Is a pooled CLAIM still inside its window with every token still unclaimed? (The sweep's re-check.) */
-static bool TokenClaimStillValid(const CTransaction& tx, int nHeight)
+/** The Ys of each pooled token CLAIM, from its admission (ATMP hashes each secret to the curve once, within its try
+ *  budget), so the stale sweep never repeats that work (MP2-5). Under cs_main; the sweep drops what left the pool. */
+static std::map<uint256, std::vector<CPubKey>> g_mapPooledClaimY;
+static const size_t MAX_POOLED_CLAIM_Y_ENTRIES = 100000;
+
+void RememberPooledClaimYs(const uint256& txid, const std::vector<CPubKey>& vY)
 {
-    std::set<uint256> setY;
-    uint32_t nHouseID = 0;
-    CHouse house;
-    if (!TokenClaimYs(tx, nHouseID, setY) || !phousetree->GetHouse(nHouseID, house))
+    AssertLockHeld(cs_main);
+    if (g_mapPooledClaimY.size() >= MAX_POOLED_CLAIM_Y_ENTRIES)
+        g_mapPooledClaimY.clear();   // a bound: the sweep hashes again what it then misses
+    g_mapPooledClaimY[txid] = vY;
+}
+
+/** Tests only (MP5-2): the stale sweep's cache - how many entries, and whether a txid has one. Under cs_main. */
+size_t PooledClaimYEntriesForTest()
+{
+    AssertLockHeld(cs_main);
+    return g_mapPooledClaimY.size();
+}
+bool HasPooledClaimYForTest(const uint256& txid)
+{
+    AssertLockHeld(cs_main);
+    return g_mapPooledClaimY.count(txid) > 0;
+}
+
+/** A pooled CLAIM's Ys: from admission, or hashed again (after a restart, mempool.dat's reload goes through ATMP and
+ *  fills the map, so a miss is rare) */
+static bool PooledClaimYs(const CTransaction& tx, std::vector<CPubKey>& vY)
+{
+    auto it = g_mapPooledClaimY.find(tx.GetHash());
+    if (it != g_mapPooledClaimY.end()) {
+        vY = it->second;
+        return true;
+    }
+    NoteTokenClaim claim;
+    if (!DecodeNotePayload(tx.vchNotePayload, claim))
         return false;
-    const uint32_t nE = HouseInsolventSince(house, nHeight);
-    if (nE == 0 || (uint32_t)nHeight >= ClockDeadlineHeight(nE, Params().GetConsensus().nTokenClaimWindow, nHeight))
-        return false;
-    for (const uint256& y : setY) {
-        CTokenClaim c;
-        if (phousetree->GetTokenClaim(nHouseID, y, c))
+    vY.resize(claim.vEntry.size());
+    for (size_t i = 0; i < claim.vEntry.size(); i++) {
+        if (!CashuHashToCurve(claim.vEntry[i].vchSecret, vY[i]))
             return false;
     }
+    RememberPooledClaimYs(tx.GetHash(), vY);
     return true;
 }
 
@@ -949,16 +976,16 @@ bool GetHouseSlotSet(const CTransaction& mtx, std::vector<uint32_t>& vHouse)
  * non-protective holder of the slot may keep out by outbidding them (an auction a hostile partner wins by outpaying a
  * wallet's fee bump is a keep-out, and since the first waterfall op waits for the loan book to empty, up to the
  * backstop (nCollectWindow + nCollectBackstop), a bill op kept out would stall the waterfall until then):
- *  - note PROTEST, CLAIM and the pre-authorised DISCHARGE (a REDEEM with fPreAuthDischarge);
+ *  - note PROTEST, CLAIM and the pre-authorised DISCHARGE (a REDEEM with fPreAuthDischarge) the house authorised;
  *  - SWAP_PAY, SWAP_PROTEST and SWAP_CLAIM; the token COLLECT;
- *  - deposit PROTEST, DISCHARGE and CLAIM;
+ *  - deposit PROTEST and CLAIM, and a DISCHARGE the house authorised;
  *  - bill ops 7 to 11 (they take the owner house's slot), and a RECOURSE that names a house (it pays that house's
  *    escrow, or the holder at a live house);
  *  - DEFER, CLOSE, and RECLAIM at an insolvent house (the partners' residual settle).
  * Every other house-slot op (TOPUP, ATTEST, CHARTER, EXIT, WINDDOWN, RELEASE, a RECLAIM at a house that isn't
- * insolvent, a MINT, a DISCOUNT, a settle round, ...) and every status reader is non-protective. (ESCROW_MERGE takes no
- * slot, D-2026-12-02-1.) Payload read for a note REDEEM (its flag) and a RECOURSE (whether it names a house); house
- * status for a RECLAIM only. */
+ * insolvent, a MINT, a DISCOUNT, a settle round, a discharge the house didn't authorise, ...) and every status reader is
+ * non-protective. (ESCROW_MERGE takes no slot, D-2026-12-02-1.) Payload read for a discharge (the house's
+ * authorisation) and a RECOURSE (whether it names a house); house status for a RECLAIM only. */
 bool IsHouseSlotProtective(const CTransaction& mtx, int nHeight)
 {
     // Which ops are protective is the op table's (consensus_ops.cpp); the three special rules read on here.
@@ -967,9 +994,16 @@ bool IsHouseSlotProtective(const CTransaction& mtx, int nHeight)
         return false;
     case OpProtect::YES:
         return true;
-    case OpProtect::REDEEM_PREAUTH: {
+    case OpProtect::DISCHARGE_HOUSE_AUTH: {
+        // Anyone may build a discharge from the holders' standing signatures, so a holder could stage 1 mg
+        // demands of its own and discharge one a block to hold the slot. Only the house's authorisation (its rate key,
+        // verified at connect, so every pooled op's is real) makes one protective; the rest meet the house's ops by fee.
+        if (mtx.nVersion == TRANSACTION_DEPOSIT_VERSION) {
+            DepositDischarge d;
+            return DecodeDepositPayload(mtx.vchDepositPayload, d) && !d.vchHousePubKey.empty();
+        }
         NoteRedeem r;
-        return DecodeNotePayload(mtx.vchNotePayload, r) && r.fPreAuthDischarge == 1;
+        return DecodeNotePayload(mtx.vchNotePayload, r) && r.fPreAuthDischarge == 1 && !r.vchHolderPubKey.empty();
     }
     case OpProtect::RECOURSE_NAMES_HOUSE:
         // A RECOURSE naming the op-8 house pays its escrow (or the holder at a live house).
@@ -1216,6 +1250,8 @@ static void EvictStaleHouseNoteOps()
     std::vector<std::pair<CTransactionRef, std::string>> vEvict;
     {
         LOCK(mempool.cs);
+        for (auto it = g_mapPooledClaimY.begin(); it != g_mapPooledClaimY.end(); )   // what left the pool
+            it = mempool.exists(it->first) ? std::next(it) : g_mapPooledClaimY.erase(it);
         const int nNextHeight = chainActive.Height() + 1;
         CCoinsViewMemPool viewMempool(pcoinsTip.get(), mempool);
 
@@ -1310,14 +1346,21 @@ static void EvictStaleHouseNoteOps()
                 CHouse houseResult;
                 bool fHouseChanged = false;
                 if (mtx.nNoteOp == NOTE_OP_TOKEN_CLAIM) {
-                    // Only the window and the claimed marks can change with the chain (signatures, DLEQ, issue and
-                    // spend records can't once the house is insolvent): re-check just those.
-                    if (!TokenClaimStillValid(mtx, nNextHeight))
+                    // Every record check again (window, keyset, issued, spent, claimed, the confirmed total: a reorg
+                    // can change any of them, MP1-9), with the Ys from admission and without the state-free proofs
+                    // (MP2-5)
+                    std::vector<CPubKey> vY;
+                    TokenEffects eff;
+                    if (!PooledClaimYs(mtx, vY) ||
+                            !CheckTokenOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, ConfirmedTokenView(),
+                                                 eff, houseResult, fHouseChanged, false, &vY, /*fSkipStateFree=*/true))
                         fStale = true;
                 } else if (IsTokenClaimOp(mtx.nNoteOp)) {
+                    // A POST's or KEYSET's points and signature were checked at admission and can't change with the
+                    // chain: only the house, its status and the keyset records are read again (MP2-5)
                     TokenEffects eff;
                     if (!CheckTokenOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, ConfirmedTokenView(),
-                            eff, houseResult, fHouseChanged))
+                            eff, houseResult, fHouseChanged, false, nullptr, /*fSkipStateFree=*/true))
                         fStale = true;
                 } else if (!CheckNoteOperation(mtx, stateStale, nNextHeight, nNoteUnitsIn, fnGetHouse,
                         fnGetCoin, fnGetProofCoin, fnGetBlockHash, houseResult, fHouseChanged, true))
@@ -1483,8 +1526,9 @@ void EvictUnpayableWithdrawals()
     }
 }
 
-/** Does tx spend a note output of a POOLED fresh DEMAND, or a receipt of a pooled
- * term-deposit ORIGINATE? Their tags carry the height of the block that confirms them (the demand stamp, the receipt's
+/** Does tx spend a note output of a POOLED fresh DEMAND, a receipt of a pooled
+ * term-deposit ORIGINATE, or the receipt a pooled deposit DEMAND re-issues (MP1-14; deposit.cpp's tag gives the mempool
+ * only the pre-auth bit, a block the demand's height)? Their tags carry the height of the block that confirms them (the demand stamp, the receipt's
  * origination), which the mempool view cannot know: it sees 0, ConnectBlock the real height, so such a spend fails in
  * every template. ATMP refuses it (unconfirmed-stamp-parent); UpdateMempoolForReorg drops one already pooled when a reorg
  * puts its parent back. Their plain change is not affected. */
@@ -1500,6 +1544,8 @@ uint32_t PooledStampedOutputCount(const CTransaction& parent)
         DepositOriginate o;
         if (DecodeDepositPayload(parent.vchDepositPayload, o))
             return (uint32_t)std::min<size_t>(o.vPrincipal.size(), parent.vout.size());
+    } else if (parent.nVersion == TRANSACTION_DEPOSIT_VERSION && parent.nDepositOp == DEPOSIT_OP_DEMAND) {
+        return parent.vout.empty() ? 0 : 1;   // the custody receipt at vout[0]
     }
     return 0;
 }
@@ -1519,9 +1565,12 @@ static bool SpendsPooledStampedOutput(const CTransaction& tx, const CTxMemPool& 
  * here) with its own escrow would pass the mixed-house and own-pledge checks, and a REDEEM of notes from a pooled
  * TRANSFER would skip the demanded-note interest floor - each squats a slot and, ten at a time, empties the template
  * (MAX_TEMPLATE_EVICTIONS). So:
- *   (a) no tx may spend a pooled tx's output that the mempool view tags as house escrow, and
+ *   (a) no tx may spend a pooled tx's output that the mempool view tags as house escrow,
  *   (b) a note REDEEM or PROTEST (the note ops that read their note inputs at the tip) may not spend a pooled tx's
- *       note output.
+ *       note output, and
+ *   (c) MP6-2: no bill op may spend a pooled tx's bill title or bill escrow output. The mempool view tags those with
+ *       bill id 0 (the id is assigned when the issuing tx connects), so CheckTxInputs would refuse the op at DoS 100
+ *       (bad-bill-input-id-mismatch, bad-bill-inputs-mixed) and ban the honest peer that relayed it one block early.
  * ATMP refuses such a tx (unconfirmed-credit-parent, DoS 0); UpdateMempoolForReorg drops one already pooled when a
  * reorg puts its parent back (as for stamped outputs). Blocks are unchanged. What waits one confirmation:
  * a REDEEM or PROTEST of notes a pooled TRANSFER / MINT / DISCOUNT / UNLOCK made, and a chain off escrow change - at
@@ -1532,6 +1581,7 @@ bool SpendsPooledCreditOutput(const CTransaction& tx, const CTxMemPool& pool, co
 {
     const bool fReadsNotesAtTip = tx.nVersion == TRANSACTION_NOTE_VERSION &&
             (tx.nNoteOp == NOTE_OP_REDEEM || tx.nNoteOp == NOTE_OP_PROTEST);
+    const bool fBillOp = tx.nVersion == TRANSACTION_BILL_VERSION;   // (c)
     if (pView) {
         // ATMP's view, filled from the mempool view, already holds every input's coin with its pooled
         // tags; a pooled parent's coin carries MEMPOOL_HEIGHT. No lock and no second lookup per input.
@@ -1539,7 +1589,7 @@ bool SpendsPooledCreditOutput(const CTransaction& tx, const CTxMemPool& pool, co
             const Coin& coin = pView->AccessCoin(txin.prevout);
             if (coin.IsSpent() || coin.nHeight != MEMPOOL_HEIGHT)
                 continue;
-            if (coin.fHouseEscrow || (fReadsNotesAtTip && coin.fNote))
+            if (coin.fHouseEscrow || (fReadsNotesAtTip && coin.fNote) || (fBillOp && (coin.fBill || coin.fBillEscrow)))
                 return true;
         }
         return false;
@@ -1556,6 +1606,8 @@ bool SpendsPooledCreditOutput(const CTransaction& tx, const CTxMemPool& pool, co
             return true;
         if (fReadsNotesAtTip && coin.fNote)
             return true;
+        if (fBillOp && (coin.fBill || coin.fBillEscrow))
+            return true;
     }
     return false;
 }
@@ -1564,6 +1616,7 @@ void UpdateMempoolForReorg(DisconnectedBlockTransactions &disconnectpool, bool f
 {
     AssertLockHeld(cs_main);
     std::vector<uint256> vHashUpdate;
+    std::vector<CTransactionRef> vReAdded;
     // A re-add refused now may be refused only because of a pooled op the stale sweep below then evicts - e.g. a
     // house's ATTEST, whose as-of height was the removed block, holding the slot by fee against a re-added slot op.
     // Those get one more try after the sweep.
@@ -1590,10 +1643,18 @@ void UpdateMempoolForReorg(DisconnectedBlockTransactions &disconnectpool, bool f
             mempool.removeRecursive(**it, MemPoolRemovalReason::REORG);
         } else if (mempool.exists((*it)->GetHash())) {
             vHashUpdate.push_back((*it)->GetHash());
+            vReAdded.push_back(*it);
         }
         ++it;
     }
     disconnectpool.queuedTx.clear();
+    // MP1-5: a re-added tx a later re-add displaced (a slot or guard yield) left the pool before its pooled children
+    // were linked to it (UpdateTransactionsFromBlock, next), so its removal missed them. removeRecursive on a tx no
+    // longer pooled takes the pooled spends of its outputs and their descendants, as for a refused re-add above.
+    for (const CTransactionRef& ptx : vReAdded) {
+        if (!mempool.exists(ptx->GetHash()))
+            mempool.removeRecursive(*ptx, MemPoolRemovalReason::REORG);
+    }
     // AcceptToMemoryPool/addUnchecked all assume that new mempool entries have
     // no in-mempool children, which is generally not true when adding
     // previously-confirmed transactions back to the mempool.
@@ -1688,6 +1749,44 @@ static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, CValidationSt
     return CheckInputs(tx, state, view, true, flags, cacheSigStore, true, txdata);
 }
 
+/** Does tx, sent without a witness, spend a witness program (bare, or P2SH-wrapped)? Then a failure may be only its
+ *  witness stripped on the way, so the tx itself may be fine (corruption possible, no ban). Core #33105's test, in place
+ *  of re-running every script without the witness flags (SEC-12-09-1). */
+static bool SpendsWitnessProgram(const CTransaction& tx, const CCoinsViewCache& view)
+{
+    for (const CTxIn& in : tx.vin) {
+        const Coin& coin = view.AccessCoin(in.prevout);
+        if (coin.IsSpent())
+            continue;
+        const CScript& spk = coin.out.scriptPubKey;
+        int nWitVer = 0;
+        std::vector<unsigned char> vWitProg;
+        if (spk.IsWitnessProgram(nWitVer, vWitProg))
+            return true;
+        if (spk.IsPayToScriptHash()) {
+            std::vector<std::vector<unsigned char>> stack;
+            if (!in.scriptSig.IsPushOnly() ||
+                    !EvalScript(stack, in.scriptSig, SCRIPT_VERIFY_NONE, BaseSignatureChecker(), SIGVERSION_BASE) ||
+                    stack.empty())
+                continue;
+            const CScript redeem(stack.back().begin(), stack.back().end());
+            if (redeem.IsWitnessProgram(nWitVer, vWitProg))
+                return true;
+        }
+    }
+    return false;
+}
+
+/** An ATMP refusal's log line, written only under -debug=mempoolrej, so a peer can't grow debug.log for free with
+ *  refused transactions (SEC-12-08-1; Core later moved these lines to BCLog::MEMPOOLREJ). Returns false, as error() does. */
+template<typename... Args>
+static bool MempoolRejectLog(const char* fmt, const Args&... args)
+{
+    if (LogAcceptCategory(BCLog::MEMPOOLREJ))
+        LogPrintStr("mempool refused: " + tfm::format(fmt, args...) + "\n");
+    return false;
+}
+
 /** The fee floor proves nothing (CheckTxInputs reads input values; the full script checks are CheckInputs', after
  *  every FreeBank check), so a probe could name anyone's coin. After the floor and before any FreeBank contextual
  *  check, verify the script of input nIn now. It is scored as CheckInputs
@@ -1702,12 +1801,8 @@ static bool CheckInputScriptEarly(const CTransaction& tx, unsigned int nIn, cons
     CScriptCheck check(coin.out, tx, nIn, flags, true, &txdata);
     if (check())
         return true;
-    if (!tx.HasWitness()) {   // as ATMP's CheckInputs failure: only the witness missing, so the tx may be fine
-        CScriptCheck checkNoWit(coin.out, tx, nIn, flags & ~(SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_CLEANSTACK), true, &txdata);
-        CScriptCheck checkNoClean(coin.out, tx, nIn, flags & ~SCRIPT_VERIFY_CLEANSTACK, true, &txdata);
-        if (checkNoWit() && !checkNoClean())
-            return state.DoS(0, false, REJECT_NONSTANDARD, strprintf("early-input-witness-missing (input %u)", nIn), true);
-    }
+    if (!tx.HasWitness() && SpendsWitnessProgram(tx, view))   // only the witness may be missing: the tx may be fine
+        return state.DoS(0, false, REJECT_NONSTANDARD, strprintf("early-input-witness-missing (input %u)", nIn), true);
     if (flags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) {   // the CheckInputs re-run, the credit binding kept
         const unsigned int flagsMandatory = flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS;
         CScriptCheck check2(coin.out, tx, nIn, flagsMandatory | (flags & SCRIPT_VERIFY_CREDIT_BINDING), true, &txdata);
@@ -1743,6 +1838,10 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
     const CTransaction& tx = *ptx;
     const uint256 hash = tx.GetHash();
     AssertLockHeld(cs_main);
+    // A token CLAIM's Ys, hashed once in its checks below. They go to the stale sweep's cache (MP2-5) only once the
+    // pool keeps the claim: a claim refused after its checks (fee, chain limits, RBF, scripts, the trim) leaves nothing
+    // (MP5-2).
+    std::vector<CPubKey> vClaimYPooled;
     LOCK(pool.cs); // mempool "read lock" (held through GetMainSignals().TransactionAddedToMempool())
     // FreeBank payload signatures checked here go into the signature cache, so the sweep after each block
     // finds them there instead of verifying every pooled op's signatures again (FbVerifyStrict).
@@ -1913,10 +2012,11 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             return state.DoS(0, false, REJECT_NONSTANDARD, "unconfirmed-stamp-parent", false,
                              "spends a note of an unconfirmed demand or a receipt of an unconfirmed deposit; wait for it to confirm");
         // A pooled escrow output, or a pooled note output under a REDEEM or PROTEST, is invisible to the
-        // credit checks below (they read the tip), so the pool would accept what every block refuses.
+        // credit checks below (they read the tip), so the pool would accept what every block refuses. A pooled bill
+        // title or escrow output under a bill op carries bill id 0, which CheckTxInputs would refuse at DoS 100 (MP6-2).
         if (SpendsPooledCreditOutput(tx, pool, &view))   // the coins ATMP's view already holds
             return state.DoS(0, false, REJECT_NONSTANDARD, "unconfirmed-credit-parent", false,
-                             "spends house escrow of an unconfirmed transaction, or redeems or protests notes of one; wait for it to confirm");
+                             "spends house or bill escrow or a bill title of an unconfirmed transaction, or redeems or protests notes of one; wait for it to confirm");
         // This tx moves an asset if it is a genesis or spends a coloured coin.
         // Its inputs are confirmed coins or outputs of plain pooled txs (the
         // rule above), so the view's colours are exact.
@@ -2059,53 +2159,6 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             }
         }
 
-        // If this transaction is a withdrawal refund request, verify it.
-        // Policy: at most ONE refund request
-        // per tx. The pool entry, the block assembler and the coinbase builder
-        // all handle one refund per tx, while ConnectBlock demands a payout for
-        // every refund output - so a tx with two would make every template fail
-        // TestBlockValidity while it sat in the pool.
-        // DoS 0: such a tx is still consensus-valid in a block that pays both.
-        int nRefundRequests = 0;
-        for (const CTxOut& o : tx.vout) {
-            const CScript& scriptPubKey = o.scriptPubKey;
-            uint256 id;
-            std::vector<unsigned char> vchSig;
-            if (!scriptPubKey.IsWithdrawalRefundRequest(id, vchSig))
-                continue;
-
-            if (++nRefundRequests > 1) {
-                return state.DoS(0, false, REJECT_NONSTANDARD, "withdrawal-refund-multiple", false,
-                                 "at most one withdrawal refund request per transaction");
-            }
-            // Policy: a refund request rides a plain tx only (the wallet's refunds are plain:
-            // CreateWithdrawalRefundRequest builds them).
-            if (tx.nVersion >= TRANSACTION_BITASSET_CREATE_VERSION) {
-                return state.DoS(0, false, REJECT_NONSTANDARD, "withdrawal-refund-not-plain", false,
-                                 "a withdrawal refund request must be on a plain transaction");
-            }
-
-            if (id.IsNull()) {
-                return state.DoS(100, error("%s: Invalid withdrawal refund!", __func__),
-                            REJECT_INVALID, "verify-withdrawal-refund-no-script");
-            }
-
-            // Check if a refund for this withdrawal is already in our memory pool. Score 0: a second refund for the
-            // same withdrawal with a new txid (a fee bump, or refundallwithdrawals run twice) is an honest relay, not
-            // misbehaviour, so the peer must not be banned for it.
-            if (pool.WithdrawalRefundExists(id)) {
-                return state.DoS(0, false, REJECT_DUPLICATE, "refund-already-in-mempool");
-            }
-
-            // The verify reads this node's withdrawal record and its status (bundle and L1 events), which an
-            // honest peer one block apart sees differently: refuse without a ban.
-            SidechainWithdrawal withdrawal;
-            if (!VerifyWithdrawalRefundRequest(id, vchSig, withdrawal)) {
-                return state.DoS(0, error("%s: Invalid withdrawal refund!", __func__),
-                            REJECT_INVALID, "verify-withdrawal-refund-invalid");
-            }
-        }
-
         // Only accept BIP68 sequence locked transactions that can be mined in the next
         // block; we don't want our mempool filled up with transactions that can't
         // be mined yet.
@@ -2118,7 +2171,47 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         CUnitsView unitsMempool(punitsdb.get());
         UnitsCheckScope unitsScope(&unitsMempool);   // issuing checks count gold against the tip
         if (!Consensus::CheckTxInputs(tx, state, view, GetSpendHeight(view), nFees)) {
-            return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+            return MempoolRejectLog("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+        }
+
+        // The bounds that read only the view, before any script runs, for every version (MP2-12): a REGISTER's early
+        // check runs every input, and one legacy CHECKSIG re-serialises the whole tx, so the size and sigop bounds
+        // must come first. CVE-2025-46598: bounds on the legacy-sighash work one unconfirmed transaction can cost us,
+        // whatever its version. Upstream relies on standardness, which this chain leaves off (FreeBank's operations
+        // use their own versions and scripts). Legacy sighash re-serialises the transaction for every signature
+        // check, so the cost is sigops x size: at most MAX_TX_LEGACY_SIGOPS signature operations in the scripts it
+        // runs (Core 30's policy) and MAX_STANDARD_TX_WEIGHT. Unconditional, so they bound beta and regtest too.
+        if (GetTransactionWeight(tx) > MAX_STANDARD_TX_WEIGHT)
+            return state.DoS(0, false, REJECT_NONSTANDARD, "tx-size");
+        const unsigned int nLegacySigOps = GetSpentLegacySigOps(tx, view);
+        if (nLegacySigOps > MAX_TX_LEGACY_SIGOPS)
+            return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-nonstandard-too-many-sigops", false,
+                strprintf("%u legacy sigops", nLegacySigOps));
+        // Check for non-standard pay-to-script-hash in inputs
+        if (fRequireStandard && !AreInputsStandard(tx, view))
+            return state.Invalid(false, REJECT_NONSTANDARD, "bad-txns-nonstandard-inputs");
+        // Check for non-standard witness in P2WSH
+        if (tx.HasWitness() && fRequireStandard && !IsWitnessStandard(tx, view))
+            return state.DoS(0, false, REJECT_NONSTANDARD, "bad-witness-nonstandard", true);
+        const int64_t nSigOpsCost = GetTransactionSigOpCost(tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
+        // Check that the transaction doesn't have an excessive number of
+        // sigops, making it impossible to mine. Since the coinbase transaction
+        // itself can contain sigops MAX_STANDARD_TX_SIGOPS is less than
+        // MAX_BLOCK_SIGOPS; we still consider this an invalid rather than
+        // merely non-standard transaction.
+        if (nSigOpsCost > MAX_STANDARD_TX_SIGOPS_COST)
+            return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-too-many-sigops", false,
+                strprintf("%d", nSigOpsCost));
+
+        size_t nPinnedPayouts = 0;   // a CLOSE's or residual settle's outputs consensus pins (the dust rule, MP1-13)
+        bool fCarriesRefundRequest = false;   // a plain tx's refund request: fee floors and one signed input first (MP2-1)
+        for (const CTxOut& o : tx.vout) {
+            uint256 idRefund;
+            std::vector<unsigned char> vchSigRefund;
+            if (o.scriptPubKey.IsWithdrawalRefundRequest(idRefund, vchSigRefund)) {
+                fCarriesRefundRequest = true;
+                break;
+            }
         }
         // Every FreeBank op version meets both fee floors here, before its contextual check. Each family's check below
         // reads records, walks rate days or verifies signatures in proportion to its payload (a token CLAIM's is curve
@@ -2127,8 +2220,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // pays only CheckTxInputs before it is refused. The same two floors as the checks below, on the same fee (nFees
         // plus the prioritisation delta, i.e. nModifiedFees), against the size without the sigop adjustment, which is
         // never more than the entry's: so this can only refuse what the later checks refuse too. Those run unchanged.
-        // Plain txs keep Bitcoin's order.
-        if (!bypass_limits && tx.nVersion >= TRANSACTION_BITASSET_CREATE_VERSION) {
+        // Plain txs keep Bitcoin's order, except one carrying a refund request (its verify is FreeBank work, MP2-1).
+        if (!bypass_limits && (tx.nVersion >= TRANSACTION_BITASSET_CREATE_VERSION || fCarriesRefundRequest)) {
             CAmount nModFeesEarly = nFees;
             pool.ApplyDelta(tx.GetHash(), nModFeesEarly);
             const unsigned int nSizeEarly = GetVirtualTransactionSize(tx);
@@ -2160,12 +2253,60 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             }
         }
 
+        // If this transaction is a withdrawal refund request, verify it: after the view-only bounds, the fee floors and
+        // one signed input's script (MP2-1, rule A's order), since the verify recovers a key and reads the sidechain DB.
+        // Policy: at most ONE refund request
+        // per tx. The pool entry, the block assembler and the coinbase builder
+        // all handle one refund per tx, while ConnectBlock demands a payout for
+        // every refund output - so a tx with two would make every template fail
+        // TestBlockValidity while it sat in the pool.
+        // DoS 0: such a tx is still consensus-valid in a block that pays both.
+        int nRefundRequests = 0;
+        for (const CTxOut& o : tx.vout) {
+            const CScript& scriptPubKey = o.scriptPubKey;
+            uint256 id;
+            std::vector<unsigned char> vchSig;
+            if (!scriptPubKey.IsWithdrawalRefundRequest(id, vchSig))
+                continue;
+
+            if (++nRefundRequests > 1) {
+                return state.DoS(0, false, REJECT_NONSTANDARD, "withdrawal-refund-multiple", false,
+                                 "at most one withdrawal refund request per transaction");
+            }
+            // Policy: a refund request rides a plain tx only (the wallet's refunds are plain:
+            // CreateWithdrawalRefundRequest builds them).
+            if (tx.nVersion >= TRANSACTION_BITASSET_CREATE_VERSION) {
+                return state.DoS(0, false, REJECT_NONSTANDARD, "withdrawal-refund-not-plain", false,
+                                 "a withdrawal refund request must be on a plain transaction");
+            }
+
+            if (id.IsNull()) {
+                return state.DoS(100, MempoolRejectLog("%s: Invalid withdrawal refund!", __func__),
+                            REJECT_INVALID, "verify-withdrawal-refund-no-script");
+            }
+
+            // Check if a refund for this withdrawal is already in our memory pool. Score 0: a second refund for the
+            // same withdrawal with a new txid (a fee bump, or refundallwithdrawals run twice) is an honest relay, not
+            // misbehaviour, so the peer must not be banned for it.
+            if (pool.WithdrawalRefundExists(id)) {
+                return state.DoS(0, false, REJECT_DUPLICATE, "refund-already-in-mempool");
+            }
+
+            // The verify reads this node's withdrawal record and its status (bundle and L1 events), which an
+            // honest peer one block apart sees differently: refuse without a ban.
+            SidechainWithdrawal withdrawal;
+            if (!VerifyWithdrawalRefundRequest(id, vchSig, withdrawal)) {
+                return state.DoS(0, MempoolRejectLog("%s: Invalid withdrawal refund!", __func__),
+                            REJECT_INVALID, "verify-withdrawal-refund-invalid");
+            }
+        }
+
         // Issued tokens against the units state at the tip, on a view that is dropped. A FREEZE
         // or MINT already in the pool isn't seen; the block template checks the pool's transactions in order.
         {
             CUnitsView unitsCheck(punitsdb.get());
             if (!ConnectIssuedTx(tx, view, unitsCheck, GetSpendHeight(view), state, /*fMempool=*/true))
-                return error("%s: ConnectIssuedTx: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                return MempoolRejectLog("%s: ConnectIssuedTx: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             // ConnectIssuedTx counts this MINT against the confirmed supply only, so MINTs of one token that each fit
             // but not together would all be pooled, and every template would fail (eleven of them empty a block, and
             // the dropped ones could be resent for nothing). So a MINT must fit with every pooled MINT of its token too
@@ -2321,7 +2462,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             bool fHouseChanged = false;
             if (!CheckBillOperation(tx, state, GetSpendHeight(view), nFees, fnGetBill, fnHaveBillHash,
                     fnGetHouse, fnGetProofCoin, fnGetBlockHash, billResult, houseResult, fHouseChanged, true))
-                return error("%s: CheckBillOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                return MempoolRejectLog("%s: CheckBillOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             // PER-BILL EXCLUSIVITY: at most ONE pooled v11 op per bill. Runs
             // AFTER CheckBillOperation so the incomer is already "otherwise
@@ -2440,7 +2581,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
             std::vector<CHouse> vSettleHouses;
             if (!CheckSettleTx(tx, state, GetSpendHeight(view), fnGetHouse, vSettleHouses, true))
-                return error("%s: CheckSettleOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                return MempoolRejectLog("%s: CheckSettleOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             HouseStateKeys keysOurs;
             for (const CHouse& h : vSettleHouses)
                 keysOurs.vSlot.push_back(h.nHouseID);
@@ -2464,7 +2605,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             auto fnGetCount = [](uint32_t nID) { return phousetree->GetHouseMemberCount(nID); };
             HouseMemberEffects eff;
             if (!CheckHouseMemberOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnGetMember, fnGetCount, eff, true))
-                return error("%s: CheckHouseMemberOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                return MempoolRejectLog("%s: CheckHouseMemberOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             uint32_t nHouseIDNewLE = 0;
             nHouseIDNewLE = ReadLE32(tx.vchHousePayload.data());   // shape: the payload decoded, so >= 4 bytes
             // -memberopguard=0 (regtest only) lets a second one in, so a gate can show the block rule refuse it
@@ -2486,7 +2627,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             auto fnGetBlockHash = [](uint32_t, uint256&) { return false; };   // a rate op reads no past block
             CHouse houseResult;
             if (!CheckHouseOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, true))
-                return error("%s: CheckHouseOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                return MempoolRejectLog("%s: CheckHouseOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             // -rateopguard=0 (regtest only) lets a second one in, so a gate can show the block rule refuse it
             const bool fGuard = gArgs.GetBoolArg("-rateopguard", true);
             for (const uint256& hashRate : fGuard ? pool.RateOpTxs(nRateHouseIn) : std::vector<uint256>()) {
@@ -2520,8 +2661,9 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             auto fnGetProofCoin = TipCoin;
             auto fnGetBlockHash = TipBlockHash;
             CHouse houseResult;
-            if (!CheckHouseOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, true))
-                return error("%s: CheckHouseOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+            if (!CheckHouseOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, true,
+                                     &nPinnedPayouts))
+                return MempoolRejectLog("%s: CheckHouseOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             // An incoming house op's slot conflicts - every pooled op that takes its house's slot (house, note,
             // deposit, pool RETIRE, bill and settle ops) - are the universal guard's, below (HouseStateKeysConflict:
@@ -2649,7 +2791,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                 TokenEffects eff;   // the mempool records nothing
                 if (!CheckTokenOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnGetCoin, ConfirmedTokenView(),
                         eff, houseResult, fHouseChanged, true, vClaimY.empty() ? nullptr : &vClaimY))
-                    return error("%s: CheckTokenOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                    return MempoolRejectLog("%s: CheckTokenOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                vClaimYPooled = std::move(vClaimY);   // remembered once the pool keeps the claim (MP5-2)
                 // The token slots for a POST, after its posting signature (the keys are payload work).
                 if (tx.nNoteOp == NOTE_OP_TOKEN_POST) {
                     std::vector<uint256> vSlotKeys;
@@ -2660,7 +2803,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                                          "mark); try again after the next block");
                 }
             } else if (!CheckNoteOperation(tx, state, GetSpendHeight(view), nNoteUnitsIn, fnGetHouse, fnGetCoin, fnGetCoin, fnGetBlockHash, houseResult, fHouseChanged, true))
-                return error("%s: CheckNoteOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                return MempoolRejectLog("%s: CheckNoteOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             // A note op that changes its house (fHouseChanged: the GetHouseSlotIDs note list, the consensus one-op
             // set) meets every pooled op taking that house's slot in the universal guard below. A DEMAND
@@ -2679,7 +2822,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             CHouse houseResult;
             bool fHouseChanged = false;
             if (!CheckDepositOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnGetCoin, houseResult, fHouseChanged, true))
-                return error("%s: CheckDepositOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                return MempoolRejectLog("%s: CheckDepositOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             // An ORIGINATE / WITHDRAW / CLAIM / PROTEST / DISCHARGE (house-changing) meets every pooled op taking its
             // house's slot in the universal guard below; a deposit DEMAND (status-dependent) conflicts with nothing.
@@ -2701,7 +2844,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             bool fHouseChanged = false, fPoolRetired = false;
             if (!CheckPoolOperation(tx, state, GetSpendHeight(view), fnGetPool, fnGetHouse,
                     poolResult, houseResult, fHouseChanged, fPoolRetired, true))
-                return error("%s: CheckPoolOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+                return MempoolRejectLog("%s: CheckPoolOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             const uint32_t nPoolTouched = poolResult.nPoolID;
             for (const uint256& hashPoolOp : pool.PoolOpTxs(nPoolTouched)) {   // by index
@@ -2741,11 +2884,12 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // priority (the ATTEST outbids the parked op, and holding the slot costs its holder every block), except a
         // pooled PROTECTIVE op (a holder's or the waterfall's), which no fee displaces (below). That is the accepted
         // design: a protective op holds the slot for one block, protective ops are bounded by real obligations (each
-        // needs a claim to protect), and a house has weeks of slack (a missed attestation doesn't stress an open
-        // house; a suspended one's silence clock starts two cadences after its last attestation and runs
-        // nDeferSilenceWindow, ~4 weeks). A free displacement would be the same hole in reverse (a house ATTESTing
-        // every block would evict holders' v11 bond claims, HCLAIM_ESCROW and HRETIRE_ESCROW, for nothing). A
-        // house's ATTEST that displaces must fund its fee from a CONFIRMED coin (BIP125 rule 2), and its
+        // needs a claim to protect: a protest a lapse, a claim a failed house; a discharge counts only when the house
+        // authorised it, since a holder can make its own 1 mg demands), and a house has weeks of slack (a missed
+        // attestation doesn't stress an open house; a suspended one's silence clock starts two cadences after its last
+        // attestation and runs nDeferSilenceWindow, ~4 weeks). A free displacement would be the same hole in reverse (a
+        // house ATTESTing every block would evict holders' v11 bond claims, HCLAIM_ESCROW and HRETIRE_ESCROW, for
+        // nothing). A house's ATTEST that displaces must fund its fee from a CONFIRMED coin (BIP125 rule 2), and its
         // reserve-proof coins can't pay it.
         //
         // This is the ONLY house-slot scan for a single-house incomer, so no family keeps its own copy of the slot
@@ -2794,18 +2938,11 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             }
         }
 
-        // Check for non-standard pay-to-script-hash in inputs
-        if (fRequireStandard && !AreInputsStandard(tx, view))
-            return state.Invalid(false, REJECT_NONSTANDARD, "bad-txns-nonstandard-inputs");
-        // Check for non-standard witness in P2WSH
-        if (tx.HasWitness() && fRequireStandard && !IsWitnessStandard(tx, view))
-            return state.DoS(0, false, REJECT_NONSTANDARD, "bad-witness-nonstandard", true);
+        // (AreInputsStandard, IsWitnessStandard and the sigop and weight bounds run before the early script check)
 
         // A check above read a past clock record that is missing (damaged units DB): refuse, without a ban.
         if (g_fClockRecordMissing)
             return state.DoS(0, false, REJECT_INVALID, "bad-clock-record-missing");
-
-        int64_t nSigOpsCost = GetTransactionSigOpCost(tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
 
         // nModifiedFees includes any fee deltas from PrioritiseTransaction
         CAmount nModifiedFees = nFees;
@@ -2835,29 +2972,6 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                               fSpendsCoinbase, fRefund, id, nSigOpsCost, lp);
         unsigned int nSize = entry.GetTxSize();
 
-        // Check that the transaction doesn't have an excessive number of
-        // sigops, making it impossible to mine. Since the coinbase transaction
-        // itself can contain sigops MAX_STANDARD_TX_SIGOPS is less than
-        // MAX_BLOCK_SIGOPS; we still consider this an invalid rather than
-        // merely non-standard transaction.
-        if (nSigOpsCost > MAX_STANDARD_TX_SIGOPS_COST)
-            return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-too-many-sigops", false,
-                strprintf("%d", nSigOpsCost));
-
-        // CVE-2025-46598: bounds on the legacy-sighash work one
-        // unconfirmed transaction can cost us, whatever its version. Upstream
-        // relies on standardness, which this chain leaves off (FreeBank's
-        // operations use their own versions and scripts). Legacy sighash
-        // re-serialises the transaction for every signature check, so the cost
-        // is sigops x size: at most MAX_TX_LEGACY_SIGOPS signature operations in
-        // the scripts it runs (Core 30's policy) and MAX_STANDARD_TX_WEIGHT.
-        if (GetTransactionWeight(tx) > MAX_STANDARD_TX_WEIGHT)
-            return state.DoS(0, false, REJECT_NONSTANDARD, "tx-size");
-        const unsigned int nLegacySigOps = GetSpentLegacySigOps(tx, view);
-        if (nLegacySigOps > MAX_TX_LEGACY_SIGOPS)
-            return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-nonstandard-too-many-sigops", false,
-                strprintf("%u legacy sigops", nLegacySigOps));
-
         CAmount mempoolRejectFee = pool.GetMinFee(MaxMempoolBytes()).GetFee(nSize);
         if (!bypass_limits && mempoolRejectFee > 0 && nModifiedFees < mempoolRejectFee) {
             return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "mempool min fee not met", false, strprintf("%d < %d", nModifiedFees, mempoolRejectFee));
@@ -2872,7 +2986,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // can't buy the tag step's cost (~6 ms at MAX_STANDARD_FREEBANK_OUTPUTS) per try.
         {
             std::string strReason;
-            if (fRequireStandard && !AreFreeBankOutputsStandard(tx, strReason))
+            if (fRequireStandard && !AreFreeBankOutputsStandard(tx, strReason, nPinnedPayouts))
                 return state.DoS(0, false, REJECT_NONSTANDARD, strReason);
         }
 
@@ -2898,12 +3012,31 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // for replacement fees. Refused, not admitted beside the POST: two
         // pooled ops on one house slot is the state the guards exist to stop.
         // Before any removal, so a refused incomer evicts nothing.
-        if (!setRatePostYield.empty()) {
-            for (CTxMemPool::txiter itAnc : setAncestors) {
-                if (SignalsOptInRBF(itAnc->GetTx()))
-                    return state.DoS(0, false, REJECT_DUPLICATE, "house-slot-op-in-mempool");
-            }
+        // MP1-4: the same for every free yield (a guard's holder to a protective op, a MERGE at its escrow inputs) and
+        // for a replaceable incomer itself: its author could evict the house's op for nothing, BIP125-replace the
+        // incomer away, and repeat.
+        // SEC-12-10-4: and no in-pool parent at all, replaceable or not: a parent that can itself be evicted for free
+        // (another yield: a non-protective slot op of the author's own house, guard-evicted by the author's protective
+        // op) takes the incomer with it, and the displaced op is gone for nothing. As BIP125 rule 2 asks of a paid
+        // displacement; honest wallets fund these ops from confirmed coins (DropUnconfirmedIfSlotHeld,
+        // DropUnconfirmedIfFreeYield).
+        if (!setRatePostYield.empty() || !setGuardYield.empty() || !setMergeInputYield.empty()) {
+            const char* pszFreeYield = !setRatePostYield.empty() ? "house-slot-op-in-mempool" : "free-yield-incomer-replaceable";
+            if (SignalsOptInRBF(tx))
+                return state.DoS(0, false, REJECT_DUPLICATE, pszFreeYield, false,
+                                 "an op that takes a free yield must not signal replaceability");
+            if (!setAncestors.empty())
+                return state.DoS(0, false, REJECT_DUPLICATE, pszFreeYield, false,
+                                 "an op that takes a free yield must not spend unconfirmed coins");
         }
+        // MP6-1: and a PAID slot displacement has no in-pool parent either. BIP125 rule 2 below admits an unconfirmed
+        // input whose tx is a conflict's parent, and that parent can be one its author evicts for free (their own
+        // house's rate POST, guard-evicted by a SETKEY): it takes the incomer with it, so the displaced op is gone and
+        // the incomer's fee is never paid. Honest wallets fund a displacing op from confirmed coins
+        // (DropUnconfirmedIfSlotHeld).
+        if (!setSlotConflicts.empty() && !setAncestors.empty())
+            return state.DoS(0, false, REJECT_DUPLICATE, strSlotReason, false,
+                             "an op that displaces a house-slot op must not spend unconfirmed coins");
 
         // The slot conflicts join the BIP125 checks below as if they were input conflicts (fee, feerate, count, no new
         // unconfirmed inputs), skipping the opt-out test on purpose (it runs only in the input loop above).
@@ -3070,13 +3203,9 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // This is done last to help prevent CPU exhaustion denial-of-service attacks.
         PrecomputedTransactionData txdata(tx);
         if (!CheckInputs(tx, state, view, true, scriptVerifyFlags, true, false, txdata)) {
-            // SCRIPT_VERIFY_CLEANSTACK requires SCRIPT_VERIFY_WITNESS, so we
-            // need to turn both off, and compare against just turning off CLEANSTACK
-            // to see if the failure is specifically due to witness validation.
-            CValidationState stateDummy; // Want reported failures to be from first CheckInputs
-            if (!tx.HasWitness() && CheckInputs(tx, stateDummy, view, true, scriptVerifyFlags & ~(SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_CLEANSTACK), true, false, txdata) &&
-                !CheckInputs(tx, stateDummy, view, true, scriptVerifyFlags & ~SCRIPT_VERIFY_CLEANSTACK, true, false, txdata)) {
-                // Only the witness is missing, so the transaction itself may be fine.
+            // SEC-12-09-1 (Core #33105): decided from the spent outputs, without running the scripts twice more
+            if (!tx.HasWitness() && SpendsWitnessProgram(tx, view)) {
+                // Only the witness may be missing, so the transaction itself may be fine.
                 state.SetCorruptionPossible();
             }
             return false; // state filled in by CheckInputs
@@ -3128,11 +3257,24 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             if (itInput != pool.mapTx.end())
                 pool.CalculateDescendants(itInput, allInputConflicting);
         }
-        for (const uint256& hashMerge : setMergeInputYield) {   // the freely replaced MERGEs
+        // The freely replaced MERGEs (and descendants) leave here too (two spends of one coin can't share the pool),
+        // and come back if the trim then refuses the incomer (S1X-60, S1X-47): a refused incomer evicts nothing.
+        CTxMemPool::setEntries allMergeYield;
+        for (const uint256& hashMerge : setMergeInputYield) {
             CTxMemPool::txiter itMerge = pool.mapTx.find(hashMerge);
             if (itMerge != pool.mapTx.end())
-                pool.CalculateDescendants(itMerge, allInputConflicting);
+                pool.CalculateDescendants(itMerge, allMergeYield);
         }
+        std::vector<std::pair<uint64_t, CTransactionRef>> vMergeYielded;   // (ancestor count, tx): parents first
+        for (const CTxMemPool::txiter it : allMergeYield) {
+            if (!allInputConflicting.count(it))
+                vMergeYielded.push_back(std::make_pair(it->GetCountWithAncestors(), it->GetSharedTx()));
+        }
+        std::stable_sort(vMergeYielded.begin(), vMergeYielded.end(),
+                         [](const std::pair<uint64_t, CTransactionRef>& a, const std::pair<uint64_t, CTransactionRef>& b) {
+                             return a.first < b.first;
+                         });
+        allInputConflicting.insert(allMergeYield.begin(), allMergeYield.end());
         for (const CTxMemPool::txiter it : allInputConflicting)
         {
             LogPrint(BCLog::MEMPOOL, "replacing tx %s with %s for %s BTC additional fees, %d delta bytes\n",
@@ -3160,9 +3302,22 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // trim mempool and check if tx was trimmed
         if (!bypass_limits) {
             LimitMempoolSize(pool, MaxMempoolBytes(), gArgs.GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY) * 60 * 60);
-            if (!pool.exists(hash))
+            if (!pool.exists(hash)) {
+                // S1X-60: the MERGEs it freed come back, parents first, as they stood (no fee floor or trim: they
+                // were pooled a moment ago, and the pool is back under its limit)
+                for (const auto& back : vMergeYielded) {
+                    CValidationState stateBack;
+                    if (!AcceptToMemoryPool(pool, stateBack, back.second, nullptr, nullptr, true /* bypass_limits */, 0))
+                        LogPrint(BCLog::MEMPOOL, "%s: freed MERGE %s not restored: %s\n", __func__,
+                                 back.second->GetHash().ToString(), FormatStateMessage(stateBack));
+                }
                 return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "mempool full");
+            }
         }
+
+        // The claim is in the pool and survived the trim: only now do its Ys go to the stale sweep's cache (MP5-2)
+        if (!vClaimYPooled.empty())
+            RememberPooledClaimYs(hash, vClaimYPooled);
 
         // THE DISPLACED OPS LEAVE NOW, and only now - the incomer is in the pool and survived the trim, so a refused
         // incomer (by any check above, the min fee, or the trim itself) evicts nothing. Three kinds: the
@@ -4398,13 +4553,15 @@ L1Answer CheckDepositWithL1(const SidechainDeposit& d, const uint256& hashBlockM
                             std::string& strWhy)
 {
     nCredit = 0;
-    // Our list's positions (GetMainchainBlockHeight is off by one, the same for both)
-    const int nOwn = bmmCache.GetMainchainBlockHeight(hashBlockMain);
+    // Our list's positions (GetMainchainBlockHeight is off by one, the same for both), read under one lock (PB1-11):
+    // read apart, a list refresh between them could pair the old list's "own block listed" with the new list's
+    // "deposit's block gone", turning "can't tell yet" into NO and failing a valid block for good on this node.
+    int nOwn = -1, nDeposit = -1;
+    bmmCache.GetMainchainBlockHeights(hashBlockMain, d.hashMainchainBlock, nOwn, nDeposit);
     if (nOwn < 0) {
         strWhy = "this block's own L1 block is not in our list of L1 blocks";
         return L1Answer::UNKNOWN;
     }
-    const int nDeposit = bmmCache.GetMainchainBlockHeight(d.hashMainchainBlock);
     if (nDeposit < 0 || nDeposit > nOwn) {
         strWhy = strprintf("its L1 block %s is not on the L1's main chain at or below this block's", d.hashMainchainBlock.ToString());
         return L1Answer::NO;
@@ -6037,15 +6194,18 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                     // unlisted L1 block hold its height: never marked, it stayed a candidate and stopped every step.
                     // Regtest gates pin the list's start (-mainchainblockpin) at or below slot 130's activation, as
                     // the public networks' floors are, so a real payout is always on the list.
-                    const int nBlockPos = bmmCache.GetMainchainBlockHeight(block.hashMainchainBlock);
+                    // Both positions from one list (PB1-11, as CheckDepositWithL1)
+                    int nBlockPos = -1, nEventPos = -1;
+                    bmmCache.GetMainchainBlockHeights(block.hashMainchainBlock, sf.hashL1Block, nBlockPos, nEventPos);
                     if (nBlockPos < 0)
                         return state.Error(strprintf("%s: %s: unexpected payout %s: this block's L1 block is not known yet",
                                                      L1_UNKNOWN, __func__, sf.m6id.ToString()));
-                    if (L1BlockBelowDepositStart(sf.hashL1Block))
+                    // L1BlockBelowDepositStart's test, on the same read
+                    const int nStartL1 = Params().GetConsensus().nDepositStartL1Height;
+                    if (nStartL1 > 0 && nEventPos >= 0 && nEventPos + 1 < nStartL1)
                         return state.DoS(0, error("%s: unexpected payout %s in an L1 block below the chain's start",
                                                   __func__, sf.m6id.ToString()),
                                          REJECT_INVALID, "bad-shortfall-below-start");
-                    const int nEventPos = bmmCache.GetMainchainBlockHeight(sf.hashL1Block);
                     if (nEventPos < 0)
                         return state.DoS(0, error("%s: unexpected payout %s in L1 block %s, which is not on the L1's main "
                                                   "chain below this block's", __func__, sf.m6id.ToString(),
@@ -8295,11 +8455,11 @@ CScript GenerateBlockVersionCommit(const int32_t nVersion)
 bool VerifyWithdrawalRefundRequest(const uint256& id, const std::vector<unsigned char>& vchSig, SidechainWithdrawal& withdrawal, bool fRequireUnspent)
 {
     if (id.IsNull()) {
-        LogPrintf("%s: Null Withdrawal ID!\n", __func__);
+        LogPrint(BCLog::MEMPOOLREJ, "%s: Null Withdrawal ID!\n", __func__);
         return false;
     }
     if (vchSig.size() != 65) {
-        LogPrintf("%s: Invalid signature size!\n", __func__);
+        LogPrint(BCLog::MEMPOOLREJ, "%s: Invalid signature size!\n", __func__);
         return false;
     }
 
@@ -8312,23 +8472,23 @@ bool VerifyWithdrawalRefundRequest(const uint256& id, const std::vector<unsigned
     // Recover the public key that signed the refund request
     CPubKey pubkey;
     if (!pubkey.RecoverCompact(ss.GetHash(), vchSig)) {
-        LogPrintf("%s: Failed to recover pubkey!\n", __func__);
+        LogPrint(BCLog::MEMPOOLREJ, "%s: Failed to recover pubkey!\n", __func__);
         return false;
     }
 
     // Lookup & verify status of Withdrawal
     if (!psidechaintree->GetWithdrawal(id, withdrawal)) {
-        LogPrintf("%s: Withdrawal not found!\n", __func__);
+        LogPrint(BCLog::MEMPOOLREJ, "%s: Withdrawal not found!\n", __func__);
         return false;
     }
     // Check status of Withdrawal
     if (fRequireUnspent && withdrawal.status != WITHDRAWAL_UNSPENT) {
-        LogPrintf("%s: Withdrawal status != Withdrawal_UNSPENT\n", __func__);
+        LogPrint(BCLog::MEMPOOLREJ, "%s: Withdrawal status != Withdrawal_UNSPENT\n", __func__);
         return false;
     }
     // Verify refund address matches the one recreated from signature
     if (DecodeDestination(withdrawal.strRefundDestination) != CTxDestination(pubkey.GetID())) {
-        LogPrintf("%s: Refund address does not match signature!\n", __func__);
+        LogPrint(BCLog::MEMPOOLREJ, "%s: Refund address does not match signature!\n", __func__);
         return false;
     }
 
@@ -10701,7 +10861,9 @@ bool IsDepositRefund(const SidechainWithdrawal& w)
  *  credit, or false for none. A pure function of the deposit record and its place (FreeBank height, index among the
  *  block's deposit records), so ConnectBlock creates it and DisconnectBlock erases the same row.
  *  - Only when GetDepositPayoutOutput pays nothing on FreeBank (that is the frozen split), and never for a
- *    bundle's change return.
+ *    bundle's change return. A return is a record to "D" that credits nothing: CheckDepositWithL1 lets a return
+ *    credit only 0 (amtUserPayout == nCredit). A record to "D" that credits something is a real deposit the
+ *    enforcer listed, made out to the address "D", and is refunded like any other (PB1-12).
  *  - Paid to (1) the L1 address the depositor named (any family: ParseMainchainAddressAnyFamily), else (2) the deposit
  *    transaction's single other output - exactly one output that is neither the treasury output nor an OP_RETURN;
  *    else no refund. Stored as MainchainRefundCarrier and paid by WithdrawalPayoutScript, neither of which
@@ -10713,8 +10875,8 @@ bool IsDepositRefund(const SidechainWithdrawal& w)
  *  - hashBlindTx is a tagged hash of the L1 outpoint, so the row's id never meets a user withdrawal's. */
 bool MakeDepositRefund(const SidechainDeposit& d, int nHeight, unsigned int nIndex, SidechainWithdrawal& refund)
 {
-    if (d.strDest == SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST)
-        return false;
+    if (d.strDest == SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST && d.amtUserPayout <= 0)
+        return false;   // a bundle's change return
     CTxOut credit;
     if (GetDepositPayoutOutput(d, credit))
         return false;   // credited on FreeBank
@@ -10793,7 +10955,7 @@ void OrderWithdrawalsForBundle(std::vector<SidechainWithdrawal>& vWithdrawal)
     });
 }
 
-bool CreateWithdrawalBundleTx(int nHeight, CTransactionRef& withdrawalBundleTx, CTransactionRef& withdrawalBundleDataTx, bool fReplicationCheck, bool fCheckUnique)
+bool CreateWithdrawalBundleTx(int nHeight, CTransactionRef& withdrawalBundleTx, CTransactionRef& withdrawalBundleDataTx, bool fReplicationCheck, bool fCheckUnique, int nL1TracksBundle)
 {
     unsigned int nMinWithdrawal = gArgs.GetArg("-minwithdrawal", DEFAULT_MIN_WITHDRAWAL_CREATE_BUNDLE);
 
@@ -10821,10 +10983,15 @@ bool CreateWithdrawalBundleTx(int nHeight, CTransactionRef& withdrawalBundleTx, 
                 LogPrintf("%s: Current Withdrawal Bundle for this sidechain still pending!\n", __func__);
                 return false;
             }
-            // Check for existing Withdrawal Bundle in mainchain SCDB for this sidechain
-            SidechainClient client;
-            std::vector<uint256> vHashWithdrawalBundle;
-            if (client.ListWithdrawalBundleStatus(vHashWithdrawalBundle)) {
+            // Check for existing Withdrawal Bundle in mainchain SCDB for this sidechain (the template asks before its
+            // lock and passes the answer in, MP1-6; -1 asks here)
+            bool fTracked = nL1TracksBundle == 1;
+            if (nL1TracksBundle < 0) {
+                SidechainClient client;
+                std::vector<uint256> vHashWithdrawalBundle;
+                fTracked = client.ListWithdrawalBundleStatus(vHashWithdrawalBundle);
+            }
+            if (fTracked) {
                 LogPrintf("%s: Mainchain SCDB already tracking Withdrawal Bundle for this sidechain\n", __func__);
                 return false;
             }
@@ -11008,6 +11175,35 @@ bool VerifyWithdrawalBundles(std::string& strFail, int nHeight, const std::vecto
 
             const SidechainWithdrawalBundle *withdrawalBundle = (const SidechainWithdrawalBundle *) obj;
 
+            // Data outputs by network bundle format: legacy = return-dest
+            // marker + fee output; CUSF = fee output only (BlindedM6).
+            const bool fCUSF = UseCUSFBundleFormat();
+            const size_t nDataOutputs = fCUSF ? 1 : 2;
+
+            // PB2-1: the checks that cost nothing come before any DB read or decode. Each refuses only records that
+            // were refused anyway, later (the replication check refuses a repeated id; the weight and output-count
+            // checks used to run after the DB reads and the matching loop), so no verdict changes, only how soon it
+            // comes: the matching loop is quadratic in the outputs, and a record the size of a block took many
+            // minutes under cs_main.
+            // - Within the bundle weight, which bounds the outputs (a few hundred)
+            if (GetTransactionWeight(withdrawalBundle->tx) > MAX_WITHDRAWAL_BUNDLE_WEIGHT) {
+                strFail = "Invalid Withdrawal Bundle - too large!\n";
+                return false;
+            }
+            // - One output per listed withdrawal, plus the data output(s), so the list is bounded too
+            if (withdrawalBundle->tx.vout.size() != withdrawalBundle->vWithdrawalID.size() + nDataOutputs) {
+                strFail = "Invalid Withdrawal Bundle - missing / extra outputs!\n";
+                return false;
+            }
+            // - Each withdrawal listed once
+            std::set<uint256> setListed;
+            for (const uint256& id : withdrawalBundle->vWithdrawalID) {
+                if (!setListed.insert(id).second) {
+                    strFail = "Invalid Withdrawal Bundle - repeated withdrawal!\n";
+                    return false;
+                }
+            }
+
             // Check that every Withdrawal this Withdrawal Bundle has listed is in the db
             // and verify the status is not spent.
             for (const uint256& id : withdrawalBundle->vWithdrawalID) {
@@ -11027,22 +11223,9 @@ bool VerifyWithdrawalBundles(std::string& strFail, int nHeight, const std::vecto
                 vWithdrawal.push_back(withdrawal);
             }
 
-            // Data outputs by network bundle format: legacy = return-dest
-            // marker + fee output; CUSF = fee output only (BlindedM6).
-            const bool fCUSF = UseCUSFBundleFormat();
-            const size_t nDataOutputs = fCUSF ? 1 : 2;
-
             // Check that there are actually enough outputs for this to be valid
             if (withdrawalBundle->tx.vout.size() < nDataOutputs + 1) {
                 strFail = "Invalid Withdrawal Bundle - too few outputs!\n";
-                return false;
-            }
-
-            // Check that the number of outputs equals the number of
-            // Withdrawal(s) listed in the Withdrawal Bundle + the encoded data
-            // output(s) for this network's bundle format
-            if (withdrawalBundle->tx.vout.size() != vWithdrawal.size() + nDataOutputs) {
-                strFail = "Invalid Withdrawal Bundle - missing / extra outputs!\n";
                 return false;
             }
 
@@ -11064,10 +11247,12 @@ bool VerifyWithdrawalBundles(std::string& strFail, int nHeight, const std::vecto
             // Check that every Withdrawal listed in the Withdrawal Bundle is included
             for (const SidechainWithdrawal& w : vWithdrawal) {
                 bool fFound = false;
-                // CONSENSUS-FROZEN decode (see mainchainaddress.h: carrier strings); deposit refunds read any family
+                // CONSENSUS-FROZEN decode (see mainchainaddress.h: carrier strings); deposit refunds read any family.
+                // Decoded once per withdrawal, not once per output of the right value (PB2-1)
+                const CScript scriptPayout = WithdrawalPayoutScript(w);
+                const CAmount nPayout = w.amount - w.mainchainFee;
                 for (const CTxOut& out : withdrawalBundle->tx.vout) {
-                    if (out.nValue == w.amount - w.mainchainFee &&
-                            WithdrawalPayoutScript(w) == out.scriptPubKey) {
+                    if (out.nValue == nPayout && scriptPayout == out.scriptPubKey) {
                         fFound = true;
                         break;
                     }
@@ -11083,12 +11268,6 @@ bool VerifyWithdrawalBundles(std::string& strFail, int nHeight, const std::vecto
             std::string strReason = "";
             if (!CoreIsStandardTx(withdrawalBundle->tx, true, dust, strReason)) {
                 strFail = "Invalid Withdrawal Bundle - failed CoreIsStandardTx!\n";
-                return false;
-            }
-
-            // Check Withdrawal Bundle weight
-            if (GetTransactionWeight(withdrawalBundle->tx) > MAX_WITHDRAWAL_BUNDLE_WEIGHT) {
-                strFail = "Invalid Withdrawal Bundle - too large!\n";
                 return false;
             }
 

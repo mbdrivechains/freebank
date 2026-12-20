@@ -46,7 +46,8 @@ enum class OpSlot : uint8_t {
 enum class OpProtect : uint8_t {
     NO,
     YES,
-    REDEEM_PREAUTH,         // a note REDEEM, only as the pre-authorised DISCHARGE (its payload flag)
+    DISCHARGE_HOUSE_AUTH,   // a pre-authorised discharge (a note REDEEM flagged as one, a deposit DISCHARGE), only
+                            // when the house authorised it (its rate key in the payload; checked at connect)
     RECOURSE_NAMES_HOUSE,   // a RECOURSE naming the op-8 house (bytes 4..8 nonzero)
     RECLAIM_INSOLVENT,      // a RECLAIM at a house whose effective status is Insolvent
 };

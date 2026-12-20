@@ -29,6 +29,19 @@ static inline size_t RecursiveDynamicUsage(const CTxOut& out) {
     return RecursiveDynamicUsage(out.scriptPubKey);
 }
 
+/** The heap a FreeBank or BitAssets tx holds beyond vin and vout: its payload vectors, issued annex and long strings
+ *  (MP1-17: without them -maxmempool undercounted a pool of payload-heavy ops by up to ~2.7x). A string within the
+ *  small-string buffer (15 chars in libstdc++) holds no heap. */
+template<typename T>
+static inline size_t FreeBankPayloadUsage(const T& tx) {
+    auto fnString = [](const std::string& str) { return str.capacity() > 15 ? memusage::MallocUsage(str.capacity() + 1) : 0; };
+    return memusage::DynamicUsage(tx.vchBillPayload) + memusage::DynamicUsage(tx.vchHousePayload) +
+           memusage::DynamicUsage(tx.vchNotePayload) + memusage::DynamicUsage(tx.vchDepositPayload) +
+           memusage::DynamicUsage(tx.vchPoolPayload) + memusage::DynamicUsage(tx.vchSettlePayload) +
+           memusage::DynamicUsage(tx.vchIssuedPayload) + memusage::DynamicUsage(tx.vIssuedOut) +
+           fnString(tx.ticker) + fnString(tx.headline);
+}
+
 static inline size_t RecursiveDynamicUsage(const CTransaction& tx) {
     size_t mem = memusage::DynamicUsage(tx.vin) + memusage::DynamicUsage(tx.vout);
     for (std::vector<CTxIn>::const_iterator it = tx.vin.begin(); it != tx.vin.end(); it++) {
@@ -37,7 +50,7 @@ static inline size_t RecursiveDynamicUsage(const CTransaction& tx) {
     for (std::vector<CTxOut>::const_iterator it = tx.vout.begin(); it != tx.vout.end(); it++) {
         mem += RecursiveDynamicUsage(*it);
     }
-    return mem;
+    return mem + FreeBankPayloadUsage(tx);
 }
 
 static inline size_t RecursiveDynamicUsage(const CMutableTransaction& tx) {
@@ -48,7 +61,7 @@ static inline size_t RecursiveDynamicUsage(const CMutableTransaction& tx) {
     for (std::vector<CTxOut>::const_iterator it = tx.vout.begin(); it != tx.vout.end(); it++) {
         mem += RecursiveDynamicUsage(*it);
     }
-    return mem;
+    return mem + FreeBankPayloadUsage(tx);
 }
 
 static inline size_t RecursiveDynamicUsage(const CBlock& block) {

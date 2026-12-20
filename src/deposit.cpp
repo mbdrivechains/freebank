@@ -58,6 +58,12 @@ uint256 DepositWithdrawSigHash(const CTransaction& tx)
     return CreditTxSigHash(tx, "FreeBankDeposit/withdraw");
 }
 
+uint256 DepositDischargeHouseSigHash(const CTransaction& tx, const uint256& houseID)
+{
+    // The whole transaction except the signatures (issued.h CreditTxSigHash), for this house.
+    return CreditTxSigHash(tx, "FreeBankDeposit/discharge-house", houseID);
+}
+
 uint256 DepositClaimSigHash(const CTransaction& tx)
 {
     // The whole transaction except the signatures (issued.h CreditTxSigHash).
@@ -212,6 +218,15 @@ bool DecodeDepositTagTerms(const CTransaction& tx, bool fConnected, uint32_t nHe
         c.fEscrowChange = cl.fEscrowChange;
         return true;
     }
+    case DEPOSIT_OP_DISCHARGE: {
+        // The spread, when owed, is an escrow output at vout[1] (the contextual check pinned its script and value).
+        DepositDischarge dc;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, dc))
+            return false;
+        c.nHouseID = dc.nHouseID;
+        c.fEscrowChange = dc.fBrassage != 0;
+        return true;
+    }
     default:
         return false;
     }
@@ -262,6 +277,13 @@ static bool IsValidDepositPubKey(const std::vector<unsigned char>& vch)
     return pubkey.IsFullyValid();
 }
 
+/** A compressed key's bytes only (33 bytes, 0x02/0x03) - no curve work. For lists a peer can fill for free inside
+ *  CheckTransaction (a DISCHARGE's up to 400 entries); the point is parsed by each entry's signature check at connect. */
+static bool IsDepositPubKeyShape(const std::vector<unsigned char>& vch)
+{
+    return vch.size() == CPubKey::COMPRESSED_PUBLIC_KEY_SIZE && (vch[0] == 0x02 || vch[0] == 0x03);
+}
+
 /** vout[0..nReceipts-1] must each be a dust-valued P2PKH receipt output. */
 static bool CheckDepositReceiptOutputs(const CTransaction& tx, size_t nReceipts, CValidationState& state)
 {
@@ -285,8 +307,9 @@ bool CheckDepositTransactionShape(const CTransaction& tx, CValidationState& stat
     if (tx.nDepositOp < DEPOSIT_OP_ORIGINATE || tx.nDepositOp > DEPOSIT_OP_DISCHARGE)
         return state.DoS(100, false, REJECT_INVALID, "bad-deposit-op");
 
-    // Up to 100 receipts x (u64 + 2x u32) + M approver sigs; bounded above worst.
-    if (tx.vchDepositPayload.size() > 32768)
+    // Up to 100 receipts x (u64 + 2x u32) + M approver sigs; bounded above worst. A DISCHARGE pays up to
+    // MAX_DEPOSIT_DISCHARGE_ENTRIES receipts (~135 bytes each with a P2PKH payout).
+    if (tx.vchDepositPayload.size() > (tx.nDepositOp == DEPOSIT_OP_DISCHARGE ? 100000u : 32768u))
         return state.DoS(100, false, REJECT_INVALID, "bad-deposit-payload-oversize");
 
     if (tx.nDepositOp == DEPOSIT_OP_ORIGINATE) {
@@ -377,10 +400,24 @@ bool CheckDepositTransactionShape(const CTransaction& tx, CValidationState& stat
         DepositDischarge dc;
         if (!DecodeDepositPayload(tx.vchDepositPayload, dc))
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-payload");
-        if (!IsValidDepositPubKey(dc.vchHolderPubKey) || dc.vchPayoutScript.empty() || dc.vchPayoutScript.size() > 128 ||
-                dc.vchPreAuthSig.empty() || dc.vchPreAuthSig.size() > 80)
-            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-fields");
-        if (tx.vout.empty())
+        // The count first, then each entry's fields, before anything is read. Entry i is the i-th receipt input and
+        // is paid at DepositDischargePayoutVout(i) (tx_verify, contextual), so each entry's signature check comes with
+        // an input and an output of its own.
+        if (dc.vEntries.empty() || dc.vEntries.size() > MAX_DEPOSIT_DISCHARGE_ENTRIES)
+            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-count");
+        for (const DepositDischargeEntry& e : dc.vEntries) {
+            if (!IsDepositPubKeyShape(e.vchHolderPubKey) || e.vchPayoutScript.empty() || e.vchPayoutScript.size() > 128 ||
+                    e.vchPreAuthSig.empty() || e.vchPreAuthSig.size() > 80)
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-fields");
+        }
+        // The house's authorisation: both or neither (its key and signature are checked at connect).
+        if (dc.vchHousePubKey.empty() != dc.vchHouseSig.empty() ||
+                (!dc.vchHousePubKey.empty() && (!IsDepositPubKeyShape(dc.vchHousePubKey) || dc.vchHouseSig.size() > 80)))
+            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-house-auth");
+        // The spread's flag is a byte (one encoding), and with it vout[1] is the escrow output besides the payouts.
+        if (dc.fBrassage > 1)
+            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-brassage-flag");
+        if (tx.vout.size() < dc.vEntries.size() + dc.fBrassage)
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-vout");
     }
     else { // DEPOSIT_OP_CLAIM

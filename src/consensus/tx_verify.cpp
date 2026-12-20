@@ -311,6 +311,13 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
     CKeyID expectedNoteKeyID;
     bool fHaveExpectedNote = false;
     bool fNoteDischarge = false;
+    // A discharge has no single holder: each burned coin is pinned to the entry its custody demand id names (ids
+    // strictly ascending, shape), by that entry's keyid. vDischargeTag[k] is entry k's demand tag (protested marker
+    // normalized away), uniform across its coins; vDischargeCoins[k] counts them.
+    std::vector<uint256> vDischargeId;
+    std::vector<CKeyID> vDischargeKeyID;
+    std::vector<uint32_t> vDischargeTag;
+    std::vector<uint32_t> vDischargeCoins;
     if (tx.nVersion == TRANSACTION_NOTE_VERSION) {
         std::vector<unsigned char> vchNoteKey;
         if (tx.nNoteOp == NOTE_OP_TRANSFER) {
@@ -318,7 +325,21 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             if (DecodeNotePayload(tx.vchNotePayload, x)) vchNoteKey = x.vchSenderPubKey;
         } else if (tx.nNoteOp == NOTE_OP_REDEEM) {
             NoteRedeem r;
-            if (DecodeNotePayload(tx.vchNotePayload, r)) { vchNoteKey = r.vchHolderPubKey; fNoteDischarge = r.fPreAuthDischarge != 0; }
+            if (DecodeNotePayload(tx.vchNotePayload, r)) {
+                fNoteDischarge = r.fPreAuthDischarge != 0;
+                if (!fNoteDischarge) {
+                    vchNoteKey = r.vchHolderPubKey;
+                } else {
+                    vDischargeId.reserve(r.vDischarge.size());
+                    vDischargeKeyID.reserve(r.vDischarge.size());
+                    for (const NoteDischargeEntry& e : r.vDischarge) {
+                        vDischargeId.push_back(e.demandId);
+                        vDischargeKeyID.push_back(CPubKey(e.vchHolderPubKey).GetID());   // hashed once per entry
+                    }
+                    vDischargeTag.assign(r.vDischarge.size(), 0);
+                    vDischargeCoins.assign(r.vDischarge.size(), 0);
+                }
+            }
         } else if (tx.nNoteOp == NOTE_OP_CLAIM) {
             NoteClaim c;
             if (DecodeNotePayload(tx.vchNotePayload, c)) vchNoteKey = c.vchHolderPubKey;
@@ -354,9 +375,10 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
     bool fHaveExpectedDeposit = false;
     // A DEMANDED receipt sits on the custody script of the same holder key (tag-aware pin, as for notes).
     std::vector<unsigned char> vchDepositHolderKey;
-    bool fDepositDemandOp = false, fDepositProtestOp = false;
+    bool fDepositDemandOp = false, fDepositProtestOp = false, fDepositDischargeOp = false;
     DepositDemand depositDemand;
     DepositProtest depositProtest;
+    std::vector<std::vector<unsigned char>> vDepositDischargeKey;   // a DISCHARGE: entry i's holder = the i-th receipt's
     if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION) {
         if (tx.nDepositOp == DEPOSIT_OP_TRANSFER) {
             DepositTransfer x;
@@ -375,7 +397,11 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             if (DecodeDepositPayload(tx.vchDepositPayload, pr)) { expectedDepositScript = DepositScriptForPubKey(pr.vchHolderPubKey); vchDepositHolderKey = pr.vchHolderPubKey; fHaveExpectedDeposit = true; fDepositProtestOp = true; depositProtest = pr; }
         } else if (tx.nDepositOp == DEPOSIT_OP_DISCHARGE) {
             DepositDischarge dc;
-            if (DecodeDepositPayload(tx.vchDepositPayload, dc)) { expectedDepositScript = DepositScriptForPubKey(dc.vchHolderPubKey); vchDepositHolderKey = dc.vchHolderPubKey; fHaveExpectedDeposit = true; }
+            if (DecodeDepositPayload(tx.vchDepositPayload, dc)) {
+                fDepositDischargeOp = true;
+                for (const DepositDischargeEntry& e : dc.vEntries)
+                    vDepositDischargeKey.push_back(e.vchHolderPubKey);
+            }
         }
     }
 
@@ -739,6 +765,23 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
                              NoteCustodyKeyIDIs(coin.out.scriptPubKey, expectedNoteKeyID))
                           : coin.out.scriptPubKey == expectedNoteScript))
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-input-not-holder");
+            // A discharge: every burned coin is a pre-auth demand's custody coin, of the entry its demand id names,
+            // pinned by that entry's keyid. The id is looked up, never trusted from the payload alone: a key that
+            // signed some other digest can't move these coins, because the custody script carries both.
+            size_t nDischargeEntry = 0;
+            if (fNoteDischarge) {
+                uint256 idCoin;
+                if (!NoteDemandIsPreAuth(coin.nDemandHeight))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-not-preauth");
+                if (!NoteCustodyDemandId(coin.out.scriptPubKey, idCoin))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-custody");
+                const auto itId = std::lower_bound(vDischargeId.begin(), vDischargeId.end(), idCoin);
+                if (itId == vDischargeId.end() || *itId != idCoin)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-custody");
+                nDischargeEntry = itId - vDischargeId.begin();
+                if (!NoteCustodyKeyIDIs(coin.out.scriptPubKey, vDischargeKeyID[nDischargeEntry]))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-input-not-holder");
+            }
             if (fPoolOpOK) {
                 // Only UNDEMANDED notes may enter a pool:
                 // a demanded note's interest clock is a personal claim that
@@ -767,12 +810,21 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             // THIS equality relaxes, and only for a discharge - a PROTEST must
             // still see marked and unmarked apart or its per-coin idempotence
             // check dissolves.
+            //
+            // A batched discharge retires several demands, each with its own tag: the rule holds per entry there.
             uint32_t nTagCmp = coin.nDemandHeight;
-            if (fNoteDischarge)
+            if (fNoteDischarge) {
                 nTagCmp &= ~NOTE_DEMAND_PROTESTED_BIT;
-            if (nNoteIn > 0 && nTagCmp != nDemandHeightIn)
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-inputs-mixed-demand");
-            nDemandHeightIn = nTagCmp;
+                if (vDischargeCoins[nDischargeEntry] > 0 && nTagCmp != vDischargeTag[nDischargeEntry])
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-inputs-mixed-demand");
+                vDischargeTag[nDischargeEntry] = nTagCmp;
+                vDischargeCoins[nDischargeEntry]++;
+                nDemandHeightIn = nTagCmp;   // every entry's is pre-auth (above): the op block reads only that
+            } else {
+                if (nNoteIn > 0 && nTagCmp != nDemandHeightIn)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-inputs-mixed-demand");
+                nDemandHeightIn = nTagCmp;
+            }
             nNoteHouseIn = coin.nHouseID;
             nNoteIn++;
             if (coin.nNoteUnits > (uint64_t)MAX_MONEY || nNoteUnitsIn > (uint64_t)MAX_MONEY - coin.nNoteUnits)
@@ -825,6 +877,15 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
                                    NoteCustodyKeyIs(coin.out.scriptPubKey, vchDepositHolderKey))
                                : coin.out.scriptPubKey != expectedDepositScript))
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-input-not-holder");
+            // A DISCHARGE pays several receipts: the i-th receipt input is entry i's, on the custody script of entry
+            // i's key (demanded: refused above otherwise).
+            if (fDepositDischargeOp) {
+                if (nDepositIn >= vDepositDischargeKey.size())
+                    return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-inputs");
+                if (!(IsNoteDemandCustodyScript(coin.out.scriptPubKey) &&
+                      NoteCustodyKeyIs(coin.out.scriptPubKey, vDepositDischargeKey[nDepositIn])))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-deposit-input-not-holder");
+            }
             // The payload's terms (and, for PROTEST, the spent tag) are what AddCoins re-tags from: pinned here.
             if (fDepositDemandOp && (coin.nHouseID != depositDemand.nHouseID ||
                     coin.nDepositPrincipal != depositDemand.nPrincipal || coin.nDepositRateBps != depositDemand.nRateBps ||
@@ -1190,6 +1251,12 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             // signature; the discharge variant is additive, never exclusive.
             if (r.fPreAuthDischarge && !NoteDemandIsPreAuth(nDemandHeightIn))
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-not-preauth");
+            // Each entry burns at least one coin of its demand (the coin loop pinned every coin to its entry), so an
+            // entry's signature check always comes with an input of its own.
+            for (const uint32_t n : vDischargeCoins) {
+                if (n == 0)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-entry-unused");
+            }
             // A redeem never touches escrow - the house pays from its own till
             if (nHouseEscrowIn != 0)
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-spends-escrow");
@@ -1309,17 +1376,22 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
         }
         else if (tx.nDepositOp == DEPOSIT_OP_DEMAND || tx.nDepositOp == DEPOSIT_OP_PROTEST ||
                  tx.nDepositOp == DEPOSIT_OP_DISCHARGE) {
-            // Exactly one receipt (the pins above applied to it), never escrow; the payload's house is its.
+            // Exactly one receipt (the pins above applied to it) - a DISCHARGE: one per entry - never escrow; the
+            // payload's house is its.
             uint32_t nPayloadHouse = 0;
+            size_t nReceipts = 1;
             if (tx.nDepositOp == DEPOSIT_OP_DEMAND && fDepositDemandOp) nPayloadHouse = depositDemand.nHouseID;
             else if (tx.nDepositOp == DEPOSIT_OP_PROTEST && fDepositProtestOp) nPayloadHouse = depositProtest.nHouseID;
             else {
                 DepositDischarge dc;
-                if (DecodeDepositPayload(tx.vchDepositPayload, dc)) nPayloadHouse = dc.nHouseID;
+                if (DecodeDepositPayload(tx.vchDepositPayload, dc)) {
+                    nPayloadHouse = dc.nHouseID;
+                    nReceipts = dc.vEntries.size();
+                }
             }
             if (nPayloadHouse == 0)
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-payload");
-            if (nDepositIn != 1)
+            if (nDepositIn != nReceipts)
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-inputs");
             if (nPayloadHouse != nDepositHouseIn)
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-input-house-mismatch");

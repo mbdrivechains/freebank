@@ -356,12 +356,15 @@ BOOST_AUTO_TEST_CASE(family_a_cost_nosig_preauth_discharge_custody_only)
         }
         NoteRedeem redeem;
         redeem.nHouseID = nHouseID;
-        redeem.vchHolderPubKey = vchHolder;
         redeem.fPreAuthDischarge = 1;
-        redeem.vPreAuthUnits.push_back(nCoins * nUnitsPerCoin);
-        redeem.vchPayoutScript = vchPayout;
-        BOOST_REQUIRE(keyHolder.Sign(NotePreAuthSigHash(nHouseID, redeem.vPreAuthUnits, redeem.vchPayoutScript, demandId),
-                                     redeem.vchPreAuthSig));
+        NoteDischargeEntry e;
+        e.demandId = demandId;
+        e.vchHolderPubKey = vchHolder;
+        e.vPreAuthUnits.push_back(nCoins * nUnitsPerCoin);
+        e.vchPayoutScript = vchPayout;
+        BOOST_REQUIRE(keyHolder.Sign(NotePreAuthSigHash(nHouseID, e.vPreAuthUnits, e.vchPayoutScript, demandId),
+                                     e.vchPreAuthSig));
+        redeem.vDischarge.push_back(e);
         return std::make_pair(vCoin, redeem);
     };
     auto fnProbe = [&](const std::pair<std::vector<COutPoint>, NoteRedeem>& d) {

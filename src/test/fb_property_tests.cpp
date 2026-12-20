@@ -319,7 +319,7 @@ CMutableTransaction BuildDiscount(World& w, const WBill& wb, const WHouse& wh)
     CDataStream ss0(SER_NETWORK, PROTOCOL_VERSION); ss0 << d;
     SetBillPayload(mtx, ss0);
     const uint256 sighash = BillDiscountSigHash(CTransaction(mtx), wb.bill.billID, wh.house.houseID);
-    BOOST_REQUIRE(wb.holder.Sign(sighash, d.vchSellerSig));
+    BOOST_REQUIRE(wb.holder.Sign(BillDiscountSellerSigHash(sighash, d.endorsement), d.vchSellerSig));
     d.vApproverIndex.push_back(0);
     std::vector<unsigned char> vchApprover;
     BOOST_REQUIRE(wh.partner.Sign(sighash, vchApprover));

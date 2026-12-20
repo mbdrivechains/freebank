@@ -266,29 +266,66 @@ struct DepositProtest {
     }
 };
 
-/** DISCHARGE: anyone pays a demanded receipt to its pre-authorized payout script (vout[0]) at no less than
- * principal + interest at its own rate from origination; the holder's pre-auth signature is re-verified. A protested
- * receipt takes one off the house's protest count (its prior must equal the house record). */
-struct DepositDischarge {
-    uint32_t nHouseID;                                    // LEADING (house slot)
+/** One demanded receipt a DISCHARGE pays: the holder's standing authorisation, as its DEMAND (or a PROTEST) stated it. */
+struct DepositDischargeEntry {
     std::vector<unsigned char> vchHolderPubKey;
     std::vector<unsigned char> vchPayoutScript;
     std::vector<unsigned char> vchPreAuthSig;
-    uint32_t nPrevProtestOpen;
-    uint64_t nRateNamed;   // the bid it pays at (sats per gram): at least the bid at the demand (BoundDischargeRate)
 
-    DepositDischarge() : nHouseID(0), nPrevProtestOpen(0), nRateNamed(0) {}
+    ADD_SERIALIZE_METHODS
+
+    template <typename Stream, typename Operation>
+    inline void SerializationOp(Stream& s, Operation ser_action) {
+        READWRITE(vchHolderPubKey);
+        READWRITE(vchPayoutScript);
+        READWRITE(vchPreAuthSig);
+    }
+};
+
+/** The most receipts one DISCHARGE pays (D-2026-12-18-1, as the note discharge's MAX_NOTE_DISCHARGE_ENTRIES). */
+static const size_t MAX_DEPOSIT_DISCHARGE_ENTRIES = 400;
+
+/** Where a DISCHARGE pays entry i: the note discharge's layout (NoteDischargePayoutVout). With the spread, vout[1] is
+ *  the escrow output, so entry 0 stays at vout[0] and entry i >= 1 moves to vout[i + 1]. */
+inline size_t DepositDischargePayoutVout(size_t i, bool fBrassage) { return (i == 0 || !fBrassage) ? i : i + 1; }
+
+/** DISCHARGE: anyone pays demanded receipts, up to MAX_DEPOSIT_DISCHARGE_ENTRIES in one op. Entry i is the i-th receipt
+ * input (in vin order) and is paid at DepositDischargePayoutVout(i), to its pre-authorized payout script, no less than
+ * principal + interest at its own rate from origination, less the spread a note pays at the same house (below); each
+ * holder's pre-auth signature is re-verified. Each protested receipt takes one off the house's protest count (the prior
+ * must equal the house record). */
+struct DepositDischarge {
+    uint32_t nHouseID;                                    // LEADING (house slot)
+    std::vector<DepositDischargeEntry> vEntries;
+    uint32_t nPrevProtestOpen;
+    // The bid in effect (sats per gram). Each receipt is paid at the higher of it and the bid at its demand
+    // (BoundDischargeRate).
+    uint64_t nRateNamed;
+    // 1 when the house owes the redemption spread (GoldBrassageAmounts: a house that isn't Open and whose till is below
+    // the floor, with notes out): each entry bears it on its own principal + interest, at its own price, and vout[1]
+    // pays the sum into the escrow pot, as a note discharge does (D-2026-11-05-1; for deposits, D-2026-12-20-1).
+    // 0 otherwise.
+    uint8_t fBrassage;
+    // The HOUSE'S AUTHORISATION, as a note discharge's (NoteRedeem): both empty, or the house's rate key (as of the
+    // block's start) and its signature over DepositDischargeHouseSigHash. Only an authorised discharge is protective in
+    // the mempool; anyone else's stays valid but meets the house's ops by fee. The key is bound (the credit binding
+    // strips only the signature), so a relay can't strip the authorisation.
+    std::vector<unsigned char> vchHousePubKey;
+    std::vector<unsigned char> vchHouseSig;
+
+    DepositDischarge() : nHouseID(0), nPrevProtestOpen(0), nRateNamed(0), fBrassage(0) {}
 
     ADD_SERIALIZE_METHODS
 
     template <typename Stream, typename Operation>
     inline void SerializationOp(Stream& s, Operation ser_action) {
         READWRITE(nHouseID);
-        READWRITE(vchHolderPubKey);
-        READWRITE(vchPayoutScript);
-        READWRITE(vchPreAuthSig);
+        READWRITE(vEntries);
         READWRITE(nPrevProtestOpen);
         READWRITE(nRateNamed);
+        READWRITE(fBrassage);
+        READWRITE(vchHousePubKey);
+        READWRITE(vchHouseSig);
     }
 };
 
@@ -306,6 +343,9 @@ uint256 DepositOriginateSigHash(const CTransaction& tx, const uint256& houseID);
 uint256 DepositTransferSigHash(const CTransaction& tx);    // CreditTxSigHash
 uint256 DepositWithdrawSigHash(const CTransaction& tx);    // CreditTxSigHash
 uint256 DepositClaimSigHash(const CTransaction& tx);       // CreditTxSigHash
+/** What the house's rate key signs to authorise a DISCHARGE (vchHouseSig): the whole transaction except the signatures,
+ *  bound to the house's permanent id. */
+uint256 DepositDischargeHouseSigHash(const CTransaction& tx, const uint256& houseID);
 /** The holder's standing authorization - (house, terms, payout script, demand id), no transaction, so a DISCHARGE
  * built by anyone re-verifies it. */
 uint256 DepositPreAuthSigHash(uint32_t nHouseID, uint64_t nPrincipal, uint32_t nRateBps, uint32_t nMaturityHeight,
@@ -346,7 +386,7 @@ struct DepositTagCache {
     uint32_t nOriginationHeight = 0;
     bool fDemandTag = false;   // DEMAND and PROTEST re-issue the receipt with a demand tag
     uint32_t nDemandTag = 0;
-    bool fEscrowChange = false;   // CLAIM: vout[1] is the house's escrow change
+    bool fEscrowChange = false;   // CLAIM: vout[1] is the house's escrow change; DISCHARGE: vout[1] is the spread
 };
 
 /** The deposit tags on output n of tx: the one rule for the block view (AddCoins, fConnected) and the mempool view

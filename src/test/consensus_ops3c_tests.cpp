@@ -179,6 +179,14 @@ std::vector<std::vector<unsigned char>> ValidPayloads(int nVersion)
                 c.fEscrowChange = fEscrow;
                 v.push_back(Ser(c));
             }
+            for (uint8_t fBrassage : {0, 1}) {   // a DISCHARGE with and without the spread's escrow output at vout[1]
+                DepositDischarge dc;
+                dc.nHouseID = nHouse;
+                dc.vEntries.resize(2);
+                dc.nRateNamed = 1000;
+                dc.fBrassage = fBrassage;
+                v.push_back(Ser(dc));
+            }
         }
     }
     return v;

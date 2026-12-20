@@ -17,6 +17,7 @@
 
 #if defined(HAVE_CONSENSUS_LIB)
 #include <script/bitcoinconsensus.h>
+#include <policy/policy.h>
 #endif
 
 #include <fstream>
@@ -97,6 +98,8 @@ static ScriptErrorDesc script_errors[]={
     {SCRIPT_ERR_WITNESS_MALLEATED_P2SH, "WITNESS_MALLEATED_P2SH"},
     {SCRIPT_ERR_WITNESS_UNEXPECTED, "WITNESS_UNEXPECTED"},
     {SCRIPT_ERR_WITNESS_PUBKEYTYPE, "WITNESS_PUBKEYTYPE"},
+    {SCRIPT_ERR_OP_CODESEPARATOR, "OP_CODESEPARATOR"},
+    {SCRIPT_ERR_SIG_FINDANDDELETE, "SIG_FINDANDDELETE"},
 };
 
 const char *FormatScriptError(ScriptError_t err)
@@ -1477,6 +1480,43 @@ BOOST_AUTO_TEST_CASE(script_can_append_self)
     d = CScript() << ParseHex(hex) << OP_CHECKSIG << ParseHex(hex) << OP_CHECKSIG;
     s += s;
     BOOST_CHECK(s == d);
+}
+
+// SEC-12-10-1: CONST_SCRIPTCODE (policy only). OP_CODESEPARATOR anywhere in a legacy script, even unexecuted, and a
+// CHECKSIG whose script code holds its own signature are refused under the flag and pass without it; standard
+// policy carries the flag, consensus doesn't.
+BOOST_AUTO_TEST_CASE(sec_12_10_1_const_scriptcode)
+{
+    BOOST_CHECK(STANDARD_SCRIPT_VERIFY_FLAGS & SCRIPT_VERIFY_CONST_SCRIPTCODE);
+    BOOST_CHECK(!(MANDATORY_SCRIPT_VERIFY_FLAGS & SCRIPT_VERIFY_CONST_SCRIPTCODE));
+
+    ScriptError err;
+    {
+        const CScript scriptPubKey = CScript() << OP_0 << OP_IF << OP_CODESEPARATOR << OP_ENDIF << OP_1;
+        const CScript scriptSig;
+        const CMutableTransaction txCredit = BuildCreditingTransaction(scriptPubKey);
+        const CMutableTransaction txSpend = BuildSpendingTransaction(scriptSig, CScriptWitness(), txCredit);
+        const MutableTransactionSignatureChecker checker(&txSpend, 0, txCredit.vout[0].nValue);
+        BOOST_CHECK(VerifyScript(scriptSig, scriptPubKey, nullptr, 0, checker, &err));
+        BOOST_CHECK(!VerifyScript(scriptSig, scriptPubKey, nullptr, SCRIPT_VERIFY_CONST_SCRIPTCODE, checker, &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OP_CODESEPARATOR);
+    }
+    {
+        // The signature (any bytes: FindAndDelete runs before the encoding and signature checks) sits in the script
+        // code, so FindAndDelete finds it
+        const std::vector<unsigned char> vchSig(71, 0x30);
+        CKey key;
+        key.MakeNewKey(true);
+        const CScript scriptPubKey = CScript() << vchSig << OP_DROP << ToByteVector(key.GetPubKey()) << OP_CHECKSIG;
+        const CScript scriptSig = CScript() << vchSig;
+        const CMutableTransaction txCredit = BuildCreditingTransaction(scriptPubKey);
+        const CMutableTransaction txSpend = BuildSpendingTransaction(scriptSig, CScriptWitness(), txCredit);
+        const MutableTransactionSignatureChecker checker(&txSpend, 0, txCredit.vout[0].nValue);
+        BOOST_CHECK(!VerifyScript(scriptSig, scriptPubKey, nullptr, 0, checker, &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_EVAL_FALSE);   // a bad signature, without the flag
+        BOOST_CHECK(!VerifyScript(scriptSig, scriptPubKey, nullptr, SCRIPT_VERIFY_CONST_SCRIPTCODE, checker, &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_FINDANDDELETE);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

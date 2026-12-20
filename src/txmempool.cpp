@@ -467,8 +467,11 @@ bool CTxMemPool::addUnchecked(const uint256& hash, const CTxMemPoolEntry &entry,
     std::vector<uint256> vIdKeys;
     PooledIdentityKeys(tx, vIdKeys);
     if (!vIdKeys.empty()) {
-        for (const uint256& key : vIdKeys)
-            mapIdentityKeyCount[key]++;
+        for (const uint256& key : vIdKeys) {
+            std::set<uint256>& setTxs = mapIdentityKeyTxs[key];
+            if (setTxs.insert(hash).second)
+                nIndexVecUsage += memusage::IncrementalDynamicUsage(setTxs);
+        }
         nIndexVecUsage += memusage::DynamicUsage(vIdKeys);
         mapTxIdentityKeys[hash] = std::move(vIdKeys);
     }
@@ -538,9 +541,12 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
     const auto itIdKeys = mapTxIdentityKeys.find(hash);
     if (itIdKeys != mapTxIdentityKeys.end()) {
         for (const uint256& key : itIdKeys->second) {
-            const auto itCount = mapIdentityKeyCount.find(key);
-            if (itCount != mapIdentityKeyCount.end() && --itCount->second == 0)
-                mapIdentityKeyCount.erase(itCount);
+            const auto itTxs = mapIdentityKeyTxs.find(key);
+            if (itTxs != mapIdentityKeyTxs.end() && itTxs->second.erase(hash)) {
+                nIndexVecUsage -= std::min(nIndexVecUsage, memusage::IncrementalDynamicUsage(itTxs->second));
+                if (itTxs->second.empty())
+                    mapIdentityKeyTxs.erase(itTxs);
+            }
         }
         nIndexVecUsage -= std::min(nIndexVecUsage, memusage::DynamicUsage(itIdKeys->second));
         mapTxIdentityKeys.erase(itIdKeys);
@@ -732,7 +738,7 @@ void CTxMemPool::_clear()
     mapTxOutCoins.clear();
     mapTxStampedOuts.clear();
     nSlotIndexUsage = 0;
-    mapIdentityKeyCount.clear();
+    mapIdentityKeyTxs.clear();
     nIndexVecUsage = 0;
     mapWithdrawalTx.clear();
     mapTxFreezeTargets.clear();
@@ -1094,10 +1100,27 @@ void PooledIdentityKeys(const CTransaction& tx, std::vector<uint256>& vKeys)
 
 CCoinsViewMemPool::CCoinsViewMemPool(CCoinsView* baseIn, const CTxMemPool& mempoolIn) : CCoinsViewBacked(baseIn), mempool(mempoolIn) { }
 
+/** One tx's decoded payloads, shared across its outputs as AddCoins shares them (decoded once, not per
+ *  output). */
+struct PooledTagCaches {
+    BillTagCache bill;
+    HouseTagCache house;
+    NoteTagCache note;
+    DepositTagCache deposit;
+};
+
+static Coin PooledOutputCoin(const CTransaction& tx, uint32_t n, PooledTagCaches& caches);
+
+Coin PooledOutputCoin(const CTransaction& tx, uint32_t n)
+{
+    PooledTagCaches caches;
+    return PooledOutputCoin(tx, n, caches);
+}
+
 /** The coin output n of pooled tx makes, with the tags the mempool view gives it: the shared payload-pure taggers, so this
  *  view cannot drift from AddCoins. Run once per output when a FreeBank tx enters the pool (the result is
  *  kept, mapTxOutCoins), and for a plain pooled tx on each read (no payload to decode). */
-Coin PooledOutputCoin(const CTransaction& tx, uint32_t n)
+static Coin PooledOutputCoin(const CTransaction& tx, uint32_t n, PooledTagCaches& caches)
 {
     Coin coin;
     coin = Coin(tx.vout[n], MEMPOOL_HEIGHT, false, false, false, uint256());
@@ -1120,13 +1143,13 @@ Coin PooledOutputCoin(const CTransaction& tx, uint32_t n)
     // outputs get their REAL {house, units} tag from the payload, so
     // they behave like any other unconfirmed note and can chain.
     if (tx.nVersion == TRANSACTION_BILL_VERSION)
-        ApplyBillCoinTags(tx, n, coin);
+        ApplyBillCoinTags(tx, n, coin, &caches.bill);
 
     // House escrow outputs (pledges, and DEFER's locked till) stay tagged while unconfirmed for the same reason as
     // bills above: only the consensus spend guard protects the anyone-can-spend escrow script. Which outputs: the
     // shared rule AddCoins uses (IsHouseEscrowOutput). Unconfirmed escrow carries id 0, so RECLAIM cannot chain off
     // it - fails closed.
-    if (IsHouseEscrowOutput(tx, n))
+    if (IsHouseEscrowOutput(tx, n, &caches.house))
         coin.SetHouseEscrow(0);
 
     // Note outputs stay tagged while unconfirmed so a plain spend is
@@ -1134,7 +1157,7 @@ Coin PooledOutputCoin(const CTransaction& tx, uint32_t n)
     // so the two views cannot drift (PROTEST included). What is not
     // knowable before connect
     // fails closed: see ApplyNoteCoinTags.
-    ApplyNoteCoinTags(tx, n, coin, false /* fConnected */, 0);
+    ApplyNoteCoinTags(tx, n, coin, false /* fConnected */, 0, &caches.note);
 
     // Term-deposit receipts stay tagged while unconfirmed so a plain spend is rejected by the guard: the shared rule
     // AddCoins uses (ApplyDepositCoinTags). A TRANSFER's payload carries the FULL immutable terms (including
@@ -1144,7 +1167,7 @@ Coin PooledOutputCoin(const CTransaction& tx, uint32_t n)
     // closed (like note DEMAND). A DEMAND's demand height (the connect height) isn't known either: the pre-auth bit
     // alone. Nothing chains off it in the mempool - a PROTEST needs the height, and the deposit checks read confirmed
     // coins only, so a DISCHARGE waits for the DEMAND to confirm.
-    ApplyDepositCoinTags(tx, n, coin, false /* fConnected */, 0);
+    ApplyDepositCoinTags(tx, n, coin, false /* fConnected */, 0, &caches.deposit);
 
     // Pool outputs stay tagged while unconfirmed so a plain
     // spend is rejected by the guard. Same shared payload-pure tagger as
@@ -1206,8 +1229,9 @@ void CTxMemPool::AddSlotIndex(const CTransaction& tx)
     if (tx.nVersion >= TRANSACTION_BITASSET_CREATE_VERSION) {
         std::vector<Coin> vCoin;
         vCoin.reserve(tx.vout.size());
+        PooledTagCaches caches;
         for (uint32_t n = 0; n < tx.vout.size(); n++)
-            vCoin.push_back(PooledOutputCoin(tx, n));
+            vCoin.push_back(PooledOutputCoin(tx, n, caches));
         size_t nUsage = memusage::DynamicUsage(vCoin);
         for (const Coin& c : vCoin)
             nUsage += memusage::DynamicUsage(c.out.scriptPubKey);
@@ -1323,7 +1347,7 @@ bool CCoinsViewMemPool::GetCoin(const COutPoint &outpoint, Coin &coin) const {
 size_t CTxMemPool::DynamicMemoryUsage() const {
     LOCK(cs);
     // Estimate the overhead of mapTx to be 12 pointers + an allocation, as no exact formula for boost::multi_index_contained is implemented.
-    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 12 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(mapLinks) + memusage::DynamicUsage(vTxHashes) + memusage::DynamicUsage(mapSwapTxLock) + memusage::DynamicUsage(mapSwapLockCount) + memusage::DynamicUsage(mapTxWithdrawalIDs) + memusage::DynamicUsage(mapTxIdentityKeys) + memusage::DynamicUsage(mapIdentityKeyCount) + nIndexVecUsage + memusage::DynamicUsage(mapTxFreezeTargets) + memusage::DynamicUsage(mapFreezeTargetCount) + memusage::DynamicUsage(mapTxMintUnits) + memusage::DynamicUsage(mapPendingMintUnits) + memusage::DynamicUsage(mapTxSlots) + memusage::DynamicUsage(mapHouseSlotTxs) + memusage::DynamicUsage(mapHouseReaderTxs) + memusage::DynamicUsage(mapMemberOpTxs) + memusage::DynamicUsage(mapRateOpTxs) + memusage::DynamicUsage(mapPoolOpTxs) + memusage::DynamicUsage(mapTxOutCoins) + memusage::DynamicUsage(mapTxStampedOuts) + nSlotIndexUsage + memusage::MallocUsage(sizeof(std::pair<const uint256, uint256>) + 4 * sizeof(void*)) * mapWithdrawalTx.size() + cachedInnerUsage;
+    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 12 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(mapLinks) + memusage::DynamicUsage(vTxHashes) + memusage::DynamicUsage(mapSwapTxLock) + memusage::DynamicUsage(mapSwapLockCount) + memusage::DynamicUsage(mapTxWithdrawalIDs) + memusage::DynamicUsage(mapTxIdentityKeys) + memusage::DynamicUsage(mapIdentityKeyTxs) + nIndexVecUsage + memusage::DynamicUsage(mapTxFreezeTargets) + memusage::DynamicUsage(mapFreezeTargetCount) + memusage::DynamicUsage(mapTxMintUnits) + memusage::DynamicUsage(mapPendingMintUnits) + memusage::DynamicUsage(mapTxSlots) + memusage::DynamicUsage(mapHouseSlotTxs) + memusage::DynamicUsage(mapHouseReaderTxs) + memusage::DynamicUsage(mapMemberOpTxs) + memusage::DynamicUsage(mapRateOpTxs) + memusage::DynamicUsage(mapPoolOpTxs) + memusage::DynamicUsage(mapTxOutCoins) + memusage::DynamicUsage(mapTxStampedOuts) + nSlotIndexUsage + memusage::MallocUsage(sizeof(std::pair<const uint256, uint256>) + 4 * sizeof(void*)) * mapWithdrawalTx.size() + cachedInnerUsage;
 }
 
 void CTxMemPool::RemoveStaged(setEntries &stage, bool updateDescendants, MemPoolRemovalReason reason) {

@@ -313,6 +313,25 @@ bool ChainClockForChecks(CChainClock& clock)
     return WithChecksView([&](const CUnitsView& units) { return GetChainClock(units, clock); });
 }
 
+bool ClockActiveOfBlockForChecks(uint32_t nHeight, int64_t& nActive)
+{
+    nActive = 0;
+    if (nHeight <= 1)
+        return true;
+    bool fFound = false;
+    WithChecksView([&](const CUnitsView& units) {
+        CClockAt at;
+        if (units.Get(ClockAtKey(nHeight - 1), at)) {
+            nActive = at.nActive;
+            fFound = true;
+        }
+        return fFound;
+    });
+    if (!fFound)
+        g_fClockRecordMissing = true;
+    return fFound;
+}
+
 bool ApplyHouseCharter(CUnitsView& units, const HouseCharter& op, uint32_t nHeight, int64_t nNow,
                        const Consensus::GramParams& gp, std::string& strReject)
 {
@@ -461,6 +480,11 @@ bool HouseRateKeyForChecks(uint32_t nHouseID, std::vector<unsigned char>& vchPub
     return WithChecksView([&](const CUnitsView& units) { return units.Get(RateKeyKey(nHouseID), vchPubKey); });
 }
 
+bool HouseRateKeyAtBlockStartForChecks(uint32_t nHouseID, std::vector<unsigned char>& vchPubKey)
+{
+    return WithBlockStartView([&](const CUnitsView& units) { return units.Get(RateKeyKey(nHouseID), vchPubKey); });
+}
+
 uint64_t HouseRateKeySeqForChecks(uint32_t nHouseID)
 {
     uint64_t n = 0;
@@ -509,6 +533,11 @@ uint64_t DemandBidForChecks(uint32_t nHouseID, uint32_t nDemandHeight)
     uint64_t n = 0;
     WithChecksView([&](const CUnitsView& units) { units.Get(DemandBidKey(nHouseID, nDemandHeight), n); return true; });
     return n;
+}
+
+uint64_t DischargePriceAt(uint32_t nHouseID, uint64_t nBid, uint32_t nDemandHeight)
+{
+    return std::max(nBid, nDemandHeight ? DemandBidForChecks(nHouseID, nDemandHeight) : 0);
 }
 
 void RecordDemandBid(CUnitsView& units, uint32_t nHouseID, uint32_t nHeight)

@@ -482,6 +482,9 @@ uint32_t GoldBrassageBps(const CHouse& house, int nHeight);
 /** The spread nUnits owe at this house now - GoldBrassageBps's cases, the amount rounded up once over the exact
  *  curve (BrassageAmountAt). What consensus charges; GoldBrassageBps stays for display. */
 CAmount GoldBrassageAmount(const CHouse& house, int nHeight, uint64_t nUnits);
+/** GoldBrassageAmount for each of several redemptions against one house state (a batched discharge: each holder bears
+ *  the spread on its own units), the till ratio read once. vSpread[i] is what GoldBrassageAmount(vUnits[i]) returns. */
+void GoldBrassageAmounts(const CHouse& house, int nHeight, const std::vector<uint64_t>& vUnits, std::vector<CAmount>& vSpread);
 /** The till / notes ratio, basis points, capped at 10000 (10000 with no notes). */
 uint32_t GoldTillRatioBps(const CHouse& house, int nHeight);
 

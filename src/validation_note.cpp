@@ -307,25 +307,40 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
             return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-unknown");
         if (r.nStatus != SWAP_PENDING)
             return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-not-pending");
-        if (clock.nActiveTime < r.nDeadlineActive + (int64_t)gpSwap.nSwapPayWindowSecs)
-            return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-protest-early");
         CHouse house;
         if (!fnGetHouse(pro.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-note-unknown-house");
+        // The day to pay restarts at a recovery from suspension, as a note demand's week does: no protest is valid
+        // while the house is suspended, so a day that ran out then would open the block after the reopen. The reopen
+        // counts from the clock its block was judged on; a missing record never shortens the wait (fail closed).
+        int64_t nPayFrom = r.nDeadlineActive;
+        if (house.nDeferEndedHeight != 0) {
+            int64_t nReopenActive = 0;
+            if (!ClockActiveOfBlockForChecks(house.nDeferEndedHeight, nReopenActive))
+                return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-protest-clock");
+            nPayFrom = std::max(nPayFrom, nReopenActive);
+        }
+        const int64_t nLapseActive = nPayFrom + (int64_t)gpSwap.nSwapPayWindowSecs;
+        if (clock.nActiveTime < nLapseActive)
+            return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-protest-early");
         const char chEff = HouseEffectiveStatus(house, nHeight);
         if (chEff != HOUSE_STATUS_OPEN && chEff != HOUSE_STATUS_STRESSED)
             return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-protest-status");
         if (pro.nPrevProtestOpen != house.nProtestOpen || pro.nPrevProtestHeight != house.nProtestHeight ||
                 pro.nPrevProtestDemandHeight != house.nProtestDemandHeight)
             return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-protest-priors");
-        const bool fFreshEpisode = house.nProtestOpen == 0;
-        if (fFreshEpisode)
-            HouseProtestEpisodeStart(house, (uint32_t)nHeight);   // one cure per 180 days (D-2026-11-07-3)
-        house.nProtestOpen += 1;
-        if (fFreshEpisode || (uint32_t)nHeight < house.nProtestHeight)
-            house.nProtestHeight = (uint32_t)nHeight;
-        if (fFreshEpisode || r.nDemandHeight < house.nProtestDemandHeight)
-            house.nProtestDemandHeight = r.nDemandHeight;
+        // A swap whose day to pay ran out by the last episode's end was owed in that episode: while that episode's cure
+        // runs its protest continues it (HouseRecordProtest), so only then is the end's record read. The day is clock
+        // time, so it is judged against the clock the end's block was judged on; a missing record never decides (fail
+        // closed).
+        bool fOwed = false;
+        if (HouseLastEpisodeCureRuns(house, (uint32_t)nHeight)) {
+            int64_t nEndActive = 0;
+            if (!ClockActiveOfBlockForChecks(house.nEpisodeEndHeight, nEndActive))
+                return state.DoS(0, false, REJECT_INVALID, "bad-note-swap-protest-clock");
+            fOwed = nLapseActive <= nEndActive;
+        }
+        HouseRecordProtest(house, (uint32_t)nHeight, 1, r.nDemandHeight, fOwed);
         houseOut = house;
         fHouseChanged = true;
         return true;
@@ -448,72 +463,95 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!fDeferredHouse && chEffRedeem != HOUSE_STATUS_OPEN && chEffRedeem != HOUSE_STATUS_STRESSED)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-house-closed");
 
-        // Authorization, two modes:
-        // - PLAIN: the holder authorizes burning U units AND (by binding
-        //   hashOutputs) the exact payout - so they never surrender notes
-        //   without the payment they signed for.
-        // - DISCHARGE: the house executes the holder's STANDING authorisation
-        //   alone. The demand-time signature binds (house, unit vector, payout
-        //   script) - NOT this tx's outputs, which did not exist when it was
-        //   signed. What protects the holder instead is the consensus floor
-        //   and the exact-script payout below; what protects the house is that
-        //   the digest verifies against the holder key the burned coins'
-        //   custody scripts pin (tx_verify), so only the real authorisation
-        //   can move these coins.
-        // ONE pass over the inputs for everything the checks below read from them - the burned coins' demand id (a
-        // discharge), their uniform demand tag and the count of protested coins - instead of a coin read per input per
-        // check.
-        uint256 demandIdBurn;
-        bool fHaveDemandId = false, fBurnCustodyBad = false, fBurnMixedDemand = false;
+        // A discharge the house authorised (protective in the mempool) carries its rate key, as of the block's start,
+        // and that key's signature over the whole transaction (shape: both or neither). A key that is no longer the
+        // house's is a race with its SETKEY in the mempool (0; the stale sweep evicts it); a bad signature is not.
+        if (redeem.fPreAuthDischarge != 0 && !redeem.vchHolderPubKey.empty()) {
+            std::vector<unsigned char> vchRateKey;
+            if (!HouseRateKeyAtBlockStartForChecks(redeem.nHouseID, vchRateKey) || vchRateKey != redeem.vchHolderPubKey)
+                return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-note-redeem-discharge-house-key");
+            if (!FbVerifyStrict(CPubKey(redeem.vchHolderPubKey), NoteDischargeHouseSigHash(tx, house.houseID),
+                                redeem.vchHolderSig))
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-house-auth");
+        }
+
+        // ONE pass over the inputs for everything the checks below read from them - a plain redeem's uniform demand
+        // tag; a discharge's coins mapped to their entries (each entry's units and uniform tag); and the count of
+        // protested coins - instead of a coin read per input per check.
+        const bool fDischarge = redeem.fPreAuthDischarge != 0;
+        const size_t nEntries = redeem.vDischarge.size();   // 1..MAX_NOTE_DISCHARGE_ENTRIES in a discharge (shape)
+        std::vector<uint64_t> vEntryUnits(nEntries, 0);
+        std::vector<uint32_t> vEntryTag(nEntries, 0);         // the protested marker normalized away
+        bool fBurnCustodyBad = false, fBurnMixedDemand = false;
         uint32_t nDemandTagIn = 0, nProtestedBurnedIn = 0;
         for (const CTxIn& in : tx.vin) {
             Coin coin;
             if (!fnGetCoin(in.prevout, coin) || !coin.fNote)
                 continue;
-            if (coin.nDemandHeight != 0 && nDemandTagIn == 0)
-                nDemandTagIn = coin.nDemandHeight;   // tx_verify: uniform across inputs (marker normalized for a discharge)
             if (NoteDemandIsProtested(coin.nDemandHeight))
                 nProtestedBurnedIn++;
-            if (!redeem.fPreAuthDischarge)
+            if (!fDischarge) {
+                if (coin.nDemandHeight != 0 && nDemandTagIn == 0)
+                    nDemandTagIn = coin.nDemandHeight;   // tx_verify: uniform across inputs
                 continue;
-            uint256 id;
-            if (!NoteCustodyDemandId(coin.out.scriptPubKey, id))
-                fBurnCustodyBad = true;
-            else if (fHaveDemandId && id != demandIdBurn)
-                fBurnMixedDemand = true;
-            else {
-                demandIdBurn = id;
-                fHaveDemandId = true;
             }
+            // The entry this coin's custody names (tx_verify pins the same; kept here so the sums below can never
+            // count a coin against an entry it doesn't belong to).
+            uint256 id;
+            if (!NoteCustodyDemandId(coin.out.scriptPubKey, id)) {
+                fBurnCustodyBad = true;
+                continue;
+            }
+            const auto it = std::lower_bound(redeem.vDischarge.begin(), redeem.vDischarge.end(), id,
+                [](const NoteDischargeEntry& e, const uint256& v) { return e.demandId < v; });
+            if (it == redeem.vDischarge.end() || it->demandId != id ||
+                    !NoteCustodyKeyIs(coin.out.scriptPubKey, it->vchHolderPubKey)) {
+                fBurnCustodyBad = true;
+                continue;
+            }
+            const size_t k = it - redeem.vDischarge.begin();
+            const uint32_t nTag = coin.nDemandHeight & ~NOTE_DEMAND_PROTESTED_BIT;
+            if (vEntryUnits[k] != 0 && nTag != vEntryTag[k])
+                fBurnMixedDemand = true;
+            vEntryTag[k] = nTag;
+            vEntryUnits[k] += coin.nNoteUnits;   // the sum over all entries is nNoteUnitsIn (tx_verify, range-checked)
         }
-        if (redeem.fPreAuthDischarge) {
-            // The vector is re-supplied verbatim because the digest binds the
-            // VECTOR, unreconstructable from an unordered burned-coin set.
-            // A discharge burns AT MOST the vector's sum, not exactly it. The
-            // holder can plain-REDEEM part of its own demand (legal,
-            // tx_verify), and with an exact sum the house could never
-            // discharge the rest, so a protest would run its cure out.
-            // Strangers' units still can't ride one signature: every burned
-            // coin carries this demand's id (below). The floor is priced on
-            // the units burned (nNoteUnitsIn), and the protest counter is per
-            // marked coin, so partial discharges stay exact.
-            uint64_t nAuthTotal = 0;
-            for (const uint64_t u : redeem.vPreAuthUnits)
-                nAuthTotal += u;   // overflow-checked at shape (SumNoteUnits)
-            if (nNoteUnitsIn == 0 || nNoteUnitsIn > nAuthTotal)
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-sum");
-            // The demand these coins belong to. Every burned note coin carries the same demand id (one demand per
-            // discharge, as the sum already requires); the standing authorisation must name that id.
+
+        // Authorization, two modes:
+        // - PLAIN: the holder authorizes burning U units AND (by binding hashOutputs) the exact payout - so they
+        //   never surrender notes without the payment they signed for.
+        // - DISCHARGE: the house executes each entry's STANDING authorisation alone. The demand-time signature
+        //   binds (house, unit vector, payout script, demand id) - NOT this tx's outputs, which did not exist when
+        //   it was signed. What protects each holder instead is the consensus floor and the exact-script payout at
+        //   its own output below; what protects the house is that each digest verifies against the holder key the
+        //   burned coins' custody scripts pin, so only the real authorisation can move these coins.
+        if (fDischarge) {
             if (fBurnCustodyBad)
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-custody");
             if (fBurnMixedDemand)
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-mixed-demand");
-            if (!fHaveDemandId)
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-custody");
-            if (!FbVerifyStrict(CPubKey(redeem.vchHolderPubKey),
-                    NotePreAuthSigHash(redeem.nHouseID, redeem.vPreAuthUnits, redeem.vchPayoutScript, demandIdBurn),
-                    redeem.vchPreAuthSig))
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-sig-invalid");
+            // A discharge burns AT MOST each vector's sum, not exactly it. The holder can plain-REDEEM part of its own
+            // demand (legal, tx_verify), and with an exact sum the house could never discharge the rest, so a
+            // protest would run its cure out. Strangers' units still can't ride a signature: every burned coin
+            // carries its entry's demand id. Each floor is priced on the units burned for that entry, and the protest
+            // counter is per marked coin, so partial discharges stay exact. Every entry burns at least one coin.
+            // All of these before any signature is checked.
+            for (size_t k = 0; k < nEntries; k++) {
+                uint64_t nAuthTotal = 0;
+                for (const uint64_t u : redeem.vDischarge[k].vPreAuthUnits)
+                    nAuthTotal += u;   // overflow-checked at shape (SumNoteUnits)
+                if (vEntryUnits[k] == 0 || vEntryUnits[k] > nAuthTotal)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-sum");
+                // Unreachable (tx_verify refuses any coin that isn't pre-auth): the floor below must never be skipped.
+                if (NoteDemandHeightOf(vEntryTag[k]) == 0)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-not-preauth");
+            }
+            for (const NoteDischargeEntry& e : redeem.vDischarge) {
+                if (!FbVerifyStrict(CPubKey(e.vchHolderPubKey),
+                        NotePreAuthSigHash(redeem.nHouseID, e.vPreAuthUnits, e.vchPayoutScript, e.demandId),
+                        e.vchPreAuthSig))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-sig-invalid");
+            }
         } else {
             if (!FbVerifyStrict(CPubKey(redeem.vchHolderPubKey),
                     NoteRedeemSigHash(tx), redeem.vchHolderSig))
@@ -521,32 +559,38 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
         }
 
         // The sECX paid is valued at the house's own bid in effect (D-2026-11-07-1), which the payload names (none
-        // named: a holder-signed redemption, whose signature over the outputs alone protects the holder).
+        // named: a holder-signed redemption, whose signature over the outputs alone protects the holder). A discharge
+        // pays each entry at least the bid recorded at that entry's demand (GOLD_B §3): vEntryPrice.
         uint64_t nRedeemPrice = 0;   // sats per gram; 0 = none named
-        if (redeem.fPreAuthDischarge) {
-            // The house pays alone: at least the bid recorded at the demand (GOLD_B §3).
-            uint32_t nTagD = 0;
-            for (const CTxIn& in : tx.vin) {
-                Coin coin;
-                if (fnGetCoin(in.prevout, coin) && coin.fNote && coin.nDemandHeight != 0) { nTagD = coin.nDemandHeight; break; }
-            }
-            if (!BoundDischargeRate(redeem.nHouseID, redeem.nRateNamed, nHeight, NoteDemandHeightOf(nTagD), state,
-                                    "bad-note-redeem", nRedeemPrice))
+        std::vector<uint64_t> vEntryPrice(nEntries, 0);
+        if (fDischarge) {
+            if (!BoundDischargeRate(redeem.nHouseID, redeem.nRateNamed, nHeight, state, "bad-note-redeem", nRedeemPrice))
                 return false;
+            std::map<uint32_t, uint64_t> mapPriceAt;   // one record read per demand height
+            for (size_t k = 0; k < nEntries; k++) {
+                const uint32_t nDemandH = NoteDemandHeightOf(vEntryTag[k]);
+                auto itP = mapPriceAt.find(nDemandH);
+                if (itP == mapPriceAt.end())
+                    itP = mapPriceAt.emplace(nDemandH, DischargePriceAt(redeem.nHouseID, nRedeemPrice, nDemandH)).first;
+                vEntryPrice[k] = itP->second;
+            }
         } else if (redeem.nRateNamed != 0 || g_nHouseRateTestOverride) {
             if (!BoundHouseRate(redeem.nHouseID, redeem.nRateNamed, nHeight, HouseRateKind::BID, state, "bad-note-redeem",
                                 nRedeemPrice))
                 return false;
         }
         // The value paid to a script, in mg: sECX at the house's bid (no gold on FreeBank, so issued-token outputs pay
-        // nothing).
+        // nothing). A plain redeem sums every output to the holder's script; a discharge values one output per entry.
+        const auto fnOutMg = [&](size_t o, uint64_t nPrice) -> unsigned __int128 {
+            if (!nPrice || FindIssuedOut(tx, (uint32_t)o))
+                return 0;
+            return (unsigned __int128)tx.vout[o].nValue * 1000 / nPrice;
+        };
         const auto fnPaidMg = [&](const CScript& script) {
             unsigned __int128 nMg = 0;
             for (size_t o = 0; o < tx.vout.size(); o++) {
-                if (tx.vout[o].scriptPubKey != script || FindIssuedOut(tx, (uint32_t)o))
-                    continue;
-                if (nRedeemPrice)
-                    nMg += (unsigned __int128)tx.vout[o].nValue * 1000 / nRedeemPrice;
+                if (tx.vout[o].scriptPubKey == script)
+                    nMg += fnOutMg(o, nRedeemPrice);
             }
             return (CAmount)std::min<unsigned __int128>(nMg, (unsigned __int128)MAX_MONEY);
         };
@@ -559,7 +603,24 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
         // No spread at an Open house (D-2026-11-05-1); otherwise the curve on the till (attested sECX at the 30-day
         // highest ask) against the 2% till floor. The spread is paid in sECX at the house's bid into the escrow pot.
         // The amount is rounded up once over the exact curve (GoldBrassageAmount), not the floored bps times U.
-        const CAmount amountSpreadOwed = GoldBrassageAmount(house, nHeight, nNoteUnitsIn);
+        // A discharge: each entry bears the spread on its own units, at its own price (GoldBrassageAmounts), and the
+        // escrow output carries their sum.
+        std::vector<CAmount> vEntrySpread;
+        CAmount amountSpreadOwed = 0;      // mg
+        CAmount amountSpreadSats = 0;      // what vout[1] must carry
+        if (fDischarge) {
+            GoldBrassageAmounts(house, nHeight, vEntryUnits, vEntrySpread);
+            for (size_t k = 0; k < nEntries; k++) {
+                amountSpreadOwed += vEntrySpread[k];   // each <= its units, so the sum <= nNoteUnitsIn <= MAX_MONEY
+                if (vEntrySpread[k] > 0)
+                    amountSpreadSats = std::min<CAmount>(amountSpreadSats + MgToSats((uint64_t)vEntrySpread[k], vEntryPrice[k]),
+                                                         MAX_MONEY);
+            }
+        } else {
+            amountSpreadOwed = GoldBrassageAmount(house, nHeight, nNoteUnitsIn);
+            if (nRedeemPrice)
+                amountSpreadSats = (CAmount)(((unsigned __int128)amountSpreadOwed * nRedeemPrice + 999) / 1000);
+        }
         // At a house that owes a spread, a REDEEM pays it whatever rate it names: naming none (rate 0) is no way around
         // it. The spread is valued at the bound price, so one is needed.
         // (No ban: the house can turn Stressed between the wallet building it and the block.)
@@ -579,63 +640,60 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
         // has been queued for months is exactly the party with no bargaining
         // power left.
         {
-            // From the one pass over the inputs above: the (uniform) demand tag
-            // for the interest clock, and the count of PROTESTED coins for the
-            // protest-counter decrement below. THE TAG IS READ MASKED from here
-            // on: the raw field carries the pre-auth marker bits, and read raw
-            // on a pre-auth coin (bit 31 set) it would make nDemandHeight
-            // ~2^31, the accrual window compute as zero, and the interest floor
-            // vanish on exactly the coins the formal demand exists to protect.
-            const uint32_t nDemandTag = nDemandTagIn;              // the one pass above
+            // From the one pass over the inputs above: the demand tags for the interest clock (one per entry in a
+            // discharge), and the count of PROTESTED coins for the protest-counter decrement below. THE TAG IS READ
+            // MASKED from here on: the raw field carries the pre-auth marker bits, and read raw on a pre-auth coin
+            // (bit 31 set) it would make nDemandHeight ~2^31, the accrual window compute as zero, and the interest
+            // floor vanish on exactly the coins the formal demand exists to protect.
             const uint32_t nProtestedBurned = nProtestedBurnedIn;
-            const uint32_t nDemandHeight = NoteDemandHeightOf(nDemandTag);
-            // A suspended house pays DEMANDED notes only. The
-            // demand tag is uniform across a redeem's inputs (tx_verify
-            // bad-note-inputs-mixed-demand), so one tag decides for all.
-            if (fDeferredHouse && nDemandHeight == 0)
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-deferred");
-            // A discharge with no demanded inputs is unreachable (tx_verify
-            // rejects it before contextual runs in every acceptance path);
-            // the belt exists so the floor logic below can never be skipped
-            // by a path this function cannot see.
-            if (redeem.fPreAuthDischarge && nDemandHeight == 0)
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-not-preauth");
-            if (nDemandHeight != 0) {
-                // The accrual window and the rate schedule live in ONE helper
-                // the wallet mirrors (note.h NoteDemandAccrualWindow): start =
-                // D (plain, suspension-queue demand) or D + W (a formal
-                // pre-auth demand: from window lapse); end = the payment
-                // height, EXCEPT that a note paid while the house is open and
-                // within W of its latest reopen (nDeferEndedHeight >= D) stops
-                // at that reopen. So the note accrues until it is PAID, a
-                // reopen-then-resuspend cannot freeze it, and a house that pays
-                // promptly after reopening owes nothing for the time since.
-                const CAmount amountInterest = NoteDemandInterest(house, nDemandTag, nNoteUnitsIn,
-                                                                  (uint32_t)nHeight, Params().GetConsensus());
-                amountInterestOwed = amountInterest;
-                // THE FLOOR, the same in both modes (the two redeem paths agree
-                // on who bears the spread): U + interest - spread to the
-                // holder's side, the spread to the pot via the ordinary
-                // brassage block below. The RUNNER bears the brassage; the
-                // house's total outlay is U + interest either way.
-                const CAmount amountDue = (CAmount)nNoteUnitsIn + amountInterest - amountSpreadBorne;
-                if (redeem.fPreAuthDischarge) {
-                    // The discharge pays the PRE-AUTHORISED script, not the
-                    // holder-key script - that is the standing instruction the
-                    // holder signed. vout[0] must BE that script (deterministic
-                    // position, mirroring CLAIM), and everything paid to it
-                    // must reach the floor.
-                    const CScript scriptPayout(redeem.vchPayoutScript.begin(), redeem.vchPayoutScript.end());
-                    if (tx.vout[0].scriptPubKey != scriptPayout)
-                        return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-payout-script");
-                    // What's due is in mg; the payout is valued in mg (sECX at the bound price; issued-token outputs
-                    // count nothing).
-                    if (fnPaidMg(scriptPayout) < amountDue)
-                        return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-interest-short");
-                } else {
+            if (!fDischarge) {
+                const uint32_t nDemandTag = nDemandTagIn;              // the one pass above
+                const uint32_t nDemandHeight = NoteDemandHeightOf(nDemandTag);
+                // A suspended house pays DEMANDED notes only. The
+                // demand tag is uniform across a redeem's inputs (tx_verify
+                // bad-note-inputs-mixed-demand), so one tag decides for all.
+                if (fDeferredHouse && nDemandHeight == 0)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-deferred");
+                if (nDemandHeight != 0) {
+                    // The accrual window and the rate schedule live in ONE helper
+                    // the wallet mirrors (note.h NoteDemandAccrualWindow): start =
+                    // D (plain, suspension-queue demand) or D + W (a formal
+                    // pre-auth demand: from window lapse); end = the payment
+                    // height, EXCEPT that a note paid while the house is open and
+                    // within W of its latest reopen (nDeferEndedHeight >= D) stops
+                    // at that reopen. So the note accrues until it is PAID, a
+                    // reopen-then-resuspend cannot freeze it, and a house that pays
+                    // promptly after reopening owes nothing for the time since.
+                    const CAmount amountInterest = NoteDemandInterest(house, nDemandTag, nNoteUnitsIn,
+                                                                      (uint32_t)nHeight, Params().GetConsensus());
+                    amountInterestOwed = amountInterest;
+                    // THE FLOOR, the same in both modes (the two redeem paths agree
+                    // on who bears the spread): U + interest - spread to the
+                    // holder's side, the spread to the pot via the ordinary
+                    // brassage block below. The RUNNER bears the brassage; the
+                    // house's total outlay is U + interest either way.
+                    const CAmount amountDue = (CAmount)nNoteUnitsIn + amountInterest - amountSpreadBorne;
                     // Sum everything paid to the holder's own script.
                     const CScript scriptHolder = NoteScriptForPubKey(redeem.vchHolderPubKey);
                     if (fnPaidMg(scriptHolder) < amountDue)
+                        return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-interest-short");
+                }
+            } else {
+                // Each entry's floor on its own: its units + its interest (from its own demand tag) - the spread on its
+                // units, paid to ITS pre-authorised script (the standing instruction its holder signed, not the
+                // holder-key script) at ITS own output, valued at ITS price. The output positions are fixed
+                // (NoteDischargePayoutVout, mirroring CLAIM) and distinct, so no output meets two floors.
+                for (size_t k = 0; k < nEntries; k++) {
+                    const NoteDischargeEntry& e = redeem.vDischarge[k];
+                    const CAmount amountInterest = NoteDemandInterest(house, vEntryTag[k], vEntryUnits[k],
+                                                                      (uint32_t)nHeight, Params().GetConsensus());
+                    amountInterestOwed += amountInterest;
+                    const CAmount amountDue = (CAmount)vEntryUnits[k] + amountInterest - vEntrySpread[k];
+                    const size_t o = NoteDischargePayoutVout(k, redeem.fBrassage != 0);
+                    const CScript scriptPayout(e.vchPayoutScript.begin(), e.vchPayoutScript.end());
+                    if (tx.vout[o].scriptPubKey != scriptPayout)
+                        return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-payout-script");
+                    if (amountDue > 0 && fnOutMg(o, vEntryPrice[k]) < (unsigned __int128)amountDue)
                         return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-interest-short");
                 }
             }
@@ -648,7 +706,7 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
             // protest re-issues, so per-coin decrement is the exact inverse
             // and partial-protest splits stay conserved. Applies to BOTH
             // redeem modes - a voluntary holder-signed redeem satisfies the
-            // demand just as fully as a discharge. (CLAIM does not decrement:
+            // demand just as fully as a discharge - and across every entry of a batch. (CLAIM does not decrement:
             // effective-Insolvent is terminal and the waterfall has replaced
             // the protest machinery outright.) The clamp is defensive only -
             // exact bookkeeping cannot underflow - because a REJECT here would
@@ -689,10 +747,9 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
                 if (tx.vout[1].scriptPubKey != scriptEscrow)
                     return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-brassage-script");
                 // The spread is in mg, paid in sECX at the bound price, so a redemption that owes one must bind a
-                // price.
+                // price. (amountSpreadSats, above: a discharge sums each entry's spread at its own price.)
                 if (!nRedeemPrice)
                     return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-brassage-no-price");
-                const CAmount amountSpreadSats = (CAmount)(((unsigned __int128)amountSpread * nRedeemPrice + 999) / 1000);
                 if (tx.vout[1].nValue < amountSpreadSats)
                     return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-brassage-short");
             } else if (redeem.fBrassage) {
@@ -763,16 +820,17 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-house-closed");
             }
         }
+        // The holder authorizes the exact re-issue (units + outputs). Checked before the member reads below, so a
+        // refused demand costs a peer a real signature first.
+        if (!FbVerifyStrict(CPubKey(dem.vchHolderPubKey),
+                NoteDemandSigHash(tx), dem.vchHolderSig))
+            return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-sig");
+
         // Members-only: a PLAIN demand re-issues to any P2PKH the holder names (shape only), so it is held to the
         // rule. Pre-auth demands re-issue into custody pinned to the holder.
         if (dem.fPreAuth == NOTE_DEMAND_MODE_PLAIN &&
                 !CheckMembersOnlyOutputs(tx, state, nHeight, house, MembersOnlyMove::PASS_ON, &dem.vchHolderPubKey))
             return false;
-
-        // The holder authorizes the exact re-issue (units + outputs).
-        if (!FbVerifyStrict(CPubKey(dem.vchHolderPubKey),
-                NoteDemandSigHash(tx), dem.vchHolderSig))
-            return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-sig");
 
         if (dem.fPreAuth) {
             // The STANDING authorisation must verify NOW, at demand time - a
@@ -851,15 +909,14 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
         const uint32_t nDemandH = NoteDemandHeightOf(pro.nDemandTag);
         if (nDemandH == 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-protest-tag");
-        // A QUEUE demand (filed while the house was suspended) could
-        // not be paid at par then; its week to pay starts at the reopen, not at
-        // the demand - otherwise every queue holder could protest the block the
-        // house recovers, and a recovery would trigger the stress cascade.
-        uint32_t nWindowStart = nDemandH;
+        // Every demand's week to pay starts again at a recovery from suspension: no protest is valid while the house
+        // is suspended, so a week that ran out then would let its holder protest the block the house recovers, and a
+        // recovery would trigger the stress cascade (or, inside the cure spacing, insolvency). A QUEUE demand (filed
+        // while suspended) could not be paid at par then either. Deposits restart the same way
+        // (validation_deposit.cpp), and the interest rule counts payment within the week after the reopen as on time.
+        uint32_t nWindowStart = std::max(nDemandH, house.nDeferEndedHeight);
         if (NoteDemandIsQueue(pro.nDemandTag)) {
-            if (house.nDeferEndedHeight >= nDemandH)
-                nWindowStart = house.nDeferEndedHeight;
-            // ...and not before the coins became pre-auth: an upgrade keeps
+            // A QUEUE demand's week also starts no earlier than the coins became pre-auth: an upgrade keeps
             // the ORIGINAL demand height in the tag, but until the upgrade the
             // house could not pay alone, so its week starts at the upgrade. An
             // unprotested queue coin cannot be transferred, so its creation
@@ -875,7 +932,8 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
                     nWindowStart = (uint32_t)coin.nHeight;
             }
         }
-        if ((uint32_t)nHeight < ClockDeadlineHeight(nWindowStart, Params().GetConsensus().nDemandWindow, nHeight))
+        const uint32_t nLapse = ClockDeadlineHeight(nWindowStart, Params().GetConsensus().nDemandWindow, nHeight);
+        if ((uint32_t)nHeight < nLapse)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-protest-early");
 
         // The payload's priors must equal the record being overwritten (the
@@ -917,22 +975,11 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-protest-custody-script");
         }
 
-        // Effects (the COUNTER): +1 per marked coin re-issued - the exact
-        // inverse of the REDEEM decrement, which counts marked coins burned.
-        // A FRESH episode (counter at zero - any heights present are inert
-        // leftovers of a fully-discharged queue) OVERWRITES the heights; a
-        // LIVE episode takes sticky-earliest, so a later protest never
-        // advances the insolvency clock (house.cpp: the clock never resets
-        // without a real recovery).
-        const uint32_t nNewMarks = (uint32_t)pro.vUnits.size();
-        const bool fFreshEpisode = house.nProtestOpen == 0;
-        if (fFreshEpisode)
-            HouseProtestEpisodeStart(house, (uint32_t)nHeight);   // one cure per 180 days (D-2026-11-07-3)
-        house.nProtestOpen += nNewMarks;   // bounded: <= MAX_NOTE_OUTPUTS per op, one op per house per block
-        if (fFreshEpisode || (uint32_t)nHeight < house.nProtestHeight)
-            house.nProtestHeight = (uint32_t)nHeight;
-        if (fFreshEpisode || nDemandH < house.nProtestDemandHeight)
-            house.nProtestDemandHeight = nDemandH;
+        // Effects (the COUNTER): +1 per marked coin re-issued - the exact inverse of the REDEEM decrement, which counts
+        // marked coins burned. A demand whose week ran out by the last episode's end continues that episode
+        // (HouseRecordProtest), so a holder who paid its own protested coin can't spend the house's cure for it.
+        HouseRecordProtest(house, (uint32_t)nHeight, (uint32_t)pro.vUnits.size(), nDemandH,
+                           HouseClaimOwedInLastEpisode(house, nLapse));
         houseOut = house;
         fHouseChanged = true;
         return true;

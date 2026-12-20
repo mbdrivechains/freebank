@@ -334,9 +334,10 @@ UniValue getinclusionlog(const JSONRPCRequest& request)
         throw std::runtime_error(
             "getinclusionlog ( count )\n"
             "\nThe producer's inclusion log (gram-notes release, legal condition 6): the last count entries (default 50,\n"
-            "at most 1,000 kept since the node started; the full log is <datadir>/inclusion.log). Kinds: template (a block\n"
-            "template's height, the pool transactions it carries and those it leaves out), template-drop (a pool\n"
-            "transaction a template could not hold, dropped).\n");
+            "at most 1,000 and about 8 MB kept since the node started; the full log is <datadir>/inclusion.log, rotated to\n"
+            "inclusion.log.1 at 64 MB). Kinds: template (a block template's height, the pool transactions it carries, and\n"
+            "those it leaves out: left_out_count, left_out_digest (sha256d of their sorted txids) and the first 100 in\n"
+            "left_out), template-drop (a pool transaction a template could not hold, dropped).\n");
     const size_t nMax = request.params.size() > 0 && !request.params[0].isNull() ? (size_t)std::max(0, request.params[0].get_int()) : 50;
     return InclusionLogRecent(nMax);
 }

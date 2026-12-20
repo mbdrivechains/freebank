@@ -216,11 +216,10 @@ bool CheckDepositOperation(const CTransaction& tx, CValidationState& state, int 
         CHouse house;
         if (!fnGetHouse(wd.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-unknown-house");
-        // Withdrawable ONLY while effectively Open. This is the subordination: a
-        // matured deposit "queues behind notes" - while the house is Stressed /
-        // Deferred / Insolvent it cannot be withdrawn (notes keep par-redemption
-        // through Stressed), and it simply keeps accruing at its own rate until
-        // recovery (or drops into CLAIM at insolvency).
+        // Withdrawable ONLY while effectively Open, where no spread is owed. This is the subordination: a matured
+        // deposit "queues behind notes". At a Stressed house it leaves only by DEMAND and DISCHARGE, paying the spread
+        // a note pays there (the DISCHARGE arm); while the house is Deferred it waits, accruing at its own rate until
+        // recovery; at insolvency it drops into CLAIM.
         if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-withdraw-house-not-open");
 
@@ -344,7 +343,8 @@ bool CheckDepositOperation(const CTransaction& tx, CValidationState& state, int 
         if (nDemandH == 0)
             return state.DoS(10, false, REJECT_INVALID, "bad-deposit-protest-no-demand-height");
         const uint32_t nWindowStart = std::max(nDemandH, house.nDeferEndedHeight);
-        if ((uint32_t)nHeight < ClockDeadlineHeight(nWindowStart, Params().GetConsensus().nDemandWindow, nHeight))
+        const uint32_t nLapse = ClockDeadlineHeight(nWindowStart, Params().GetConsensus().nDemandWindow, nHeight);
+        if ((uint32_t)nHeight < nLapse)
             return state.DoS(10, false, REJECT_INVALID, "bad-deposit-protest-early");
         if (pr.nPrevProtestOpen != house.nProtestOpen || pr.nPrevProtestHeight != house.nProtestHeight ||
                 pr.nPrevProtestDemandHeight != house.nProtestDemandHeight)
@@ -377,15 +377,9 @@ bool CheckDepositOperation(const CTransaction& tx, CValidationState& state, int 
         // The re-issue copies the demand id.
         if (tx.vout[0].scriptPubKey != NoteDemandCustodyScript(pr.vchHolderPubKey, demandIdPro))
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-protest-custody-script");
-        // Effects: exactly a note protest's (one marked coin) - the house is Stressed from here (HouseStressOrigin).
-        const bool fFreshEpisode = house.nProtestOpen == 0;
-        if (fFreshEpisode)
-            HouseProtestEpisodeStart(house, (uint32_t)nHeight);   // one cure per 180 days (D-2026-11-07-3)
-        house.nProtestOpen += 1;
-        if (fFreshEpisode || (uint32_t)nHeight < house.nProtestHeight)
-            house.nProtestHeight = (uint32_t)nHeight;
-        if (fFreshEpisode || nDemandH < house.nProtestDemandHeight)
-            house.nProtestDemandHeight = nDemandH;
+        // Effects: exactly a note protest's (one marked coin) - the house is Stressed from here (HouseStressOrigin). A
+        // demand whose week ran out by the last episode's end continues that episode (HouseRecordProtest).
+        HouseRecordProtest(house, (uint32_t)nHeight, 1, nDemandH, HouseClaimOwedInLastEpisode(house, nLapse));
         houseOut = house;
         fHouseChanged = true;
         return true;
@@ -402,49 +396,136 @@ bool CheckDepositOperation(const CTransaction& tx, CValidationState& state, int 
         const char chEff = HouseEffectiveStatus(house, nHeight);
         if (chEff != HOUSE_STATUS_OPEN && chEff != HOUSE_STATUS_STRESSED)
             return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-house-status");
-        Coin receipt;
-        bool fFound = false;
-        for (const CTxIn& in : tx.vin) {
-            Coin c;
-            if (fnGetCoin(in.prevout, c) && c.fDeposit) { receipt = c; fFound = true; break; }
-        }
-        if (!fFound || !NoteDemandIsPreAuth(receipt.nDemandHeight))
-            return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-no-receipt");   // e.g. unconfirmed, reorged
-        if (IsLockedScriptFamily(CScript(dc.vchPayoutScript.begin(), dc.vchPayoutScript.end())))
-            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-payout-script");
-        // The holder's standing authorization, made at DEMAND, re-verified against the receipt's own terms and the
-        // demand id its custody script carries.
-        uint256 demandIdDc;
-        if (!NoteCustodyDemandId(receipt.out.scriptPubKey, demandIdDc))
-            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-custody");
-        if (!FbVerifyStrict(CPubKey(dc.vchHolderPubKey),
-                DepositPreAuthSigHash(dc.nHouseID, receipt.nDepositPrincipal, receipt.nDepositRateBps,
-                                      receipt.nDepositMaturityHeight, receipt.nDepositOriginationHeight,
-                                      dc.vchPayoutScript, demandIdDc), dc.vchPreAuthSig))
-            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-preauth-sig");
-        // WITHDRAW's floor: principal + interest at the receipt's own rate on one continuous clock from origination.
-        const uint32_t nBlocks = (uint32_t)ClockSince(receipt.nDepositOriginationHeight, nHeight);   // clock blocks (GOLD_B §6)
-        uint64_t nPrice = 0;   // mg owed, sECX paid at the bound price
-        if (!BoundDischargeRate(dc.nHouseID, dc.nRateNamed, nHeight, NoteDemandHeightOf(receipt.nDemandHeight), state,
-                                "bad-deposit-discharge", nPrice))   // at least the bid at the demand (GOLD_B §3)
-            return false;
-        const CAmount amountDue = MgToSats((uint64_t)receipt.nDepositPrincipal +
-                (uint64_t)DepositMaturityInterest(receipt.nDepositPrincipal, nBlocks, receipt.nDepositRateBps), nPrice);
-        const CScript scriptPayout(dc.vchPayoutScript.begin(), dc.vchPayoutScript.end());
-        if (tx.vout.empty() || tx.vout[0].scriptPubKey != scriptPayout || tx.vout[0].nValue < amountDue)
-            return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-underpaid");   // the floor rises each block
         if (dc.nPrevProtestOpen != house.nProtestOpen)
             return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-prior");   // stale state, not malice
-        if (house.nDepositUnits < receipt.nDepositPrincipal)
-            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-accounting");
-        house.nDepositUnits -= receipt.nDepositPrincipal;
-        house.SetDepositWtMaturity(house.DepositWtMaturity() -
-            (unsigned __int128)receipt.nDepositPrincipal *
-            (unsigned __int128)TermClockMaturity(receipt.nDepositOriginationHeight, receipt.nDepositMaturityHeight));
-        // A protested receipt paid: one fewer open protest (the exact inverse of its PROTEST).
+        // A discharge the house authorised (protective in the mempool): its rate key as of the block's start, and that
+        // key's signature over the whole transaction (shape: both or neither). A key that is no longer the house's is
+        // stale state (a race with its SETKEY), a bad signature is not.
+        if (!dc.vchHousePubKey.empty()) {
+            std::vector<unsigned char> vchRateKey;
+            if (!HouseRateKeyAtBlockStartForChecks(dc.nHouseID, vchRateKey) || vchRateKey != dc.vchHousePubKey)
+                return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-house-key");
+            if (!FbVerifyStrict(CPubKey(dc.vchHousePubKey), DepositDischargeHouseSigHash(tx, house.houseID),
+                                dc.vchHouseSig))
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-house-auth");
+        }
+        // Entry i is the i-th receipt input (tx_verify: one receipt per entry, each on its entry's custody key), paid
+        // at DepositDischargePayoutVout(i): vout[i], or vout[i+1] for i >= 1 when the spread is paid at vout[1] (shape:
+        // vout.size() >= entries + fBrassage). One read per input.
+        const size_t nEntries = dc.vEntries.size();
+        std::vector<Coin> vReceipt;
+        vReceipt.reserve(nEntries);
+        for (const CTxIn& in : tx.vin) {
+            Coin c;
+            if (fnGetCoin(in.prevout, c) && c.fDeposit)
+                vReceipt.push_back(c);
+        }
+        if (vReceipt.size() != nEntries)
+            return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-no-receipt");   // e.g. unconfirmed, reorged
+        std::vector<uint256> vDemandId(nEntries);
+        for (size_t i = 0; i < nEntries; i++) {
+            if (!NoteDemandIsPreAuth(vReceipt[i].nDemandHeight))
+                return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-no-receipt");
+            if (IsLockedScriptFamily(CScript(dc.vEntries[i].vchPayoutScript.begin(), dc.vEntries[i].vchPayoutScript.end())))
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-payout-script");
+            if (!NoteCustodyDemandId(vReceipt[i].out.scriptPubKey, vDemandId[i]))
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-custody");
+        }
+        // Each holder's standing authorization, made at DEMAND, re-verified against its receipt's own terms and the
+        // demand id its custody script carries.
+        for (size_t i = 0; i < nEntries; i++) {
+            const Coin& receipt = vReceipt[i];
+            const DepositDischargeEntry& e = dc.vEntries[i];
+            if (!FbVerifyStrict(CPubKey(e.vchHolderPubKey),
+                    DepositPreAuthSigHash(dc.nHouseID, receipt.nDepositPrincipal, receipt.nDepositRateBps,
+                                          receipt.nDepositMaturityHeight, receipt.nDepositOriginationHeight,
+                                          e.vchPayoutScript, vDemandId[i]), e.vchPreAuthSig))
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-preauth-sig");
+        }
+        // What each is owed: WITHDRAW's principal + interest at the receipt's own rate on one continuous clock from
+        // origination (mg), at the higher of the bid in effect and the bid at its demand (GOLD_B §3).
+        uint64_t nBid = 0;
+        if (!BoundDischargeRate(dc.nHouseID, dc.nRateNamed, nHeight, state, "bad-deposit-discharge", nBid))
+            return false;
+        std::map<uint32_t, uint64_t> mapPriceAt;   // one record read per demand height
+        std::vector<uint64_t> vEntryPrice(nEntries), vEntryOwedMg(nEntries), vEntrySpreadBase(nEntries);
+        for (size_t i = 0; i < nEntries; i++) {
+            const Coin& receipt = vReceipt[i];
+            const uint32_t nDemandH = NoteDemandHeightOf(receipt.nDemandHeight);
+            auto itP = mapPriceAt.find(nDemandH);
+            if (itP == mapPriceAt.end())
+                itP = mapPriceAt.emplace(nDemandH, DischargePriceAt(dc.nHouseID, nBid, nDemandH)).first;
+            vEntryPrice[i] = itP->second;
+            const uint32_t nBlocks = (uint32_t)ClockSince(receipt.nDepositOriginationHeight, nHeight);   // clock blocks (GOLD_B §6)
+            vEntryOwedMg[i] = (uint64_t)receipt.nDepositPrincipal +
+                (uint64_t)DepositMaturityInterest(receipt.nDepositPrincipal, nBlocks, receipt.nDepositRateBps);
+            vEntrySpreadBase[i] = std::min<uint64_t>(vEntryOwedMg[i], (uint64_t)MAX_MONEY);   // the curve's input bound
+        }
+        // THE SPREAD (D-2026-11-05-1; for deposits, D-2026-12-20-1): a deposit paid at a house that isn't Open,
+        // whose till is below the floor, pays the spread a note pays there, or the junior class would leave whole
+        // where the notes pay it. As a note discharge: each entry bears it on its own amount (principal + interest),
+        // valued at its own price, and vout[1] pays the sum into the escrow pot. Read on the house before this op
+        // changes it; 0 at an Open house and with no notes out.
+        std::vector<CAmount> vEntrySpread;
+        GoldBrassageAmounts(house, nHeight, vEntrySpreadBase, vEntrySpread);
+        bool fSpreadOwed = false;
+        CAmount amountSpreadSats = 0;   // what vout[1] must carry
+        for (size_t i = 0; i < nEntries; i++) {
+            if (vEntrySpread[i] > 0) {
+                fSpreadOwed = true;
+                amountSpreadSats = std::min<CAmount>(
+                    amountSpreadSats + MgToSats((uint64_t)vEntrySpread[i], vEntryPrice[i]), MAX_MONEY);
+            }
+        }
+        // The flag first: whether a spread is owed moves with the house's till and status, not with this tx (DoS 10),
+        // so a discharge built at a Stressed house that has since recovered is refused here, before the layout checks.
+        if (fSpreadOwed && !dc.fBrassage)
+            return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-brassage-missing");
+        if (!fSpreadOwed && dc.fBrassage)
+            return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-brassage-unexpected");
+        const CScript scriptEscrow = HouseEscrowScript(house.houseID);
+        if (dc.fBrassage) {
+            if (tx.vout[1].scriptPubKey != scriptEscrow)
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-brassage-script");
+            if (tx.vout[1].nValue < amountSpreadSats)
+                return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-brassage-short");
+        }
+        // No OTHER output may carry the escrow script: only vout[1] is tagged, so any other would be an untagged
+        // anyone-can-spend coin.
+        for (size_t o = 0; o < tx.vout.size(); o++) {
+            if ((o != 1 || !dc.fBrassage) && tx.vout[o].scriptPubKey == scriptEscrow)
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-stray-escrow");
+        }
+        // The spread joins the pot, so its outpoint must be enumerable. (Escrow change must carry value: an owed spread
+        // is at least a sat - MgToSats rounds up - so the short check above refuses a 0-value output first; it lists
+        // through the one helper all the same, as the note's does.)
+        if (dc.fBrassage && !ListEscrowChange(house, tx, 1, state))
+            return false;
+
+        // Each entry's floor: what it is owed less the spread it bears, to its own payout script at its own output.
+        uint32_t nProtestedPaid = 0;
+        for (size_t i = 0; i < nEntries; i++) {
+            const Coin& receipt = vReceipt[i];
+            const uint64_t nSpreadMg = (uint64_t)vEntrySpread[i];
+            const uint64_t nDueMg = vEntryOwedMg[i] > nSpreadMg ? vEntryOwedMg[i] - nSpreadMg : 0;
+            const CAmount amountDue = MgToSats(nDueMg, vEntryPrice[i]);
+            const size_t o = DepositDischargePayoutVout(i, dc.fBrassage != 0);
+            const CScript scriptPayout(dc.vEntries[i].vchPayoutScript.begin(), dc.vEntries[i].vchPayoutScript.end());
+            if (tx.vout[o].scriptPubKey != scriptPayout || tx.vout[o].nValue < amountDue)
+                return state.DoS(10, false, REJECT_INVALID, "bad-deposit-discharge-underpaid");   // the floor rises each block
+            if (house.nDepositUnits < receipt.nDepositPrincipal)
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-accounting");
+            house.nDepositUnits -= receipt.nDepositPrincipal;
+            house.SetDepositWtMaturity(house.DepositWtMaturity() -
+                (unsigned __int128)receipt.nDepositPrincipal *
+                (unsigned __int128)TermClockMaturity(receipt.nDepositOriginationHeight, receipt.nDepositMaturityHeight));
+            if (NoteDemandIsProtested(receipt.nDemandHeight))
+                nProtestedPaid++;
+        }
+        // Each protested receipt paid: one fewer open protest (the exact inverse of its PROTEST).
         // (Clamped, as the note REDEEM clamps: the counts are exact, so 0 here is unreachable - and must never brick.)
-        if (NoteDemandIsProtested(receipt.nDemandHeight) && house.nProtestOpen > 0) {
-            house.nProtestOpen -= 1;
+        if (nProtestedPaid > 0 && house.nProtestOpen > 0) {
+            house.nProtestOpen = house.nProtestOpen > nProtestedPaid ? house.nProtestOpen - nProtestedPaid : 0;
             HouseDischargeMaybeEndsEpisode(house, (uint32_t)nHeight);   // the last protest paid ends the episode
         }
         houseOut = house;

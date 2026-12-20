@@ -355,7 +355,9 @@ bool CheckPoolTransactionShape(const CTransaction& tx, CValidationState& state)
             idx++;
         }
         if (rem.amountBtxOut > 0) {
-            if (tx.vout.size() <= idx || tx.vout[idx].nValue != rem.amountBtxOut ||
+            // At least the amount (S1X-51's REMOVE_LIQ site): a provider may top up a sub-dust BTX payout from its own
+            // coins so the remove can be relayed; the escrow pair still releases exactly amountBtxOut
+            if (tx.vout.size() <= idx || tx.vout[idx].nValue < rem.amountBtxOut ||
                     tx.vout[idx].scriptPubKey != PoolScriptForPubKey(rem.vchProviderPubKey))
                 return state.DoS(100, false, REJECT_INVALID, "bad-pool-btx-payout");
             idx++;

@@ -307,6 +307,11 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 opcode == OP_RSHIFT)
                 return set_error(serror, SCRIPT_ERR_DISABLED_OPCODE); // Disabled opcodes.
 
+            // With SCRIPT_VERIFY_CONST_SCRIPTCODE, OP_CODESEPARATOR in non-segwit script is rejected even in an
+            // unexecuted branch
+            if (opcode == OP_CODESEPARATOR && sigversion == SIGVERSION_BASE && (flags & SCRIPT_VERIFY_CONST_SCRIPTCODE))
+                return set_error(serror, SCRIPT_ERR_OP_CODESEPARATOR);
+
             if (fExec && 0 <= opcode && opcode <= OP_PUSHDATA4) {
                 if (fRequireMinimal && !CheckMinimalPush(vchPushValue, opcode)) {
                     return set_error(serror, SCRIPT_ERR_MINIMALDATA);
@@ -890,7 +895,9 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
 
                     // Drop the signature in pre-segwit scripts but not segwit scripts
                     if (sigversion == SIGVERSION_BASE) {
-                        scriptCode.FindAndDelete(CScript(vchSig));
+                        int found = scriptCode.FindAndDelete(CScript(vchSig));
+                        if (found > 0 && (flags & SCRIPT_VERIFY_CONST_SCRIPTCODE))
+                            return set_error(serror, SCRIPT_ERR_SIG_FINDANDDELETE);
                     }
 
                     if (!CheckSignatureEncoding(vchSig, flags, serror) || !CheckPubKeyEncoding(vchPubKey, flags, sigversion, serror)) {
@@ -954,7 +961,9 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     {
                         valtype& vchSig = stacktop(-isig-k);
                         if (sigversion == SIGVERSION_BASE) {
-                            scriptCode.FindAndDelete(CScript(vchSig));
+                            int found = scriptCode.FindAndDelete(CScript(vchSig));
+                            if (found > 0 && (flags & SCRIPT_VERIFY_CONST_SCRIPTCODE))
+                                return set_error(serror, SCRIPT_ERR_SIG_FINDANDDELETE);
                         }
                     }
 
@@ -1196,7 +1205,27 @@ PrecomputedTransactionData::PrecomputedTransactionData(const CTransaction& txTo)
     }
 }
 
-uint256 SignatureHash(const CScript& scriptCode, const CTransaction& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache, bool fCreditBinding)
+int SigHashCache::Index(int nHashType)
+{
+    // The serialiser reads three things of the hash type (CTransactionSignatureSerializer): six classes
+    return 3 * !!(nHashType & SIGHASH_ANYONECANPAY) + 2 * ((nHashType & 0x1f) == SIGHASH_SINGLE) +
+           ((nHashType & 0x1f) == SIGHASH_NONE);
+}
+
+const CHashWriter* SigHashCache::Load(int nHashType, const CScript& scriptCode) const
+{
+    const Entry& e = m_entries[Index(nHashType)];
+    return e.pWriter && e.scriptCode == scriptCode ? e.pWriter.get() : nullptr;
+}
+
+void SigHashCache::Store(int nHashType, const CScript& scriptCode, const CHashWriter& writer)
+{
+    Entry& e = m_entries[Index(nHashType)];
+    e.scriptCode = scriptCode;
+    e.pWriter.reset(new CHashWriter(writer));
+}
+
+uint256 SignatureHash(const CScript& scriptCode, const CTransaction& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache, bool fCreditBinding, SigHashCache* pSigHashCache)
 {
     assert(nIn < txTo.vin.size());
 
@@ -1274,12 +1303,25 @@ uint256 SignatureHash(const CScript& scriptCode, const CTransaction& txTo, unsig
         }
     }
 
+    // The midstate of an earlier CHECKSIG of this input with the same script code and hash-type class (SEC-12-09-1)
+    if (pSigHashCache) {
+        const CHashWriter* pMid = pSigHashCache->Load(nHashType, scriptCode);
+        if (pMid) {
+            CHashWriter ss(*pMid);
+            ss << nHashType;
+            return ss.GetHash();
+        }
+    }
+
     // Wrapper to serialize only the necessary parts of the transaction being signed
     CTransactionSignatureSerializer txTmp(txTo, scriptCode, nIn, nHashType, pCreditBinding);
 
     // Serialize and hash
     CHashWriter ss(SER_GETHASH, 0);
-    ss << txTmp << nHashType;
+    ss << txTmp;
+    if (pSigHashCache)
+        pSigHashCache->Store(nHashType, scriptCode, ss);
+    ss << nHashType;
     return ss.GetHash();
 }
 
@@ -1301,7 +1343,8 @@ bool TransactionSignatureChecker::CheckSig(const std::vector<unsigned char>& vch
     int nHashType = vchSig.back();
     vchSig.pop_back();
 
-    uint256 sighash = SignatureHash(scriptCode, *txTo, nIn, nHashType, amount, sigversion, this->txdata, fCreditBinding);
+    uint256 sighash = SignatureHash(scriptCode, *txTo, nIn, nHashType, amount, sigversion, this->txdata, fCreditBinding,
+                                    &m_sighashCache);
 
     if (!VerifySignature(vchSig, pubkey, sighash))
         return false;

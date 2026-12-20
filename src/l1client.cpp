@@ -1825,15 +1825,21 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
     L1BlockHeader tip;
     if (!GetChainTip(tip))
         return incoming;
-    LOCK(cs_main);   // the builder holds it already; chainActive and the sidechain DB below need it
+    // MP1-6: cs_main only around the sidechain's tip and DB reads, never across an L1 read (GetPegEvents, RestGetBlock).
+    // The builder calls this before its LOCK2 and holds no lock; the window mutex comes first and serialises callers.
     std::lock_guard<std::mutex> lockWindow(m_csPegWindow);
-    const uint256 hashSideTip = chainActive.Tip() ? chainActive.Tip()->GetBlockHash() : uint256();
-    uint256 hashStart = m_hashPegWindowStart;
-    if (!hashStart.IsNull()) {
-        const BlockMap::const_iterator mi = mapBlockIndex.find(m_hashPegWindowSideTip);
-        const CBlockIndex* pindexWindow = mi != mapBlockIndex.end() ? mi->second : nullptr;
-        if (!pindexWindow || !chainActive.Contains(pindexWindow) || bmmCache.GetMainchainBlockHeight(hashStart) < 0)
-            hashStart.SetNull();   // a FreeBank or L1 reorg since: read everything again
+    uint256 hashSideTip;
+    uint256 hashStart;
+    {
+        LOCK(cs_main);   // chainActive, mapBlockIndex
+        hashSideTip = chainActive.Tip() ? chainActive.Tip()->GetBlockHash() : uint256();
+        hashStart = m_hashPegWindowStart;
+        if (!hashStart.IsNull()) {
+            const BlockMap::const_iterator mi = mapBlockIndex.find(m_hashPegWindowSideTip);
+            const CBlockIndex* pindexWindow = mi != mapBlockIndex.end() ? mi->second : nullptr;
+            if (!pindexWindow || !chainActive.Contains(pindexWindow) || bmmCache.GetMainchainBlockHeight(hashStart) < 0)
+                hashStart.SetNull();   // a FreeBank or L1 reorg since: read everything again
+        }
     }
     m_hashPegWindowStart.SetNull();   // set again only by a call that completes
     L1PegEvents events;
@@ -1857,52 +1863,68 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
     // since: the FreeBank tip it was taken at is still on the active chain) and any recorded change the window shows
     // (everything recorded since was a change in the window). Only the whole-history read scans the DB.
     int nLastRecordedPos = -1;
-    if (!psidechaintree) {
-    } else if (hashStart.IsNull()) {
-        for (const SidechainDeposit& d : psidechaintree->GetDeposits(THIS_SIDECHAIN))
-            nLastRecordedPos = std::max(nLastRecordedPos, bmmCache.GetMainchainBlockHeight(d.hashMainchainBlock));
-    } else {
-        nLastRecordedPos = m_nPegWindowRecordedPos;
-        for (const L1DepositEvent& ev : events.vDeposit)
-            if (psidechaintree->HaveDepositOutpoint(ev.outpoint))
-                nLastRecordedPos = std::max(nLastRecordedPos, bmmCache.GetMainchainBlockHeight(ev.hashMainBlock));
-        for (const L1WithdrawalEvent& ev : events.vWithdrawal) {
-            if (ev.status != 'S' || ev.vchTx.empty())
-                continue;
-            L1MutableTransaction mtxM6;
-            try {
-                CDataStream ss(ev.vchTx, SER_NETWORK, PROTOCOL_VERSION);
-                ss >> mtxM6;
-            } catch (const std::exception&) {
-                continue;
-            }
-            if (psidechaintree->HaveDepositOutpoint(COutPoint(mtxM6.GetHash(), 0)))
-                nLastRecordedPos = std::max(nLastRecordedPos, bmmCache.GetMainchainBlockHeight(ev.hashMainBlock));
-        }
-    }
     std::vector<TreasuryChange> vChange;
-    if (ScanTreasuryChanges(events, nLastRecordedPos,
-                            [](const uint256& h) { return bmmCache.GetMainchainBlockHeight(h); },
-                            [](const uint256& h) { return L1BlockBelowDepositStart(h); }, vChange) != TreasuryScan::OK)
-        return incoming;
-
-    // Each change as a record (without its tx yet)
     std::vector<SidechainDeposit> vRecord;
     std::vector<uint256> vTxid;
-    for (const TreasuryChange& c : vChange) {
-        SidechainDeposit deposit;
-        deposit.nSidechain = THIS_SIDECHAIN;
-        if (c.pDeposit) {
-            deposit.strDest = std::string(c.pDeposit->vchAddress.begin(), c.pDeposit->vchAddress.end());
-            deposit.nBurnIndex = c.pDeposit->outpoint.n;
-            deposit.hashMainchainBlock = c.pDeposit->hashMainBlock;
-        } else {
-            deposit.strDest = SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST;
-            deposit.nBurnIndex = 0; // into_m6 puts the treasury change at vout[0]
-            deposit.hashMainchainBlock = c.pPaid->hashMainBlock;
+    std::vector<bool> vRecorded;
+    {
+        // The recorded set read here is the one at hashSideTip, which the window's bookkeeping assumes: a block
+        // connected or disconnected since the window was read gives no new deposits this time (the next call
+        // reads the whole history). cs_main is released before the L1 blocks are read.
+        LOCK(cs_main);
+        if ((chainActive.Tip() ? chainActive.Tip()->GetBlockHash() : uint256()) != hashSideTip) {
+            LogPrintf("Enforcer client: UpdateDeposits: the FreeBank tip moved while the L1 was asked; no new deposits this time\n");
+            return incoming;
         }
-        vTxid.push_back(c.txid);
-        vRecord.push_back(deposit);
+        if (!psidechaintree) {
+        } else if (hashStart.IsNull()) {
+            for (const SidechainDeposit& d : psidechaintree->GetDeposits(THIS_SIDECHAIN))
+                nLastRecordedPos = std::max(nLastRecordedPos, bmmCache.GetMainchainBlockHeight(d.hashMainchainBlock));
+        } else {
+            nLastRecordedPos = m_nPegWindowRecordedPos;
+            for (const L1DepositEvent& ev : events.vDeposit)
+                if (psidechaintree->HaveDepositOutpoint(ev.outpoint))
+                    nLastRecordedPos = std::max(nLastRecordedPos, bmmCache.GetMainchainBlockHeight(ev.hashMainBlock));
+            for (const L1WithdrawalEvent& ev : events.vWithdrawal) {
+                if (ev.status != 'S' || ev.vchTx.empty())
+                    continue;
+                L1MutableTransaction mtxM6;
+                try {
+                    CDataStream ss(ev.vchTx, SER_NETWORK, PROTOCOL_VERSION);
+                    ss >> mtxM6;
+                } catch (const std::exception&) {
+                    continue;
+                }
+                if (psidechaintree->HaveDepositOutpoint(COutPoint(mtxM6.GetHash(), 0)))
+                    nLastRecordedPos = std::max(nLastRecordedPos, bmmCache.GetMainchainBlockHeight(ev.hashMainBlock));
+            }
+        }
+        if (ScanTreasuryChanges(events, nLastRecordedPos,
+                                [](const uint256& h) { return bmmCache.GetMainchainBlockHeight(h); },
+                                [](const uint256& h) { return L1BlockBelowDepositStart(h); }, vChange) != TreasuryScan::OK)
+            return incoming;
+
+        // Each change as a record (without its tx yet)
+        for (const TreasuryChange& c : vChange) {
+            SidechainDeposit deposit;
+            deposit.nSidechain = THIS_SIDECHAIN;
+            if (c.pDeposit) {
+                deposit.strDest = std::string(c.pDeposit->vchAddress.begin(), c.pDeposit->vchAddress.end());
+                deposit.nBurnIndex = c.pDeposit->outpoint.n;
+                deposit.hashMainchainBlock = c.pDeposit->hashMainBlock;
+            } else {
+                deposit.strDest = SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST;
+                deposit.nBurnIndex = 0; // into_m6 puts the treasury change at vout[0]
+                deposit.hashMainchainBlock = c.pPaid->hashMainBlock;
+            }
+            vTxid.push_back(c.txid);
+            vRecord.push_back(deposit);
+        }
+        // The recorded test, before the reads; one recorded by a block connected during them is left out by
+        // the builder's own test under its lock (here it only widens the next window)
+        vRecorded.resize(vRecord.size());
+        for (size_t i = 0; i < vRecord.size(); i++)
+            vRecorded[i] = psidechaintree && psidechaintree->HaveDepositOutpoint(COutPoint(vTxid[i], vRecord[i].nBurnIndex));
     }
 
     // The new ones (outpoint not recorded yet, DEPOSITS_664_SPEC R3), each tx read from its own
@@ -1919,7 +1941,7 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
     bool fWindowKnown = true;
     for (size_t i = 0; i < vRecord.size(); i++) {
         SidechainDeposit& deposit = vRecord[i];
-        if (psidechaintree && psidechaintree->HaveDepositOutpoint(COutPoint(vTxid[i], deposit.nBurnIndex)))
+        if (vRecorded[i])
             continue;
         // A treasury change below the chain's deposit start belongs to
         // the chain that ran before; it is never recorded here, so skip it before reading its L1 block (else every

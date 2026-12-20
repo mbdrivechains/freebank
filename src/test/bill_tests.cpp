@@ -19,6 +19,7 @@
 #include <test/test_bitcoin.h>
 #include <txmempool.h>
 #include <utilstrencodings.h>
+#include <validation.h>        // AcceptToMemoryPool, cs_main (MP6-2)
 #include <version.h>
 
 #include <boost/test/unit_test.hpp>
@@ -699,6 +700,10 @@ BOOST_AUTO_TEST_CASE(bill_b1_digests_bind_every_value_field)
     BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, rm, hp, ho), billID) != rbase);
     rm = r; rm.vchPrevHolderPubKey[0] = 0x02;
     BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, rm, hp, ho), billID) != rbase);
+    rm = r; rm.nPrevStatus ^= 0x01;
+    BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, rm, hp, ho), billID) != rbase);   // BL2-1's priors
+    rm = r; rm.amountPrevEscrow += 1;
+    BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, rm, hp, ho), billID) != rbase);
     rm = r; rm.vchPayerSig = std::vector<unsigned char>(70, 0x30);
     BOOST_CHECK(BillRecourseSigHash(C1BillTx(BILL_OP_RECOURSE, rm, hp, ho), billID) == rbase);   // sig excluded
 }
@@ -1087,6 +1092,8 @@ BOOST_AUTO_TEST_CASE(bill_recourse_hretire_hclaim_shape_rejections)
     rBase.nBillID = 7;
     rBase.vchPayerPubKey = PubBytes(payer);
     rBase.vchPrevHolderPubKey = PubBytes(holder);
+    rBase.nPrevStatus = (uint8_t)BILL_STATUS_ACTIVE;
+    rBase.amountPrevEscrow = 0;
     rBase.vchPayerSig = RealSig(payer);
 
     auto recourseTx = [](const BillRecourse& r) {
@@ -1114,6 +1121,19 @@ BOOST_AUTO_TEST_CASE(bill_recourse_hretire_hclaim_shape_rejections)
     rejectR([](BillRecourse& r) { r.nBillID = 0; }, "bad-bill-recourse-fields");
     rejectR([](BillRecourse& r) { r.vchPayerPubKey.resize(32); }, "bad-bill-recourse-fields");
     rejectR([](BillRecourse& r) { r.vchPrevHolderPubKey.assign(33, 0xff); }, "bad-bill-recourse-fields");
+    // The status and bond priors (BL2-1): a status RECOURSE can take (ACTIVE or DEFAULTED), a bond in range; unset
+    // is refused.
+    rejectR([](BillRecourse& r) { r.nPrevStatus = 0; }, "bad-bill-recourse-fields");
+    rejectR([](BillRecourse& r) { r.nPrevStatus = (uint8_t)BILL_STATUS_RETIRED; }, "bad-bill-recourse-fields");
+    rejectR([](BillRecourse& r) { r.amountPrevEscrow = -1; }, "bad-bill-recourse-fields");
+    rejectR([](BillRecourse& r) { r.amountPrevEscrow = MAX_MONEY + 1; }, "bad-bill-recourse-fields");
+    {
+        BillRecourse r = rBase;
+        r.nPrevStatus = (uint8_t)BILL_STATUS_DEFAULTED;
+        r.amountPrevEscrow = MAX_MONEY;
+        CValidationState state;
+        BOOST_CHECK(CheckBillTransactionShape(CTransaction(recourseTx(r)), state));
+    }
     // One key paying itself is not a cure. On a house-held bill this was the
     // rogue-custody-key path that HCLAIM's quorum exists to close; the
     // house-held rejection itself is contextual (T-d3).
@@ -1274,6 +1294,8 @@ BOOST_AUTO_TEST_CASE(bill_b1_input_layer_structure)
     r.nBillID = 7;
     r.vchPayerPubKey = PubBytes(k.partner);
     r.vchPrevHolderPubKey = PubBytes(k.seller);
+    r.nPrevStatus = (uint8_t)BILL_STATUS_ACTIVE;
+    r.amountPrevEscrow = 0;
     r.vchPayerSig = RealSig(k.partner);
 
     // -- DISCOUNT: exactly one title, no escrow --------------------------
@@ -1411,6 +1433,8 @@ BOOST_AUTO_TEST_CASE(bill_b1_colored_input_classes)
     r.nBillID = 7;
     r.vchPayerPubKey = PubBytes(k.partner);
     r.vchPrevHolderPubKey = PubBytes(k.seller);
+    r.nPrevStatus = (uint8_t)BILL_STATUS_ACTIVE;
+    r.amountPrevEscrow = 0;
     r.vchPayerSig = RealSig(k.partner);
 
     BillHRetire hr;
@@ -2222,6 +2246,8 @@ BOOST_AUTO_TEST_CASE(s1x_34_a_paid_endorser_keeps_the_bill_after_recourse)
     rec.nBillID = bill.nBillID;
     rec.vchPayerPubKey = vP;
     rec.vchPrevHolderPubKey = vX;
+    rec.nPrevStatus = (uint8_t)billEndorsed.status;
+    rec.amountPrevEscrow = billEndorsed.amountEscrow;
     rec.nRateNamed = 1000;
     CMutableTransaction mtxRec = UR16Tx(BILL_OP_RECOURSE, rec, vX, 10000);
     BOOST_REQUIRE(keyP.Sign(BillRecourseSigHash(CTransaction(mtxRec), bill.billID), rec.vchPayerSig));
@@ -2463,6 +2489,288 @@ BOOST_AUTO_TEST_CASE(bill_discount_shape_reserve_proofs_are_bounded)
         BOOST_CHECK_EQUAL(BillShapeReason(mtx),
                           x.vReserveProofs.size() == MAX_ATTEST_PROOFS ? "OK" : "bad-bill-discount-proofs-shape");
     }
+}
+
+
+// MP6-2, mempool pass 6 #2 (security 12-11: Medium, UF4-1's class; fixed 12-11): a bill op whose parent bill op
+// is still in our pool reaches Consensus::CheckTxInputs, which refuses it bad-bill-input-id-mismatch at DoS 100
+// (tx_verify.cpp), because pooled bill coins carry dense id 0 (ApplyBillCoinTags). CheckTxInputs has no
+// MempoolRefusalScoresZero (UF4-1's guard sits in the op checkers), and SpendsPooledCreditOutput covers escrow and
+// REDEEM/PROTEST notes only. A node one block behind therefore bans the honest peer that relays the next title op. The
+// refusal itself is right (bill ops can't chain in the pool); its score must be 0, as for every tip difference. Fails
+// on master 4d7723c8: DoS 100.
+// Three cases. Two title spends (ENDORSE): off a pooled ISSUE, keyed by its body, so the pooled-bill-op guard at 2519
+// doesn't see it; and off a pooled ENDORSE of the same bill id, which that guard would see, but it runs after
+// CheckTxInputs. One escrow spend (RETIRE) off the pooled ISSUE's bill escrow (security 12-11).
+BOOST_FIXTURE_TEST_CASE(mp6_2_bill_op_off_a_pooled_parent_scores_zero, TestingSetup)
+{
+    // Parent A: an ISSUE, pooled as the node one block behind has it (its block not connected here).
+    BillIssue issue;
+    CKey kD, kA, kH;
+    const CTransaction txIssue(MakeIssueTx(issue, kD, kA, kH));
+    // Parent B: an ENDORSE of a confirmed bill, pooled the same way.
+    BillEndorse eParent;
+    CKey kFromP, kToP;
+    CMutableTransaction mtxEndParent = MakeEndorseTx(eParent, kFromP, kToP);
+    mtxEndParent.vin[0].prevout = COutPoint(uint256S("0bb1"), 0);
+    const CTransaction txEndParent(mtxEndParent);
+    {
+        LOCK2(cs_main, mempool.cs);
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(txIssue.GetHash(), entry.Fee(10000).FromTx(txIssue));
+        mempool.addUnchecked(txEndParent.GetHash(), entry.Fee(10000).FromTx(txEndParent));
+    }
+
+    // The child: the next ENDORSE, built by a peer that has connected the parent's block, so its payload names the
+    // bill's real dense id (7, MakeEndorseTx's) while our pool tags the title coin 0.
+    for (const CTransaction* pParent : {&txIssue, &txEndParent}) {
+        BillEndorse e;
+        CKey kFrom, kTo;
+        CMutableTransaction mtx = MakeEndorseTx(e, kFrom, kTo);
+        mtx.vin[0].prevout = COutPoint(pParent->GetHash(), 0);   // the parent's title output
+        const CTransactionRef ptx = MakeTransactionRef(mtx);
+
+        CValidationState state;
+        bool fMissing = false;
+        bool fAccepted;
+        {
+            LOCK(cs_main);
+            fAccepted = AcceptToMemoryPool(mempool, state, ptx, &fMissing, nullptr, false, 0);
+        }
+        int nDoS = -1;
+        state.IsInvalid(nDoS);
+        BOOST_TEST_MESSAGE("parent " << (pParent == &txIssue ? "ISSUE" : "ENDORSE") << ": " << FormatStateMessage(state)
+                           << " DoS " << nDoS);
+        BOOST_CHECK(!fAccepted);
+        BOOST_CHECK(!fMissing);
+        BOOST_CHECK(state.IsInvalid());
+        // The fix's score: 0, so the relaying peer isn't banned for a tip difference.
+        BOOST_CHECK_MESSAGE(nDoS == 0, "parent " << (pParent == &txIssue ? "ISSUE" : "ENDORSE") << ": "
+                            << state.GetRejectReason() << " scored DoS " << nDoS << ", want 0");
+    }
+
+    // The escrow half (security 12-11): a RETIRE spends the pooled ISSUE's bill escrow (vout[1], tagged fBillEscrow
+    // with id 0), so the fix's escrow tag is tested too.
+    {
+        CKey kAcc;
+        kAcc.MakeNewKey(true);
+        BillRetire retire;
+        retire.nBillID = 7;
+        retire.nRateNamed = 1000;
+        retire.vchAcceptorSig = RealSig(kAcc);
+        CMutableTransaction mtx = UR16Tx(BILL_OP_RETIRE, retire, PubBytes(kAcc), 7 * COIN);
+        mtx.vin[0].prevout = COutPoint(txIssue.GetHash(), 1);   // the ISSUE's escrow output
+        BOOST_REQUIRE_EQUAL(BillShapeReason(mtx), "OK");
+        const CTransactionRef ptx = MakeTransactionRef(mtx);
+
+        CValidationState state;
+        bool fMissing = false;
+        bool fAccepted;
+        {
+            LOCK(cs_main);
+            fAccepted = AcceptToMemoryPool(mempool, state, ptx, &fMissing, nullptr, false, 0);
+        }
+        int nDoS = -1;
+        state.IsInvalid(nDoS);
+        BOOST_TEST_MESSAGE("escrow off a pooled ISSUE: " << FormatStateMessage(state) << " DoS " << nDoS);
+        BOOST_CHECK(!fAccepted);
+        BOOST_CHECK(!fMissing);
+        BOOST_CHECK(state.IsInvalid());
+        BOOST_CHECK_MESSAGE(nDoS == 0, "escrow off a pooled ISSUE: " << state.GetRejectReason() << " scored DoS " << nDoS
+                            << ", want 0");
+    }
+    mempool.clear();
+}
+
+// MP6-2, security's sweep (12-11): the same refusal on the other two routes it named.
+// (a) The orphan path: the child arrives before its parent (missing inputs, kept as an orphan, no score). Once the
+//     parent pools, net_processing re-runs AcceptToMemoryPool on the orphan, which must refuse it at DoS 0.
+// (b) bad-bill-inputs-mixed (tx_verify.cpp): a confirmed bill coin (id 7) first, then a pooled one (id 0 in our view).
+//     On master CheckTxInputs refuses that at DoS 100. With the fix, ATMP's pooled-parent guard refuses it first, at
+//     DoS 0.
+BOOST_FIXTURE_TEST_CASE(mp6_2_orphan_and_mixed_bill_inputs_score_zero, TestingSetup)
+{
+    auto fnRun = [](const CTransactionRef& ptx, bool& fMissing, int& nDoS, std::string& strReason) {
+        CValidationState state;
+        fMissing = false;
+        bool fAccepted;
+        {
+            LOCK(cs_main);
+            fAccepted = AcceptToMemoryPool(mempool, state, ptx, &fMissing, nullptr, false, 0);
+        }
+        nDoS = -1;
+        state.IsInvalid(nDoS);
+        strReason = state.GetRejectReason();
+        return fAccepted;
+    };
+
+    BillEndorse eParent;
+    CKey kFromP, kToP;
+    CMutableTransaction mtxParent = MakeEndorseTx(eParent, kFromP, kToP);
+    mtxParent.vin[0].prevout = COutPoint(uint256S("0bb2"), 0);
+    const CTransaction txParent(mtxParent);
+
+    // (a) The child first, its parent unknown: an orphan, not refused.
+    BillEndorse e;
+    CKey kFrom, kTo;
+    CMutableTransaction mtxChild = MakeEndorseTx(e, kFrom, kTo);
+    mtxChild.vin[0].prevout = COutPoint(txParent.GetHash(), 0);
+    const CTransactionRef ptxChild = MakeTransactionRef(mtxChild);
+    bool fMissing;
+    int nDoS;
+    std::string strReason;
+    BOOST_CHECK(!fnRun(ptxChild, fMissing, nDoS, strReason));
+    BOOST_CHECK_MESSAGE(fMissing, "the child before its parent should be an orphan (missing inputs), got " << strReason);
+
+    // The parent arrives and pools; the orphan is re-run, as net_processing does.
+    {
+        LOCK2(cs_main, mempool.cs);
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(txParent.GetHash(), entry.Fee(10000).FromTx(txParent));
+    }
+    BOOST_CHECK(!fnRun(ptxChild, fMissing, nDoS, strReason));
+    BOOST_CHECK(!fMissing);
+    BOOST_CHECK_MESSAGE(nDoS == 0, "orphan re-run: " << strReason << " scored DoS " << nDoS << ", want 0");
+    BOOST_CHECK_EQUAL(strReason, "unconfirmed-credit-parent");
+
+    // (b) A confirmed title coin of bill 7 first, then the pooled parent's title output.
+    const COutPoint confirmedTitle(uint256S("0bb3"), 0);
+    {
+        LOCK(cs_main);
+        Coin c(CTxOut(BILL_TITLE_VALUE, BillScriptForPubKey(e.endorsement.vchFrom)), 1, false, false, false, uint256());
+        c.SetBill(false, 7);
+        pcoinsTip->AddCoin(confirmedTitle, std::move(c), false);
+    }
+    CMutableTransaction mtxMixed = mtxChild;
+    mtxMixed.vin.clear();
+    mtxMixed.vin.push_back(CTxIn(confirmedTitle));
+    mtxMixed.vin.push_back(CTxIn(COutPoint(txParent.GetHash(), 0)));
+    BOOST_CHECK(!fnRun(MakeTransactionRef(mtxMixed), fMissing, nDoS, strReason));
+    BOOST_CHECK(!fMissing);
+    BOOST_CHECK_MESSAGE(nDoS == 0, "mixed inputs: " << strReason << " scored DoS " << nDoS << ", want 0");
+    BOOST_CHECK_EQUAL(strReason, "unconfirmed-credit-parent");
+
+    {
+        LOCK(cs_main);
+        pcoinsTip->SpendCoin(confirmedTitle);
+    }
+    mempool.clear();
+}
+
+// ===========================================================================
+// testing (2026-12-20): BL2-1 (Claude max bills pass 2 #1; testing proposes Medium by S1X-55's precedent, security to
+// rate; D-2026-12-11-3: Highs and Mediums are fixed after each pass). S1X-55 (security 11-26, Medium: "the payer loses
+// up to the bond") was CLAIM and RECOURSE of one bill in ONE block; B2's per-bill slot fixed that. This is the same harm
+// across two blocks. RECOURSE accepts an ACTIVE or a DEFAULTED bill and pins only the holder key
+// (validation_bill.cpp:836, :842); its floor is max(face, bond) at ACTIVE and face - bond at DEFAULTED (:888, :895).
+// The holder's op-4 CLAIM sets DEFAULTED and leaves the holder unchanged (:312). So a RECOURSE the payer built and
+// signed for the ACTIVE bill still connects in the block after the holder's CLAIM: the holder keeps the bond AND the
+// payment, and the payer holds a defaulted bill with no bond. The holder risks nothing (if its CLAIM loses the race, the
+// RECOURSE pays it anyway).
+// The rule the test holds (S1X-55's): a RECOURSE paid for the bill as it stood must not connect once the bill changed
+// under it. The fix's shape is freebankd's (security's S1X-55 alternative: RECOURSE priors carrying status and bond).
+//  - The stale RECOURSE after the CLAIM, block path and mempool path (the stale sweep): refused, any reason. FAILS on
+//    master 17d8bef5 (accepted on both paths).
+//  - Controls: the same RECOURSE before the CLAIM is accepted; the CLAIM is accepted; a RECOURSE built for the
+//    DEFAULTED bill (paying face - bond) after the CLAIM is accepted. freebankd: if the fix adds a prior to
+//    BillRecourse (status, bond), set it from the bill each RECOURSE is built for in Bl21Recourse.
+// ===========================================================================
+namespace {
+std::string Bl21Run(const CMutableTransaction& mtx, const CBill& bill, int nHeight, bool fMempool, CBill& billOut)
+{
+    const CBill b = bill;
+    std::function<bool(uint32_t, CBill&)> getBill = [b](uint32_t id, CBill& out) {
+        if (id != b.nBillID) return false;
+        out = b; return true;
+    };
+    std::function<bool(const uint256&)> haveHash = [b](const uint256& x) { return x == b.billID; };
+    std::function<bool(uint32_t, CHouse&)> getHouse = [](uint32_t, CHouse&) { return false; };
+    std::function<bool(const COutPoint&, Coin&)> noCoin = [](const COutPoint&, Coin&) { return false; };
+    std::function<bool(uint32_t, uint256&)> noBlock = [](uint32_t, uint256&) { return false; };
+    CValidationState state;
+    CHouse houseOut;
+    bool fHouseChanged = false;
+    billOut = CBill();
+    if (CheckBillOperation(CTransaction(mtx), state, nHeight, 10 * COIN, getBill, haveHash, getHouse, noCoin, noBlock,
+                           billOut, houseOut, fHouseChanged, fMempool))
+        return std::string();
+    return state.GetRejectReason().empty() ? std::string("(refused, no reason)") : state.GetRejectReason();
+}
+
+// The payer's RECOURSE paying the holder nPaid sats, built and signed for `billBuiltFor` as it stands.
+CMutableTransaction Bl21Recourse(const CKey& keyPayer, const CBill& billBuiltFor, CAmount nPaid)
+{
+    BillRecourse rec;
+    rec.nBillID = billBuiltFor.nBillID;
+    rec.vchPayerPubKey = UR16Pub(keyPayer);
+    rec.vchPrevHolderPubKey = billBuiltFor.vchHolderPubKey;
+    rec.nPrevStatus = (uint8_t)billBuiltFor.status;   // the priors (BL2-1's fix): the bill as it was built for
+    rec.amountPrevEscrow = billBuiltFor.amountEscrow;
+    rec.nRateNamed = 1000;
+    CMutableTransaction mtx = UR16Tx(BILL_OP_RECOURSE, rec, billBuiltFor.vchHolderPubKey, nPaid);
+    BOOST_REQUIRE(keyPayer.Sign(BillRecourseSigHash(CTransaction(mtx), billBuiltFor.billID), rec.vchPayerSig));
+    return UR16Tx(BILL_OP_RECOURSE, rec, billBuiltFor.vchHolderPubKey, nPaid);
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(bl2_1_a_recourse_built_for_an_active_bill_is_refused_after_the_holders_claim)
+{
+    BOOST_REQUIRE_EQUAL(g_nHouseRateTestOverride, 1000U);   // face 10 g = 10,000 sats at the suite's price
+    CKey keyDrawer, keyAcceptor, keyH;
+    keyDrawer.MakeNewKey(true); keyAcceptor.MakeNewKey(true); keyH.MakeNewKey(true);
+    const std::vector<unsigned char> vH = UR16Pub(keyH);
+
+    CBill bill;
+    bill.nBillID = 21;
+    bill.billID = uint256S("b221");
+    bill.amount = 10000;                 // 10 g of face (mg)
+    bill.amountEscrow = 4000;            // the drawee's bond, below the face's value
+    bill.nIssuedHeight = 4000;
+    bill.nMaturityHeight = 4600;
+    bill.nGraceBlocks = 10;
+    bill.vchDrawerPubKey = UR16Pub(keyDrawer);   // the drawer is liable to the holder (no endorsements)
+    bill.vchAcceptorPubKey = UR16Pub(keyAcceptor);
+    bill.vchHolderPubKey = vH;
+    bill.nRefHouseID = 5;
+    bill.nOwnerHouseID = 0;
+    bill.status = BILL_STATUS_ACTIVE;
+    const int hPast = 4700;              // past maturity + grace
+
+    // The drawer D pays the holder H by RECOURSE, built for the ACTIVE bill: max(face, bond) = 10,000 sats.
+    const CMutableTransaction mtxStale = Bl21Recourse(keyDrawer, bill, 10000);
+    CBill billOut;
+    std::string r = Bl21Run(mtxStale, bill, hPast, false, billOut);
+    BOOST_REQUIRE_MESSAGE(r.empty(), "BL2-1 control: D's RECOURSE against the ACTIVE bill was refused: " + r);
+    BOOST_REQUIRE(billOut.vchHolderPubKey == bill.vchDrawerPubKey);
+
+    // H's op-4 CLAIM of the 4,000-sat bond is mined first (another node's block, or H's own).
+    BillClaim claim;
+    claim.nBillID = bill.nBillID;
+    CMutableTransaction mtxClaim = UR16Tx(BILL_OP_CLAIM, claim, vH, 4000);
+    BOOST_REQUIRE(keyH.Sign(BillClaimSigHash(CTransaction(mtxClaim), bill.billID, false), claim.vchHolderSig));
+    mtxClaim = UR16Tx(BILL_OP_CLAIM, claim, vH, 4000);
+    CBill billClaimed;
+    r = Bl21Run(mtxClaim, bill, hPast, false, billClaimed);
+    BOOST_REQUIRE_MESSAGE(r.empty(), "BL2-1 control: H's CLAIM was refused: " + r);
+    BOOST_REQUIRE(billClaimed.status == BILL_STATUS_DEFAULTED);
+    BOOST_REQUIRE(billClaimed.vchHolderPubKey == vH);
+
+    // The stale RECOURSE in the next block, and in the stale sweep: it must not connect.
+    for (bool fMempool : {false, true}) {
+        CBill billAfter;
+        r = Bl21Run(mtxStale, billClaimed, hPast + 1, fMempool, billAfter);
+        BOOST_CHECK_MESSAGE(r == "bad-bill-recourse-priors",
+            std::string("BL2-1 (") + (fMempool ? "mempool path, the stale sweep" : "block path") + "): D's RECOURSE, "
+            "built and signed for the ACTIVE bill (10,000 sats = max(face, bond)), was ACCEPTED after H's CLAIM took the "
+            "4,000-sat bond: H collects 14,000 sats, and D holds a defaulted bill with no bond (it owed face - bond = "
+            "6,000); got: " + (r.empty() ? std::string("accepted") : r));
+    }
+
+    // Control: a RECOURSE built for the DEFAULTED bill, paying face - bond = 6,000 sats, is accepted after the CLAIM.
+    const CMutableTransaction mtxFresh = Bl21Recourse(keyDrawer, billClaimed, 6000);
+    r = Bl21Run(mtxFresh, billClaimed, hPast + 1, false, billOut);
+    BOOST_CHECK_MESSAGE(r.empty(), "BL2-1 control: D's RECOURSE built for the DEFAULTED bill (6,000 sats) was refused: " +
+                                       r);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -399,6 +399,39 @@ struct NoteUnlock {
     }
 };
 
+/** One demand a pre-auth discharge retires: that demand's standing authorisation, re-supplied verbatim from its DEMAND.
+ *  vchPreAuthSig is verified over NotePreAuthSigHash(house, vPreAuthUnits, vchPayoutScript, demandId) against
+ *  vchHolderPubKey. The coins it burns are the ones whose custody script carries demandId and this key's keyid
+ *  (tx_verify). vPreAuthUnits is re-supplied because the digest binds the VECTOR, which cannot be rebuilt from an
+ *  unordered burned-coin set; consensus burns at most its sum, so a lie cannot change what is owed. */
+struct NoteDischargeEntry {
+    uint256 demandId;                                     // the id its burned coins' custody scripts carry
+    std::vector<unsigned char> vchHolderPubKey;           // the key the custody scripts pin; the pre-auth signer
+    std::vector<uint64_t> vPreAuthUnits;
+    std::vector<unsigned char> vchPayoutScript;           // paid at this entry's own output (NoteDischargePayoutVout)
+    std::vector<unsigned char> vchPreAuthSig;
+
+    ADD_SERIALIZE_METHODS
+
+    template <typename Stream, typename Operation>
+    inline void SerializationOp(Stream& s, Operation ser_action) {
+        READWRITE(demandId);
+        READWRITE(vchHolderPubKey);
+        READWRITE(vPreAuthUnits);
+        READWRITE(vchPayoutScript);
+        READWRITE(vchPreAuthSig);
+    }
+};
+
+/** The most demands one discharge retires (D-2026-12-18-1). A house can change its state once a block and holders
+ *  can file any number of demands, so with one demand per discharge a backlog lapses. 400 entries of the smallest
+ *  demand (one coin, a P2PKH payout) fill about the standard transaction weight, so the house's batch always relays. */
+static const size_t MAX_NOTE_DISCHARGE_ENTRIES = 400;
+
+/** Where a discharge pays entry i: vout[0] for the first, then on past the brassage output when there is one (vout[1]
+ *  stays the spread for every REDEEM). Each entry has its own output, so no output meets two floors. */
+inline size_t NoteDischargePayoutVout(size_t i, bool fBrassage) { return (i == 0 || !fBrassage) ? i : i + 1; }
+
 /** REDEEM: the holder burns note coin(s) of one house (U units total) and is
  * paid base-coin. Holder protection is by SIGNATURE, not a consensus payout
  * floor: the holder signs the whole transaction (NoteRedeemSigHash) AND supplies the P2PKH
@@ -414,24 +447,25 @@ struct NoteRedeem {
     // (GoldBrassageAmount: Stressed or Deferred, the till below its floor); forbidden when the spread is zero (an
     // untracked escrow-script output would enter the UTXO set anyone-can-spend).
     uint8_t fBrassage;
-    std::vector<unsigned char> vchHolderPubKey;           // must hash to every spent note input; receives the payout
+    // The plain form: the holder's key (must hash to every spent note input; receives the payout) and its signature
+    // over the whole transaction. In a discharge, where each entry names its own holder, both are empty, or they are the
+    // HOUSE'S AUTHORISATION: the house's rate key (as of the block's start) and its signature over
+    // NoteDischargeHouseSigHash. Only an authorised discharge is protective in the mempool (validation.cpp
+    // IsHouseSlotProtective): anyone may pay a demand, but a discharge the house didn't sign meets the house's ATTEST,
+    // MINT and settles by fee instead of holding the slot against them. The key stays in the credit binding (only the
+    // signature is stripped), so a relay can't strip the authorisation from the house's own discharge.
+    std::vector<unsigned char> vchHolderPubKey;
     std::vector<unsigned char> vchHolderSig;
     // ---- the PRE-AUTHORISED DISCHARGE ----------------------------------------
-    // 1 => the house executes a standing authorisation ALONE: the holder's
-    // fresh vchHolderSig is not required; instead vchPreAuthSig is verified
-    // over NotePreAuthSigHash(nHouseID, vPreAuthUnits, vchPayoutScript, the demand id the burned coins' custody
-    // carries) against the holder key on the burned coins. vPreAuthUnits is re-supplied VERBATIM
-    // from the demand because the digest binds the VECTOR, which cannot be
-    // reconstructed from an unordered burned-coin set - consensus checks
-    // sum(vPreAuthUnits) == burned units, so a lie cannot change what is owed.
+    // 1 => the house executes standing authorisations ALONE, one per entry of vDischarge (1 to
+    // MAX_NOTE_DISCHARGE_ENTRIES, demand ids strictly ascending): no holder signs this transaction. Each entry is paid
+    // at least its own floor at its own output.
     uint8_t fPreAuthDischarge;
-    std::vector<uint64_t> vPreAuthUnits;
-    std::vector<unsigned char> vchPayoutScript;
-    std::vector<unsigned char> vchPreAuthSig;
+    std::vector<NoteDischargeEntry> vDischarge;
     // ---- the rate (GOLD_USD_SCOPE.md step 6) -----------------------------------
-    // nRateNamed (D-2026-11-07-1): the house's bid in effect, which values the sECX paid (a discharge: at least the
-    // bid at the demand, BoundDischargeRate). 0 = none: a holder-signed redemption at a house that owes no spread,
-    // which the holder's signature alone protects.
+    // nRateNamed (D-2026-11-07-1): the house's bid in effect, which values the sECX paid. A discharge names the bid in
+    // effect and pays each entry at the higher of it and the bid recorded at that entry's demand (BoundDischargeRate).
+    // 0 = none: a holder-signed redemption at a house that owes no spread, which the holder's signature alone protects.
     uint64_t nRateNamed;
 
     NoteRedeem() : nHouseID(0), fBrassage(0), fPreAuthDischarge(0), nRateNamed(0) {}
@@ -445,9 +479,7 @@ struct NoteRedeem {
         READWRITE(vchHolderPubKey);
         READWRITE(vchHolderSig);
         READWRITE(fPreAuthDischarge);
-        READWRITE(vPreAuthUnits);
-        READWRITE(vchPayoutScript);
-        READWRITE(vchPreAuthSig);
+        READWRITE(vDischarge);
         READWRITE(nRateNamed);
     }
 };
@@ -534,6 +566,9 @@ uint256 NoteDemandId(const CTransaction& tx, const std::vector<uint64_t>& vUnits
 uint256 NoteMintSigHash(const CTransaction& tx, const uint256& houseID);   // CreditTxSigHash, with the house id
 uint256 NoteTransferSigHash(const CTransaction& tx);   // CreditTxSigHash
 uint256 NoteRedeemSigHash(const CTransaction& tx);     // CreditTxSigHash
+/** What the house's rate key signs to authorise a pre-auth discharge (NoteRedeem's holder fields in a discharge): the
+ *  whole transaction except the signatures, bound to the house's permanent id. */
+uint256 NoteDischargeHouseSigHash(const CTransaction& tx, const uint256& houseID);
 uint256 NoteClaimSigHash(const CTransaction& tx);      // CreditTxSigHash
 /** NOTE_OP_SWAP payload (leading nHouseID, the slot convention). The holder (vchHolderPubKey, owning every
  *  note input) signs NoteSwapSigHash. nRateNamed: the house's bid in effect (the swap's bid at demand). */

@@ -27,6 +27,8 @@
 // ===========================================================================
 
 #include <bill.h>
+#include <miner.h>
+#include <arith_uint256.h>
 #include <chainparams.h>
 #include <coins.h>
 #include <consensus/validation.h>
@@ -57,6 +59,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -429,14 +432,23 @@ BOOST_AUTO_TEST_CASE(family_a_cost_token_claim_insolvent_house)
             mtx.vout.emplace_back(COIN - 100000, FaP2PKH(8));
             NoteTokenClaim c;
             c.nHouseID = 62;
-            for (size_t i = 0; i < MAX_TOKEN_CLAIM_ENTRIES_RELAY; i++) {
-                std::vector<unsigned char> v = nKind == 2 ? vOver[i] : vSecret[i];
-                if (!fGround) {
-                    const std::string str = HexStr(GetRandHash());
-                    v.assign(str.begin(), str.end());
+            // Random secrets are drawn again until the 32 fit the relay's try budget: about 1 draw in 2,600 needs more
+            // than the 96 tries (each takes 1 or more, half the time 1), and the probe would then stop at the budget
+            // instead of reaching the path it measures (seen once, 12-10)
+            int nTriesRandom = 0;
+            do {
+                c.vEntry.clear();
+                nTriesRandom = 0;
+                for (size_t i = 0; i < MAX_TOKEN_CLAIM_ENTRIES_RELAY; i++) {
+                    std::vector<unsigned char> v = nKind == 2 ? vOver[i] : vSecret[i];
+                    if (!fGround) {
+                        const std::string str = HexStr(GetRandHash());
+                        v.assign(str.begin(), str.end());
+                        nTriesRandom += FaHashToCurveTries(v);
+                    }
+                    c.vEntry.push_back(FaClaimEntry(v, vchB));
                 }
-                c.vEntry.push_back(FaClaimEntry(v, vchB));
-            }
+            } while (!fGround && nTriesRandom > (int)TokenClaimRelayTryBudget(MAX_TOKEN_CLAIM_ENTRIES_RELAY));
             mtx.vchNotePayload = FaSer(c);
             return mtx;
         };
@@ -902,6 +914,168 @@ BOOST_AUTO_TEST_CASE(family_a_cost_issued_freeze_prefetch)
     }, 7);
     Baseline(r.nBytes);
     Check();
+}
+
+// ---------------------------------------------------------------------------
+// Mempool batch, MP2-5 (security 12-08: Medium; testing 12-10). EvictStaleHouseNoteOps (validation.cpp ~1207) re-runs
+// each pooled TOKEN_POST's full CheckTokenOperation at every tip change under cs_main: up to 2,000 IsFullyValid parses
+// and 2,000 issued-record reads per max POST, though only the house status and keyset can change (security's estimate
+// ~13 ms a max POST; ~1,000 pooled max POSTs, about 100k sat a block to keep, cost every node 13-17 s of cs_main per
+// block). Fix (security): record at admission that the points are valid and re-check only the house status and keyset
+// in the sweep, or re-check only ops whose house the block touched. The test: 20 valid max POSTs pooled; a block that
+// mines none of them (-blockmaxweight 4000) connects; the extra connect time per pooled POST, against the same block
+// with an empty pool. Hard limit 2 ms a POST (the 1 ms line with FAMILY_A_COST_ENFORCE=1); all 20 must still be pooled
+// after the connect (so each ran the full check, not an early eviction).
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(mp2_5_tip_sweep_does_not_redo_pooled_post_point_work)
+{
+    static const int N_POST = 20;
+    CKey keyHouse, keyPost, keyMint;
+    std::vector<CTransactionRef> vPost;
+    {
+        LOCK(cs_main);
+        keyHouse.MakeNewKey(true);
+        keyPost.MakeNewKey(true);
+        keyMint.MakeNewKey(true);
+        const CHouse house = FaWriteOpenHouse(62, FaV(keyHouse.GetPubKey()));
+        CTokenKeyset ks;
+        ks.nHeight = 1;
+        ks.vchPostingPubKey = FaV(keyPost.GetPubKey());
+        ks.vKey.emplace_back(0, FaV(keyMint.GetPubKey()));   // amount 1
+        TokenEffects eff;
+        eff.mapKeyset[std::make_pair((uint32_t)62, (uint64_t)1)] = ks;
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+        std::vector<TokenIssued> vIssued;
+        for (size_t i = 0; i < MAX_TOKEN_POST_ENTRIES; i++) {
+            CKey k;
+            k.MakeNewKey(true);
+            vIssued.emplace_back(FaV(k.GetPubKey()), 1);
+        }
+        for (int n = 0; n < N_POST; n++) {
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_NOTE_VERSION;
+            mtx.nNoteOp = NOTE_OP_TOKEN_POST;
+            mtx.vin.push_back(CTxIn(Fund()));
+            mtx.vout.emplace_back(COIN - 2000000, FaP2PKH(8));
+            NoteTokenPost post;
+            post.nHouseID = 62;
+            post.nKeysetID = 1;
+            post.vIssued = vIssued;   // the same Bs in each: the sweep reads confirmed records only
+            BOOST_REQUIRE(keyPost.Sign(TokenPostSigHash(C1With(mtx, &CMutableTransaction::vchNotePayload, post)), post.vchSig));
+            mtx.vchNotePayload = FaSer(post);
+            SignOwned(mtx);
+            vPost.push_back(MakeTransactionRef(std::move(mtx)));
+        }
+    }
+    gArgs.ForceSetArg("-blockmaxweight", "4000");   // no POST fits: each block mines none of them
+    auto fnConnect = [&]() {
+        CBlock block;
+        std::string strError;
+        BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript()), strError);
+        BOOST_REQUIRE_EQUAL(block.vtx.size(), 1U);   // coinbase only: no pooled POST mined
+        {
+            LOCK(cs_main);
+            block.nTime = chainActive.Tip()->GetMedianTimePast() + 1;   // as hr1_12_close_connect_cost_tests
+        }
+        const std::shared_ptr<const CBlock> pblock = std::make_shared<const CBlock>(block);
+        const int nBefore = [] { LOCK(cs_main); return chainActive.Height(); }();
+        const int64_t t0 = GetTimeMicros();
+        sidechain_test::ProcessBlockWithoutMainchain(pblock);
+        const int64_t nTime = GetTimeMicros() - t0;
+        BOOST_REQUIRE_EQUAL([] { LOCK(cs_main); return chainActive.Height(); }(), nBefore + 1);
+        return nTime;
+    };
+    int64_t nEmpty = std::numeric_limits<int64_t>::max();
+    for (int i = 0; i < 3; i++)
+        nEmpty = std::min(nEmpty, fnConnect());
+    {
+        LOCK2(cs_main, mempool.cs);
+        TestMemPoolEntryHelper entry;
+        for (const CTransactionRef& ptx : vPost)
+            mempool.addUnchecked(ptx->GetHash(), entry.Fee(2000000).FromTx(*ptx));
+    }
+    int64_t nLoaded = std::numeric_limits<int64_t>::max();
+    for (int i = 0; i < 3; i++)
+        nLoaded = std::min(nLoaded, fnConnect());
+    gArgs.ForceSetArg("-blockmaxweight", strprintf("%d", DEFAULT_BLOCK_MAX_WEIGHT));
+    size_t nStill = 0;
+    for (const CTransactionRef& ptx : vPost)
+        nStill += mempool.exists(ptx->GetHash()) ? 1 : 0;
+    const int64_t nPerPost = (nLoaded - nEmpty) / N_POST;
+    BOOST_TEST_MESSAGE("MP2-5: a block connect takes " << nEmpty << " us with an empty pool, " << nLoaded << " us with "
+                       << N_POST << " max POSTs pooled: " << nPerPost << " us a pooled POST (" << nStill << " still pooled)");
+    BOOST_REQUIRE_MESSAGE(nStill == (size_t)N_POST, "MP2-5: the sweep evicted " << (N_POST - nStill) << " of the pooled POSTs "
+                          "(the setup is wrong: they must stay valid)");
+    BOOST_CHECK_MESSAGE(nPerPost < 2000, "MP2-5: each pooled max POST costs " << nPerPost << " us of cs_main at every block "
+                        "connect (the sweep re-runs its point parses and record reads)");
+    if (FamilyACostEnforced())
+        BOOST_CHECK_MESSAGE(nPerPost < 1000, "MP2-5: " << nPerPost << " us a pooled POST, over the 1 ms line");
+    mempool.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Mempool batch, MP3-18 (security 12-09: Medium; testing proposed Low; back to Low if testing measures it under 1 ms
+// at the largest index a full pool holds; testing 12-10). IdentityKeyHolders (txmempool.h ~793) walks every key of
+// every pooled tx in mapTxIdentityKeys when a protective bill op meets the guard (validation.cpp ~2400); the op is then
+// refused at DoS 0, so the probe is free. Since TokenSlotKeys joined the index each pooled TOKEN_POST adds up to 2,000
+// keys. The test: 500 pooled POSTs of 2,000 spent Ys each (10^6 keys; Ys are the cheapest entries per key, so a full
+// pool of them holds the most keys), then the lookup a bill op's key makes (absent, the whole walk). The cost at a full
+// pool is the measured cost scaled by the keys a full pool holds (-maxmempool over this pool's DynamicMemoryUsage):
+// linear for a walk, an overestimate for a lookup. The rule: under 1 ms at a full pool. Fix (security): a key ->
+// set<txid> index.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(mp3_18_identity_key_lookup_at_a_full_pool)
+{
+    static const int N_POST = 500;
+    size_t nKeys = 0;
+    {
+        LOCK2(cs_main, mempool.cs);
+        TestMemPoolEntryHelper entry;
+        uint64_t nY = 0;
+        for (int n = 0; n < N_POST; n++) {
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_NOTE_VERSION;
+            mtx.nNoteOp = NOTE_OP_TOKEN_POST;
+            mtx.vin.push_back(CTxIn(COutPoint(ArithToUint256(arith_uint256(0x318000000ULL + n)), 0)));
+            mtx.vout.emplace_back(COIN / 2, FaP2PKH(9));
+            NoteTokenPost post;
+            post.nHouseID = 63;
+            post.nKeysetID = 1;
+            for (size_t i = 0; i < MAX_TOKEN_POST_ENTRIES; i++)
+                post.vSpent.push_back(ArithToUint256(arith_uint256(0x31800000000ULL + ++nY)));
+            post.vchSig.assign(70, 0x30);
+            mtx.vchNotePayload = FaSer(post);
+            const CTransactionRef ptx = MakeTransactionRef(std::move(mtx));
+            mempool.addUnchecked(ptx->GetHash(), entry.Fee(100000).FromTx(*ptx));
+            std::vector<uint256> v;
+            PooledIdentityKeys(*ptx, v);
+            nKeys += v.size();
+        }
+    }
+    BOOST_REQUIRE_EQUAL(nKeys, (size_t)N_POST * MAX_TOKEN_POST_ENTRIES);
+    // A protective bill op's key (absent from the pool: the lookup walks everything)
+    CHashWriter hw(SER_GETHASH, 0);
+    hw << std::string("fb-pool-bill-id") << (uint32_t)0x318;
+    const std::vector<uint256> vProbe{hw.GetHash()};
+    std::vector<int64_t> vTime;
+    for (int i = 0; i < 7; i++) {
+        const int64_t t0 = GetTimeMicros();
+        const std::vector<uint256> vHolders = mempool.IdentityKeyHolders(vProbe);
+        vTime.push_back(GetTimeMicros() - t0);
+        BOOST_REQUIRE(vHolders.empty());
+    }
+    std::sort(vTime.begin(), vTime.end());
+    const double nUsage = (double)mempool.DynamicMemoryUsage();
+    const double nFullKeys = (double)nKeys * (double)MaxMempoolBytes() / nUsage;
+    const double nAtFull = (double)vTime.front() * nFullKeys / (double)nKeys;
+    BOOST_TEST_MESSAGE(strprintf("MP3-18: %u pooled keys (%.0f MB of pool usage): the lookup takes %d us min, %d us median; "
+                                 "a full pool (%.0f MB) holds ~%.0f keys: ~%.0f us",
+                                 (unsigned)nKeys, nUsage / 1e6, vTime.front(), vTime[vTime.size() / 2],
+                                 MaxMempoolBytes() / 1e6, nFullKeys, nAtFull));
+    BOOST_CHECK_MESSAGE(nAtFull < 1000, strprintf("MP3-18: the identity-key lookup at a full pool takes ~%.0f us (a walk "
+                                                  "of every pooled key) before the free refusal, over the 1 ms line", nAtFull));
+    mempool.clear();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -199,14 +199,20 @@ bool F_IsHouseSlotProtective(const CTransaction& mtx, int nHeight)
                 mtx.nNoteOp == NOTE_OP_TOKEN_COLLECT)
             return true;
         if (mtx.nNoteOp == NOTE_OP_REDEEM) {
+            // NT3-2 (notes pass 3, a deliberate rule change after the freeze): a discharge is protective only when the
+            // house authorised it (its rate key in the holder fields).
             NoteRedeem r;
-            return DecodeNotePayload(mtx.vchNotePayload, r) && r.fPreAuthDischarge == 1;
+            return DecodeNotePayload(mtx.vchNotePayload, r) && r.fPreAuthDischarge == 1 && !r.vchHolderPubKey.empty();
         }
         return false;
     }
-    if (mtx.nVersion == TRANSACTION_DEPOSIT_VERSION)
-        return mtx.nDepositOp == DEPOSIT_OP_PROTEST || mtx.nDepositOp == DEPOSIT_OP_DISCHARGE ||
-               mtx.nDepositOp == DEPOSIT_OP_CLAIM;
+    if (mtx.nVersion == TRANSACTION_DEPOSIT_VERSION) {
+        if (mtx.nDepositOp == DEPOSIT_OP_DISCHARGE) {   // NT3-2, as the note discharge
+            DepositDischarge d;
+            return DecodeDepositPayload(mtx.vchDepositPayload, d) && !d.vchHousePubKey.empty();
+        }
+        return mtx.nDepositOp == DEPOSIT_OP_PROTEST || mtx.nDepositOp == DEPOSIT_OP_CLAIM;
+    }
     if (mtx.nVersion == TRANSACTION_BILL_VERSION) {
         // R5-2 (security's condition 3): a RECOURSE naming the op-8 house pays its escrow (or the holder at a live house).
         if (mtx.nBillOp == BILL_OP_RECOURSE)

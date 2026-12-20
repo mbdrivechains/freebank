@@ -11,9 +11,13 @@
 #include <test/test_bitcoin.h>
 #include <txmempool.h>
 #include <util.h>
+#include <bmmcache.h>
+#include <l1client.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
+
+#include <thread>
 
 // v0.2.19 (C6 demand-tag-zero-pool-brick): a pooled transaction the block cannot
 // hold no longer stops block production. CreateNewBlock finds it, drops it from
@@ -124,6 +128,96 @@ BOOST_AUTO_TEST_CASE(template_falls_back_to_no_mempool_txs)
     BOOST_CHECK_EQUAL(mempool.size(), 1U);
 
     mempool.clear();
+}
+
+// CR1-17: a block is built on the tip only. Off the tip its coinbase and transactions would follow the tip's state on
+// another branch, unchecked (TestBlockValidity can't connect it there), so the builder refuses; the tip's own hash is
+// the tip.
+BOOST_AUTO_TEST_CASE(cr1_17_a_block_is_built_on_the_tip_only)
+{
+    const CScript script = CoinbaseScript(coinbaseKey);
+    uint256 hashTip;
+    std::vector<uint256> vOffTip = {uint256S("01")};   // any block but the tip: here an unknown one, and the parent
+    {
+        LOCK(cs_main);
+        hashTip = chainActive.Tip()->GetBlockHash();
+        if (chainActive.Tip()->pprev)
+            vOffTip.push_back(chainActive.Tip()->pprev->GetBlockHash());
+    }
+    CBlock block;
+    std::string strError;
+    for (const uint256& hashOff : vOffTip)
+        BOOST_CHECK_MESSAGE(!BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), hashOff, script), "CR1-17: a block was built off the tip, on " << hashOff.ToString());
+    strError.clear();
+    BOOST_CHECK_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+        std::vector<CMutableTransaction>(), hashTip, script), "CR1-17: the tip's own hash was refused: " << strError);
+    BOOST_CHECK(block.hashPrevBlock == hashTip);
+}
+
+// MP1-6 (mempool pass 5 #1, security 12-10: Low, MP1-6's residual): the template's L1 questions (the deposits, the
+// bundle's outcome, the shortfall window's peg events, the SCDB question) are asked before CreateNewBlock takes LOCK2,
+// so a slow or unreachable L1 holds neither cs_main nor the mempool. The probe oracle checks at each question, from
+// another thread, that both locks are free.
+namespace {
+class LockProbeOracle : public L1Oracle
+{
+public:
+    int nWindowCalls = 0;
+    int nAskedUnderLock = 0;
+    LockProbeOracle() { SetL1OracleForTest(this); }
+    ~LockProbeOracle() { SetL1OracleForTest(nullptr); }
+    L1Answer EventsInWindow(const uint256& hashStart, const uint256& hashEnd, L1PegEvents& events) override
+    {
+        nWindowCalls++;
+        bool fFree = false;
+        std::thread([&fFree] {
+            if (cs_main.try_lock()) {
+                if (mempool.cs.try_lock()) {
+                    fFree = true;
+                    mempool.cs.unlock();
+                }
+                cs_main.unlock();
+            }
+        }).join();
+        if (!fFree)
+            nAskedUnderLock++;
+        events = L1PegEvents();
+        return L1Answer::YES;
+    }
+    L1Answer BmmCommitment(const uint256& hashMainBlock, const uint256& hashBMM) override { return L1Answer::UNKNOWN; }
+    L1Answer BmmBlockTime(const uint256& hashMainBlock, const uint256& hashBMM, uint32_t& nTime) override
+    {
+        nTime = 0;
+        return L1Answer::UNKNOWN;
+    }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(mp1_6_the_templates_l1_questions_hold_no_lock)
+{
+    const CScript script = CoinbaseScript(coinbaseKey);
+    std::vector<uint256> vMain;   // an L1 list, so the shortfall window has a start and is asked
+    for (int i = 1; i <= 3; i++)
+        vMain.push_back(uint256S(strprintf("%064x", 0xab00 + i)));
+    bmmCache.ResetMainBlockCache();
+    for (const uint256& h : vMain)
+        bmmCache.CacheMainBlockHash(h);
+    uint256 hashTip;
+    {
+        LOCK(cs_main);
+        hashTip = chainActive.Tip()->GetBlockHash();
+    }
+    {
+        LockProbeOracle oracle;
+        CBlock block;
+        std::string strError;
+        BOOST_CHECK_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), hashTip, script, vMain.back()), "the template: " << strError);
+        BOOST_CHECK_MESSAGE(oracle.nWindowCalls >= 1, "the shortfall window was not asked");
+        BOOST_CHECK_EQUAL(oracle.nAskedUnderLock, 0);
+    }
+    bmmCache.ResetMainBlockCache();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

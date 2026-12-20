@@ -109,8 +109,11 @@ bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
                          const TokenView& view, TokenEffects& eff,
                          CHouse& houseOut, bool& fHouseChanged, bool fMempool,
-                         const std::vector<CPubKey>* pvClaimY)
+                         const std::vector<CPubKey>* pvClaimY, bool fSkipStateFree)
 {
+    // fSkipStateFree (the mempool's stale sweep, MP2-5): the op passed this check at admission, so the checks the chain
+    // can't change (curve points, the posting signature, the claim's proofs) are skipped; every record and status
+    // check still runs. Never on a block's path.
     const MempoolRefusalScoresZero scoreZero(state, fMempool);   // no ban on the mempool path
     fHouseChanged = false;
 
@@ -139,7 +142,7 @@ bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nH
         // Each key a real point (the shape check reads bytes only): a state-free refusal, which keeps its ban score in
         // the mempool too (DoSStateIndependent), so it comes after the approvers' signatures.
         for (const TokenKey& k : ks.vKey) {
-            if (!CPubKey(k.vchPubKey).IsFullyValid())
+            if (!fSkipStateFree && !CPubKey(k.vchPubKey).IsFullyValid())
                 return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-token-keyset-key");   // after the approvers
         }
         CTokenKeyset rec;
@@ -166,6 +169,8 @@ bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nH
         CTokenKeyset ks;
         if (!view.fnGetKeyset(post.nHouseID, post.nKeysetID, ks))
             return state.DoS(10, false, REJECT_INVALID, "bad-token-post-keyset");
+        if (fSkipStateFree)
+            return true;   // the sweep: the keyset is a fixed record, so the rest (amounts, which marks are new) is too
         if (!FbVerifyStrict(CPubKey(ks.vchPostingPubKey), TokenPostSigHash(tx), post.vchSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-token-post-sig");
         // Each issued B is a real point (the shape check reads its bytes only), checked after the signature.
@@ -256,20 +261,22 @@ bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nH
             const TokenClaimEntry& e = claim.vEntry[i];
             const Checked& c = vChecked[i];
             const CPubKey B(e.vchB.begin(), e.vchB.end()), C(e.vchC.begin(), e.vchC.end());
-            // B and C real points (the shape check reads bytes only): state-free, checked after the fee floor.
-            if (!B.IsFullyValid() || !C.IsFullyValid())
-                return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-token-claim-proof");
-            // The holder's signature under P = B_ - Y (private key r): a copier learns the secret, not r.
-            CPubKey P;
-            if (!CashuPointSub(B, c.Y, P) ||
-                    !FbVerifyStrict(P, TokenClaimSigHash(claim.nHouseID, c.y, e.vchPayoutScript, e.nFeeBps, e.vchRelayerScript), e.vchSig))
-                return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-token-claim-sig");
-            // The mint signed B_ with the keyset's key for this amount (NUT-12 DLEQ).
-            CashuScalar es, ss;
-            memcpy(es.data(), e.vchE.data(), 32);
-            memcpy(ss.data(), e.vchS.data(), 32);
-            if (!FbVerifyDLEQ(c.A, B, C, es, ss))   // cached in mempool scope only
-                return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-token-claim-dleq");
+            if (!fSkipStateFree) {   // the proofs are state-free, checked at admission
+                // B and C real points (the shape check reads bytes only): state-free, checked after the fee floor.
+                if (!B.IsFullyValid() || !C.IsFullyValid())
+                    return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-token-claim-proof");
+                // The holder's signature under P = B_ - Y (private key r): a copier learns the secret, not r.
+                CPubKey P;
+                if (!CashuPointSub(B, c.Y, P) ||
+                        !FbVerifyStrict(P, TokenClaimSigHash(claim.nHouseID, c.y, e.vchPayoutScript, e.nFeeBps, e.vchRelayerScript), e.vchSig))
+                    return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-token-claim-sig");
+                // The mint signed B_ with the keyset's key for this amount (NUT-12 DLEQ).
+                CashuScalar es, ss;
+                memcpy(es.data(), e.vchE.data(), 32);
+                memcpy(ss.data(), e.vchS.data(), 32);
+                if (!FbVerifyDLEQ(c.A, B, C, es, ss))   // cached in mempool scope only
+                    return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-token-claim-dleq");
+            }
             CTokenClaim rec;
             rec.nAmount = e.nAmount;
             rec.vchPayoutScript = e.vchPayoutScript;
@@ -333,11 +340,15 @@ bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nH
             // than par at the snapshot rate (no gold on FreeBank).
             const CAmount amountEnt = ClaimSatsEntitlement(u, 0, house.amountInsolventPot, house.nInsolventUnits,
                                                            house.nInsolventSatsPerGram);
-            const CAmount amountFee = TokenRelayerFee(amountEnt, c.nFeeBps);
-            const CAmount amountPay = amountEnt - amountFee;
+            // S1X-51: a sub-dust relayer fee folds into the payout, and the payout carries at least what is owed (the
+            // collector may top up a sub-dust one from its own coins, so it can be relayed; the escrow still pays no
+            // more than the entitlement, bad-token-collect-over-entitlement below)
+            CAmount amountPay = 0, amountFee = 0;
+            TokenCollectSplit(amountEnt, c.nFeeBps, CScript(c.vchRelayerScript.begin(), c.vchRelayerScript.end()),
+                              amountPay, amountFee);
             if (amountPay > 0) {
                 const CScript scriptPay(c.vchPayoutScript.begin(), c.vchPayoutScript.end());
-                if (o >= tx.vout.size() || tx.vout[o].scriptPubKey != scriptPay || tx.vout[o].nValue != amountPay)
+                if (o >= tx.vout.size() || tx.vout[o].scriptPubKey != scriptPay || tx.vout[o].nValue < amountPay)
                     return state.DoS(100, false, REJECT_INVALID, "bad-token-collect-payout");
                 o++;
             }

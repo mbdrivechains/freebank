@@ -19,6 +19,7 @@
 #include <pool.h>
 #include <rpc/blockchain.h>
 #include <settle.h>
+#include <sidechain.h>
 #include <txmempool.h>
 #include <undo.h>
 #include <utilstrencodings.h>
@@ -650,6 +651,34 @@ BOOST_AUTO_TEST_CASE(rpc_bind_exposure_guard)
     BOOST_CHECK(RPCBindExposureError(false, true, CBaseChainParams::MAIN).empty());
     // regtest keeps the Core behaviour (test harnesses rely on it)
     BOOST_CHECK(RPCBindExposureError(true, false, CBaseChainParams::REGTEST).empty());
+}
+
+// PB1-14: formatdepositaddress wraps the address's canonical spelling, the only one the deposit path pays
+// (ParseFullDepositAddress), never the input as typed. Uppercase bech32 and base58 with a leading space both decode.
+BOOST_AUTO_TEST_CASE(rpc_formatdepositaddress_canonical)
+{
+    CKey key;
+    key.MakeNewKey(true);
+    const std::string strB58 = EncodeDestination(CTxDestination(key.GetPubKey().GetID()));
+    const std::string strBech = EncodeDestination(CTxDestination(WitnessV0KeyHash(key.GetPubKey().GetID())));
+    const std::string strBechUpper = boost::to_upper_copy(strBech);
+    BOOST_REQUIRE(strBechUpper != strBech);
+    auto Format = [](const std::string& strIn) {
+        JSONRPCRequest request;
+        request.strMethod = "formatdepositaddress";
+        request.params = UniValue(UniValue::VARR);
+        request.params.push_back(strIn);
+        return tableRPC["formatdepositaddress"]->actor(request).get_str();
+    };
+    for (const auto& c : std::vector<std::pair<std::string, std::string>>{
+             {strB58, strB58}, {" " + strB58, strB58}, {strBech, strBech}, {strBechUpper, strBech}}) {
+        BOOST_REQUIRE(IsValidDestination(DecodeDestination(c.first)));
+        const std::string strOut = Format(c.first);
+        BOOST_CHECK_EQUAL(strOut, GenerateDepositAddress(c.second));
+        std::string strPaid;
+        BOOST_CHECK(ParseFullDepositAddress(strOut, strPaid));
+        BOOST_CHECK_EQUAL(strPaid, c.second);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

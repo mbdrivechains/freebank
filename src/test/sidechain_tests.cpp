@@ -1845,9 +1845,22 @@ BOOST_AUTO_TEST_CASE(ref1_make_deposit_refund_rules)
     SidechainDeposit d7b = Ref1Deposit(strProbe, DEPOSIT_REFUND_MAINCHAIN_FEE, {});
     BOOST_CHECK(!MakeDepositRefund(d7b, 123, 10, r));
 
-    // A bundle's change return is never refunded; the index stays inside its 6 digits
+    // A bundle's change return (a record to "D" that credits nothing) is never refunded
     SidechainDeposit d8 = Ref1Deposit(SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST, COIN, {REF1_P2PKH});
+    d8.amtUserPayout = 0;
     BOOST_CHECK(!MakeDepositRefund(d8, 123, 11, r));
+    // PB1-12: a record to "D" that credits something is a real deposit made out to the address "D" (only an
+    // enforcer-listed deposit can credit); FreeBank pays it nothing, so it is refunded by rule 2
+    SidechainDeposit d8d = Ref1Deposit(SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST, COIN, {REF1_P2PKH});
+    CTxOut credit8;
+    BOOST_CHECK(!GetDepositPayoutOutput(d8d, credit8));
+    BOOST_REQUIRE(MakeDepositRefund(d8d, 123, 11, r));
+    BOOST_CHECK_EQUAL(r.amount, COIN);
+    BOOST_CHECK(WithdrawalPayoutScript(r) == ScriptFromHex(REF1_P2PKH));
+    // ... and by rule 2 only: with no single other output, no refund
+    SidechainDeposit d8n = Ref1Deposit(SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST, COIN, {});
+    BOOST_CHECK(!MakeDepositRefund(d8n, 123, 11, r));
+    // the index stays inside its 6 digits
     BOOST_CHECK(!MakeDepositRefund(d1, 123, DEPOSIT_REFUND_MAX_INDEX, r));
     BOOST_CHECK(MakeDepositRefund(d1, 123, DEPOSIT_REFUND_MAX_INDEX - 1, r));
 
@@ -2010,4 +2023,166 @@ BOOST_AUTO_TEST_CASE(s5x_2_bmm_commitment_fields)
     BOOST_CHECK(ss.GetHash() != c);
 }
 
+// PB2-1 (peg-bmm max pass 2 #1; security 12-15: High, unless one attack block costs far less than an L1 interval).
+// VerifyWithdrawalBundles takes a bundle record's withdrawal ids as listed, repeats included, and its count and fee
+// checks scale with them; the matching loop then decodes a destination (WithdrawalPayoutScript) for every output of
+// the right value, before the standardness, weight and replication checks. AcceptBlock runs it under cs_main for a
+// new tip, ConnectBlock on every connect; a block that wins one BMM bid is enough. These cases fail on 7d742c70.
+namespace {
+/** The bundle record CreateWithdrawalBundleTx wrote into dtx. */
+SidechainWithdrawalBundle Pb21RecordFrom(const CTransactionRef& dtx)
+{
+    for (const CTxOut& out : dtx->vout) {
+        std::vector<unsigned char> vch;
+        if (!out.scriptPubKey.IsSidechainObj(vch))
+            continue;
+        std::unique_ptr<SidechainObj> obj(ParseSidechainObj(vch));
+        if (obj && obj->sidechainop == DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP)
+            return *static_cast<const SidechainWithdrawalBundle*>(obj.get());
+    }
+    BOOST_FAIL("no bundle record in the data tx");
+    return SidechainWithdrawalBundle();
+}
+
+/** A record built by hand from a real one: these ids (repeats allowed), this network's data outputs with the fee
+ *  output encoding nFeeTotal, then vPayout. Returned as a tx carrying the record, as a block would. */
+CTransactionRef Pb21Record(const SidechainWithdrawalBundle& real, const std::vector<uint256>& vID, CAmount nFeeTotal,
+                           const std::vector<CTxOut>& vPayout)
+{
+    SidechainWithdrawalBundle rec(real);
+    rec.vWithdrawalID = vID;
+    const bool fCUSF = UseCUSFBundleFormat();
+    const size_t nData = fCUSF ? 1 : 2;
+    rec.tx.vout.resize(nData);
+    rec.tx.vout[fCUSF ? 0 : 1].scriptPubKey = fCUSF ? EncodeWithdrawalFeesCUSF(nFeeTotal) : EncodeWithdrawalFees(nFeeTotal);
+    rec.tx.vout.insert(rec.tx.vout.end(), vPayout.begin(), vPayout.end());
+    CMutableTransaction mtx;
+    mtx.vout.push_back(CTxOut(0, rec.GetScript()));
+    return MakeTransactionRef(std::move(mtx));
+}
+
+/** Microseconds VerifyWithdrawalBundles takes on vtx, and its verdict. */
+int64_t Pb21Time(const CTransactionRef& tx, bool fReplicate, bool& fOk, std::string& strFail)
+{
+    std::vector<SidechainWithdrawal> vWithdrawal;
+    uint256 hashBundle, hashBundleID;
+    strFail.clear();
+    const int64_t nStart = GetTimeMicros();
+    fOk = VerifyWithdrawalBundles(strFail, 1, std::vector<CTransactionRef>{tx}, vWithdrawal, hashBundle, hashBundleID, fReplicate);
+    return GetTimeMicros() - nStart;
+}
+
+const CAmount PB21_FEE = 1000;
+
+/** The attack's record: one id listed n times; n outputs of the right value, only the last paying the right script
+ *  (the others empty), and a fee output of n x the fee, so the count and fee checks pass. */
+CTransactionRef Pb21RepeatedId(const SidechainWithdrawalBundle& real, const SidechainWithdrawal& w, size_t n)
+{
+    std::vector<CTxOut> vPayout(n, CTxOut(w.amount - w.mainchainFee, CScript()));
+    vPayout.back().scriptPubKey = WithdrawalPayoutScript(w);
+    return Pb21Record(real, std::vector<uint256>(n, w.GetID()), PB21_FEE * (CAmount)n, vPayout);
+}
+} // namespace
+
+// The record must list each withdrawal once, and say so before anything costly. On 7d742c70 a record paying one
+// withdrawal twice passes VerifyWithdrawalBundles without replication, and with replication it is refused only by the
+// last check (the replicated bundle differs).
+BOOST_AUTO_TEST_CASE(pb2_1_bundle_record_repeated_id)
+{
+    RegtestFamilyScope family;
+    const SidechainWithdrawal w = MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, PB21_FEE, 0);
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, {w}));
+    CTransactionRef tx, dtx;
+    BOOST_REQUIRE(CreateWithdrawalBundleTx(1, tx, dtx, true, false));
+    const SidechainWithdrawalBundle real = Pb21RecordFrom(dtx);
+    BOOST_REQUIRE(real.vWithdrawalID == std::vector<uint256>{w.GetID()});
+
+    // The real record passes (the control)
+    bool fOk = false;
+    std::string strFail;
+    Pb21Time(dtx, true, fOk, strFail);
+    BOOST_REQUIRE_MESSAGE(fOk, strFail);
+
+    // The same withdrawal listed twice and paid twice
+    const CTxOut pay(w.amount - w.mainchainFee, WithdrawalPayoutScript(w));
+    const CTransactionRef twice = Pb21Record(real, {w.GetID(), w.GetID()}, 2 * PB21_FEE, {pay, pay});
+    Pb21Time(twice, false, fOk, strFail);
+    BOOST_CHECK_MESSAGE(!fOk, "a record paying one withdrawal twice passes without replication");
+    Pb21Time(twice, true, fOk, strFail);
+    BOOST_CHECK(!fOk);
+    BOOST_CHECK_MESSAGE(strFail.find("replicat") == std::string::npos,
+                        "a repeated id is refused only by the replication check, the last one: " << strFail);
+}
+
+// The cost before a verdict. Each record below is refused today too, but only after the matching loop. A refusal
+// must not cost more than a few hundred milliseconds here (7d742c70: seconds; the times go to the log).
+BOOST_AUTO_TEST_CASE(pb2_1_bundle_match_cost)
+{
+    RegtestFamilyScope family;
+    const size_t N = 2000;
+    // N distinct withdrawals of equal value to N distinct P2PKH addresses (the honest-looking shape), paid in reverse
+    // order so that each one's output is found after about N/2 decodes. (Rows to one address would all match its
+    // first output: the loop doesn't consume outputs.)
+    std::vector<SidechainWithdrawal> vRow;
+    for (size_t i = 0; i < N; i++) {
+        uint160 h;
+        const uint32_t k = (uint32_t)i + 1;
+        memcpy(h.begin(), &k, sizeof(k));
+        const std::string strCarrier = EncodeMainchainCarrier(CScript() << OP_DUP << OP_HASH160 << ToByteVector(h)
+                                                                        << OP_EQUALVERIFY << OP_CHECKSIG);
+        BOOST_REQUIRE(!strCarrier.empty());
+        vRow.push_back(MakeWithdrawalRow(strCarrier, COIN, PB21_FEE, (int)i));
+    }
+    BOOST_REQUIRE(WithdrawalPayoutScript(vRow[0]) != WithdrawalPayoutScript(vRow[1]));
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vRow));
+    CTransactionRef tx, dtx;
+    BOOST_REQUIRE(CreateWithdrawalBundleTx(1, tx, dtx, true, false));
+    const SidechainWithdrawalBundle real = Pb21RecordFrom(dtx);
+
+    bool fOk = true;
+    std::string strFail;
+    for (const size_t n : {N / 2, N}) {
+        const int64_t nMicros = Pb21Time(Pb21RepeatedId(real, vRow[0], n), true, fOk, strFail);
+        BOOST_TEST_MESSAGE(strprintf("PB2-1 repeated id x%u: %.3f s, %s", (unsigned)n, nMicros / 1e6, fOk ? "accepted" : strFail));
+        BOOST_CHECK(!fOk);
+        BOOST_CHECK_MESSAGE(nMicros < 500000, strprintf("repeated id x%u: %.3f s before the verdict (%s)", (unsigned)n, nMicros / 1e6, strFail));
+    }
+
+    // All the shapes look alike to the per-output value test, so the attack can use distinct rows (each one a real
+    // withdrawal the attacker made) instead of one id: N/2 decodes per row
+    std::vector<uint256> vID;
+    std::vector<CTxOut> vPayout;
+    for (const SidechainWithdrawal& r : vRow)
+        vID.push_back(r.GetID());
+    for (auto it = vRow.rbegin(); it != vRow.rend(); ++it)
+        vPayout.push_back(CTxOut(it->amount - it->mainchainFee, WithdrawalPayoutScript(*it)));
+    const int64_t nMicros = Pb21Time(Pb21Record(real, vID, PB21_FEE * (CAmount)N, vPayout), true, fOk, strFail);
+    BOOST_TEST_MESSAGE(strprintf("PB2-1 %u distinct rows, reversed: %.3f s, %s", (unsigned)N, nMicros / 1e6, fOk ? "accepted" : strFail));
+    BOOST_CHECK(!fOk);
+    BOOST_CHECK_MESSAGE(nMicros < 500000, strprintf("%u distinct rows: %.3f s before the verdict (%s)", (unsigned)N, nMicros / 1e6, strFail));
+}
+
+// The attack at full size, for the rating: one id repeated so the record fills a block (41 bytes a repeat, ~24,000),
+// timed once. Minutes on 7d742c70, so off by default; run alone with --run_test=sidechain_tests/pb2_1_bundle_match_cost_full.
+BOOST_AUTO_TEST_CASE(pb2_1_bundle_match_cost_full, *boost::unit_test::disabled())
+{
+    RegtestFamilyScope family;
+    const SidechainWithdrawal w = MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, PB21_FEE, 0);
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, {w}));
+    CTransactionRef tx, dtx;
+    BOOST_REQUIRE(CreateWithdrawalBundleTx(1, tx, dtx, true, false));
+    const SidechainWithdrawalBundle real = Pb21RecordFrom(dtx);
+    const size_t n = 24000;
+    const CTransactionRef rec = Pb21RepeatedId(real, w, n);
+    BOOST_TEST_MESSAGE(strprintf("PB2-1 full: record tx %u bytes (%u WU)", (unsigned)GetSerializeSize(*rec, SER_NETWORK, PROTOCOL_VERSION),
+                                 (unsigned)GetTransactionWeight(*rec)));
+    bool fOk = true;
+    std::string strFail;
+    const int64_t nMicros = Pb21Time(rec, true, fOk, strFail);
+    BOOST_TEST_MESSAGE(strprintf("PB2-1 full: repeated id x%u: %.1f s, %s", (unsigned)n, nMicros / 1e6, fOk ? "accepted" : strFail));
+    BOOST_CHECK(!fOk);
+    BOOST_CHECK_MESSAGE(nMicros < 1000000, strprintf("full-size record: %.1f s before the verdict", nMicros / 1e6));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
+

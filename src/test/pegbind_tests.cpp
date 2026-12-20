@@ -25,10 +25,14 @@
 #include "clientversion.h"
 #include "consensus/merkle.h"
 #include "consensus/validation.h"
+#include "consensus/tx_verify.h"
 #include "key.h"
 #include "keystore.h"
 #include "l1client.h"
 #include "miner.h"
+#include <univalue.h>
+#include "fs.h"
+#include "policy/policy.h"
 #include "hash.h"
 #include "net.h"
 #include "net_processing.h"
@@ -4682,6 +4686,250 @@ PEGBIND_BOTH_LAYOUTS(r1_every_sidechain_record_undoes_to_the_same_bytes)
     SidechainDeposit ctip;
     BOOST_REQUIRE(psidechaintree->GetLastDeposit(ctip));
     BOOST_CHECK(ctip.GetID() == d2.GetID());
+}
+
+// ---------------------------------------------------------------------------
+// Mempool batch, MP1-3 (security 12-07: High; testing 12-10, mempool max passes 1-4). AddToBlock books a pooled
+// refund request's coinbase payout at nRefundOutputSize (34) weight units, but the P2PKH payout output weighs
+// 4 x 34 = 136 (miner.cpp:936; TestPackage already multiplies by WITNESS_SCALE_FACTOR). With enough pooled refunds
+// the template weighs more than the assembler counted: over -blockmaxweight here, and with a full pool over
+// MAX_BLOCK_WEIGHT, where every template fails TestBlockValidity and is stripped of pool txs. The rule: a template
+// never weighs more than -blockmaxweight, and the refunds it chose are all paid.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(mp1_3_refund_payouts_are_counted_at_their_weight)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    const TestKey refunder;
+    // A pending bundle, so the template makes no new one and pays refunds in its coinbase
+    chain.Connect(chain.Block({chain.Withdrawal(COIN / 10)}), "W0");
+    const auto pblockB = chain.Block();
+    SidechainWithdrawalBundle bundle;
+    BOOST_REQUIRE_MESSAGE(BundleOf(*pblockB, bundle), "the template carries no bundle");
+    chain.Connect(pblockB, "bundle");
+
+    // N withdrawals created after it: unspent, refundable to the refunder
+    const int N = 100;
+    std::vector<CTransactionRef> vW;
+    for (int i = 0; i < N; i++)
+        vW.push_back(chain.Withdrawal(COIN / 10, refunder.strAddress));
+    chain.Connect(chain.Block(vW), "withdrawals");
+
+    // Pool a refund request for each (20,000 sats, ~110 sat/vB), and plain filler at a lower rate that can fill any
+    // budget (1-in 1-out, 1,000 sats)
+    uint64_t nRefundTxWeight = 0, nFillerWeight = 0;
+    std::vector<CTransactionRef> vPooled;
+    {
+        LOCK2(cs_main, mempool.cs);
+        TestMemPoolEntryHelper entry;
+        for (const CTransactionRef& txW : vW) {
+            const SidechainWithdrawal wt = WithdrawalOf(txW);
+            BOOST_REQUIRE_EQUAL(WithdrawalStatus(wt), WITHDRAWAL_UNSPENT);
+            CTxOut payout;
+            const CTransactionRef txRefund = RefundRequestTx(chain, wt, refunder.key, payout);
+            entry.fWithdrawalRefund = true;
+            entry.wtID = wt.GetID();
+            mempool.addUnchecked(txRefund->GetHash(), entry.Fee(20000).FromTx(*txRefund));
+            vPooled.push_back(txRefund);
+            nRefundTxWeight = GetTransactionWeight(*txRefund);
+        }
+        entry.fWithdrawalRefund = false;
+        entry.wtID.SetNull();
+        for (int i = 0; i < 4 * N; i++) {
+            CMutableTransaction mtx;
+            mtx.vin.push_back(CTxIn(chain.Coin(COIN)));
+            mtx.vout.push_back(CTxOut(COIN - 1000, CScript() << OP_TRUE));
+            const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
+            mempool.addUnchecked(tx->GetHash(), entry.Fee(1000).FromTx(*tx));
+            nFillerWeight = GetTransactionWeight(*tx);
+            vPooled.push_back(tx);
+        }
+    }
+
+    // Room for the coinbase reserve, every refund with its payout at its real weight, and about N filler txs
+    const uint64_t nPayoutWeight = WITNESS_SCALE_FACTOR * ::GetSerializeSize(CTxOut(COIN / 10, refunder.script), SER_NETWORK, PROTOCOL_VERSION);
+    const uint64_t nMax = COINBASE_RESERVED_WEIGHT + N * (nRefundTxWeight + nPayoutWeight) + N * nFillerWeight;
+    gArgs.ForceSetArg("-blockmaxweight", std::to_string(nMax));
+    std::shared_ptr<const CBlock> pblock;
+    try {
+        pblock = chain.Block();
+    } catch (...) {
+        gArgs.ForceSetArg("-blockmaxweight", std::to_string(DEFAULT_BLOCK_MAX_WEIGHT));   // (no way to unset an arg)
+        throw;
+    }
+    gArgs.ForceSetArg("-blockmaxweight", std::to_string(DEFAULT_BLOCK_MAX_WEIGHT));
+
+    int nPaid = 0, nRefundTxs = 0;
+    for (const CTxOut& out : pblock->vtx[0]->vout)
+        nPaid += out.scriptPubKey == refunder.script;
+    for (const CTransactionRef& tx : pblock->vtx)
+        for (const CTxOut& out : tx->vout) {
+            uint256 id;
+            std::vector<unsigned char> vchSig;
+            nRefundTxs += out.scriptPubKey.IsWithdrawalRefundRequest(id, vchSig);
+        }
+    const uint64_t nWeight = GetBlockWeight(*pblock);
+    BOOST_TEST_MESSAGE("MP1-3: block weight " << nWeight << ", -blockmaxweight " << nMax << ", " << nRefundTxs
+                       << " refunds, " << nPaid << " payouts, " << pblock->vtx.size() - 1 << " txs");
+    BOOST_CHECK_MESSAGE(nRefundTxs == N && nPaid == N, "the template should take every refund and pay each: "
+                        << nRefundTxs << " refund txs, " << nPaid << " payouts (the case lost its point)");
+    BOOST_CHECK_MESSAGE(pblock->vtx.size() - 1 > (size_t)N, "no filler made it in, so the budget never bound (the case lost its point)");
+    BOOST_CHECK_MESSAGE(nWeight <= nMax, "the template weighs " << nWeight << ", over -blockmaxweight " << nMax
+                        << " by " << nWeight - nMax << ": each refund's payout booked at 34 WU, not " << nPayoutWeight);
+    LOCK(mempool.cs);
+    for (const CTransactionRef& tx : vPooled)
+        mempool.removeRecursive(*tx);   // removeRecursive, not clear(): _clear() keeps setWithdrawalRefund (MP3-21)
+}
+
+// ---------------------------------------------------------------------------
+// Mempool batch, MP2-16 (security 12-08: Medium, a gap in S5X-1's fix; testing 12-10). The template's final deposit
+// fit test (miner.cpp ~686-698) adds the coinbase's real sigops to nBlockSigOpsCost, which still holds the 400
+// COINBASE_RESERVED_SIGOPS_COST, so the coinbase counts twice; and it pops deposits from the back even when the popped
+// one carries no sigops. A pool that fills the block's sigops to within a few of 80,000 holds every new deposit out.
+// Security's test: a pool filling sigops to slack 1, with one legacy deposit (a P2PKH payout, 4 sigop cost) and one
+// P2SH-segwit deposit (0), both in the template. The filler's sigop cost is set on its pool entry (the builder counts
+// what the entry says); its real script has none, so the block is valid either way.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(mp2_16_deposits_stay_when_the_pool_fills_sigops_to_slack_1)
+{
+    const Layout layout = Layout::CUSF;
+    PegChain chain(layout, GetCoinbaseScript());
+    const auto H = [](uint64_t n) { return ArithToUint256(arith_uint256(n)); };
+    const TestKey alice, bob, carol;
+    // hashE2 is the L1 tip the template commits to (GeneratePrevBlockCommit writes it after OP_RETURN as raw bytes): its
+    // first bytes 0xae read as CHECKMULTISIG to a raw parse, 320 sigop cost that consensus never counts (an
+    // unspendable output carries no sigops, GetLegacySigOpCount). A builder that books them holds the filler out.
+    const uint256 hashL1a = H(0xa1), hashL1b = H(0xa2), hashE1 = H(0xe1), hashE2 = H(0xaeaeaeaeULL);
+    MainCacheScope cache({H(0xa0), hashL1a, hashL1b, hashE1, hashE2});
+
+    uint32_t nBurn1 = 0, nBurn2 = 0, nBurn3 = 0;
+    const CMutableTransaction dtx1 = MakeDepositTx(layout, {COutPoint(H(0x16d1), 0)}, 5 * COIN, alice.strAddress, nBurn1);
+    const SidechainDeposit d1 = MakeDepositRecord(dtx1, nBurn1, alice.strAddress, 5 * COIN, hashL1a);
+    L1ListsDeposit(chain.oracle, d1, 5 * COIN, 0);
+    chain.Connect(OnL1(chain.Block({}, [&](CMutableTransaction& cb) { AddDepositToCoinbase(cb, d1); }), hashE1), "d1, the first deposit");
+
+    // Two new deposits of one L1 block: legacy (bob, P2PKH) first, P2SH-segwit (carol) last
+    const std::string strP2SH = EncodeDestination(CScriptID(GetScriptForWitness(carol.script)));
+    const CMutableTransaction dtx2 = MakeDepositTx(layout, {COutPoint(H(0x16d2), 0)}, COIN, bob.strAddress, nBurn2);
+    const CMutableTransaction dtx3 = MakeDepositTx(layout, {COutPoint(H(0x16d3), 0)}, 2 * COIN, strP2SH, nBurn3);
+    const SidechainDeposit dLegacy = MakeDepositRecord(dtx2, nBurn2, bob.strAddress, COIN, hashL1b);
+    const SidechainDeposit dP2SH = MakeDepositRecord(dtx3, nBurn3, strP2SH, 2 * COIN, hashL1b, 2);
+    L1ListsDeposit(chain.oracle, dLegacy, COIN, 1);
+    L1ListsDeposit(chain.oracle, dP2SH, 2 * COIN, 1);
+    uint64_t nW = 0;
+    int64_t nSigLegacy = 0, nSigP2SH = 0;
+    DepositOutputsCost(DepositCoinbaseOutputs(dLegacy), nW, nSigLegacy);
+    DepositOutputsCost(DepositCoinbaseOutputs(dP2SH), nW, nSigP2SH);
+    BOOST_REQUIRE_MESSAGE(nSigLegacy > 0 && nSigP2SH == 0, "MP2-16 setup: deposit sigop costs " << nSigLegacy << ", " << nSigP2SH);
+
+    // One pooled tx whose entry carries the sigops to leave the block exactly 1 short of MAX_BLOCK_SIGOPS_COST
+    // (deposits are reserved first, then the coinbase reserve; TestPackage takes a package while the total stays below)
+    const int64_t nFill = MAX_BLOCK_SIGOPS_COST - 1 - COINBASE_RESERVED_SIGOPS_COST - nSigLegacy - nSigP2SH;
+    CTransactionRef txFill;
+    {
+        LOCK2(cs_main, mempool.cs);
+        // A guard (none were found in the 12-10 runs): the pool is process-wide, and a tx an earlier case left there,
+        // selected before the filler with even one sigop, would leave the filler no room. Remove them; and the filler
+        // pays ~0.99 BTX (its sigop-adjusted size is ~400 kvB), so it goes first in any case.
+        std::vector<CTransactionRef> vLeft;
+        for (const CTxMemPoolEntry& e : mempool.mapTx)
+            vLeft.push_back(e.GetSharedTx());
+        for (const CTransactionRef& tx : vLeft)
+            if (mempool.exists(tx->GetHash()))
+                mempool.removeRecursive(*tx);   // removeRecursive, not clear(): _clear() keeps setWithdrawalRefund (MP3-21)
+        BOOST_TEST_MESSAGE("MP2-16: " << vLeft.size() << " txs left in the pool by earlier cases, removed");
+        CMutableTransaction mtx;
+        mtx.vin.push_back(CTxIn(chain.Coin(COIN)));
+        mtx.vout.push_back(CTxOut(COIN / 100, CScript() << OP_TRUE));
+        txFill = MakeTransactionRef(std::move(mtx));
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(txFill->GetHash(), entry.Fee(COIN - COIN / 100).SigOpsCost((unsigned int)nFill).FromTx(*txFill));
+    }
+    FakeL1Client l1;
+    l1.vDepositsToReport = {d1, dLegacy, dP2SH};
+    CBlock block;
+    std::string strError;
+    const bool fBuilt = BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+        std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript());
+    {
+        LOCK(mempool.cs);
+        mempool.removeRecursive(*txFill);
+    }
+    BOOST_REQUIRE_MESSAGE(fBuilt, "MP2-16: no block template: " << strError);
+    bool fFill = false;
+    for (const CTransactionRef& tx : block.vtx)
+        fFill |= tx->GetHash() == txFill->GetHash();
+    std::set<uint256> setIn;
+    for (const CTxOut& out : block.vtx[0]->vout) {
+        std::vector<unsigned char> vch;
+        if (!out.scriptPubKey.IsSidechainObj(vch))
+            continue;
+        std::unique_ptr<SidechainObj> obj(ParseSidechainObj(vch));
+        if (obj && obj->sidechainop == DB_SIDECHAIN_DEPOSIT_OP)
+            setIn.insert(static_cast<const SidechainDeposit*>(obj.get())->GetID());
+    }
+    const int nCoinbaseSigOps = WITNESS_SCALE_FACTOR * (int)GetLegacySigOpCount(*block.vtx[0]);
+    BOOST_TEST_MESSAGE("MP2-16: filler entry sigop cost " << nFill << " (in the template: " << fFill << "), coinbase real sigop cost "
+                       << nCoinbaseSigOps << "; deposits in the template: legacy " << setIn.count(dLegacy.GetID())
+                       << ", P2SH-segwit " << setIn.count(dP2SH.GetID()));
+    BOOST_CHECK_MESSAGE(fFill, "MP2-16: the filler didn't make the template (slack 1 by consensus's count): the builder "
+                        "booked sigops consensus doesn't count, e.g. the raw bytes of an OP_RETURN commitment");
+    BOOST_CHECK_MESSAGE(nCoinbaseSigOps + nFill <= MAX_BLOCK_SIGOPS_COST, "MP2-16 setup: the block can't hold both deposits");
+    BOOST_CHECK_MESSAGE(setIn.count(dLegacy.GetID()), "MP2-16: the legacy deposit was held out (the coinbase's sigops counted twice)");
+    BOOST_CHECK_MESSAGE(setIn.count(dP2SH.GetID()), "MP2-16: the P2SH-segwit deposit was held out (it carries no sigops)");
+}
+
+// ---------------------------------------------------------------------------
+// Mempool batch, MP1-1 (security 12-07: Medium; testing 12-10). The inclusion log (miner.cpp InclusionLogTemplate)
+// writes one {txid, reason} object for every pooled tx a template leaves out, keeps the last 1,000 entries in RAM by
+// count only, and appends each to <datadir>/inclusion.log with no cap: a backlog makes each entry megabytes, and a
+// producer runs out of memory or disk within days (pass 4 measured ~438 B a left-out tx). Fix (security): log a count
+// or digest, cap in bytes, rotate. The rule tested: what one template adds to the log, in RAM and on disk, doesn't grow
+// with the backlog; the entries kept in RAM stay within a byte budget. Bounds are loose on purpose (64 kB an entry,
+// 32 MB in all); master is ~100x over both. Not tested: rotation itself, and building the entry outside LOCK2.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(mp1_1_inclusion_log_is_bounded_in_bytes)
+{
+    const fs::path pathLog = GetDataDir() / "inclusion.log";
+    auto FileSize = [&]() -> uint64_t { return fs::exists(pathLog) ? (uint64_t)fs::file_size(pathLog) : 0; };
+    auto LeftOut = [](size_t n, uint64_t nSeed) {   // the fix's API: txids, one reason for the set
+        std::vector<uint256> v;
+        v.reserve(n);
+        for (size_t i = 0; i < n; i++)
+            v.push_back(ArithToUint256(arith_uint256(nSeed + i)));
+        return v;
+    };
+
+    // One template that leaves a backlog of 100,000 pooled txs out
+    {
+        const uint64_t nBefore = FileSize();
+        InclusionLogTemplate(1001, std::vector<uint256>(), LeftOut(100000, 0x110000000ULL), "not-selected");
+        const uint64_t nAfter = FileSize();
+        const uint64_t nFile = nAfter >= nBefore ? nAfter - nBefore : nAfter;   // a rotation may have started a new file
+        const UniValue recent = InclusionLogRecent(1);
+        const size_t nRam = recent.size() ? recent[recent.size() - 1].write().size() : 0;
+        BOOST_TEST_MESSAGE("MP1-1: one template leaving 100,000 txs out adds " << nFile << " B to inclusion.log and keeps a "
+                           << nRam << " B entry in RAM");
+        BOOST_CHECK_MESSAGE(nFile <= 64 * 1024, "MP1-1: one template's entry wrote " << nFile << " B to inclusion.log (grows with the backlog)");
+        BOOST_CHECK_MESSAGE(nRam <= 64 * 1024, "MP1-1: one template's entry holds " << nRam << " B in RAM (grows with the backlog)");
+    }
+
+    // 1,100 templates, each leaving 1,000 txs out: the RAM entries and the file stay within 32 MB
+    {
+        const uint64_t nBefore = FileSize();
+        const std::vector<uint256> v = LeftOut(1000, 0x120000000ULL);
+        for (int h = 0; h < 1100; h++)
+            InclusionLogTemplate(2000 + h, std::vector<uint256>(), v, "not-selected");   // each height is a new template
+        const uint64_t nAfter = FileSize();
+        const uint64_t nFile = nAfter >= nBefore ? nAfter - nBefore : nAfter;
+        const UniValue recent = InclusionLogRecent(1000000);
+        uint64_t nRam = 0;
+        for (size_t i = 0; i < recent.size(); i++)
+            nRam += recent[i].write().size();
+        BOOST_TEST_MESSAGE("MP1-1: 1,100 templates of 1,000 left out each: " << nFile << " B written, " << recent.size()
+                           << " entries of " << nRam << " B kept in RAM");
+        BOOST_CHECK_MESSAGE(nRam <= 32 * 1024 * 1024, "MP1-1: the kept entries hold " << nRam << " B in RAM (capped by count only)");
+        BOOST_CHECK_MESSAGE(nFile <= 32 * 1024 * 1024, "MP1-1: inclusion.log grew " << nFile << " B");
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

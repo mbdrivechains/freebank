@@ -334,13 +334,19 @@ void ThreadL1Sync()
     L1SyncStartTracking();
     int64_t nLastTimerMs = 0;
     bool fLastRefreshOk = false;
+    bool fTickHeldByImport = false;   // the last tick found the import (or a reindex) running and did nothing
     while (true) {
         boost::this_thread::interruption_point();
         const int64_t nNow = GetTimeMillis();
-        const bool fTimer = nNow - nLastTimerMs >= L1SYNC_TIMER_MS || nNow < nLastTimerMs;
+        const bool fImport = fImporting || fReindex;
+        // A tick the import held runs again as soon as the import ends, not a whole timer period later. At startup the
+        // first tick races the import thread; losing it kept a restarted node in IBD (bids refused) with its won block
+        // unconnected for up to 30 s (nightly CI 12-13: the random-ops harness's restart check, the quiet-chain gate's leg 3).
+        const bool fTimer = nNow - nLastTimerMs >= L1SYNC_TIMER_MS || nNow < nLastTimerMs || (fTickHeldByImport && !fImport);
         const bool fWake = g_fL1SyncWake.exchange(false);
         if (fTimer) {
             nLastTimerMs = nNow;
+            fTickHeldByImport = fImport;
             fLastRefreshOk = BMMTimerTick();
         }
         if (fTimer || fWake)

@@ -174,6 +174,9 @@ std::vector<std::vector<unsigned char>> DecodedPayloads()
     HouseRegister reg;
     reg.strClassID = "ops";
     v.push_back(Ser(reg));
+    HouseRegisterMO regMO;   // REGISTER_MO: before the batched REDEEM format, a REDEEM payload above happened to decode as one
+    regMO.reg = reg;
+    v.push_back(Ser(regMO));
     IssuedPoolCreate pc;
     pc.tokenID = uint256S("a4");
     v.push_back(Ser(pc));
@@ -487,7 +490,7 @@ BOOST_AUTO_TEST_CASE(op_table_matches_frozen_traits)
                 BOOST_CHECK_MESSAGE(fProt == (r.protect == OpProtect::YES), "protective: " + where);
             else if (r.protect == OpProtect::RECOURSE_NAMES_HOUSE)
                 BOOST_CHECK_MESSAGE(fProt, "RECOURSE naming a house is protective: " + where);
-            else   // REDEEM_PREAUTH (p is no NoteRedeem) and RECLAIM_INSOLVENT (no such house) are not here
+            else   // DISCHARGE_HOUSE_AUTH (p is no authorised discharge) and RECLAIM_INSOLVENT (no such house) are not here
                 BOOST_CHECK_MESSAGE(!fProt, "special rule off for this payload: " + where);
             uint32_t nReader = 0;
             BOOST_CHECK_MESSAGE(F_GetHouseStatusReaderID(tx, nReader) == r.fStatusReader, "status reader: " + where);

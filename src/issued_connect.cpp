@@ -921,13 +921,31 @@ uint32_t GoldTillRatioBps(const CHouse& house, int nHeight)
 
 CAmount GoldBrassageAmount(const CHouse& house, int nHeight, uint64_t nUnits)
 {
-    // GoldBrassageBps's cases, the amount rounded up once over the exact curve.
-    if (house.nMintedUnits == 0 || nUnits == 0)
-        return 0;
+    std::vector<CAmount> vSpread;
+    GoldBrassageAmounts(house, nHeight, std::vector<uint64_t>{nUnits}, vSpread);
+    return vSpread[0];
+}
+
+void GoldBrassageAmounts(const CHouse& house, int nHeight, const std::vector<uint64_t>& vUnits, std::vector<CAmount>& vSpread)
+{
+    // GoldBrassageBps's cases, each amount rounded up once over the exact curve.
+    vSpread.assign(vUnits.size(), 0);
+    if (house.nMintedUnits == 0)
+        return;
     if (HouseEffectiveStatus(house, nHeight) == HOUSE_STATUS_OPEN)
-        return 0;
+        return;
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
-    return BrassageAmountAt(nUnits, GoldTillRatioBps(house, nHeight), gp.nTillMinBps);
+    bool fRatio = false;   // read on the first nonzero amount, as GoldBrassageAmount reads it only then
+    uint32_t nRatio = 0;
+    for (size_t i = 0; i < vUnits.size(); i++) {
+        if (vUnits[i] == 0)
+            continue;
+        if (!fRatio) {
+            nRatio = GoldTillRatioBps(house, nHeight);
+            fRatio = true;
+        }
+        vSpread[i] = BrassageAmountAt(vUnits[i], nRatio, gp.nTillMinBps);
+    }
 }
 
 uint32_t GoldBrassageBps(const CHouse& house, int nHeight)

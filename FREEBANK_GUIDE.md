@@ -435,7 +435,8 @@ enforcer's wallet. Give it a **plain** FreeBank address from `getnewaddress`:
 grpcurl -plaintext -d "{\"sidechain_id\":130,\"address\":\"$($FB getnewaddress '' legacy)\",\"value_sats\":500000000,\"fee_sats\":1000000}" \
   $EA cusf.mainchain.v1.WalletService/CreateDepositTransaction     # prints {"txid": {"hex": "..."}}
 gen 1        # the deposit lands on the mainchain
-bmm 3        # the sidechain credits it
+bmm 3        # the sidechain credits it, in its block's coinbase
+bmm 6        # a coinbase output is spendable 6 blocks after its block (v1.2.11; it was 1)
 $FB getbalance     # 5.00 (the 0.01 fee_sats is paid by the enforcer's wallet, not deducted from the deposit)
 ```
 
@@ -550,7 +551,7 @@ H1=$H
 # fund the second wallet with a fresh peg-in (not from W1: draining mybank's till would shrink its reserve cap)
 grpcurl -plaintext -d "{\"sidechain_id\":130,\"address\":\"$($W2 getnewaddress '' legacy)\",\"value_sats\":300000000,\"fee_sats\":1000000}" \
   $EA cusf.mainchain.v1.WalletService/CreateDepositTransaction
-gen 1; bmm 3                                                       # $W2 getbalance -> 2.99999 (a 1,000-sat sidechain deposit fee goes to the block producer's coinbase - wallet.dat here; in 3.6 that was the same wallet, which is why it read 5.00)
+gen 1; bmm 9                                                       # credited, then 6 blocks to mature; $W2 getbalance -> 2.99999 (a 1,000-sat sidechain deposit fee goes to the block producer's coinbase - wallet.dat here; in 3.6 that was the same wallet, which is why it read 5.00)
 for i in 1 2 3; do $W2 sendtoaddress "$($W2 getnewaddress '' legacy)" 0.4 >/dev/null; done; bmm 3   # its float
 $W2 registerhouse 0 1 "otherbank" 1000 "[1.0]" 0.001; bmm 6
 H2=$($FB listhouses | python3 -c "import json,sys; print([h['id'] for h in json.load(sys.stdin) if h['classid']=='otherbank'][0])")
@@ -708,7 +709,7 @@ $HOUSE redeemnote $H 30000000 0.001                    # the ISSUING house burns
 $W2 transfernote $H1 1000000 0.001; bmm 6 # split off exactly the units to demand (the exact-match rule above)
 $W2 demandnote $H1 1000000 0.001          # notes move into consensus custody with a standing payout authorisation
 bmm 2
-$W1 dischargedemands $H1 0.001            # the house pays the oldest demand: par exactly inside the window; {"txid","remaining"}
+$W1 dischargedemands $H1 0.001            # the house pays the oldest demands (up to 400 a tx): par exactly inside the window; {"txid","discharged","remaining","protective"}
 bmm 2
 $FB gethouse $H1                          # mintedunits down by 1,000,000; $W2 now holds 4,000,000 of mybank (+ whatever 4.3 added)
 ```
@@ -737,7 +738,7 @@ $HOUSE deferhouse $H 0.001          # Stressed only (refused at Open and at Inso
 $HOLDER demandnote $H <units> 0.001             # join the queue; pre-authorised by default, so the house can pay it alone
 $HOLDER demandnote $H <units> 0.001 "" true     # or a plain demand: the notes stay on your key and stay transferable
 $HOLDER upgradedemand $H <units> 0.001          # turn a plain demand into a pre-authorised one; its interest clock keeps running
-$HOUSE dischargedemands $H 0.001                # the house pays the oldest pre-authorised demand: principal + interest, less the spread
+$HOUSE dischargedemands $H 0.001                # the house pays the oldest pre-authorised demands (up to 400 a tx): principal + interest, less the spread
 # ...recover: add capital (topuphouse / a deposit from the mainchain), then
 $HOUSE attesthouse $H 0.001; bmm 4  # at >= 15% the house reopens: effective_status: open
 $HOUSE releasereserves $H 0.001     # unlocks the till again (refused while suspended)
@@ -1825,7 +1826,14 @@ the v1.0.x rules.*
 ### 7.2 Notes and redemption
 
 - Demanded (pre-authorised) notes cannot be transferred, and only a pre-authorised demand
-  can be protested. `dischargedemands` clears one demand per call.
+  can be protested.
+- `dischargedemands` pays up to 400 of a house's oldest demands in one transaction (its 4th argument, `max`, pays
+  fewer), and `dischargedeposit` up to 400 demanded deposit receipts (v1.2.11). A house changes state once a block, so
+  call again next block while `remaining` > 0. A discharge is *protective* (`"protective": true`) only from a wallet
+  holding the house's rate key, which signs the house's authorisation: it then holds the house's slot. Anyone else's
+  discharge is valid but meets the house's other operations by fee.
+- At a stressed house whose till is below the floor, a deposit discharge pays the same spread a note pays there: it
+  comes out of each payout and goes into the house's escrow pot (`"spread"` in `dischargedeposit`'s result).
 - The redemption spread (*brassage*) is exactly 0 while the house is Open and rises
   quadratically to 4% as the attested ratio falls toward 2.5% once impaired — a run-tax
   paid into the pot the stayers will claim from.
@@ -2065,11 +2073,13 @@ arguments (default 0.001 coin). "Wallet" RPCs run in a wallet (`-rpcwallet=<name
 | `demandnote` | wallet | `houseid units [fee] [payoutaddress] [plain]` | 4.4, 4.5 |
 | `upgradedemand` | wallet | `houseid units [fee] [payoutaddress]` | 4.5 |
 | `listnotecoins` | wallet | `[houseid]` | 4.11 |
-| `protestnote` · `dischargedemands` | wallet | `houseid [fee]` | 4.4 |
+| `protestnote` | wallet | `houseid [fee]` | 4.4 |
+| `dischargedemands` | wallet | `houseid [fee] [fromcapital=false] [max]` | 4.4, 7.2 |
 | `listmynotes` | wallet | — | 4.4 |
 | `originatedeposit` | wallet | `houseid principal ratebps maturityheight [fee] [address]` | 4.6 |
 | `transferdeposit` | wallet | `houseid principal [fee] [address]` | 4.6 |
 | `withdrawdeposit` · `claimdeposit` | wallet | `houseid principal [fee]` | 4.6 |
+| `dischargedeposit` | wallet | `txid` or `["txid",...] [fee]` | 7.2 |
 | `createpool` | wallet | `houseid noteunits btxsats [feebps] [fee]` | 4.7 |
 | `swapnote` | wallet | `poolid direction amountin minout [fee]` | 4.7 |
 | `addpoolliquidity` | wallet | `poolid noteunits btxsats [fee]` | 4.7 |

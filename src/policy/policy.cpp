@@ -94,10 +94,12 @@ static bool IsFreeBankFamilyScript(const CScript& script)
            IsPoolEscrowScript(script) || IsTokenPoolScript(script);
 }
 
+/** The tags whose coin value consensus fixes, so the dust rule can't apply to them. Not an issued-token output: its
+ *  value is the payer's choice (ISSUED_COIN_VALUE is the wallet's, issued.h), so it meets the dust rule (MP1-12). */
 static bool HasFreeBankTag(const Coin& coin)
 {
     return coin.fBill || coin.fBillEscrow || coin.fHouseEscrow || coin.fNote || coin.fDeposit || coin.fPoolEscrow ||
-           coin.fLpShare || coin.fCustody || coin.fIssued;
+           coin.fLpShare || coin.fCustody;
 }
 
 /** The tag consensus would give output i of tx - AddCoins itself, run on a scratch view, so policy and consensus
@@ -244,7 +246,7 @@ static bool FamilyTagMatches(const CScript& script, const Coin& coin)
     return false;
 }
 
-bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason)
+bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason, size_t nPinnedPayouts)
 {
     const bool fFreeBankTx = tx.nVersion >= TRANSACTION_BILL_VERSION && tx.nVersion <= TRANSACTION_TOKEN_VERSION;
     bool fHaveFamily = false;
@@ -257,7 +259,9 @@ bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason)
     // share at P2PKH and the rest to the mutual fund EXACTLY - consensus pins every one of those outputs, whatever its
     // size. A 1-sat rounding remainder in the fund, or a share below dust, would make the op non-standard, so stock
     // nodes would never relay or mine it and the partners' whole residual would stay held. Their P2PKH and fund outputs
-    // skip the dust rule (one CLOSE per house; a RECLAIM takes the house's slot).
+    // skip the dust rule (one CLOSE per house; a RECLAIM takes the house's slot). Only the outputs consensus pins
+    // (nPinnedPayouts, from the house check): a tail partner's RECLAIM pins none, and outputs after the pinned ones
+    // are the payer's (MP1-13).
     const bool fPinnedPayouts = tx.nVersion == TRANSACTION_HOUSE_VERSION &&
                                 (tx.nHouseOp == HOUSE_OP_CLOSE || tx.nHouseOp == HOUSE_OP_RECLAIM);
     for (size_t o = 0; o < tx.vout.size(); o++) {
@@ -270,7 +274,7 @@ bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason)
             }
             continue;
         }
-        if (fPinnedPayouts && (IsMutualFundScript(script) ||
+        if (fPinnedPayouts && o < nPinnedPayouts && (IsMutualFundScript(script) ||
                                (script.size() == 25 && script[0] == OP_DUP && script[1] == OP_HASH160 &&
                                 script[2] == 20 && script[23] == OP_EQUALVERIFY && script[24] == OP_CHECKSIG)))
             continue;   // a P2PKH share (consensus forces the shares onto P2PKH) or the fund

@@ -162,6 +162,41 @@ BOOST_AUTO_TEST_CASE(sighash_test)
 }
 
 // Goal: check that SignatureHash generates correct hash
+// SEC-12-09-1 (Core #32473): the legacy midstate cache changes no digest. One cache per input, as a checker holds it,
+// across a run of CHECKSIGs that repeat and vary the script code and hash type (every class, and the bits the
+// serialiser ignores but the digest appends), on random transactions of every version, credit-bound ones included.
+BOOST_AUTO_TEST_CASE(sighash_midstate_cache_changes_no_digest)
+{
+    SeedInsecureRand(false);
+    const int vHashBase[] = {SIGHASH_ALL, SIGHASH_NONE, SIGHASH_SINGLE, 0, 4};
+    for (int i = 0; i < 2000; i++) {
+        CMutableTransaction mtx;
+        RandomTransaction(mtx, true);
+        if (InsecureRandBool())
+            mtx.nVersion = (int32_t)InsecureRandRange(20);   // the FreeBank versions (credit binding) and plain ones
+        const CTransaction tx(mtx);
+        const unsigned int nIn = InsecureRandRange(tx.vin.size());
+        CScript vScript[3];
+        for (CScript& sc : vScript)
+            RandomScript(sc);
+        SigHashCache cacheBound, cacheUnbound;   // one checker has one binding mode
+        for (int k = 0; k < 24; k++) {
+            const CScript& sc = vScript[InsecureRandRange(3)];
+            int nHashType = vHashBase[InsecureRandRange(5)];
+            if (InsecureRandBool())
+                nHashType |= SIGHASH_ANYONECANPAY;
+            if (InsecureRandRange(4) == 0)
+                nHashType |= (int)(InsecureRand32() & 0xffffff00);   // high bits: appended, not read by the serialiser
+            for (const bool fBind : {true, false}) {
+                const uint256 shPlain = SignatureHash(sc, tx, nIn, nHashType, 0, SIGVERSION_BASE, nullptr, fBind);
+                const uint256 shCached = SignatureHash(sc, tx, nIn, nHashType, 0, SIGVERSION_BASE, nullptr, fBind,
+                                                       fBind ? &cacheBound : &cacheUnbound);
+                BOOST_CHECK(shPlain == shCached);
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(sighash_from_data)
 {
     UniValue tests = read_json(std::string(json_tests::sighash, json_tests::sighash + sizeof(json_tests::sighash)));

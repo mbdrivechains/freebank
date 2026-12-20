@@ -451,6 +451,15 @@ int BMMCache::GetMainchainBlockHeight(const uint256& hash) const
     return index.index - 1;
 }
 
+void BMMCache::GetMainchainBlockHeights(const uint256& hashA, const uint256& hashB, int& nA, int& nB) const
+{
+    LOCK_MAIN_CACHE;
+    auto itA = mapMainBlock.find(hashA);
+    auto itB = mapMainBlock.find(hashB);
+    nA = itA == mapMainBlock.end() ? -1 : (int)itA->second.index - 1;
+    nB = itB == mapMainBlock.end() ? -1 : (int)itB->second.index - 1;
+}
+
 bool BMMCache::GetMainBlockPositions(const uint256& hashA, const uint256& hashB, size_t& nA, size_t& nB) const
 {
     LOCK_MAIN_CACHE;

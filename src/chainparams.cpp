@@ -326,21 +326,21 @@ public:
         pchMessageStart[0] = 0xfb;
         pchMessageStart[1] = 0x4b;
         pchMessageStart[2] = 0xea;
-        pchMessageStart[3] = 0x10;   // the chain of easynet genesis 13 (D-2026-11-23-1)
+        pchMessageStart[3] = 0x11;   // the chain of easynet genesis 14 (D-2026-11-23-1)
         nDefaultPort = 28455;
 
-        genesis = CreateGenesisBlock("FreeBank easynet genesis 13: v1.2.10 consensus refactor, easynet slot 130, 2026-12-04",
+        genesis = CreateGenesisBlock("FreeBank easynet genesis 14: v1.2.11 bill fixes, maturity 6, easynet slot 130, 2026-12-20",
                                      CScript() << OP_RETURN,
-                                     1796407200, 1, 0);   // 2026-12-04 18:00Z: before every L1 block it will use
+                                     1797789600, 1, 0);   // 2026-12-20 18:00Z: before every L1 block it will use
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0xf5b0ab6a027723756de6a7d28f04a65d3c42853bca68a816898a9b1d4f1fe6ef"));
+        assert(consensus.hashGenesisBlock == uint256S("0x25db296f9755494420c8dbf62916cf2aaa285f55379deae8e8f7e56956be7a97"));
         // The fresh chain binds credit signatures from genesis.
         consensus.nCreditBindingHeight = 0;
-        // ...and credits only treasury changes from L1 block 5,199 (the L1 tip + 1 when this chain was cut): the
-        // 525.29792050 ECX in the treasury at L1 5,198 (CTIP 42bf3e89..:0, sequence 19; the last slot-130 event the
-        // deposit at 4,557; no bundle pending or in vote) stays the old chains'. Each later deposit credits what it
+        // ...and credits only treasury changes from L1 block 7,628 (the L1 tip + 1 when this chain was cut): the
+        // 577.29792050 ECX in the treasury at L1 7,627 (CTIP 773bcd8c..:0, sequence 21; the last slot-130 event the
+        // deposit at 5,541; no bundle pending or in vote) stays the old chains'. Each later deposit credits what it
         // added (DEPOSITS_664_SPEC).
-        consensus.nDepositStartL1Height = 5199;
+        consensus.nDepositStartL1Height = 7628;
         consensus.defaultAssumeValid = consensus.hashGenesisBlock;
         // No forks (D-2026-11-05-3): easynet switches the later rules on days after the release that carries them, so
         // they can be seen working before mainnet's date. EASYNET_LATER_RULES_TIME: set at that release.

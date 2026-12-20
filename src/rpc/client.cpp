@@ -234,6 +234,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "dischargedemands", 0, "id" },
     { "dischargedemands", 1, "fee" },
     { "dischargedemands", 2, "fromcapital" },
+    { "dischargedemands", 3, "max" },
     { "getinclusionlog", 0, "count" },
     { "claimnote", 0, "id" },
     { "claimnote", 1, "units" },

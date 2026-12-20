@@ -69,6 +69,7 @@ BITCOIN_TESTS =\
   test/deposit_tests.cpp \
   test/pool_tests.cpp \
   test/pooled_credit_parent_tests.cpp \
+  test/nt3_2_self_discharge_slot_tests.cpp \
   test/units_tests.cpp \
   test/issued_tests.cpp \
   test/houserate_tests.cpp \

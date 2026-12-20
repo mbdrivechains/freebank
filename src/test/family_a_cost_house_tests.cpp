@@ -20,6 +20,7 @@
 //  - the universal slot guard, which walks the whole mempool for every slot-taking incomer: 0 / 10k / 50k entries.
 // ===========================================================================
 
+#include <arith_uint256.h>
 #include <bill.h>
 #include <chainparams.h>
 #include <coins.h>
@@ -70,7 +71,7 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const std::string&)>& fnHaveClassID,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                          const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                         CHouse& houseOut, bool fMempool);
+                         CHouse& houseOut, bool fMempool, size_t* pnPinnedPayouts = nullptr);
 bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHeight, const CAmount& nTxFee,
                         const std::function<bool(uint32_t, CBill&)>& fnGetBill,
                         const std::function<bool(const uint256&)>& fnHaveBillHash,
@@ -1017,7 +1018,7 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
             mtx.vout.push_back(CTxOut(NOTE_DUST_VALUE, BillScriptForPubKey(bill.vchHolderPubKey)));
             mtx.vchBillPayload = FaSer(d);   // Stage 0 C1: both authorities sign the finished tx
             const uint256 sighash = BillDiscountSigHash(CTransaction(mtx), bill.billID, h.houseID);
-            d.vchSellerSig = FaSign(keySeller, sighash);
+            d.vchSellerSig = FaSign(keySeller, BillDiscountSellerSigHash(sighash, d.endorsement));
             for (uint32_t a = 0; a < h.nThresholdM; a++) {
                 d.vApproverIndex.push_back(a);
                 d.vApproverSig.push_back(FaSign(vKey[a], sighash));
@@ -1090,6 +1091,267 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
     }
     // The plain baseline for the record (ATMP on a plain v2 tx of the probe's size, refused at its unowned input).
     Baseline(200);
+}
+
+// ---------------------------------------------------------------------------
+// Mempool batch, MP2-12 (security 12-09: High, raised on mempool pass 3 #2; testing 12-10). A house REGISTER's early
+// script check (validation.cpp ~2152) runs EVERY input's script before AreInputsStandard, the sigop-cost cap, the
+// weight cap and the 2,500 legacy-sigop cap (MAX_TX_LEGACY_SIGOPS), all of which upstream runs first. A P2SH input
+// whose redeem script repeats `2DUP CHECKSIGVERIFY` (100 times, then CHECKSIG: 201 ops, the limit) makes one signature
+// cost 101 legacy SignatureHash calls (no sighash cache; the signature cache skips only the ECDSA). The prober signs
+// once per input; a new nLockTime is a new txid. The probe here: 60 such owned, validly signed P2SH inputs and 250
+// outputs (6,060 sigops, over the 2,500 cap), a REGISTER whose last partner signature is wrong. Unit tests keep
+// fRequireStandard (init never runs), so the plain baseline, a v2 tx with the same inputs and outputs, is refused at
+// AreInputsStandard (101 > 15 P2SH sigops) before any script; nodes with -acceptnonstdtxn (regtest, beta) must refuse
+// the probe at the unconditional caps (security: they are what bound beta and regtest). The rule: the probe costs under 1 ms more
+// than the baseline (reported; enforced with FAMILY_A_COST_ENFORCE=1); hard limit 50 ms, far over the noise and far
+// under master's cost.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(mp2_12_register_checksig_heavy_inputs_refused_before_scripts)
+{
+    LOCK(cs_main);
+    static const int N_IN = 60, N_REPEAT = 100, N_OUT = 250;
+    CKey keyP2SH;
+    keyP2SH.MakeNewKey(true);
+    CScript redeem;
+    for (int r = 0; r < N_REPEAT; r++)
+        redeem << OP_2DUP << OP_CHECKSIGVERIFY;
+    redeem << OP_CHECKSIG;
+    BOOST_REQUIRE(redeem.size() <= MAX_SCRIPT_ELEMENT_SIZE);
+    const CScript scriptP2SH = GetScriptForDestination(CScriptID(redeem));
+    std::vector<COutPoint> vIn;
+    for (int i = 0; i < N_IN; i++) {
+        const COutPoint o(uint256S(strprintf("%x", 0x2c120000 + i)), 0);
+        pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, scriptP2SH), 1, false, false, false, uint256()), false);
+        vIn.push_back(o);
+    }
+    auto fnSignP2SH = [&](CMutableTransaction& mtx) {
+        const CTransaction txUnsigned(mtx);   // legacy sighash blanks every scriptSig, so one copy serves all inputs
+        for (unsigned int i = 0; i < mtx.vin.size(); i++) {
+            const uint256 hash = SignatureHash(redeem, txUnsigned, i, SIGHASH_ALL, COIN, SIGVERSION_BASE);
+            std::vector<unsigned char> vchSig;
+            BOOST_REQUIRE(keyP2SH.Sign(hash, vchSig));
+            vchSig.push_back((unsigned char)SIGHASH_ALL);
+            mtx.vin[i].scriptSig = CScript() << vchSig << ToByteVector(keyP2SH.GetPubKey())
+                                             << std::vector<unsigned char>(redeem.begin(), redeem.end());
+        }
+    };
+    const std::vector<CKey> vKey = Keys(2);
+    auto fnOutputs = [&](CMutableTransaction& mtx, CAmount nLeft) {
+        for (int n = 0; n < N_OUT; n++)
+            mtx.vout.emplace_back(nLeft / N_OUT, FaP2PKH(0x12));
+    };
+    auto fnRegister = [&](int i) {
+        HouseRegister reg;
+        reg.nTier = HOUSE_TIER_MULTI_PARTNER;
+        reg.nThresholdM = 2;
+        reg.strClassID = strprintf("mp212reg%d%d", i, nNext++);
+        reg.nDenomMgGold = 1000;
+        reg.vchRedemptionDestPK = FaV(vKey[0].GetPubKey());
+        for (const CKey& k : vKey) {
+            reg.vPartnerPubKey.push_back(FaV(k.GetPubKey()));
+            reg.vPledgeAmount.push_back(HOUSE_MIN_PLEDGE);
+        }
+        const uint256 declDigest = HouseDeclarationDigest(reg, 0);
+        reg.vPartnerSig.push_back(FaSign(vKey[0], HouseRegisterSigHash(declDigest, 0, HOUSE_MIN_PLEDGE)));
+        reg.vPartnerSig.push_back(FaWrongSig(vKey[1]));
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+        mtx.nHouseOp = HOUSE_OP_REGISTER;
+        mtx.nLockTime = (uint32_t)i;
+        for (const COutPoint& o : vIn)
+            mtx.vin.push_back(CTxIn(o));
+        const CScript escrow = HouseEscrowScript(HouseIDFromDeclaration(reg, 0));
+        for (size_t n = 0; n < vKey.size(); n++)
+            mtx.vout.emplace_back(HOUSE_MIN_PLEDGE, escrow);
+        fnOutputs(mtx, N_IN * COIN - (CAmount)vKey.size() * HOUSE_MIN_PLEDGE - 10 * COIN);
+        mtx.vchHousePayload = FaSer(reg);
+        fnSignP2SH(mtx);
+        return mtx;
+    };
+    auto fnPlain = [&](int i) {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.nLockTime = (uint32_t)(1000 + i);
+        for (const COutPoint& o : vIn)
+            mtx.vin.push_back(CTxIn(o));
+        fnOutputs(mtx, N_IN * COIN - 10 * COIN);
+        fnSignP2SH(mtx);
+        return mtx;
+    };
+    const FaResult rProbe = Time("MP2-12: REGISTER, 60 P2SH inputs x 101 CHECKSIGs, 250 outputs", fnRegister, 3);
+    const FaResult rPlain = Time("MP2-12 baseline: plain v2, the same inputs and outputs", fnPlain, 3, false);
+    const int64_t nOver = rProbe.nMin - rPlain.nMin;
+    BOOST_TEST_MESSAGE("MP2-12: " << nOver << " us over the plain baseline (" << rProbe.nBytes << " bytes; refused "
+                       << rProbe.strReason << " vs " << rPlain.strReason << ")");
+    BOOST_CHECK_MESSAGE(nOver < 50000, "MP2-12: the REGISTER probe cost " << nOver << " us more than a plain tx of the same "
+                        "shape before it was refused: its inputs' scripts ran before the caps");
+    if (FamilyACostEnforced())
+        BOOST_CHECK_MESSAGE(nOver < 1000, "MP2-12: " << nOver << " us over the plain baseline, over the 1 ms line");
+}
+
+// ---------------------------------------------------------------------------
+// Mempool batch, SEC-12-09-1 (security 12-09: Medium, its own finding; pre-existing in the base; testing 12-10). Our
+// CVE-2025-46598 port has Core's #32521 (the 2,500 legacy-sigop cap) but not #32473 (the per-input sighash cache) or
+// #33105 (witness stripping detected without re-running scripts). A plain tx of 166 P2SH inputs x 15 CHECKSIGs
+// (2,490 sigops, under the cap) with ~70 kB of outputs and a bad last signature runs every input's script, each
+// CHECKSIG serialising the whole tx for its legacy sighash, is refused at DoS 0, and then runs them again in the
+// stripped-witness check. Security's estimate: ~0.38 GB of SHA256, ~1.1 s on DEV per free probe; the two ports cut it
+// about 15x. Timed beside MP2-12's probe (security's request). The bad signature is high-S: it fails only the standard
+// LOW_S flag, so the refusal is non-mandatory at DoS 0 (a wrong-hash signature would score 100). The outputs are P2SH
+// (no sigops), so the tx stays under the 16,000 sigop-cost line. The baseline: the same tx with the FIRST signature
+// high-S (refused before any other script runs). Hard limit 250 ms over the baseline (testing's estimate: master is
+// ~4x over it, the ports ~3x under it; to confirm with the fix).
+// ---------------------------------------------------------------------------
+/** The DER signature (no hash type) with S replaced by n - S: high-S, still valid ECDSA. */
+static std::vector<unsigned char> Sec1291HighS(const std::vector<unsigned char>& vchDer)
+{
+    const size_t nPosS = 4 + vchDer[3];   // 30 len 02 rlen r | 02 slen s
+    BOOST_REQUIRE(vchDer[0] == 0x30 && vchDer[2] == 0x02 && vchDer[nPosS] == 0x02);
+    std::vector<unsigned char> s(vchDer.begin() + nPosS + 2, vchDer.begin() + nPosS + 2 + vchDer[nPosS + 1]);
+    while (s.size() > 32)
+        s.erase(s.begin());
+    s.insert(s.begin(), 32 - s.size(), 0);
+    uint256 sLE;
+    std::reverse_copy(s.begin(), s.end(), sLE.begin());
+    const arith_uint256 nOrder = UintToArith256(uint256S("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141"));
+    const uint256 hLE = ArithToUint256(nOrder - UintToArith256(sLE));
+    std::vector<unsigned char> h(32);
+    std::reverse_copy(hLE.begin(), hLE.end(), h.begin());
+    while (h.size() > 1 && h[0] == 0 && !(h[1] & 0x80))
+        h.erase(h.begin());
+    if (h[0] & 0x80)
+        h.insert(h.begin(), 0);
+    std::vector<unsigned char> out(vchDer.begin(), vchDer.begin() + nPosS);
+    out.push_back(0x02);
+    out.push_back((unsigned char)h.size());
+    out.insert(out.end(), h.begin(), h.end());
+    out[1] = (unsigned char)(out.size() - 2);
+    return out;
+}
+
+BOOST_AUTO_TEST_CASE(sec_12_09_1_plain_tx_sighash_heavy_inputs)
+{
+    LOCK(cs_main);
+    static const int N_IN = 166, N_REPEAT = 14, N_OUT = 2000;
+    CKey keyP2SH;
+    keyP2SH.MakeNewKey(true);
+    CScript redeem;
+    for (int r = 0; r < N_REPEAT; r++)
+        redeem << OP_2DUP << OP_CHECKSIGVERIFY;
+    redeem << OP_CHECKSIG;   // 15 sigops: MAX_P2SH_SIGOPS
+    const CScript scriptP2SH = GetScriptForDestination(CScriptID(redeem));
+    std::vector<COutPoint> vIn;
+    for (int i = 0; i < N_IN; i++) {
+        const COutPoint o(uint256S(strprintf("%x", 0x5ec10000 + i)), 0);
+        pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, scriptP2SH), 1, false, false, false, uint256()), false);
+        vIn.push_back(o);
+    }
+    auto fnProbe = [&](int nBad, uint32_t nLock) {
+        return [&, nBad, nLock](int i) {
+            CMutableTransaction mtx;
+            mtx.nVersion = 2;
+            mtx.nLockTime = nLock + (uint32_t)i;
+            for (const COutPoint& o : vIn)
+                mtx.vin.push_back(CTxIn(o));
+            for (int n = 0; n < N_OUT; n++)   // 2,000 x 32 B: ~64 kB of P2SH outputs, no sigops
+                mtx.vout.emplace_back((N_IN - 1) * COIN / N_OUT, scriptP2SH);
+            const CTransaction txUnsigned(mtx);
+            for (unsigned int k = 0; k < mtx.vin.size(); k++) {
+                const uint256 hash = SignatureHash(redeem, txUnsigned, k, SIGHASH_ALL, COIN, SIGVERSION_BASE);
+                std::vector<unsigned char> vchSig;
+                BOOST_REQUIRE(keyP2SH.Sign(hash, vchSig));
+                if ((int)k == nBad)
+                    vchSig = Sec1291HighS(vchSig);   // valid under the mandatory flags, refused by LOW_S
+                vchSig.push_back((unsigned char)SIGHASH_ALL);
+                mtx.vin[k].scriptSig = CScript() << vchSig << ToByteVector(keyP2SH.GetPubKey())
+                                                 << std::vector<unsigned char>(redeem.begin(), redeem.end());
+            }
+            return mtx;
+        };
+    };
+    const FaResult rLast = Time("SEC-12-09-1: plain, 166 P2SH inputs x 15 CHECKSIGs, last signature bad", fnProbe(N_IN - 1, 0), 3, false);
+    const FaResult rFirst = Time("SEC-12-09-1 baseline: the same, first signature bad", fnProbe(0, 1000), 3, false);
+    const int64_t nOver = rLast.nMin - rFirst.nMin;
+    BOOST_TEST_MESSAGE("SEC-12-09-1: " << nOver << " us over the baseline (" << rLast.nBytes << " bytes; refused "
+                       << rLast.strReason << ", DoS " << rLast.nDoS << ")");
+    BOOST_CHECK_MESSAGE(rLast.strReason.find("non-mandatory-script-verify-flag") == 0 && rLast.nDoS == 0,
+                        "SEC-12-09-1: the probe was refused " << rLast.strReason << " at DoS " << rLast.nDoS
+                        << ", not at its high-S signature (a free refusal): the setup misses the path");
+    BOOST_CHECK_MESSAGE(nOver < 250000, "SEC-12-09-1: a free plain probe cost " << nOver << " us of script work before "
+                        "its refusal (no per-input sighash cache, or the scripts re-run for the witness-stripping check)");
+}
+
+// ---------------------------------------------------------------------------
+// SEC-12-10-1 (security 12-10, on the mempool batch's sighash cache; Low pending this number; testing 12-10). The cache
+// keeps a hash state per input, script code and hash-type class, and the tree has no CONST_SCRIPTCODE, so a redeem
+// script that puts OP_CODESEPARATOR between its CHECKSIGs gives each CHECKSIG its own script code: every one
+// re-serialises the whole tx again, each with its own valid signature (no signature cache help). The probe, security's
+// shape at the standard limits: a plain tx of 80 P2SH inputs, each redeem script `TUCK CHECKSIGVERIFY CODESEPARATOR`
+// x 14 then CHECKSIG (15 sigops, the P2SH limit; 15 signatures and the key in a 1,173-byte scriptSig), P2SH outputs to
+// ~99.5 kB, the very last signature high-S (non-mandatory, DoS 0; asserted). Baseline: the same tx with the first
+// signature high-S. Security's estimate ~0.1 s. Reported only (no limit): security rates SEC-12-10-1 from the number.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(sec_12_10_1_codeseparator_defeats_the_sighash_cache)
+{
+    LOCK(cs_main);
+    static const int N_IN = 80, N_STEP = 14, N_OUT = 64;
+    CKey keyP2SH;
+    keyP2SH.MakeNewKey(true);
+    const std::vector<unsigned char> vchPub = ToByteVector(keyP2SH.GetPubKey());
+    CScript redeem;
+    for (int r = 0; r < N_STEP; r++)
+        redeem << OP_TUCK << OP_CHECKSIGVERIFY << OP_CODESEPARATOR;
+    redeem << OP_CHECKSIG;
+    const CScript scriptP2SH = GetScriptForDestination(CScriptID(redeem));
+    std::vector<COutPoint> vIn;
+    for (int i = 0; i < N_IN; i++) {
+        const COutPoint o(uint256S(strprintf("%x", 0x5ec11000 + i)), 0);
+        pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, scriptP2SH), 1, false, false, false, uint256()), false);
+        vIn.push_back(o);
+    }
+    auto fnProbe = [&](bool fBadFirst, uint32_t nLock) {
+        return [&, fBadFirst, nLock](int i) {
+            CMutableTransaction mtx;
+            mtx.nVersion = 2;
+            mtx.nLockTime = nLock + (uint32_t)i;
+            for (const COutPoint& o : vIn)
+                mtx.vin.push_back(CTxIn(o));
+            for (int n = 0; n < N_OUT; n++)
+                mtx.vout.emplace_back((N_IN - 1) * COIN / N_OUT, scriptP2SH);
+            const CTransaction txUnsigned(mtx);
+            for (unsigned int k = 0; k < mtx.vin.size(); k++) {
+                std::vector<std::vector<unsigned char>> vSig;   // vSig[s]: the s-th CHECKSIG's, script code from step s on
+                for (int s = 0; s <= N_STEP; s++) {
+                    const CScript scriptCode(redeem.begin() + 3 * s, redeem.end());
+                    const uint256 hash = SignatureHash(scriptCode, txUnsigned, k, SIGHASH_ALL, COIN, SIGVERSION_BASE);
+                    std::vector<unsigned char> vchSig;
+                    BOOST_REQUIRE(keyP2SH.Sign(hash, vchSig));
+                    const bool fBad = fBadFirst ? (k == 0 && s == 0) : (k + 1 == mtx.vin.size() && s == N_STEP);
+                    if (fBad)
+                        vchSig = Sec1291HighS(vchSig);
+                    vchSig.push_back((unsigned char)SIGHASH_ALL);
+                    vSig.push_back(vchSig);
+                }
+                CScript scriptSig;
+                for (int s = N_STEP; s >= 0; s--)   // the first CHECKSIG's signature ends up just under the key
+                    scriptSig << vSig[s];
+                scriptSig << vchPub << std::vector<unsigned char>(redeem.begin(), redeem.end());
+                mtx.vin[k].scriptSig = scriptSig;
+            }
+            return mtx;
+        };
+    };
+    const FaResult rLast = Time("SEC-12-10-1: plain, 80 P2SH inputs x 15 CHECKSIGs split by CODESEPARATOR, last sig high-S",
+                                fnProbe(false, 0), 3, false);
+    const FaResult rFirst = Time("SEC-12-10-1 baseline: the same, first signature high-S", fnProbe(true, 1000), 3, false);
+    const int64_t nOver = rLast.nMin - rFirst.nMin;
+    BOOST_TEST_MESSAGE("SEC-12-10-1: " << nOver << " us over the baseline (" << rLast.nBytes << " bytes; refused "
+                       << rLast.strReason << ", DoS " << rLast.nDoS << ")");
+    BOOST_CHECK_MESSAGE(rLast.strReason.find("non-mandatory-script-verify-flag") == 0 && rLast.nDoS == 0,
+                        "SEC-12-10-1: the probe was refused " << rLast.strReason << " at DoS " << rLast.nDoS
+                        << ", not at its high-S signature (a free refusal): the setup misses the path");
+    BOOST_CHECK_MESSAGE(rLast.nBytes <= 100000, "SEC-12-10-1 setup: " << rLast.nBytes << " bytes, over the standard size");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

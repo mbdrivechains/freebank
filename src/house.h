@@ -1574,6 +1574,25 @@ uint32_t HouseInsolventSince(const CHouse& house, int nHeight);
  * own block takes effect from the next for every reader). Otherwise the episode is the house's cure (Stressed for
  * HouseCureWindow). */
 void HouseProtestEpisodeStart(CHouse& house, uint32_t nHeight);
+/** With no protest open, the last episode's cure would still run at nHeight were a protest to continue it
+ *  (HouseRecordProtest): the house Stressed, not Insolvent, at nHeight with that episode's start as its origin. */
+bool HouseLastEpisodeCureRuns(const CHouse& house, uint32_t nHeight);
+/** Every protest op's effect on the house (note PROTEST, SWAP_PROTEST, deposit PROTEST): nMarks more open protests,
+ *  the heights sticky-earliest within an episode. With no protest open the protest starts a fresh episode
+ *  (HouseProtestEpisodeStart), unless fOwedInLastEpisode and that episode's cure still runs at nHeight
+ *  (HouseLastEpisodeCureRuns): the claim's window ran out at or before the last episode's end (nEpisodeEndHeight), so
+ *  it was owed in that episode and its protest continues it. The cure then runs on from that episode's start
+ *  (nProtestHeight still holds it), as D-2026-11-07-3 gives it: 7 days from the first protest in all. Without this, a
+ *  holder who paid its own protested coin (a plain REDEEM, its own pre-auth discharge, a SWAP_PAY: none needs the
+ *  house) would end the episode and turn its next protest of a claim lapsed with the first into no-cure. Once the cure
+ *  has run out the fresh-episode rule applies as before, so no insolvency is dated before the protest's own block. */
+void HouseRecordProtest(CHouse& house, uint32_t nHeight, uint32_t nMarks, uint32_t nDemandHeight, bool fOwedInLastEpisode);
+/** For a protest of a claim whose window ran out at nLapseHeight: was it owed in the last episode (its window ran out at
+ *  or before nEpisodeEndHeight)? False when there was no earlier episode. */
+inline bool HouseClaimOwedInLastEpisode(const CHouse& house, uint32_t nLapseHeight)
+{
+    return house.nEpisodeEndHeight != 0 && nLapseHeight <= house.nEpisodeEndHeight;
+}
 /** The cure window from stress origin nStress: a re-armed protest's time left (CHouse::nCureLeft), else
  *  HOUSE_STRESSED_WINDOW. */
 uint64_t HouseCureWindow(const CHouse& house, uint32_t nStress);

@@ -21,11 +21,14 @@
 #include <issued.h>
 #include <houserate.h>      // CCharterToken, CHouseCharter, ChainClockKey (S1X-15)
 #include <policy/policy.h> // IsStandard (S1X-15)
+#include <random.h>
 #include <units.h>         // CUnitsView (S1X-15)
 
 #include <chainparams.h>
 #include <coins.h>
+#include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <creditbind.h>
 #include <key.h>
 #include <script/standard.h>
 #include <streams.h>
@@ -35,6 +38,7 @@
 #include <version.h>
 
 #include <functional>
+#include <map>
 
 #include <boost/test/unit_test.hpp>
 
@@ -58,6 +62,17 @@ static CTransaction C1With(const T& tx, std::vector<unsigned char> CMutableTrans
     ss << p;
     (m.*field).assign(ss.begin(), ss.end());
     return CTransaction(m);
+}
+
+// The same transaction with another note payload (a mutable copy, for the shape checks).
+template <typename P>
+static CMutableTransaction C1WithM(const CMutableTransaction& tx, const P& p)
+{
+    CMutableTransaction m(tx);
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << p;
+    m.vchNotePayload.assign(ss.begin(), ss.end());
+    return m;
 }
 
 BOOST_FIXTURE_TEST_SUITE(b3_contextual_tests, BasicTestingSetup)
@@ -170,13 +185,15 @@ CMutableTransaction MakeDischargeTx(uint32_t nHouseID, uint64_t nUnits, const CK
     NoteRedeem redeem;
     redeem.nHouseID = nHouseID;
     redeem.fBrassage = amountSpread > 0 ? 1 : 0;
-    redeem.vchHolderPubKey = std::vector<unsigned char>(pub.begin(), pub.end());
     redeem.fPreAuthDischarge = 1;
-    redeem.vPreAuthUnits.push_back(nUnits);
-    redeem.vchPayoutScript = vchPayoutScript;
-    keyHolder.Sign(NotePreAuthSigHash(nHouseID, redeem.vPreAuthUnits, redeem.vchPayoutScript, demandId),
-                   redeem.vchPreAuthSig);
-    // vchHolderSig stays EMPTY - that is the entire point of the variant.
+    NoteDischargeEntry e;
+    e.demandId = demandId;   // the id the custody coins carry
+    e.vchHolderPubKey = std::vector<unsigned char>(pub.begin(), pub.end());
+    e.vPreAuthUnits.push_back(nUnits);
+    e.vchPayoutScript = vchPayoutScript;
+    keyHolder.Sign(NotePreAuthSigHash(nHouseID, e.vPreAuthUnits, e.vchPayoutScript, demandId), e.vchPreAuthSig);
+    redeem.vDischarge.push_back(e);
+    // No holder key or signature at the top - that is the entire point of the variant.
 
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_NOTE_VERSION;
@@ -188,6 +205,19 @@ CMutableTransaction MakeDischargeTx(uint32_t nHouseID, uint64_t nUnits, const CK
 
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << redeem;
     mtx.vchNotePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+    return mtx;
+}
+
+// The same discharge naming another demand id for entry k (its signature unchanged): the id the coins carry, with a
+// signature found over some other id.
+CMutableTransaction WithEntryId(const CMutableTransaction& mtxIn, size_t k, const uint256& demandId)
+{
+    CMutableTransaction mtx(mtxIn);
+    NoteRedeem redeem;
+    { CDataStream ss(mtx.vchNotePayload, SER_NETWORK, PROTOCOL_VERSION); ss >> redeem; }
+    redeem.vDischarge.at(k).demandId = demandId;
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << redeem;
+    mtx.vchNotePayload.assign(ss.begin(), ss.end());
     return mtx;
 }
 
@@ -470,7 +500,8 @@ BOOST_AUTO_TEST_CASE(discharge_signature_and_payout_rules)
         NoteRedeem r;
         { CDataStream ss(mtx.vchNotePayload, SER_NETWORK, PROTOCOL_VERSION); ss >> r; }
         CKey wrong; wrong.MakeNewKey(true);
-        wrong.Sign(NotePreAuthSigHash(1, r.vPreAuthUnits, r.vchPayoutScript, DemandIdFor()), r.vchPreAuthSig);
+        wrong.Sign(NotePreAuthSigHash(1, r.vDischarge[0].vPreAuthUnits, r.vDischarge[0].vchPayoutScript, DemandIdFor()),
+                   r.vDischarge[0].vchPreAuthSig);
         CDataStream ss2(SER_NETWORK, PROTOCOL_VERSION); ss2 << r;
         mtx.vchNotePayload = std::vector<unsigned char>(ss2.begin(), ss2.end());
         BOOST_CHECK_EQUAL(CtxReject(mtx, H, U, house, fnCoin), "bad-note-redeem-discharge-sig-invalid");
@@ -1123,8 +1154,11 @@ BOOST_AUTO_TEST_CASE(protest_queue_demand_window_starts_at_reopen)
     // Fail closed: an unresolvable input cannot shorten a queue window.
     BOOST_CHECK_EQUAL(CtxReject(MakeProtestTx(1, U, key, tagQueueOut, houseLate), (int)(U2 + W), U,
                                 houseLate, fnNoCoin), "bad-note-protest-coin");
-    // A B3 formal demand keeps its own window from the demand.
+    // A B3 formal demand's week restarts at the reopen too (as deposits do): early at E + W - 1, accepted at E + W.
     BOOST_CHECK_EQUAL(CtxReject(MakeProtestTx(1, U, key, tagB3Out, house), (int)(E + W - 1), U,
+                                house, ServeCoin(1, U, tagB3Out & ~NOTE_DEMAND_PROTESTED_BIT, TestCustody(vchKey))),
+                      "bad-note-protest-early");
+    BOOST_CHECK_EQUAL(CtxReject(MakeProtestTx(1, U, key, tagB3Out, house), (int)(E + W), U,
                                 house, ServeCoin(1, U, tagB3Out & ~NOTE_DEMAND_PROTESTED_BIT, TestCustody(vchKey))), "");
 }
 
@@ -1202,16 +1236,20 @@ std::vector<unsigned char> PreAuthSigOf(const CMutableTransaction& mtxDemand)
 // A DISCHARGE built by someone WITHOUT the holder's key: it re-supplies a signature it found.
 CMutableTransaction ReplayDischargeTx(uint32_t nHouseID, uint64_t nUnits, const CPubKey& pubHolder,
                                       const std::vector<unsigned char>& vchPayoutScript,
-                                      const std::vector<unsigned char>& vchFoundSig, CAmount amountPayout)
+                                      const std::vector<unsigned char>& vchFoundSig, CAmount amountPayout,
+                                      const uint256& demandId = DemandIdFor())
 {
     NoteRedeem redeem;
     redeem.nHouseID = nHouseID;
     redeem.fBrassage = 0;
-    redeem.vchHolderPubKey = std::vector<unsigned char>(pubHolder.begin(), pubHolder.end());
     redeem.fPreAuthDischarge = 1;
-    redeem.vPreAuthUnits.push_back(nUnits);
-    redeem.vchPayoutScript = vchPayoutScript;
-    redeem.vchPreAuthSig = vchFoundSig;
+    NoteDischargeEntry e;
+    e.demandId = demandId;   // the id the custody coins carry: the replay must name it to reach them
+    e.vchHolderPubKey = std::vector<unsigned char>(pubHolder.begin(), pubHolder.end());
+    e.vPreAuthUnits.push_back(nUnits);
+    e.vchPayoutScript = vchPayoutScript;
+    e.vchPreAuthSig = vchFoundSig;
+    redeem.vDischarge.push_back(e);
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_NOTE_VERSION;
     mtx.nNoteOp = NOTE_OP_REDEEM;
@@ -1490,8 +1528,11 @@ BOOST_AUTO_TEST_CASE(s1x_42_a_replaced_demands_signature_does_not_discharge_the_
         coin.SetNote(1, U, NoteDemandTag(D, true));
         return true;
     };
+    // Each entry names its demand id: naming id1 (the signature's) reaches no coin of DEMAND2's; naming id2 (the
+    // coins') fails the signature, which is over id1.
     CMutableTransaction disOld = MakeDischargeTx(1, U, key, payout1, (CAmount)U, 0, house.houseID, id1);
-    BOOST_CHECK_EQUAL(CtxReject(disOld, H, U, house, fnCoins), "bad-note-redeem-discharge-sig-invalid");
+    BOOST_CHECK_EQUAL(CtxReject(disOld, H, U, house, fnCoins), "bad-note-redeem-discharge-custody");
+    BOOST_CHECK_EQUAL(CtxReject(WithEntryId(disOld, 0, id2), H, U, house, fnCoins), "bad-note-redeem-discharge-sig-invalid");
     CMutableTransaction disNew = MakeDischargeTx(1, U, key, payout2, (CAmount)U, 0, house.houseID, id2);
     BOOST_CHECK_EQUAL(CtxReject(disNew, H, U, house, fnCoins), "");
 }
@@ -1516,7 +1557,8 @@ BOOST_AUTO_TEST_CASE(s1x_14_the_demand_id_travels_with_the_coins)
     BOOST_CHECK(id == NoteDemandId(CTransaction(dem), std::vector<uint64_t>{U}, payout));
     BOOST_CHECK(NoteCustodyKeyIs(dem.vout[0].scriptPubKey, vchKey));
 
-    // A discharge whose burned coins belong to two demands is refused (one served per input: alternate ids).
+    // A discharge burning a coin of a demand it doesn't name is refused (one served per input: alternate ids). Each
+    // coin belongs to the entry its id names, so coins of two demands can't pool under one entry's signature.
     {
         const CScript scriptA = TestCustody(vchKey, DemandIdFor());
         const CScript scriptB = TestCustody(vchKey, DemandIdFor(uint256S("b2b2")));
@@ -1528,7 +1570,7 @@ BOOST_AUTO_TEST_CASE(s1x_14_the_demand_id_travels_with_the_coins)
             coin.SetNote(1, U / 2, NoteDemandTag(D, true));
             return true;
         };
-        BOOST_CHECK_EQUAL(CtxReject(dis, H, U, house, fnMixed), "bad-note-redeem-discharge-mixed-demand");
+        BOOST_CHECK_EQUAL(CtxReject(dis, H, U, house, fnMixed), "bad-note-redeem-discharge-custody");
     }
 
     // The custody form is standard to create (the DEMAND) and to spend (a discharge burning a tagged custody coin).
@@ -1592,12 +1634,12 @@ BOOST_AUTO_TEST_CASE(s1x_14_an_upgraded_demand_keeps_its_id_through_protest_and_
     const std::vector<unsigned char> vchSigUp = PreAuthSigOf(upgrade);
     const std::vector<unsigned char> vchSigOld =
         PreAuthSigOf(MakeDemandTx(1, U, key, true, payout, true, true, true, uint256S("de3a")));
-    const std::string strUp = CtxReject(ReplayDischargeTx(1, U, pub, payout, vchSigUp, (CAmount)U), (int)(U2 + W), U,
+    const std::string strUp = CtxReject(ReplayDischargeTx(1, U, pub, payout, vchSigUp, (CAmount)U, idUp), (int)(U2 + W), U,
                                         house, fnUpgraded(tagQueueOut));
     BOOST_CHECK_MESSAGE(strUp != "bad-note-redeem-discharge-sig-invalid" && strUp != "bad-note-redeem-discharge-custody" &&
                         strUp != "bad-note-redeem-discharge-mixed-demand",
                         "S1X-14: the upgrade's own pre-auth was refused on its protested coins: " << strUp);
-    BOOST_CHECK_EQUAL(CtxReject(ReplayDischargeTx(1, U, pub, payout, vchSigOld, (CAmount)U), (int)(U2 + W), U, house,
+    BOOST_CHECK_EQUAL(CtxReject(ReplayDischargeTx(1, U, pub, payout, vchSigOld, (CAmount)U, idUp), (int)(U2 + W), U, house,
                                 fnUpgraded(tagQueueOut)), "bad-note-redeem-discharge-sig-invalid");
 }
 
@@ -1673,11 +1715,14 @@ CMutableTransaction MakeDischargeOf(uint32_t nHouseID, const std::vector<uint64_
     NoteRedeem redeem;
     redeem.nHouseID = nHouseID;
     redeem.fBrassage = 0;
-    redeem.vchHolderPubKey = std::vector<unsigned char>(pub.begin(), pub.end());
     redeem.fPreAuthDischarge = 1;
-    redeem.vPreAuthUnits = vDemandUnits;
-    redeem.vchPayoutScript = vchPayoutScript;
-    redeem.vchPreAuthSig = vchPreAuthSig;
+    NoteDischargeEntry e;
+    e.demandId = DemandIdFor();   // the id the custody coins carry
+    e.vchHolderPubKey = std::vector<unsigned char>(pub.begin(), pub.end());
+    e.vPreAuthUnits = vDemandUnits;
+    e.vchPayoutScript = vchPayoutScript;
+    e.vchPreAuthSig = vchPreAuthSig;
+    redeem.vDischarge.push_back(e);
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_NOTE_VERSION;
     mtx.nNoteOp = NOTE_OP_REDEEM;
@@ -1819,7 +1864,10 @@ BOOST_AUTO_TEST_CASE(s1x_42_a_replaced_demand_does_not_pay_its_old_payout)
     };
 
     // The discharge a stranger builds from DEMAND1's public payload: its vector, its payout P1 and its signature over id1.
-    const std::string rOld = CtxReject(MakeDischargeTx(1, U, key, payout1, (CAmount)U, 0, house.houseID, id1), H, U, house, fnCoin2);
+    // Naming id1 (the signature's) reaches no coin of DEMAND2's; naming id2 (the coins') fails the signature.
+    const CMutableTransaction disOld = MakeDischargeTx(1, U, key, payout1, (CAmount)U, 0, house.houseID, id1);
+    BOOST_CHECK_EQUAL(CtxReject(disOld, H, U, house, fnCoin2), "bad-note-redeem-discharge-custody");
+    const std::string rOld = CtxReject(WithEntryId(disOld, 0, id2), H, U, house, fnCoin2);
     BOOST_CHECK_MESSAGE(!rOld.empty(),
                         std::string("S1X-42: DEMAND1's pre-auth signature (payout P1) discharged the confirmed DEMAND2's coins ") +
                         "to P1, the payout the holder replaced (ids " + (id1 == id2 ? "equal" : "different") + ")");
@@ -1828,6 +1876,1017 @@ BOOST_AUTO_TEST_CASE(s1x_42_a_replaced_demand_does_not_pay_its_old_payout)
     // Control: DEMAND2's own authorisation (payout P2, over id2) discharges it.
     const std::string rNew = CtxReject(MakeDischargeTx(1, U, key, payout2, (CAmount)U, 0, house.houseID, id2), H, U, house, fnCoin2);
     BOOST_CHECK_MESSAGE(rNew.empty(), "S1X-42 control: DEMAND2's own discharge was refused: " + rNew);
+}
+
+// NT1-2 (notes max pass 1 #2; security 12-18: High). A FORMAL (mode-1, pre-auth) demand filed while the house was Open
+// or Stressed keeps the window from its own height: only a QUEUE demand restarts at the reopen (validation_note.cpp:856-861).
+// So a demand that lapsed while the house was suspended is protestable the block after the recovery ATTEST. DEFER is
+// Stressed-only, so the suspension usually sits inside a protest episode; the recovery that ends it stamps
+// nEpisodeEndHeight (validation_house.cpp:904-916), and the protest the next block is a fresh episode inside the 180-day
+// spacing: nNoCureHeight = h + 1, Insolvent at once (house.cpp:575-591). The rule asserted is the one the code already
+// promises elsewhere: deposits restart every demand at max(demand, reopen) (validation_deposit.cpp:346); the interest
+// rule counts payment within W of the reopen as on time (note.cpp:258-264); the QUEUE comment (validation_note.cpp:
+// 852-855): "otherwise every queue holder could protest the block the house recovers, and a recovery would trigger the
+// stress cascade". FAILS on testing/notes-pass1 (= master 65082192).
+BOOST_AUTO_TEST_CASE(nt1_2_a_formal_demand_window_restarts_at_the_reopen)
+{
+    const uint32_t W = Params().GetConsensus().nDemandWindow;
+    const uint32_t P = 10000;                 // an earlier protest opened the episode (Stressed)
+    const uint32_t D = P + 10;                // our holder's formal demand, filed while the house was Stressed
+    const uint32_t S = P + 20;                // DEFER (Stressed-only): suspended inside the episode
+    const uint32_t E = D + W + 500;           // recovery ATTEST, long after D + W: the demand lapsed while suspended
+    const uint64_t U = 1000000;
+    CKey key; key.MakeNewKey(true);
+    const CPubKey pub = key.GetPubKey();
+    const std::vector<unsigned char> vchKey(pub.begin(), pub.end());
+    const uint32_t tagIn = NoteDemandTag(D, NOTE_DEMAND_MODE_PREAUTH);
+    const uint32_t tagOut = tagIn | NOTE_DEMAND_PROTESTED_BIT;
+
+    // The house the block after the recovery: the episode's protests were paid while suspended, so the recovery ended
+    // the episode (nEpisodeEndHeight = E) and the suspension (nDeferEndedHeight = E).
+    CHouse house = MakeOpenHouse(1, (int)(E + 1), 2 * U);
+    house.nProtestHeight = P;
+    house.nProtestDemandHeight = P - W;
+    house.nProtestOpen = 0;
+    house.nEpisodeEndHeight = E;
+    house.nDeferEndedHeight = E;
+    house.nDeferActivations = 1;
+    house.nDeferLastActivation = S;
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, (int)(E + 1)), HOUSE_STATUS_OPEN);
+    const auto fnCoin = ServeCoin(1, U, tagIn, TestCustody(vchKey));
+
+    // The block after the recovery: the house has had no block to pay since it reopened.
+    CHouse houseOut;
+    const std::string strNext = CtxReject(MakeProtestTx(1, U, key, tagOut, house), (int)(E + 1), U, house, fnCoin,
+                                          &houseOut);
+    BOOST_CHECK_MESSAGE(strNext == "bad-note-protest-early",
+        "NT1-2: a formal demand that lapsed while the house was suspended was protestable the block after the recovery ("
+        << (strNext.empty() ? "accepted" : strNext) << ")"
+        << (strNext.empty() ? strprintf("; the protest opened a fresh episode inside the cure spacing: nNoCureHeight %u, "
+                                        "status at %u '%c'", houseOut.nNoCureHeight, E + 2,
+                                        HouseEffectiveStatus(houseOut, (int)(E + 2)))
+                            : std::string()));
+    // Still inside the week after the reopen: early.
+    BOOST_CHECK_EQUAL(CtxReject(MakeProtestTx(1, U, key, tagOut, house), (int)(E + W - 1), U, house, fnCoin),
+                      "bad-note-protest-early");
+    // Control: a full window after the reopen, unpaid, it is protestable (the house had its week).
+    BOOST_CHECK_EQUAL(CtxReject(MakeProtestTx(1, U, key, tagOut, house), (int)(E + W), U, house, fnCoin), "");
+    // Control: a house never suspended keeps the demand's own window (D + W).
+    CHouse houseNever = MakeOpenHouse(1, (int)(D + W), 2 * U);
+    BOOST_CHECK_EQUAL(CtxReject(MakeProtestTx(1, U, key, tagOut, houseNever), (int)(D + W - 1), U, houseNever, fnCoin),
+                      "bad-note-protest-early");
+    BOOST_CHECK_EQUAL(CtxReject(MakeProtestTx(1, U, key, tagOut, houseNever), (int)(D + W), U, houseNever, fnCoin), "");
+}
+
+// NT1-2, the swap twin (security 12-18: "Include SWAP_PROTEST: its active-time deadline doesn't pause during a
+// suspension"). A SWAP whose deadline and pay window ran out while the house was suspended (SWAP_PAY needs the house
+// Open or Stressed) is protestable the block after the recovery (validation_note.cpp:310-317). The house must get its
+// pay window after the reopen, as for demands. The test asserts the refusal the block after the reopen (for the window,
+// not for a missing clock record), with a control: the same swap at the same clock against a house never suspended is
+// protestable. FAILS on testing/notes-pass1.
+BOOST_AUTO_TEST_CASE(nt1_2_a_swap_protest_waits_for_the_reopen)
+{
+    const uint64_t U = 1000000;
+    const int64_t DEADLINE = 4000 * 600;
+    const Consensus::GramParams& gpSwap = Params().GetConsensus().GramAt(4000);
+    const int64_t nProtestAt = DEADLINE + (int64_t)gpSwap.nSwapPayWindowSecs;    // first protestable active time
+    const int H = (int)(nProtestAt / 600) + 2000;                                   // long after: the swap lapsed
+    const uint32_t E = (uint32_t)H - 1;                                             // ...while suspended; reopened at E
+    const uint256 hashLock = uint256S("27a2");
+
+    CSwapRecord rec;
+    rec.nHouseID = 1;
+    rec.nUnits = U;
+    rec.nBid0 = 1000;
+    rec.nDemandHeight = 3500;
+    rec.nDeadlineActive = DEADLINE;
+    rec.vchPayoutScript = ParseHex("76a914aabbccddeeff0011223344556677889900aabbcc88ac");
+
+    auto run = [&](const CHouse& house) {
+        CUnitsView units(nullptr);
+        SwapOpen(units, hashLock, rec);
+        CChainClock clock;
+        clock.nHeight = (uint32_t)(H - 1);
+        clock.nMonoTime = clock.nActiveTime = (int64_t)(H - 1) * 600;
+        units.Put(ChainClockKey(), clock);
+        // The clock the reopen's block (E) was judged on: the record a fix reads for the reopen's active time (keyed by
+        // the height before, as ClockAt records are). Without it a fix would refuse for the missing record instead.
+        CClockAt at;
+        at.nActive = at.nMono = (int64_t)(E - 1) * 600;
+        units.Put(ClockAtKey(E - 1), at);
+        UnitsCheckScope scope(&units);
+        NoteSwapProtest pro;
+        pro.nHouseID = 1;
+        pro.hashLock = hashLock;
+        pro.nPrevProtestOpen = house.nProtestOpen;
+        pro.nPrevProtestHeight = house.nProtestHeight;
+        pro.nPrevProtestDemandHeight = house.nProtestDemandHeight;
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_NOTE_VERSION;
+        mtx.nNoteOp = NOTE_OP_SWAP_PROTEST;
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("27a3"), 0)));
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << pro;
+        mtx.vchNotePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+        return CtxReject(mtx, H, 0, house, fnNoCoin);
+    };
+
+    const CHouse houseNever = MakeOpenHouse(1, H, 2 * U);
+    BOOST_REQUIRE_EQUAL(run(houseNever), "");   // control: a house that could pay all along
+
+    CHouse houseReopened = MakeOpenHouse(1, H, 2 * U);
+    houseReopened.nDeferEndedHeight = E;        // suspended through the deadline and the pay window; reopened at E
+    houseReopened.nDeferActivations = 1;
+    houseReopened.nDeferLastActivation = 3600;
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(houseReopened, H), HOUSE_STATUS_OPEN);
+    g_fClockRecordMissing = false;
+    const std::string strNext = run(houseReopened);
+    BOOST_CHECK_MESSAGE(!strNext.empty(), "NT1-2: a SWAP whose pay window ran out while the house was suspended was "
+                        "protestable the block after the recovery");
+    // Refused for the window, not for a missing clock record (freebankd 12-18: the first version of this case had no
+    // ClockAt record, so a fix refused it with bad-note-swap-protest-clock and set the global).
+    BOOST_CHECK_MESSAGE(strNext != "bad-note-swap-protest-clock", "NT1-2: refused only for a missing clock record");
+    BOOST_CHECK(!g_fClockRecordMissing);
+    g_fClockRecordMissing = false;
+}
+
+// The swap's day to pay restarts at a recovery from suspension, from the clock the reopen block was judged on (the
+// record of E - 1, as a block's transactions see their parent's clock): early one second before that day has run,
+// accepted at it. A missing record for a connected block fails closed (and raises the damaged-DB flag).
+BOOST_AUTO_TEST_CASE(swap_protest_pay_window_restarts_at_reopen_clock)
+{
+    const uint64_t U = 1000000;
+    const int64_t DEADLINE = 4000 * 600;
+    const int64_t PAY = (int64_t)Params().GetConsensus().GramAt(4000).nSwapPayWindowSecs;
+    const uint32_t E = 9000;                           // the reopen, long after the deadline and its day to pay
+    const int64_t REOPEN = 7777 * 600;                 // the active time block E was judged on (record E - 1)
+    const int H = (int)E + 500;                        // the protest's block
+    const uint256 hashLock = uint256S("27b2");
+
+    CSwapRecord rec;
+    rec.nHouseID = 1;
+    rec.nUnits = U;
+    rec.nBid0 = 1000;
+    rec.nDemandHeight = 3500;
+    rec.nDeadlineActive = DEADLINE;
+    rec.vchPayoutScript = ParseHex("76a914aabbccddeeff0011223344556677889900aabbcc88ac");
+
+    CHouse house = MakeOpenHouse(1, H, 2 * U);
+    house.nDeferEndedHeight = E;
+    house.nDeferActivations = 1;
+    house.nDeferLastActivation = 3600;
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
+
+    auto run = [&](int64_t nActiveNow, bool fRecord) {
+        CUnitsView units(nullptr);
+        SwapOpen(units, hashLock, rec);
+        CChainClock clock;
+        clock.nHeight = (uint32_t)(H - 1);
+        clock.nMonoTime = clock.nActiveTime = nActiveNow;
+        units.Put(ChainClockKey(), clock);
+        if (fRecord) {
+            CClockAt at;
+            at.nActive = at.nMono = REOPEN;
+            units.Put(ClockAtKey(E - 1), at);
+        }
+        UnitsCheckScope scope(&units);
+        NoteSwapProtest pro;
+        pro.nHouseID = 1;
+        pro.hashLock = hashLock;
+        pro.nPrevProtestOpen = house.nProtestOpen;
+        pro.nPrevProtestHeight = house.nProtestHeight;
+        pro.nPrevProtestDemandHeight = house.nProtestDemandHeight;
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_NOTE_VERSION;
+        mtx.nNoteOp = NOTE_OP_SWAP_PROTEST;
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("27b3"), 0)));
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << pro;
+        mtx.vchNotePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+        return CtxReject(mtx, H, 0, house, fnNoCoin);
+    };
+
+    g_fClockRecordMissing = false;
+    BOOST_CHECK_EQUAL(run(REOPEN + PAY - 1, true), "bad-note-swap-protest-early");
+    BOOST_CHECK_EQUAL(run(REOPEN + PAY, true), "");
+    BOOST_CHECK(!g_fClockRecordMissing);
+    BOOST_CHECK_EQUAL(run(REOPEN + PAY, false), "bad-note-swap-protest-clock");
+    BOOST_CHECK(g_fClockRecordMissing);
+    g_fClockRecordMissing = false;
+}
+
+// D-2026-12-18-1: one pre-auth discharge retires many demands. A house can change its state once a block while holders
+// can file any number of demands, so with one demand per discharge a backlog lapses and the next protest makes a solvent
+// house Insolvent. Each entry keeps its own signature (bound to its own demand id), its own payout output and its own
+// floor; its coins are the ones whose custody carries its id and its key.
+namespace {
+struct BatchDemand {
+    CKey key;
+    std::vector<unsigned char> vchKey;
+    uint256 id;
+    std::vector<unsigned char> payout;
+    uint64_t U = 0;
+    uint32_t nDemandH = 0;
+    COutPoint coin;
+    BatchDemand(int i, uint64_t nUnits, uint32_t nDemandHeight) : U(nUnits), nDemandH(nDemandHeight)
+    {
+        key.MakeNewKey(true);
+        const CPubKey pub = key.GetPubKey();
+        vchKey.assign(pub.begin(), pub.end());
+        id = DemandIdFor(uint256S(strprintf("%x", 0xbac0 + i)));
+        payout = ParseHex(strprintf("76a914%s88ac", HexStr(std::vector<unsigned char>(20, (unsigned char)(0x40 + i)))));
+        coin = COutPoint(uint256S(strprintf("%x", 0xbad0 + i)), 0);
+    }
+    uint32_t Tag(bool fProtested = false) const
+    {
+        return NoteDemandTag(nDemandH, NOTE_DEMAND_MODE_PREAUTH) | (fProtested ? NOTE_DEMAND_PROTESTED_BIT : 0);
+    }
+    NoteDischargeEntry Entry(const CKey* pSigner = nullptr) const
+    {
+        NoteDischargeEntry e;
+        e.demandId = id;
+        e.vchHolderPubKey = vchKey;
+        e.vPreAuthUnits.push_back(U);
+        e.vchPayoutScript = payout;
+        BOOST_REQUIRE((pSigner ? *pSigner : key).Sign(NotePreAuthSigHash(1, e.vPreAuthUnits, payout, id), e.vchPreAuthSig));
+        return e;
+    }
+    Coin CoinWith(uint32_t nTag) const
+    {
+        Coin c(CTxOut(NOTE_DUST_VALUE, TestCustody(vchKey, id)), 100, false, false, false, uint256());
+        c.SetNote(1, U, nTag);
+        return c;
+    }
+};
+// A discharge of vEntries (sorted by id here unless fKeepOrder), burning vIn, paying vPay[k] to entry k's script at
+// NoteDischargePayoutVout(k) (vPay in the sorted order).
+CMutableTransaction MakeBatchDischarge(std::vector<NoteDischargeEntry> vEntries, const std::vector<COutPoint>& vIn,
+                                       const std::vector<CAmount>& vPay, bool fKeepOrder = false)
+{
+    if (!fKeepOrder)
+        std::sort(vEntries.begin(), vEntries.end(),
+                  [](const NoteDischargeEntry& x, const NoteDischargeEntry& y) { return x.demandId < y.demandId; });
+    NoteRedeem redeem;
+    redeem.nHouseID = 1;
+    redeem.fPreAuthDischarge = 1;
+    redeem.vDischarge = vEntries;
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_NOTE_VERSION;
+    mtx.nNoteOp = NOTE_OP_REDEEM;
+    for (const COutPoint& o : vIn)
+        mtx.vin.push_back(CTxIn(o));
+    for (size_t k = 0; k < vEntries.size(); k++)
+        mtx.vout.push_back(CTxOut(k < vPay.size() ? vPay[k] : 0,
+                                  CScript(vEntries[k].vchPayoutScript.begin(), vEntries[k].vchPayoutScript.end())));
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << redeem;
+    mtx.vchNotePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+    return mtx;
+}
+std::function<bool(const COutPoint&, Coin&)> ServeCoins(const std::map<COutPoint, Coin>& m)
+{
+    return [m](const COutPoint& o, Coin& coin) {
+        const auto it = m.find(o);
+        if (it == m.end()) return false;
+        coin = it->second;
+        return true;
+    };
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(nt1_1_one_discharge_pays_many_demands_each_at_its_own_floor)
+{
+    const uint32_t W = Params().GetConsensus().nDemandWindow;
+    // Three formal demands: two long lapsed (interest from each one's own lapse), one still inside its window (par).
+    std::vector<BatchDemand> v;
+    v.emplace_back(0, 400000, 10000);
+    v.emplace_back(1, 250000, 12000);
+    const int P = (int)(12000 + W + 5);    // the protest of demand 1
+    const int Hd = P + 1;                  // the discharge
+    v.emplace_back(2, 90000, (uint32_t)(Hd - (int)W / 2));
+    uint64_t nTotal = 0;
+    for (const BatchDemand& d : v) nTotal += d.U;
+
+    // Demand 1 is protested first: the house is Stressed with one open protest.
+    CHouse houseProtested;
+    {
+        CHouse house = MakeOpenHouse(1, P, 2 * nTotal);
+        BOOST_REQUIRE_EQUAL(CtxReject(MakeProtestTx(1, v[1].U, v[1].key, v[1].Tag(true), house, true, v[1].id), P, v[1].U,
+                                      house, ServeCoin(1, v[1].U, v[1].Tag(), TestCustody(v[1].vchKey, v[1].id)),
+                                      &houseProtested), "");
+        BOOST_REQUIRE_EQUAL(houseProtested.nProtestOpen, 1u);
+    }
+    std::map<COutPoint, Coin> mapCoins;
+    for (size_t i = 0; i < v.size(); i++)
+        mapCoins[v[i].coin] = v[i].CoinWith(v[i].Tag(i == 1));
+    const auto fnCoins = ServeCoins(mapCoins);
+    // Each demand's floor: its units plus its interest from its own lapse (none for the one inside its window).
+    auto fnFloor = [&](const BatchDemand& d) {
+        const int nLapse = (int)(d.nDemandH + W);
+        return (CAmount)d.U + (Hd > nLapse ? Interest(d.U, (uint32_t)(Hd - nLapse)) : 0);
+    };
+    // The entries and floors in id order (the payload's order).
+    std::vector<const BatchDemand*> vSorted;
+    for (const BatchDemand& d : v) vSorted.push_back(&d);
+    std::sort(vSorted.begin(), vSorted.end(), [](const BatchDemand* x, const BatchDemand* y) { return x->id < y->id; });
+    std::vector<NoteDischargeEntry> vEntries;
+    std::vector<CAmount> vFloor;
+    for (const BatchDemand* d : vSorted) {
+        vEntries.push_back(d->Entry());
+        vFloor.push_back(fnFloor(*d));
+    }
+    std::vector<COutPoint> vIn;
+    for (const BatchDemand& d : v) vIn.push_back(d.coin);
+
+    // Every floor met, each at its own output: one op retires all three and the protest.
+    {
+        CHouse houseOut; bool fChanged = false;
+        BOOST_CHECK_EQUAL(CtxReject(MakeBatchDischarge(vEntries, vIn, vFloor), Hd, nTotal, houseProtested, fnCoins,
+                                    &houseOut, &fChanged), "");
+        BOOST_CHECK(fChanged);
+        BOOST_CHECK_EQUAL(houseOut.nMintedUnits, houseProtested.nMintedUnits - nTotal);
+        BOOST_CHECK_EQUAL(houseOut.nProtestOpen, 0u);
+    }
+    // One entry a mg short, another far over: no output meets another entry's floor.
+    for (size_t k = 0; k < vFloor.size(); k++) {
+        std::vector<CAmount> vPay = vFloor;
+        vPay[k] -= 1;
+        vPay[(k + 1) % vPay.size()] += 1000000;
+        BOOST_CHECK_EQUAL(CtxReject(MakeBatchDischarge(vEntries, vIn, vPay), Hd, nTotal, houseProtested, fnCoins),
+                          "bad-note-redeem-interest-short");
+    }
+    // Two entries' outputs swapped: each must be at its own position.
+    {
+        CMutableTransaction mtx = MakeBatchDischarge(vEntries, vIn, vFloor);
+        std::swap(mtx.vout[0], mtx.vout[1]);
+        BOOST_CHECK_EQUAL(CtxReject(mtx, Hd, nTotal, houseProtested, fnCoins), "bad-note-redeem-discharge-payout-script");
+    }
+    // A coin whose demand the batch doesn't name: strangers' coins can't ride the batch.
+    {
+        const BatchDemand x(9, 5000, 11000);
+        std::map<COutPoint, Coin> m = mapCoins;
+        m[x.coin] = x.CoinWith(x.Tag());
+        std::vector<COutPoint> vInX = vIn;
+        vInX.push_back(x.coin);
+        BOOST_CHECK_EQUAL(CtxReject(MakeBatchDischarge(vEntries, vInX, vFloor), Hd, nTotal + x.U, houseProtested, ServeCoins(m)),
+                          "bad-note-redeem-discharge-custody");
+    }
+    // A coin carrying a named demand's id but another key's keyid.
+    {
+        std::map<COutPoint, Coin> m = mapCoins;
+        CKey other; other.MakeNewKey(true);
+        const CPubKey pubOther = other.GetPubKey();
+        m[v[0].coin].out.scriptPubKey = TestCustody(std::vector<unsigned char>(pubOther.begin(), pubOther.end()), v[0].id);
+        BOOST_CHECK_EQUAL(CtxReject(MakeBatchDischarge(vEntries, vIn, vFloor), Hd, nTotal, houseProtested, ServeCoins(m)),
+                          "bad-note-redeem-discharge-custody");
+    }
+    // An entry with no coin of its demand.
+    {
+        std::vector<COutPoint> vInLess(vIn.begin(), vIn.end() - 1);
+        BOOST_CHECK_EQUAL(CtxReject(MakeBatchDischarge(vEntries, vInLess, vFloor), Hd, nTotal - v.back().U, houseProtested,
+                                    fnCoins), "bad-note-redeem-discharge-sum");
+    }
+    // One entry's signature by another key.
+    {
+        CKey other; other.MakeNewKey(true);
+        std::vector<NoteDischargeEntry> vBad = vEntries;
+        const BatchDemand* d1 = vSorted[1];
+        vBad[1] = d1->Entry(&other);
+        BOOST_CHECK_EQUAL(CtxReject(MakeBatchDischarge(vBad, vIn, vFloor), Hd, nTotal, houseProtested, fnCoins),
+                          "bad-note-redeem-discharge-sig-invalid");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(nt1_1_batch_discharge_shape)
+{
+    auto shape = [](const CMutableTransaction& mtx) {
+        CValidationState state;
+        return CheckNoteTransactionShape(CTransaction(mtx), state) ? std::string("OK") : state.GetRejectReason();
+    };
+    const BatchDemand a(0, 1000, 10000), b(1, 2000, 10000);
+    std::vector<NoteDischargeEntry> vAB{a.Entry(), b.Entry()};
+    std::sort(vAB.begin(), vAB.end(), [](const NoteDischargeEntry& x, const NoteDischargeEntry& y) { return x.demandId < y.demandId; });
+    const CMutableTransaction good = MakeBatchDischarge(vAB, {a.coin, b.coin}, {1000, 2000}, true);
+    BOOST_CHECK_EQUAL(shape(good), "OK");
+    // Ids strictly ascending: out of order, or the same demand twice, is refused before anything is read.
+    BOOST_CHECK_EQUAL(shape(MakeBatchDischarge({vAB[1], vAB[0]}, {a.coin, b.coin}, {1000, 2000}, true)),
+                      "bad-note-redeem-discharge-order");
+    BOOST_CHECK_EQUAL(shape(MakeBatchDischarge({vAB[0], vAB[0]}, {a.coin, b.coin}, {1000, 2000}, true)),
+                      "bad-note-redeem-discharge-order");
+    // The count: 1 to MAX_NOTE_DISCHARGE_ENTRIES.
+    BOOST_CHECK_EQUAL(shape(MakeBatchDischarge({}, {a.coin}, {1000}, true)), "bad-note-redeem-discharge-count");
+    {
+        std::vector<NoteDischargeEntry> vMany;
+        for (size_t i = 0; i <= MAX_NOTE_DISCHARGE_ENTRIES; i++) {
+            NoteDischargeEntry e = vAB[0];
+            e.demandId = uint256();
+            e.demandId.begin()[0] = (unsigned char)((i + 1) >> 8);   // ascending in byte order (uint256's operator<)
+            e.demandId.begin()[1] = (unsigned char)((i + 1) & 0xff);
+            vMany.push_back(e);
+        }
+        BOOST_CHECK_EQUAL(shape(MakeBatchDischarge(vMany, {a.coin}, {}, true)), "bad-note-redeem-discharge-count");
+        vMany.pop_back();
+        BOOST_CHECK_EQUAL(shape(MakeBatchDischarge(vMany, {a.coin}, {}, true)), "OK");   // 400 fit the payload cap
+    }
+    // One output per entry (plus the brassage output when flagged).
+    {
+        CMutableTransaction m = good;
+        m.vout.pop_back();
+        BOOST_CHECK_EQUAL(shape(m), "bad-note-redeem-vout");
+    }
+    // The top-level holder fields in a discharge are the house's authorisation: both or neither (NT3-2); each entry's
+    // fields bounded.
+    {
+        NoteRedeem r;
+        { CDataStream ss(good.vchNotePayload, SER_NETWORK, PROTOCOL_VERSION); ss >> r; }
+        NoteRedeem r1 = r; r1.vchHolderPubKey = a.vchKey;
+        BOOST_CHECK_EQUAL(shape(C1WithM(good, r1)), "bad-note-redeem-discharge-house-auth");
+        NoteRedeem r2 = r; r2.vDischarge[1].vPreAuthUnits.assign(MAX_NOTE_OUTPUTS + 1, 1);
+        BOOST_CHECK_EQUAL(shape(C1WithM(good, r2)), "bad-note-redeem-discharge-units");
+        NoteRedeem r3 = r; r3.vDischarge[1].vchPreAuthSig.clear();
+        BOOST_CHECK_EQUAL(shape(C1WithM(good, r3)), "bad-note-redeem-discharge-sig");
+        NoteRedeem r4 = r; r4.vDischarge[0].vchHolderPubKey = {0x02};
+        BOOST_CHECK_EQUAL(shape(C1WithM(good, r4)), "bad-note-redeem-auth");
+        // A plain redeem carries no entries.
+        NoteRedeem r5 = r; r5.fPreAuthDischarge = 0; r5.vchHolderPubKey = a.vchKey; r5.vchHolderSig.assign(70, 0x30);
+        BOOST_CHECK_EQUAL(shape(C1WithM(good, r5)), "bad-note-redeem-discharge-unexpected");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(nt1_1_batch_discharge_input_layer)
+{
+    // tx_verify pins each burned coin to the entry its custody id names, by that entry's key, holds the demand tag
+    // uniform per entry (not across the batch), and wants every entry to burn a coin.
+    const BatchDemand a(0, 1000, 10000), b(1, 2000, 11000);
+    auto inputs = [&](const CMutableTransaction& mtxIn, const std::map<COutPoint, Coin>& m) {
+        CMutableTransaction mtx = mtxIn;
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("fee0"), 0)));
+        CCoinsView base; CCoinsViewCache cache(&base);
+        for (const auto& kv : m) cache.AddCoin(kv.first, Coin(kv.second), false);
+        cache.AddCoin(COutPoint(uint256S("fee0"), 0),
+                      Coin(CTxOut(10 * COIN, NoteScriptForPubKey(a.vchKey)), 60, false, false, false, uint256()), false);
+        CValidationState state; CAmount fee = 0;
+        return Consensus::CheckTxInputs(CTransaction(mtx), state, cache, 20000, fee) ? std::string("OK") : state.GetRejectReason();
+    };
+    const std::vector<NoteDischargeEntry> vAB{a.Entry(), b.Entry()};
+    std::map<COutPoint, Coin> m{{a.coin, a.CoinWith(a.Tag())}, {b.coin, b.CoinWith(b.Tag())}};
+    // Two demands with different tags in one batch: fine.
+    BOOST_CHECK_EQUAL(inputs(MakeBatchDischarge(vAB, {a.coin, b.coin}, {1000, 2000}), m), "OK");
+    // A second coin of demand a carrying another tag: mixed within that entry.
+    {
+        std::map<COutPoint, Coin> m2 = m;
+        const COutPoint a2(uint256S("bae0"), 0);
+        Coin c = a.CoinWith(NoteDemandTag(10001, NOTE_DEMAND_MODE_PREAUTH));
+        m2[a2] = c;
+        BOOST_CHECK_EQUAL(inputs(MakeBatchDischarge(vAB, {a.coin, b.coin, a2}, {1000, 2000}), m2), "bad-note-inputs-mixed-demand");
+    }
+    // A coin of a named demand id on another key's custody.
+    {
+        std::map<COutPoint, Coin> m2 = m;
+        m2[b.coin].out.scriptPubKey = TestCustody(a.vchKey, b.id);
+        BOOST_CHECK_EQUAL(inputs(MakeBatchDischarge(vAB, {a.coin, b.coin}, {1000, 2000}), m2), "bad-note-input-not-holder");
+    }
+    // A coin of a demand the batch doesn't name.
+    {
+        const BatchDemand x(9, 500, 10000);
+        std::map<COutPoint, Coin> m2 = m;
+        m2[x.coin] = x.CoinWith(x.Tag());
+        BOOST_CHECK_EQUAL(inputs(MakeBatchDischarge(vAB, {a.coin, b.coin, x.coin}, {1000, 2000}), m2),
+                          "bad-note-redeem-discharge-custody");
+    }
+    // An entry that burns nothing.
+    BOOST_CHECK_EQUAL(inputs(MakeBatchDischarge(vAB, {a.coin}, {1000, 2000}), m), "bad-note-redeem-discharge-entry-unused");
+    // A plain (not pre-auth) coin in a discharge.
+    {
+        std::map<COutPoint, Coin> m2 = m;
+        Coin c = m2[b.coin];
+        c.SetNote(1, b.U, 11000);
+        m2[b.coin] = c;
+        BOOST_CHECK_EQUAL(inputs(MakeBatchDischarge(vAB, {a.coin, b.coin}, {1000, 2000}), m2),
+                          "bad-note-redeem-discharge-not-preauth");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(nt1_1_a_full_batch_fits_one_standard_transaction)
+{
+    // MAX_NOTE_DISCHARGE_ENTRIES is sized so a house's batch of typical demands (one coin each, a P2PKH payout) fits
+    // one standard transaction: one funding input and a change output beside them. A demand burning many coins or
+    // paying a P2WSH weighs more per entry, and the wallet takes fewer (the weight check in DischargeDemands).
+    auto fnWeight = [](size_t nEntries, size_t nCoinsPerEntry, size_t nScript) {
+        NoteRedeem r;
+        r.nHouseID = 1;
+        r.fPreAuthDischarge = 1;
+        CMutableTransaction m;
+        m.nVersion = TRANSACTION_NOTE_VERSION;
+        m.nNoteOp = NOTE_OP_REDEEM;
+        for (size_t i = 0; i < nEntries; i++) {
+            NoteDischargeEntry e;
+            e.demandId = GetRandHash();
+            e.vchHolderPubKey.assign(33, 0x02);
+            e.vPreAuthUnits.assign(nCoinsPerEntry, 1000000);
+            e.vchPayoutScript.assign(nScript, 0x51);
+            e.vchPreAuthSig.assign(72, 0x30);
+            r.vDischarge.push_back(e);
+            for (size_t c = 0; c < nCoinsPerEntry; c++)
+                m.vin.push_back(CTxIn(COutPoint(GetRandHash(), 0)));   // a custody coin: empty scriptSig
+            m.vout.push_back(CTxOut(1000000, CScript(e.vchPayoutScript.begin(), e.vchPayoutScript.end())));
+        }
+        CTxIn fund(COutPoint(GetRandHash(), 1));
+        fund.scriptSig = CScript() << std::vector<unsigned char>(72, 0x30) << std::vector<unsigned char>(33, 0x02);
+        m.vin.push_back(fund);
+        m.vout.push_back(CTxOut(COIN, CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 0) << OP_EQUALVERIFY
+                                                 << OP_CHECKSIG));
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << r;
+        m.vchNotePayload.assign(ss.begin(), ss.end());
+        return GetTransactionWeight(CTransaction(m));
+    };
+    const int64_t nFull = fnWeight(MAX_NOTE_DISCHARGE_ENTRIES, 1, 25);
+    BOOST_TEST_MESSAGE(strprintf("NT1-1 weights: %u typical entries %d WU (%d WU/entry); a 100-coin P2WSH entry %d WU",
+                                 MAX_NOTE_DISCHARGE_ENTRIES, nFull, (nFull - fnWeight(1, 1, 25)) / (MAX_NOTE_DISCHARGE_ENTRIES - 1),
+                                 fnWeight(2, 100, 34) - fnWeight(1, 100, 34)));
+    BOOST_CHECK_LE(nFull, (int64_t)MAX_STANDARD_TX_WEIGHT);
+    // The cap isn't loose either: half again as many would not fit.
+    BOOST_CHECK_GT(fnWeight(MAX_NOTE_DISCHARGE_ENTRIES * 3 / 2, 1, 25), (int64_t)MAX_STANDARD_TX_WEIGHT);
+}
+
+// NT2-4 (notes pass 2 #4; fixed 12-18): a discharge's entry keys are bytes only at shape. CheckTransaction runs
+// the shape check on up to MAX_NOTE_DISCHARGE_ENTRIES keys before any input, fee or signature is checked, so parsing each
+// point there is free work for any peer (S1X-36's rule: IsNotePubKeyShape). The point is still parsed where the entry is
+// paid for: the contextual check verifies each entry's signature against its key, so an off-curve key is refused there.
+// Fails before the fix: note.cpp's entry loop runs IsFullyValid and refuses the off-curve key at shape.
+BOOST_AUTO_TEST_CASE(nt2_4_discharge_entry_keys_are_bytes_only_at_shape)
+{
+    // 0x02 || x with x = 5: 5^3 + 7 is not a square mod p, so no point has this x. Well-formed bytes, not a key.
+    std::vector<unsigned char> vchOffCurve(CPubKey::COMPRESSED_PUBLIC_KEY_SIZE, 0);
+    vchOffCurve[0] = 0x02;
+    vchOffCurve.back() = 0x05;
+    BOOST_REQUIRE(!CPubKey(vchOffCurve).IsFullyValid());
+
+    auto shape = [](const CMutableTransaction& mtx) {
+        CValidationState state;
+        return CheckNoteTransactionShape(CTransaction(mtx), state) ? std::string("OK") : state.GetRejectReason();
+    };
+    const uint32_t W = Params().GetConsensus().nDemandWindow;
+    const BatchDemand a(0, 400000, 10000), b(1, 250000, 12000);   // two lapsed demands; b's protest opened the episode
+    const int P = (int)(12000 + W + 5);
+    const int Hd = P + 1;
+    CHouse houseProtested;
+    {
+        CHouse house = MakeOpenHouse(1, P, 2 * (a.U + b.U));
+        BOOST_REQUIRE_EQUAL(CtxReject(MakeProtestTx(1, b.U, b.key, b.Tag(true), house, true, b.id), P, b.U, house,
+                                      ServeCoin(1, b.U, b.Tag(), TestCustody(b.vchKey, b.id)), &houseProtested), "");
+    }
+    auto fnFloor = [&](const BatchDemand& d) {
+        const int nLapse = (int)(d.nDemandH + W);
+        return (CAmount)d.U + (Hd > nLapse ? Interest(d.U, (uint32_t)(Hd - nLapse)) : 0);
+    };
+    std::vector<NoteDischargeEntry> vEntries{a.Entry(), b.Entry()};
+    std::vector<CAmount> vFloor{fnFloor(a), fnFloor(b)};
+    if (b.id < a.id) std::swap(vFloor[0], vFloor[1]);   // MakeBatchDischarge sorts the entries by id
+    const size_t kA = (a.id < b.id) ? 0 : 1;             // a's position after the sort
+    std::map<COutPoint, Coin> mapCoins;
+    mapCoins[a.coin] = a.CoinWith(a.Tag());
+    mapCoins[b.coin] = b.CoinWith(b.Tag(true));
+    const CMutableTransaction good = MakeBatchDischarge(vEntries, {a.coin, b.coin}, vFloor);
+    BOOST_REQUIRE_EQUAL(shape(good), "OK");
+    BOOST_REQUIRE_EQUAL(CtxReject(good, Hd, a.U + b.U, houseProtested, ServeCoins(mapCoins)), "");
+
+    // a's entry names the off-curve bytes; a's coin is in custody of the same bytes, so the entry reaches its signature.
+    std::vector<NoteDischargeEntry> vBad = vEntries;
+    vBad[0].vchHolderPubKey = vchOffCurve;   // vEntries[0] is a's entry (unsorted)
+    const CMutableTransaction bad = MakeBatchDischarge(vBad, {a.coin, b.coin}, vFloor);
+    BOOST_REQUIRE(bad.vout.size() == 2 && kA < 2);
+
+    // Shape: bytes only.
+    BOOST_CHECK_EQUAL(shape(bad), "OK");
+    // Still refused at shape: not 33 bytes, or not a compressed prefix.
+    {
+        std::vector<NoteDischargeEntry> v = vEntries;
+        v[0].vchHolderPubKey.resize(CPubKey::COMPRESSED_PUBLIC_KEY_SIZE - 1);
+        BOOST_CHECK_EQUAL(shape(MakeBatchDischarge(v, {a.coin, b.coin}, vFloor)), "bad-note-redeem-auth");
+        v = vEntries;
+        v[0].vchHolderPubKey[0] = 0x04;
+        BOOST_CHECK_EQUAL(shape(MakeBatchDischarge(v, {a.coin, b.coin}, vFloor)), "bad-note-redeem-auth");
+    }
+    // Contextual: refused at the entry's signature, the check that parses the point.
+    {
+        std::map<COutPoint, Coin> m = mapCoins;
+        m[a.coin].out.scriptPubKey = TestCustody(vchOffCurve, a.id);
+        BOOST_CHECK_EQUAL(CtxReject(bad, Hd, a.U + b.U, houseProtested, ServeCoins(m)),
+                          "bad-note-redeem-discharge-sig-invalid");
+    }
+}
+
+// NT2-6 (notes pass 2 #6; security: Low, fixed with NT2-4 at security's suggestion): a plain DEMAND's holder signature
+// is checked before the members-only rule, which reads one house-member record per output; MINT, TRANSFER and SWAP
+// already check the signature first. A demand with a bad signature is refused at the signature, before any member read.
+// Fails before the fix: the members-only check runs first and refuses bad-house-not-member.
+BOOST_AUTO_TEST_CASE(nt2_6_plain_demand_checks_the_signature_before_member_reads)
+{
+    const int H = 5000;
+    const uint64_t U = 1000000;
+    CKey key; key.MakeNewKey(true);
+    CKey other; other.MakeNewKey(true);
+    const CScript scriptOwn = GetScriptForDestination(key.GetPubKey().GetID());
+    const CScript scriptOther = GetScriptForDestination(other.GetPubKey().GetID());
+    CHouse house = MakeOpenHouse(1, H, 2 * U);
+    house.nDeferInvokedHeight = (uint32_t)H - 10;
+    house.nFlags = HOUSE_FLAG_MEMBERS_ONLY;
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_DEFERRED);
+    // The holder's signature, spoiled inside r (the DER shape and low S are kept, so only the verify fails).
+    auto spoil = [](const CMutableTransaction& mtx) {
+        NoteDemand d;
+        { CDataStream ss(mtx.vchNotePayload, SER_NETWORK, PROTOCOL_VERSION); ss >> d; }
+        BOOST_REQUIRE(d.vchHolderSig.size() > 12);
+        d.vchHolderSig[10] ^= 0x01;
+        CMutableTransaction m = mtx;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << d;
+        m.vchNotePayload.assign(ss.begin(), ss.end());
+        return m;
+    };
+    // Controls: signed, own key passes and another key is refused by the members-only rule; spoiled, own key is
+    // refused at the signature.
+    BOOST_REQUIRE_EQUAL(CtxReject(MakePlainDemandTo(1, U, key, scriptOwn), H, U, house, fnNoCoin), "");
+    BOOST_REQUIRE_EQUAL(CtxReject(MakePlainDemandTo(1, U, key, scriptOther), H, U, house, fnNoCoin), "bad-house-not-member");
+    BOOST_REQUIRE_EQUAL(CtxReject(spoil(MakePlainDemandTo(1, U, key, scriptOwn)), H, U, house, fnNoCoin), "bad-note-demand-sig");
+    // Spoiled and paying a non-member: the signature first.
+    BOOST_CHECK_EQUAL(CtxReject(spoil(MakePlainDemandTo(1, U, key, scriptOther)), H, U, house, fnNoCoin), "bad-note-demand-sig");
+}
+
+
+// NT2-4 (testing's suggestion 12-18): a full batch, MAX_NOTE_DISCHARGE_ENTRIES entries each naming an off-curve key, passes
+// CheckTransaction, so no step of the context-free checks parses an entry key (the contextual signature check does, per
+// entry: nt2_4_discharge_entry_keys_are_bytes_only_at_shape). Prints the median time; before the fix the 400 parses cost
+// ~2.8 ms (S1X-36's ~7 us a parse).
+BOOST_AUTO_TEST_CASE(nt2_4_full_batch_of_off_curve_keys_passes_checktransaction)
+{
+    std::vector<unsigned char> vchOffCurve(CPubKey::COMPRESSED_PUBLIC_KEY_SIZE, 0);   // 0x02 || 5: no point has x = 5
+    vchOffCurve[0] = 0x02;
+    vchOffCurve.back() = 0x05;
+    BOOST_REQUIRE(!CPubKey(vchOffCurve).IsFullyValid());
+    const CScript payout = GetScriptForDestination(CKeyID(uint160(std::vector<unsigned char>(20, 0x11))));
+    std::vector<NoteDischargeEntry> vEntries;
+    for (size_t i = 0; i < MAX_NOTE_DISCHARGE_ENTRIES; i++) {
+        NoteDischargeEntry e;
+        e.demandId = uint256S("01");
+        e.demandId.begin()[0] = (unsigned char)(i >> 8);   // the leading bytes, big-endian: ascending as blobs compare
+        e.demandId.begin()[1] = (unsigned char)(i & 0xff);
+        e.vchHolderPubKey = vchOffCurve;
+        e.vPreAuthUnits = {1000};
+        e.vchPayoutScript.assign(payout.begin(), payout.end());
+        e.vchPreAuthSig.assign(71, 0x30);
+        vEntries.push_back(e);
+    }
+    const CTransaction tx(MakeBatchDischarge(vEntries, {COutPoint(uint256S("ab01"), 0)},
+                                             std::vector<CAmount>(MAX_NOTE_DISCHARGE_ENTRIES, 1000), true));
+    std::vector<int64_t> vT;
+    std::string strReason;
+    for (int i = 0; i < 9; i++) {
+        CValidationState state;
+        const int64_t t0 = GetTimeMicros();
+        const bool fOk = CheckTransaction(tx, state);
+        vT.push_back(GetTimeMicros() - t0);
+        strReason = fOk ? "passes" : state.GetRejectReason();
+    }
+    std::sort(vT.begin(), vT.end());
+    BOOST_TEST_MESSAGE(strprintf("NT2-4 note discharge: CheckTransaction on %u off-curve entry keys (%u bytes, %s): median %d us",
+                                 (unsigned)MAX_NOTE_DISCHARGE_ENTRIES,
+                                 (unsigned)::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION), strReason, vT[vT.size() / 2]));
+    BOOST_CHECK_EQUAL(strReason, "passes");
+}
+
+// ===========================================================================
+// testing (2026-12-19), NT3-1 (notes max pass 3 #1; security 12-19: Medium, docs/security/reviews/2026-12-19-notes-run3-
+// ratings.md). A burn of PROTESTED coins lowers nProtestOpen in BOTH redeem modes, and at zero ends the episode
+// (validation_note.cpp:698-701, HouseDischargeMaybeEndsEpisode). The holder pays for a plain REDEEM itself, and anyone
+// may build a pre-auth discharge. So a holder with one lapsed formal demand of two coins protests one coin (a fresh
+// episode, the 7-day cure), pays that coin itself (the episode ends), then protests the other coin: a fresh episode inside
+// HOUSE_CURE_SPACING_BLOCKS of that end arms no-cure (house.cpp:575-590), and the house is Insolvent the next block.
+// One lapse costs the house its cure, against D-2026-11-07-2 ("is protested, has 7 days to cure").
+// The case FAILS on master b352b3ac (nNoCureHeight = h3 + 1, Insolvent at h3 + 1); the house must stay Stressed with no
+// no-cure height, in both forms of the self-payment (the holder's plain REDEEM, the holder's own pre-auth discharge).
+// The two guards pass on master and must still pass after the fix (security's two cases): a house that pays only the
+// protested coins and lets another lapsed demand wait past the first protest's cure window is Insolvent at that protest;
+// a claim that lapsed AFTER the episode's end still arms no-cure.
+// The swap form (SWAP_PROTEST, a self-paid SWAP_PAY, SWAP_PROTEST) is the same mechanism; freebankd's fix tests add it.
+// ===========================================================================
+namespace {
+struct Nt31Demand {
+    CKey key;
+    std::vector<unsigned char> vchKey;
+    uint256 id;
+    std::vector<unsigned char> payout;
+    uint64_t nCoin = 0;        // units per custody coin; the demand's vector is {nCoin, nCoin}
+    uint32_t nDemandH = 0;
+    Nt31Demand(int i, uint64_t nCoinUnits, uint32_t nDemandHeight) : nCoin(nCoinUnits), nDemandH(nDemandHeight)
+    {
+        key.MakeNewKey(true);
+        const CPubKey pub = key.GetPubKey();
+        vchKey.assign(pub.begin(), pub.end());
+        id = DemandIdFor(uint256S(strprintf("%x", 0x31d0 + i)));
+        payout = ParseHex(strprintf("76a914%s88ac", HexStr(std::vector<unsigned char>(20, (unsigned char)(0x70 + i)))));
+    }
+    uint32_t Lapse() const { return nDemandH + Params().GetConsensus().nDemandWindow; }
+    uint32_t Tag(bool fProtested = false) const
+    {
+        return NoteDemandTag(nDemandH, NOTE_DEMAND_MODE_PREAUTH) | (fProtested ? NOTE_DEMAND_PROTESTED_BIT : 0);
+    }
+    CScript Custody() const { return TestCustody(vchKey, id); }
+    std::function<bool(const COutPoint&, Coin&)> Coin_(bool fProtested) const { return ServeCoin(1, nCoin, Tag(fProtested), Custody()); }
+    /** The PROTEST of one of the demand's coins (a subset protest: tx_verify.cpp:799-811). */
+    CMutableTransaction Protest(const CHouse& priors) const { return MakeProtestTx(1, nCoin, key, Tag(true), priors, true, id); }
+    /** The floor for one coin paid at nHeight: its units plus its interest from the lapse (no spread: fully reserved). */
+    CAmount Floor(int nHeight) const
+    {
+        return (CAmount)nCoin + ((uint32_t)nHeight > Lapse() ? Interest(nCoin, (uint32_t)nHeight - Lapse()) : 0);
+    }
+    /** The holder pays one protested coin itself: its own pre-auth discharge (the standing signature over the full
+     *  vector, burning one coin: a discharge burns AT MOST each vector's sum, validation_note.cpp:514-518), or its own
+     *  plain REDEEM paying its own script. Either way the payout is the holder's own money. */
+    CMutableTransaction SelfPayOne(bool fDischarge, int nHeight, const CHouse& house) const
+    {
+        if (!fDischarge)
+            return MakePlainRedeemSpreadTx(1, nCoin, key, Floor(nHeight), 0, house.houseID);
+        NoteDischargeEntry e;
+        e.demandId = id;
+        e.vchHolderPubKey = vchKey;
+        e.vPreAuthUnits = {nCoin, nCoin};
+        e.vchPayoutScript = payout;
+        BOOST_REQUIRE(key.Sign(NotePreAuthSigHash(1, e.vPreAuthUnits, payout, id), e.vchPreAuthSig));
+        return MakeBatchDischarge({e}, {COutPoint(uint256S("31c1"), 0)}, {Floor(nHeight)});
+    }
+};
+
+/** Steps 1-2: the PROTEST of one coin at h1 (a fresh episode at a house with none before), then the holder's own payment
+ *  of that coin at h1 + 1. Returns the house after the payment (nProtestOpen 0). */
+CHouse Nt31ProtestThenSelfPay(const Nt31Demand& d, bool fDischarge, int h1, CHouse* pHouseAfterProtest = nullptr)
+{
+    const CHouse house0 = MakeOpenHouse(1, h1, 100 * d.nCoin);
+    BOOST_REQUIRE_EQUAL(house0.nEpisodeEndHeight, 0u);
+    CHouse houseA, houseB;
+    BOOST_REQUIRE_EQUAL(CtxReject(d.Protest(house0), h1, d.nCoin, house0, d.Coin_(false), &houseA), "");
+    BOOST_REQUIRE_EQUAL(houseA.nProtestOpen, 1u);
+    BOOST_REQUIRE_EQUAL(houseA.nNoCureHeight, 0u);
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(houseA, h1 + 1), HOUSE_STATUS_STRESSED);
+    BOOST_REQUIRE_EQUAL(CtxReject(d.SelfPayOne(fDischarge, h1 + 1, houseA), h1 + 1, d.nCoin, houseA, d.Coin_(true), &houseB), "");
+    BOOST_REQUIRE_EQUAL(houseB.nProtestOpen, 0u);
+    if (pHouseAfterProtest) *pHouseAfterProtest = houseA;
+    return houseB;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(nt3_1_a_holder_paying_its_own_protested_coin_keeps_the_house_its_cure)
+{
+    for (const bool fDischarge : {false, true}) {
+        const std::string strForm = fDischarge ? "its own pre-auth discharge" : "its own plain REDEEM";
+        const Nt31Demand d(fDischarge ? 1 : 0, 1000, 10000);
+        const int h1 = (int)d.Lapse() + 5, h3 = h1 + 2;
+        const CHouse houseB = Nt31ProtestThenSelfPay(d, fDischarge, h1);
+        // Step 3: the holder protests the demand's other coin, which lapsed with the first (before the episode's end).
+        CHouse houseC;
+        BOOST_REQUIRE_EQUAL(CtxReject(d.Protest(houseB), h3, d.nCoin, houseB, d.Coin_(false), &houseC), "");
+        BOOST_CHECK_MESSAGE(houseC.nNoCureHeight == 0,
+                            "NT3-1 (" + strForm + "): the holder's second protest armed no-cure at " +
+                            std::to_string(houseC.nNoCureHeight) + " after it paid its own protested coin");
+        const char ch = HouseEffectiveStatus(houseC, h3 + 1);
+        BOOST_CHECK_MESSAGE(ch == HOUSE_STATUS_STRESSED,
+                            std::string("NT3-1 (") + strForm + "): the house is '" + ch + "' the block after the holder's "
+                            "second protest; one lapse must leave it Stressed, with its cure");
+        // freebankd (security 12-19): unpaid, it is insolvent at the cure's end, after the protests, never before
+        const int hEnd = h1 + (int)HOUSE_STRESSED_WINDOW;
+        BOOST_CHECK_EQUAL(HouseInsolventSince(houseC, hEnd + 1), (uint32_t)hEnd);
+        BOOST_CHECK_GT(hEnd, h3);
+    }
+}
+
+// Guard (security): the house pays only the protested coin and leaves another demand unpaid that lapsed before the
+// episode's end; that demand is protested after the first protest's cure window has run. Insolvent at once, before and
+// after the fix (master: no-cure; the fix: the earlier episode's cure has run out).
+BOOST_AUTO_TEST_CASE(nt3_1_guard_another_lapsed_demand_protested_after_the_cure_window_is_insolvent)
+{
+    const Nt31Demand d(2, 1000, 10000), f(3, 1000, 10100);
+    const int h1 = (int)f.Lapse() + 5;                       // both lapsed before the first protest
+    const CHouse houseB = Nt31ProtestThenSelfPay(d, true, h1);
+    const int hF = h1 + (int)HOUSE_STRESSED_WINDOW + 1;      // past the first protest's cure window
+    CHouse houseF;
+    BOOST_REQUIRE_EQUAL(CtxReject(f.Protest(houseB), hF, f.nCoin, houseB, f.Coin_(false), &houseF), "");
+    BOOST_CHECK_EQUAL(HouseEffectiveStatus(houseF, hF + 1), HOUSE_STATUS_INSOLVENT);
+    // freebankd (security 12-19): dated from the protest's next block, not back to the first protest's cure
+    BOOST_CHECK_EQUAL(houseF.nNoCureHeight, (uint32_t)hF + 1);
+    BOOST_CHECK_EQUAL(HouseInsolventSince(houseF, hF + 1), (uint32_t)hF + 1);
+}
+
+// Guard (security): a claim that lapsed AFTER the episode's end still arms no-cure, before and after the fix.
+BOOST_AUTO_TEST_CASE(nt3_1_guard_a_claim_lapsed_after_the_episode_end_arms_no_cure)
+{
+    const Nt31Demand d(4, 1000, 10000);
+    const int h1 = (int)d.Lapse() + 5, h2 = h1 + 1;
+    const CHouse houseB = Nt31ProtestThenSelfPay(d, true, h1);
+    const Nt31Demand g(5, 1000, (uint32_t)(h2 + 1));          // filed after the end; lapses W later
+    const int hG = (int)g.Lapse() + 1;
+    BOOST_REQUIRE_LT(hG - h2, (int)HOUSE_CURE_SPACING_BLOCKS);
+    CHouse houseG;
+    BOOST_REQUIRE_EQUAL(CtxReject(g.Protest(houseB), hG, g.nCoin, houseB, g.Coin_(false), &houseG), "");
+    BOOST_CHECK_EQUAL(houseG.nNoCureHeight, (uint32_t)hG + 1);
+    BOOST_CHECK_EQUAL(HouseEffectiveStatus(houseG, hG + 1), HOUSE_STATUS_INSOLVENT);
+}
+
+// freebankd (2026-12-19), the continuation's bound (testing's question, security's change 12-19): a claim owed in the
+// last episode continues it only while that episode's cure still runs at the protest's block, so the insolvency it may
+// lead to dates from a later block (D-2026-11-27-2 (3)). One block before the cure's end it continues (insolvent at the
+// cure's end, the next block). At the cure's end it takes the fresh-episode rule: inside the spacing no cure, insolvent
+// from the next block, dated there; past the spacing a fresh episode with its own cure, as before the fix.
+BOOST_AUTO_TEST_CASE(nt3_1_a_claim_owed_in_the_last_episode_continues_it_only_while_its_cure_runs)
+{
+    const Nt31Demand d(7, 1000, 10000);
+    const int h1 = (int)d.Lapse() + 5, h2 = h1 + 1;
+    const CHouse houseB = Nt31ProtestThenSelfPay(d, true, h1);
+    BOOST_REQUIRE_EQUAL(houseB.nEpisodeEndHeight, (uint32_t)h2);
+    const int hEnd = h1 + (int)HOUSE_STRESSED_WINDOW;   // the first cure ends (the unit tests' clock is the height)
+
+    CHouse houseIn;
+    BOOST_REQUIRE_EQUAL(CtxReject(d.Protest(houseB), hEnd - 1, d.nCoin, houseB, d.Coin_(false), &houseIn), "");
+    BOOST_CHECK_EQUAL(houseIn.nNoCureHeight, 0u);
+    BOOST_CHECK_EQUAL(houseIn.nProtestHeight, (uint32_t)h1);
+    BOOST_CHECK_EQUAL(HouseEffectiveStatus(houseIn, hEnd - 1), HOUSE_STATUS_STRESSED);
+    BOOST_CHECK_EQUAL(HouseInsolventSince(houseIn, hEnd), (uint32_t)hEnd);   // the protest's next block
+
+    CHouse houseRun;
+    BOOST_REQUIRE_EQUAL(CtxReject(d.Protest(houseB), hEnd, d.nCoin, houseB, d.Coin_(false), &houseRun), "");
+    BOOST_CHECK_EQUAL(houseRun.nNoCureHeight, (uint32_t)hEnd + 1);
+    BOOST_CHECK_EQUAL(houseRun.nProtestHeight, (uint32_t)hEnd);
+    BOOST_CHECK_EQUAL(HouseEffectiveStatus(houseRun, hEnd), HOUSE_STATUS_STRESSED);
+    BOOST_CHECK_EQUAL(HouseInsolventSince(houseRun, hEnd + 1), (uint32_t)hEnd + 1);
+
+    const int hFar = h2 + (int)HOUSE_CURE_SPACING_BLOCKS;
+    CHouse houseFar;
+    BOOST_REQUIRE_EQUAL(CtxReject(d.Protest(houseB), hFar, d.nCoin, houseB, d.Coin_(false), &houseFar), "");
+    BOOST_CHECK_EQUAL(houseFar.nNoCureHeight, 0u);
+    BOOST_CHECK_EQUAL(houseFar.nProtestHeight, (uint32_t)hFar);
+    BOOST_CHECK_EQUAL(HouseEffectiveStatus(houseFar, hFar + 1), HOUSE_STATUS_STRESSED);
+}
+
+// freebankd (2026-12-19), NT3-1's swap form (testing's ask; security: "the swap form the same"). A holder with two swaps
+// a day past their deadlines protests one (a fresh episode, the cure), pays it itself with a SWAP_PAY (anyone may fund
+// one; the last protest paid ends the episode), then protests the other. Its day to pay ran out by the episode's end, so
+// the protest continues that episode: no no-cure, Stressed, the cure still from the first protest. A swap whose day ran
+// out after the end still arms no-cure, and a missing clock record for the end's block refuses (fail closed). Each step
+// sees the chain clock and the ClockAt records at 600 s a block. Past the cure spacing a fresh episode has its cure.
+BOOST_AUTO_TEST_CASE(nt3_1_swap_form_a_self_paid_swap_keeps_the_house_its_cure)
+{
+    const uint64_t U = 1000000;
+    const int64_t DEADLINE = 4000 * 600;
+    const int64_t PAY = (int64_t)Params().GetConsensus().GramAt(4000).nSwapPayWindowSecs;
+    const int h1 = (int)((DEADLINE + PAY) / 600) + 5, h2 = h1 + 1, h3 = h1 + 2;
+    const std::vector<unsigned char> vchP2PKH = ParseHex("76a914aabbccddeeff0011223344556677889900aabbcc88ac");
+    const uint256 lockA = uint256S("31a1"), lockB = uint256S("31a2"), lockC = uint256S("31a3");
+    CSwapRecord recA;
+    recA.nHouseID = 1;
+    recA.nUnits = U;
+    recA.nBid0 = 1000;
+    recA.nDemandHeight = 3500;
+    recA.nDeadlineActive = DEADLINE;
+    recA.vchPayoutScript = vchP2PKH;
+    CSwapRecord recC = recA;
+    recC.nDeadlineActive = (int64_t)(h3 - 1) * 600 - PAY;   // its day runs out on h3's clock: after the end (h2)
+
+    auto run = [&](const CMutableTransaction& mtx, int nHeight, const CHouse& house, bool fAProtested, CHouse* pOut,
+                   int nNoRecord = -1) {
+        CUnitsView units(nullptr);
+        SwapOpen(units, lockA, recA);
+        SwapOpen(units, lockB, recA);
+        SwapOpen(units, lockC, recC);
+        if (fAProtested)
+            SwapMarkProtested(units, lockA);
+        CChainClock clock;
+        clock.nHeight = (uint32_t)(nHeight - 1);
+        clock.nMonoTime = clock.nActiveTime = (int64_t)(nHeight - 1) * 600;
+        units.Put(ChainClockKey(), clock);
+        for (int h = h1 - 3; h < nHeight; h++) {
+            if (h == nNoRecord)
+                continue;
+            CClockAt at;
+            at.nActive = at.nMono = (int64_t)h * 600;
+            units.Put(ClockAtKey((uint32_t)h), at);
+        }
+        UnitsCheckScope scope(&units);
+        return CtxReject(mtx, nHeight, 0, house, fnNoCoin, pOut);
+    };
+    auto protestTx = [&](const uint256& hashLock, const CHouse& priors) {
+        NoteSwapProtest pro;
+        pro.nHouseID = 1;
+        pro.hashLock = hashLock;
+        pro.nPrevProtestOpen = priors.nProtestOpen;
+        pro.nPrevProtestHeight = priors.nProtestHeight;
+        pro.nPrevProtestDemandHeight = priors.nProtestDemandHeight;
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_NOTE_VERSION;
+        mtx.nNoteOp = NOTE_OP_SWAP_PROTEST;
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("31a4"), 0)));
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << pro;
+        mtx.vchNotePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+        return mtx;
+    };
+    NoteSwapPay pay;
+    pay.nHouseID = 1;
+    pay.hashLock = lockA;
+    pay.nRateNamed = 0;   // the unit tests' rate override names the bid
+    pay.fWasProtested = 1;
+    CMutableTransaction payTx;
+    payTx.nVersion = TRANSACTION_NOTE_VERSION;
+    payTx.nNoteOp = NOTE_OP_SWAP_PAY;
+    payTx.vin.push_back(CTxIn(COutPoint(uint256S("31a5"), 0)));   // the holder's own coin
+    payTx.vout.push_back(CTxOut(100 * COIN, CScript(vchP2PKH.begin(), vchP2PKH.end())));
+    { CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << pay; payTx.vchNotePayload.assign(ss.begin(), ss.end()); }
+
+    const CHouse house0 = MakeOpenHouse(1, h1, 2 * U);
+    CHouse houseA, houseB, houseC;
+    BOOST_REQUIRE_EQUAL(run(protestTx(lockA, house0), h1, house0, false, &houseA), "");
+    BOOST_REQUIRE_EQUAL(houseA.nProtestOpen, 1u);
+    BOOST_REQUIRE_EQUAL(houseA.nNoCureHeight, 0u);
+    BOOST_REQUIRE_EQUAL(run(payTx, h2, houseA, true, &houseB), "");
+    BOOST_REQUIRE_EQUAL(houseB.nProtestOpen, 0u);
+    BOOST_REQUIRE_EQUAL(houseB.nEpisodeEndHeight, (uint32_t)h2);
+
+    g_fClockRecordMissing = false;
+    BOOST_REQUIRE_EQUAL(run(protestTx(lockB, houseB), h3, houseB, false, &houseC), "");
+    BOOST_CHECK_MESSAGE(houseC.nNoCureHeight == 0, "NT3-1 (swap): the second protest armed no-cure after the holder paid "
+                        "its own protested swap");
+    BOOST_CHECK_EQUAL(houseC.nProtestHeight, (uint32_t)h1);   // the cure runs from the first protest
+    BOOST_CHECK_EQUAL(HouseEffectiveStatus(houseC, h3 + 1), HOUSE_STATUS_STRESSED);
+    BOOST_CHECK_EQUAL(HouseInsolventSince(houseC, h1 + (int)HOUSE_STRESSED_WINDOW + 1),
+                      (uint32_t)h1 + HOUSE_STRESSED_WINDOW);
+    BOOST_CHECK_GT(h1 + (int)HOUSE_STRESSED_WINDOW, h3);   // after the protests, never before
+
+    CHouse houseLate;
+    BOOST_REQUIRE_EQUAL(run(protestTx(lockC, houseB), h3, houseB, false, &houseLate), "");
+    BOOST_CHECK_EQUAL(houseLate.nNoCureHeight, (uint32_t)h3 + 1);
+    BOOST_CHECK_EQUAL(HouseEffectiveStatus(houseLate, h3 + 1), HOUSE_STATUS_INSOLVENT);
+    BOOST_CHECK(!g_fClockRecordMissing);
+
+    BOOST_CHECK_EQUAL(run(protestTx(lockB, houseB), h3, houseB, false, nullptr, h2 - 1), "bad-note-swap-protest-clock");
+    BOOST_CHECK(g_fClockRecordMissing);
+    g_fClockRecordMissing = false;
+
+    // Past the cure spacing: a fresh episode with its own cure, as before the fix (the first cure has run, so the end's
+    // record isn't read).
+    const int hFar = h2 + (int)HOUSE_CURE_SPACING_BLOCKS;
+    CHouse houseFar;
+    BOOST_REQUIRE_EQUAL(run(protestTx(lockB, houseB), hFar, houseB, false, &houseFar, h2 - 1), "");
+    BOOST_CHECK_EQUAL(houseFar.nNoCureHeight, 0u);
+    BOOST_CHECK_EQUAL(houseFar.nProtestHeight, (uint32_t)hFar);
+    BOOST_CHECK(!g_fClockRecordMissing);
+}
+
+// freebankd (2026-12-19), NT3-2's fix: the house's authorisation on a discharge. Valid: no holder fields (anyone's
+// discharge, non-protective in the mempool), or the house's rate key as of the block's start with its signature over the
+// whole transaction. Refused: another key or a key when the house has none (-house-key: stale state, 0 in the mempool),
+// the rate key signed by another or over another transaction (-house-auth). The key is bound (an input signature
+// commits to it); the signature is not.
+BOOST_AUTO_TEST_CASE(nt3_2_a_discharges_house_authorisation_is_the_rate_key)
+{
+    const Nt31Demand d(6, 1000, 10000);
+    const int H = (int)d.Lapse() - 2;   // inside the window
+    const CHouse house = MakeOpenHouse(1, H, 100 * d.nCoin);
+    CKey keyRate, keyOther;
+    keyRate.MakeNewKey(true);
+    keyOther.MakeNewKey(true);
+    const CPubKey pubRate = keyRate.GetPubKey(), pubOther = keyOther.GetPubKey();
+    const std::vector<unsigned char> vchRate(pubRate.begin(), pubRate.end()), vchOther(pubOther.begin(), pubOther.end());
+    const CMutableTransaction base = d.SelfPayOne(true, H, house);
+    auto authed = [&](const std::vector<unsigned char>& vchNamed, const CKey& keySigns, bool fSignOther) {
+        NoteRedeem r;
+        BOOST_REQUIRE(DecodeNotePayload(base.vchNotePayload, r));
+        r.vchHolderPubKey = vchNamed;
+        CMutableTransaction m = base;
+        { CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << r; m.vchNotePayload.assign(ss.begin(), ss.end()); }
+        CMutableTransaction mSigned = m;
+        if (fSignOther)
+            mSigned.nLockTime = 7;
+        BOOST_REQUIRE(keySigns.Sign(NoteDischargeHouseSigHash(CTransaction(mSigned), house.houseID), r.vchHolderSig));
+        { CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << r; m.vchNotePayload.assign(ss.begin(), ss.end()); }
+        return m;
+    };
+    auto run = [&](const CMutableTransaction& m, bool fHouseHasKey) {
+        CUnitsView units(nullptr);
+        if (fHouseHasKey)
+            units.Put(RateKeyKey(1), vchRate);
+        UnitsCheckScope scope(&units);
+        return CtxReject(m, H, d.nCoin, house, d.Coin_(false));
+    };
+    const CMutableTransaction good = authed(vchRate, keyRate, false);
+    BOOST_CHECK_EQUAL(run(base, true), "");
+    BOOST_CHECK_EQUAL(run(good, true), "");
+    BOOST_CHECK_EQUAL(run(authed(vchOther, keyOther, false), true), "bad-note-redeem-discharge-house-key");
+    BOOST_CHECK_EQUAL(run(authed(vchRate, keyOther, false), true), "bad-note-redeem-discharge-house-auth");
+    BOOST_CHECK_EQUAL(run(authed(vchRate, keyRate, true), true), "bad-note-redeem-discharge-house-auth");
+    BOOST_CHECK_EQUAL(run(good, false), "bad-note-redeem-discharge-house-key");
+    // The binding: the key is in it, the signature is not.
+    NoteRedeem r;
+    BOOST_REQUIRE(DecodeNotePayload(good.vchNotePayload, r));
+    r.vchHolderSig.clear();
+    CMutableTransaction mStripped = good;
+    { CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << r; mStripped.vchNotePayload.assign(ss.begin(), ss.end()); }
+    BOOST_CHECK(CreditBindingHash(CTransaction(good)) == CreditBindingHash(CTransaction(mStripped)));
+    BOOST_CHECK(CreditBindingHash(CTransaction(good)) != CreditBindingHash(CTransaction(authed(vchOther, keyOther, false))));
+    BOOST_CHECK(CreditBindingHash(CTransaction(good)) != CreditBindingHash(CTransaction(base)));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

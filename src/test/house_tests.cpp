@@ -47,7 +47,7 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const std::string&)>& fnHaveClassID,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                          const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                         CHouse& houseOut, bool fMempool = false);
+                         CHouse& houseOut, bool fMempool = false, size_t* pnPinnedPayouts = nullptr);
 
 BOOST_FIXTURE_TEST_SUITE(house_tests, BasicTestingSetup)
 
@@ -2853,6 +2853,8 @@ URX13Set URX13BoundDigests()
     const std::vector<uint64_t> vUnits{100};
     URX13Set v;
     v.push_back({"BillDiscountSigHash", [tx] { return BillDiscountSigHash(tx, URX13_ID, uint256()); }});
+    v.push_back({"BillDiscountSellerSigHash", [tx] {
+        return BillDiscountSellerSigHash(BillDiscountSigHash(tx, URX13_ID, uint256()), BillEndorsement()); }});
     v.push_back({"BillRecourseSigHash", [tx] { return BillRecourseSigHash(tx, URX13_ID); }});
     v.push_back({"BillHRetireNotesSigHash",
                  [tx] { return BillHRetireNotesSigHash(tx, URX13_ID); }});
@@ -4297,10 +4299,11 @@ BOOST_AUTO_TEST_CASE(s1x_50_a_failed_house_can_always_close_through_standard_rel
             const CMutableTransaction mtx = MakeCloseTx(house.nHouseID, {a0, a1}, k == 0 ? vMaster : vFolded);
             CValidationState state;
             CHouse houseOut;
+            size_t nPinned = 0;   // MP1-13: the policy waives dust on the outputs consensus pins, as ATMP passes them
             const bool fConsensus = CheckHouseOperation(CTransaction(mtx), state, nOpen, fnGetHouse, GuardNoHash,
-                                                        GuardNoClass, fnGetCoin, GuardNoBlock, houseOut);
+                                                        GuardNoClass, fnGetCoin, GuardNoBlock, houseOut, false, &nPinned);
             std::string strPolicy;
-            const bool fStandard = AreFreeBankOutputsStandard(CTransaction(mtx), strPolicy);
+            const bool fStandard = AreFreeBankOutputsStandard(CTransaction(mtx), strPolicy, nPinned);
             fAny = fAny || (fConsensus && fStandard);
             strReport += strprintf("%s layout: consensus %s, policy %s; ", k == 0 ? "master's" : "security's",
                                    fConsensus ? "OK" : state.GetRejectReason(), fStandard ? "OK" : strPolicy);
@@ -4322,9 +4325,14 @@ BOOST_AUTO_TEST_CASE(s1x_50_a_residual_settle_with_a_sub_dust_share_is_standard)
     const CPubKey pub = k.GetPubKey();
     mtx.vout.insert(mtx.vout.begin(), CTxOut(300, NoteScriptForPubKey(std::vector<unsigned char>(pub.begin(), pub.end()))));
     std::string strReason;
-    const bool fStandard = AreFreeBankOutputsStandard(CTransaction(mtx), strReason);
+    // MP1-13: the share is pinned (the house check's count, 1 here); ATMP passes the count it reports
+    const bool fStandard = AreFreeBankOutputsStandard(CTransaction(mtx), strReason, 1);
     BOOST_CHECK_MESSAGE(fStandard, "S1X-50: a residual-settle RECLAIM with a 300-sat partner share is non-standard (" +
                                    strReason + "), so stock nodes never relay it");
+    // MP1-13 (security 12-07): a tail partner's RECLAIM pins nothing, so the same 300-sat output is dust there
+    strReason.clear();
+    BOOST_CHECK(!AreFreeBankOutputsStandard(CTransaction(mtx), strReason, 0));
+    BOOST_CHECK_EQUAL(strReason, "dust");
 }
 
 // HR1-3 (houses max run 1 #3; testing 2026-12-03). A residual settle (RECLAIM at an insolvent

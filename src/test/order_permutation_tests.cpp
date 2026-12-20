@@ -379,6 +379,8 @@ BOOST_AUTO_TEST_CASE(order_bill_claim_and_recourse)
     rec.nBillID = 1;
     rec.vchPayerPubKey = pub(keyDrawer);
     rec.vchPrevHolderPubKey = pub(keyHolder);
+    rec.nPrevStatus = (uint8_t)bill.status;
+    rec.amountPrevEscrow = bill.amountEscrow;
     rec.nRateNamed = 1000;
     CMutableTransaction mtxRec;
     mtxRec.nVersion = TRANSACTION_BILL_VERSION;
@@ -1261,6 +1263,8 @@ BOOST_AUTO_TEST_CASE(hr1_1_merge_and_escrow_form_recourse_on_one_house)
     rec.nEscrowHouseID = nHouse;
     rec.vchPayerPubKey = pub(keyDrawer);
     rec.vchPrevHolderPubKey = pub(keyCustody);
+    rec.nPrevStatus = (uint8_t)bill.status;
+    rec.amountPrevEscrow = bill.amountEscrow;
     rec.nRateNamed = 1000;
     CMutableTransaction mtxRec;
     mtxRec.nVersion = TRANSACTION_BILL_VERSION;

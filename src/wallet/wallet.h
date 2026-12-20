@@ -708,6 +708,10 @@ class WalletRescanReserver; //forward declarations for ScanForWalletTransactions
 struct IssuedCreate;
 
 /** One of the wallet's issued-token coins (issued.h). */
+/** SEC-12-10-4: drop vCoins' unconfirmed coins when an op holding vFixedIn (or a SETKEY of nRateSetKeyHouse, if not 0)
+ *  would take a free yield in the mempool, which refuses such an op with an in-pool parent (wallet.cpp). */
+bool DropUnconfirmedIfFreeYield(std::vector<COutput>& vCoins, const std::vector<COutPoint>& vFixedIn, uint32_t nRateSetKeyHouse);
+
 struct CIssuedWalletCoin
 {
     COutPoint outpoint;
@@ -1134,7 +1138,8 @@ public:
                              uint32_t nMarginBps = DEFAULT_BILL_RATE_MARGIN_BPS);
     bool FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CMutableTransaction& mtx,
                                  const CAmount& amountReceiptIn, const CAmount& amountOutPinned, const CAmount& nFee,
-                                 bool fSignReceipt, const CScript& scriptReceipt);
+                                 bool fSignReceipt, const CScript& scriptReceipt,
+                                 const std::function<bool(CMutableTransaction&)>& fnFinish = nullptr);
     bool HouseHeldRetireBillInNotes(std::string& strFail, uint256& txidOut, uint64_t& nUnitsBurnedOut,
                                     const CBill& bill, const CAmount& nFee, uint64_t nNoteUnits, bool fIntoEscrow = false,
                                     uint32_t nMarginBps = DEFAULT_BILL_RATE_MARGIN_BPS);
@@ -1237,12 +1242,15 @@ public:
      * episode, whose insolvency clock only a real recovery resets. */
     bool ProtestNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, const CAmount& nFee);
     /** Discharge (house side): find the OLDEST fully-collectable pre-auth
-     * demand against this house in the UTXO set and discharge it unilaterally
-     * (pay the pre-authorised script the consensus floor). One tx per call -
-     * a discharge takes the house slot, so batching would self-collide.
-     * nRemainingOut = further dischargeable demands found after this one. */
-    bool DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t& nRemainingOut, uint32_t nHouseID, const CAmount& nFee,
-                          bool fFromCapital = false);
+     * demands against this house in the UTXO set and discharge them unilaterally
+     * (pay each pre-authorised script the consensus floor): the oldest, up to
+     * nMax (0 = MAX_NOTE_DISCHARGE_ENTRIES) and the standard weight, in one tx -
+     * a discharge takes the house slot, so one tx per block.
+     * nDischargedOut = demands this tx pays; nRemainingOut = further
+     * dischargeable demands found. */
+    bool DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t& nRemainingOut, uint32_t& nDischargedOut,
+                          uint32_t nHouseID, const CAmount& nFee,
+                          bool fFromCapital = false, uint32_t nMax = 0, bool* pfProtectiveOut = nullptr);
     /** Insolvency waterfall: burn nUnits and take the pro-rata
      * entitlement from the house's escrow pot. */
     bool ClaimNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee,
@@ -1289,8 +1297,12 @@ public:
     bool DemandDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal,
                        const CScript& scriptPayout, const CAmount& nFee);
     bool ProtestDeposit(std::string& strFail, uint256& txidOut, const uint256& txidCustody, const CAmount& nFee);
-    bool DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& amountPaidOut, const uint256& txidCustody,
-                          const CAmount& nFee);
+    /** *pfProtectiveOut: the discharge carries the house's authorisation (this wallet holds the house's rate key), so
+     *  it is protective in the mempool. *pamountSpreadOut: what it pays into the escrow pot (the spread a note pays at
+     *  a house that isn't Open and whose till is below the floor), 0 if none; amountPaidOut is net of it. */
+    bool DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& amountPaidOut,
+                          const std::vector<uint256>& vTxidCustody, const CAmount& nFee,
+                          bool* pfProtectiveOut = nullptr, CAmount* pamountSpreadOut = nullptr);
     /** At insolvency, burn a receipt (house, nPrincipal) for the subordinated
      * pro-rata from the escrow pot (junior to notes). */
     bool ClaimDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal, const CAmount& nFee,
@@ -1402,7 +1414,7 @@ public:
     bool CommitIssuedTx(std::string& strFail, uint256& txidOut, CMutableTransaction& mtx,
                         const std::vector<CIssuedWalletCoin>& vTokenIn, const CAmount& nFee,
                         const std::function<bool(const CTransaction&)>& fnPayload,
-                        const std::vector<std::pair<COutPoint, CTxOut>>& vEscrowIn = {});
+                        const std::vector<std::pair<COutPoint, CTxOut>>& vEscrowIn = {}, uint32_t nRateSetKeyHouse = 0);
     /** Token pools: create, add or remove liquidity, swap ("sell" token units for sats, or buy). Each builds on
      *  the pool's current custody pair, chaining on a pending pool op in the mempool. */
     bool CreateTokenPool(std::string& strFail, uint256& txidOut, const uint256& tokenID, uint64_t nUnits,

@@ -410,11 +410,15 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
                 d.endorsement.vchSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-link-sig");
 
-        // -- 26: authorization - two authorities, ONE shared digest ----------
-        // Seller and house quorum sign the same bytes, so neither side can
-        // alter any term after the other has signed.
+        // -- 26: authorization - two authorities over one shared digest -----
+        // The house quorum signs the shared digest and the seller signs a digest
+        // taken over it, so neither side can alter any term after the other has
+        // signed. The seller's also covers the link's height and signature, which
+        // the binding strips: a link pair published in one of the seller's
+        // attempts can't be pasted into another.
         const uint256 sighashDiscount = BillDiscountSigHash(tx, bill.billID, house.houseID);   // the whole tx
-        if (!BillVerifyStrict(bill.vchHolderPubKey, sighashDiscount, d.vchSellerSig))
+        if (!BillVerifyStrict(bill.vchHolderPubKey, BillDiscountSellerSigHash(sighashDiscount, d.endorsement),
+                              d.vchSellerSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-seller-sig");
         if (!VerifyHouseApprovers(house, d.vApproverIndex, d.vApproverSig, sighashDiscount,
                 house.nThresholdM, state, "bad-bill-discount-approvers"))
@@ -838,8 +842,14 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
                 (uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nHeight))
             return state.DoS(10, false, REJECT_INVALID, "bad-bill-recourse-early");
 
-        // -- 31: the prior -------------------------------------------------
-        if (r.vchPrevHolderPubKey != bill.vchHolderPubKey)
+        // -- 31: the priors ------------------------------------------------
+        // The holder, and what the floor below reads: the status and the bond. A RECOURSE paid for an ACTIVE bill
+        // (max(face, bond)) must not connect once the holder's CLAIM has defaulted it and taken the bond (the floor
+        // then is face - bond): the holder would keep both and the payer hold a bill with no bond. The per-bill slot
+        // keeps the two out of one block; these priors keep a pooled RECOURSE from meeting the changed bill at a
+        // later tip (the stale sweep re-runs this check there).
+        if (r.vchPrevHolderPubKey != bill.vchHolderPubKey || r.nPrevStatus != (uint8_t)bill.status ||
+                r.amountPrevEscrow != bill.amountEscrow)
             return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-bill-recourse-priors");
         // Independent of the shape gate (the VerifyHouseApprovers precedent):
         // one key paying itself must never be a way to take the position.

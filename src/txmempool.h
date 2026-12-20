@@ -556,8 +556,10 @@ private:
     // every incoming ISSUE (and every pooled REGISTER for every REGISTER), and a zero-fee probe re-wrapping a seen
     // payload would pay for that scan before any fee check. Counted: a reorg can return two.
     std::map<uint256 /* txid */, std::vector<uint256> /* identity keys */> mapTxIdentityKeys;
-    std::map<uint256 /* identity key */, uint32_t /* pooled txs */> mapIdentityKeyCount;
-    size_t nIndexVecUsage = 0;   // the inner vectors of mapTxIdentityKeys and mapTxWithdrawalIDs
+    // The pooled txs holding each key, so the holders of a key (a guard yield's) are a lookup, not a walk of every
+    // indexed tx (MP3-18)
+    std::map<uint256 /* identity key */, std::set<uint256> /* pooled txs */> mapIdentityKeyTxs;
+    size_t nIndexVecUsage = 0;   // the inner vectors of mapTxIdentityKeys and mapTxWithdrawalIDs, and the sets above
     std::multimap<uint256 /* withdrawal id */, uint256 /* txid */> mapWithdrawalTx;
 
     // The coins each pooled FREEZE/UNFREEZE targets, so ATMP keeps a pooled FREEZE and a pooled spend of one of its
@@ -793,16 +795,13 @@ public:
     std::vector<uint256> IdentityKeyHolders(const std::vector<uint256>& vKeys) const
     {
         LOCK(cs);
-        std::vector<uint256> v;
-        for (const auto& kv : mapTxIdentityKeys) {
-            for (const uint256& key : kv.second) {
-                if (std::find(vKeys.begin(), vKeys.end(), key) != vKeys.end()) {
-                    v.push_back(kv.first);
-                    break;
-                }
-            }
+        std::set<uint256> setHolders;
+        for (const uint256& key : vKeys) {
+            const auto it = mapIdentityKeyTxs.find(key);
+            if (it != mapIdentityKeyTxs.end())
+                setHolders.insert(it->second.begin(), it->second.end());
         }
-        return v;
+        return std::vector<uint256>(setHolders.begin(), setHolders.end());
     }
 
     /** The pooled txs that can't share a block with an incomer taking the house slots vSlot
@@ -824,7 +823,7 @@ public:
     {
         LOCK(cs);
         for (const uint256& key : vKeys)
-            if (mapIdentityKeyCount.count(key))
+            if (mapIdentityKeyTxs.count(key))
                 return true;
         return false;
     }

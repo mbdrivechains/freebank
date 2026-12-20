@@ -86,7 +86,7 @@ void CWallet::ListIssuedCoins(const uint256& tokenID, std::vector<CIssuedWalletC
 bool CWallet::CommitIssuedTx(std::string& strFail, uint256& txidOut, CMutableTransaction& mtx,
                              const std::vector<CIssuedWalletCoin>& vTokenIn, const CAmount& nFee,
                              const std::function<bool(const CTransaction&)>& fnPayload,
-                             const std::vector<std::pair<COutPoint, CTxOut>>& vEscrowIn)
+                             const std::vector<std::pair<COutPoint, CTxOut>>& vEscrowIn, uint32_t nRateSetKeyHouse)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(cs_wallet);
@@ -104,6 +104,14 @@ bool CWallet::CommitIssuedTx(std::string& strFail, uint256& txidOut, CMutableTra
         nNeed -= e.second.nValue;
     std::vector<COutput> vAvailable;
     AvailableCoins(vAvailable, true);
+    std::vector<COutPoint> vFixedIn;
+    for (const CTxIn& in : mtx.vin)
+        vFixedIn.push_back(in.prevout);
+    for (const CIssuedWalletCoin& c : vTokenIn)
+        vFixedIn.push_back(c.outpoint);
+    for (const std::pair<COutPoint, CTxOut>& e : vEscrowIn)
+        vFixedIn.push_back(e.first);
+    DropUnconfirmedIfFreeYield(vAvailable, vFixedIn, nRateSetKeyHouse);
     std::vector<COutput> vPlain;
     for (const COutput& out : vAvailable)
         if (out.fSpendable)
@@ -640,13 +648,14 @@ static bool HouseApproverKeys(const CWallet& wallet, const CHouse& house, std::v
 // ---- The house's rate (HOUSE_OP_RATE) and charter (HOUSE_OP_CHARTER) ----
 
 static bool CommitHouseOp(CWallet* pwallet, std::string& strFail, uint256& txidOut, uint8_t nOp, const CAmount& nFee,
-                          const std::function<bool(const CTransaction&, CMutableTransaction&)>& fnSign)
+                          const std::function<bool(const CTransaction&, CMutableTransaction&)>& fnSign,
+                          uint32_t nRateSetKeyHouse = 0)
 {
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_HOUSE_VERSION;
     mtx.nHouseOp = nOp;
     return pwallet->CommitIssuedTx(strFail, txidOut, mtx, std::vector<CIssuedWalletCoin>(), nFee,
-                                   [&](const CTransaction& tx) { return fnSign(tx, mtx); });
+                                   [&](const CTransaction& tx) { return fnSign(tx, mtx); }, {}, nRateSetKeyHouse);
 }
 
 static bool WalletPostHouseRate(CWallet* pwallet, std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nBid,
@@ -716,7 +725,7 @@ static bool WalletSetHouseRateKey(CWallet* pwallet, std::string& strFail, uint25
                 return false;
         m.vchHousePayload = EncodeIssued(rate);
         return true;
-    });
+    }, nHouseID);   // a SETKEY evicts the house's pooled POST for free: confirmed coins then (SEC-12-10-4)
 }
 
 static bool WalletHouseCharter(CWallet* pwallet, std::string& strFail, uint256& txidOut, HouseCharter op, const CAmount& nFee)

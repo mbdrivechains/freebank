@@ -65,7 +65,11 @@ void BindRaw(CHashWriter& ss, const std::vector<unsigned char>& vch)
 
 // -- signature fields, per payload (CREDIT_SIGHASH_SPEC s3) ------------------------------------------------------
 // An approver's index goes with its signature: settle, netting and note lock add another party's approvers after
-// the first party signed its inputs.
+// the first party signed its inputs. A signature over terms that don't depend on the transaction, made before it is
+// assembled, is bound instead (a bill's drawer and acceptor, a founder's, an admission's new partner and approvers, a
+// discharge entry's pre-auth, a token claim entry's): its signer may fund nothing, and could otherwise sign again and
+// change the txid under the funder's unconfirmed children. Reserve proofs stay out: the house's own reserve key, in ops
+// the house funds.
 
 void ClearProofSigs(std::vector<AttestProof>& v)
 {
@@ -73,7 +77,7 @@ void ClearProofSigs(std::vector<AttestProof>& v)
         p.vchSig.clear();
 }
 
-void Strip(BillIssue& p) { p.vchDrawerSig.clear(); p.vchAcceptorSig.clear(); }
+void Strip(BillIssue&) {}   // the drawer's and acceptor's signatures are over the bill's terms: bound
 void Strip(BillEndorse& p) { p.endorsement.vchSig.clear(); }
 void Strip(BillRetire& p) { p.vchAcceptorSig.clear(); }
 void Strip(BillClaim& p) { p.vchHolderSig.clear(); }
@@ -81,7 +85,8 @@ void Strip(BillDiscount& p)
 {
     ClearProofSigs(p.vReserveProofs);
     // The seller sets the link's height in round 3, after the house signed its funding inputs. From, to and the op
-    // stay bound, so the link can't be replayed as an ENDORSE.
+    // stay bound, so the link can't be replayed as an ENDORSE. The seller's signature covers the height and the link's
+    // signature (BillDiscountSellerSigHash).
     p.endorsement.nAtHeight = 0;
     p.endorsement.vchSig.clear();
     p.vchSellerSig.clear();
@@ -94,10 +99,10 @@ void Strip(BillHRetireNotes& p) { p.vchAcceptorSig.clear(); }
 void Strip(BillHClaimEscrow&) {}
 void Strip(BillHClaim& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 
-void Strip(HouseRegister& p) { p.vPartnerSig.clear(); }
+void Strip(HouseRegister&) {}   // each founder's signature is over the declaration: bound
 void Strip(HouseRegisterMO& p) { Strip(p.reg); }
 void Strip(HouseTopup& p) { p.vchSig.clear(); }
-void Strip(HouseAdmit& p) { p.vchNewSig.clear(); p.vApproverIndex.clear(); p.vApproverSig.clear(); }
+void Strip(HouseAdmit&) {}   // the new partner and the approvers sign the admission's terms: bound
 void Strip(HouseExit& p) { p.vchPartnerSig.clear(); p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(HouseWinddown& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(HouseReclaim& p) { p.vchSig.clear(); }
@@ -114,7 +119,9 @@ void Strip(HouseCharter& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); 
 
 void Strip(NoteMint& p) { ClearProofSigs(p.vReserveProofs); p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(NoteTransfer& p) { p.vchSenderSig.clear(); }
-void Strip(NoteRedeem& p) { p.vchHolderSig.clear(); p.vchPreAuthSig.clear(); }
+// A discharge entry's pre-auth signature (the holder's, made at DEMAND) is bound. In a discharge vchHolderSig is the
+// house's authorisation, which signs this digest.
+void Strip(NoteRedeem& p) { p.vchHolderSig.clear(); }
 void Strip(NoteSwap& p) { p.vchHolderSig.clear(); }
 void Strip(NoteSwapDone&) {}
 void Strip(NoteSwapPay&) {}
@@ -128,11 +135,9 @@ void Strip(NoteDemand& p) { p.vchHolderSig.clear(); p.vchPreAuthSig.clear(); }
 void Strip(NoteProtest& p) { p.vchHolderSig.clear(); }
 void Strip(NoteTokenKeyset& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(NoteTokenPost& p) { p.vchSig.clear(); }
-void Strip(NoteTokenClaim& p)
-{
-    for (TokenClaimEntry& e : p.vEntry)
-        e.vchSig.clear();
-}
+// Each entry's signature (the token holder's, over its payout terms, made before the relayer builds the claim) is
+// bound.
+void Strip(NoteTokenClaim&) {}
 void Strip(NoteTokenCollect&) {}
 
 void Strip(DepositOriginate& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
@@ -141,7 +146,9 @@ void Strip(DepositWithdraw& p) { p.vchHolderSig.clear(); }
 void Strip(DepositClaim& p) { p.vchHolderSig.clear(); }
 void Strip(DepositDemand& p) { p.vchPreAuthSig.clear(); }
 void Strip(DepositProtest& p) { p.vchPreAuthSig.clear(); p.vchHolderSig.clear(); }
-void Strip(DepositDischarge& p) { p.vchPreAuthSig.clear(); }
+// The entries' pre-auth signatures are bound, as in a note discharge. The house's key stays bound too (its
+// authorisation can't be stripped); its signature signs this digest.
+void Strip(DepositDischarge& p) { p.vchHouseSig.clear(); }
 
 void Strip(PoolCreate& p) { p.vchCreatorSig.clear(); p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(PoolAddLiq& p) { p.vchProviderSig.clear(); }

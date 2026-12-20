@@ -135,19 +135,21 @@ bool BoundHouseRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, HouseRa
         return state.DoS(0, false, REJECT_INVALID, strPrefix + "-rate");
     return true;
 }
-/** GOLD_B §3: a formal demand fixes the rate at the demand. A house-alone discharge (note pre-auth, deposit) pays at
- *  the higher of the bid now and the bid recorded when the demand connected, so a bid cut can't shrink what it owes. */
-bool BoundDischargeRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, uint32_t nDemandHeight,
-                               CValidationState& state, const std::string& strPrefix, uint64_t& nSatsPerGram)
+/** GOLD_B §3: a formal demand fixes the rate at the demand. A house-alone discharge (note pre-auth, deposit) pays each
+ *  demand at the higher of the bid now and the bid recorded when that demand connected (DischargePriceAt), so a bid
+ *  cut can't shrink what it owes. One discharge retires demands of different heights, so the rate it names is the bid
+ *  in effect, the part they share: any move of it refuses the op (DoS 0) rather than leave an entry underpaid. */
+bool BoundDischargeRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, CValidationState& state,
+                        const std::string& strPrefix, uint64_t& nBidOut)
 {
     uint64_t nBid = 0, nAsk = 0;
     if (!HouseRateForChecks(nHouseID, nHeight, nBid, nAsk) || nBid == 0)
         return state.DoS(0, false, REJECT_INVALID, strPrefix + "-no-rate");
-    nSatsPerGram = std::max(nBid, nDemandHeight ? DemandBidForChecks(nHouseID, nDemandHeight) : 0);
     if (g_nHouseRateTestOverride && nRateNamed == 0)
-        nRateNamed = nSatsPerGram;
-    if (nRateNamed != nSatsPerGram)
+        nRateNamed = nBid;
+    if (nRateNamed != nBid)
         return state.DoS(0, false, REJECT_INVALID, strPrefix + "-rate");
+    nBidOut = nBid;
     return true;
 }
 /** mg -> sats at a price, rounded up (the payer's side). */
