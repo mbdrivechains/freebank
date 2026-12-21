@@ -141,8 +141,19 @@ jobs:
         run: make check
 
       - name: Dump test log on failure
+        # The failing checks first: the log's tail is mostly the expected "fatal internal error" lines of the abort tests.
         if: failure()
-        run: tail -200 src/test-suite.log 2>/dev/null || true
+        run: |
+          grep -n -E '\): (error|fatal error)|error: in "|unknown location|exception' src/test-suite.log 2>/dev/null | head -100 || true
+          tail -60 src/test-suite.log 2>/dev/null || true
+
+      - name: Upload test log on failure
+        if: failure() && matrix.net == 'beta'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-suite-log-${{ matrix.arch }}
+          path: src/test-suite.log
+          if-no-files-found: ignore
 
       - name: Package tarball
         run: |
