@@ -1254,7 +1254,8 @@ BOOST_AUTO_TEST_CASE(deposit_demand_shape)
     BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vEntries.clear(); })),
                       "bad-deposit-discharge-count");
     BOOST_CHECK_EQUAL(shape(Repack<DepositDischarge>(discharge, [](DepositDischarge& d) {
-                          d.vEntries.assign(MAX_DEPOSIT_DISCHARGE_ENTRIES + 1, d.vEntries[0]); })),
+                          const DepositDischargeEntry e = d.vEntries[0];   // a copy: assign(n, t) may not take t from the vector
+                          d.vEntries.assign(MAX_DEPOSIT_DISCHARGE_ENTRIES + 1, e); })),
                       "bad-deposit-discharge-count");
     {
         CMutableTransaction m = Repack<DepositDischarge>(discharge, [](DepositDischarge& d) { d.vEntries.push_back(d.vEntries[0]); });
