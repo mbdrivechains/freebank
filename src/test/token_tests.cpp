@@ -28,7 +28,9 @@
 #include <txdb.h>       // HouseDB (s1x_27 under Stage 0 rule A: a live insolvent house)
 #include <keystore.h>   // s1x_37 under Stage 0 rule A: the NET signs its first input
 #include <script/sign.h>
-#include <malloc.h>     // mallinfo2: the heap in use (mempool pass 5 #2)
+#if defined(__GLIBC__)
+#include <malloc.h>     // mallinfo2: the heap in use (mempool pass 5 #2); glibc only, so macOS skips that check
+#endif
 #include <utiltime.h>
 #include <validation.h>
 #include <utilstrencodings.h>
@@ -1623,6 +1625,7 @@ BOOST_FIXTURE_TEST_CASE(mempool_pass5_2_refused_claims_leave_no_claim_y_entries,
                           "the probe was refused before the RBF stage: " + strReason);
     BOOST_CHECK_EQUAL(nDoS, 0);
     const int nProbes = 400;
+#if defined(__GLIBC__)
     const size_t nHeapBefore = mallinfo2().uordblks;
     for (int i = 0; i < nProbes; i++)
         fnProbe();
@@ -1634,6 +1637,13 @@ BOOST_FIXTURE_TEST_CASE(mempool_pass5_2_refused_claims_leave_no_claim_y_entries,
     BOOST_CHECK_MESSAGE(dPerProbe < 256, strprintf("mempool pass 5 #2: each refused claim kept %.0f bytes of heap (about 2.2 kB "
                                                    "is its Ys in g_mapPooledClaimY): remember the Ys only for a claim the pool takes",
                                                    dPerProbe));
+#else
+    // No mallinfo2 off glibc: the probes still run and must be refused at the RBF stage; the next case reads the cache
+    // itself on every platform.
+    for (int i = 0; i < nProbes; i++)
+        fnProbe();
+    BOOST_TEST_MESSAGE("mempool pass 5 #2: the heap check needs glibc's mallinfo2; skipped here");
+#endif
 
     // The control: the same claim on a fresh coin, no conflict, is taken (so the probes were valid up to the RBF test).
     {
