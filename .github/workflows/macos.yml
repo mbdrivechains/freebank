@@ -208,10 +208,12 @@ jobs:
           "$B/freebank-cli" -regtest -datadir=/tmp/fbsmoke2 -rpcuser=s -rpcpassword=s stop
           sleep 2
 
-      - name: Attest build provenance (tagged releases)
+      - name: Attest build provenance (tagged releases and manual runs)
         # Records, signed by GitHub (Sigstore), that this tarball was built by this workflow from this
         # commit. Anyone can check it: gh attestation verify <tarball> --repo mbdrivechains/freebank
-        if: startsWith(github.ref, 'refs/tags/') || startsWith(inputs.tag, 'v')
+        # A manual run attests too: a release's tarballs may come from one when the tag's own run failed (v1.2.11's
+        # macOS: a test-only fix after the tag), and the attestation then names that run and commit.
+        if: startsWith(github.ref, 'refs/tags/') || startsWith(inputs.tag, 'v') || github.event_name == 'workflow_dispatch'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: ${{ env.PKG }}-*-${{ matrix.arch }}-apple-darwin.tar.gz
