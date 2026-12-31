@@ -42,6 +42,9 @@ class BillDB;
 class CDBWrapper;
 class HouseDB;
 struct CHouse;
+struct CBill;
+struct OpRule;
+struct BillIssue;
 class PoolDB;
 class CUnitsDB;
 class ConnectTrace;
@@ -368,6 +371,25 @@ bool TokenClaimYs(const CTransaction& tx, uint32_t& nHouseID, std::set<uint256>&
  *  Under cs_main. */
 size_t PooledClaimYEntriesForTest();
 bool HasPooledClaimYForTest(const uint256& txid);
+/** Remember a pooled token CLAIM's Ys for the stale sweep (ATMP, at admission). Under cs_main. */
+void RememberPooledClaimYs(const uint256& txid, const std::vector<CPubKey>& vY);
+/** Tests only: start a new generation of the pooled CLAIMs' Y cache, as reaching its cap does. Under cs_main. */
+void RotatePooledClaimYsForTest();
+/** Remember the keyset records a pooled token POST or CLAIM passed its keyset checks against (TokenKeysetMemo's
+ *  hash; ATMP, at admission, and the sweep). Under cs_main. */
+void RememberPooledKeysets(const uint256& txid, const uint256& hashKeysets);
+/** Tests only (keyset memo): that memo's entry count (both generations), whether txid has one, a new generation as its
+ *  cap starts, all under cs_main; and how many pooled ops the stale sweep ran keyset checks for since start. */
+size_t PooledKeysetEntriesForTest();
+bool HasPooledKeysetsForTest(const uint256& txid);
+void RotatePooledKeysetsForTest();
+uint64_t StaleSweepKeysetChecksForTest();
+/** Tests only: start a new generation of the DLEQ cache, as reaching its cap does; and how many DLEQs were verified
+ *  for real inside an FbSigCacheScope (cache misses) since start. */
+void RotateFbDleqCacheForTest();
+uint64_t FbDleqVerifiedForTest();
+/** Tests only: how many pooled ops the stale rate sweep (EvictStaleRatePosts) has looked at since start. */
+uint64_t RateSweepVisitsForTest();
 
 /** Is mtx a house rate POST (HOUSE_OP_RATE, kind POST)? A pooled POST yields to any other op
  *  on its house: ATMP evicts it rather than refuse the op, and the wallet's fail-fast doesn't count it. */
@@ -394,18 +416,324 @@ HouseStateKeys GetHouseStateKeys(const CTransaction& mtx);
  *  status the other reads. Symmetric; two readers never conflict. Every house-slot scan in ATMP goes through this. */
 bool HouseStateKeysConflict(const HouseStateKeys& a, const HouseStateKeys& b);
 
+/** From the family rules' switch, a block's walk units (block cost: house ledger records its transactions walk, charged
+ *  from the records as the block found them) are at most this many (ConnectBlock, "bad-blk-walk-units"); the block
+ *  assembler leaves out what would pass it. Each also counts UNITS_WALK in the block's signature-check count. */
+static const uint64_t MAX_BLOCK_WALK_UNITS = 400000;
+/** The walk units of one transaction, from the house records as the block found them (fnHouseAtStart: the house DB
+ *  in ConnectBlock, the tip's in the assembler), never from what the walks iterate. 0 for every op that walks nothing
+ *  that grows with a house. */
+uint64_t TxWalkUnits(const CTransaction& tx, int nHeight, const std::function<bool(uint32_t, CHouse&)>& fnHouseAtStart);
+/** A house's shortfall-ledger entries count in the walk units by this many a unit (rounded up): the house's read counts
+ *  SHORTFALL_LEDGER_READ_UNITS a unit, and each rewrite of it SHORTFALL_LEDGER_WRITE_UNITS (BlockWalkMeter). */
+static const uint64_t SHORTFALL_LEDGER_ENTRIES_A_UNIT = 64;
+static const uint64_t SHORTFALL_LEDGER_READ_UNITS = 10;
+static const uint64_t SHORTFALL_LEDGER_WRITE_UNITS = 10;
+/** A block's store of a house's shortfall ledger: the record and its before-image (the block's undo record) go into the
+ *  block's side DB batch once a house a block, whatever the rewrites before it, and their commit to disk sets the cost.
+ *  This many walk units a 64 entries of E + 1 (E the ledger's entries at the block's start: a block adds one entry at
+ *  most, see BlockWalkMeter), charged once a house a block to the first SWAP_PAY or SWAP_CLAIM at the house
+ *  (BlockWalkMeter), beside each rewrite's SHORTFALL_LEDGER_WRITE_UNITS. It holds a block of rewrites, one at each of
+ *  many houses, to at most 14 MB of batch at every ledger size the rules allow (13.8 MB at the most, at 12,287 entries;
+ *  33 SWAP_PAYs at the largest ledgers, 13.7 MB). */
+static const uint64_t SHORTFALL_LEDGER_STORE_UNITS = 37;
+/** The largest shortfall ledger the rules allow, in entries: a rewrite keeps only the entries inside the lapse
+ *  (Consensus::GramParams::nShortfallLapseSecs, 90 days on every network: 12,960 clock values back from the block's),
+ *  and from the family switch the adds of one block join its one entry at the block's clock, so a ledger holds at most
+ *  one entry for each of 12,961 clock values. */
+static const uint64_t SHORTFALL_LEDGER_MAX_ENTRIES = 7776000 / 600 + 1;
+/** One read of the LevelDB block that holds the largest ledger, in walk units. The side DB stores a value in the data
+ *  block of the keys just before it (a block closes once it passes 4 KB), so reading any record in that block reads
+ *  and checksums the whole block: up to the ledger's 12,961 x 16 = 207,376 bytes, 203 KiB. It counts one unit a KiB of
+ *  that maximum: a block read copies and checksums its bytes, about 0.3 us a KiB on a 3.2 GHz desktop core, where the
+ *  block of 24 CLOSEs at the largest records runs at 0.6 to 0.7 us a unit, so the charge holds the read over twice.
+ *  Charged for each house a transaction names whose block-start ledger exists (a house without one is answered by the
+ *  side DB's bloom filter, no block read), and again for each rewrite of an existing ledger (BlockWalkMeter). */
+static const uint64_t SHORTFALL_LEDGER_BLOCK_READ_UNITS = (SHORTFALL_LEDGER_MAX_ENTRIES * 16 + 1023) / 1024;
+/** A pledge MERGE's walk units: its pass over the house's tranches counts by this many a unit (rounded up), and each
+ *  coin read of its partner's pledge outpoints counts PLEDGE_COIN_READ_UNITS. */
+static const uint64_t TRANCHES_A_UNIT = 64;
+static const uint64_t PLEDGE_COIN_READ_UNITS = 4;
+/** A house's partner record ('P', SerializeHousePartners) in bytes as the walk units count it: from its entries, each
+ *  kind at its largest serialized size, never from its stored length. The version byte and the record's three counts,
+ *  each at most 9 bytes; each partner's own fields with its par amount and its merged coin (a 33-byte key, its count
+ *  byte, the pledge outpoints' count byte and the parts' count byte included); each pledge outpoint; each tranche; and
+ *  each part of a merged coin. */
+static const uint64_t HOUSE_PARTNERS_HEAD_BYTES = 1 + 3 * 9;
+static const uint64_t HOUSE_PARTNERS_PARTNER_BYTES = 109;
+static const uint64_t HOUSE_PARTNERS_PLEDGE_BYTES = 36;
+static const uint64_t HOUSE_PARTNERS_TRANCHE_BYTES = 16;
+static const uint64_t HOUSE_PARTNERS_PART_BYTES = 12;
+/** A block's rewrite of a house's partner record counts this many walk units a KiB of the record's bytes as the block
+ *  found it (HousePartnersBytes, in whole KiB rounded up, at least one). A rewrite stores the record and its
+ *  before-image in the block's undo record. Measured: the base sweep's house case, 20 runs, the rewrite's units a KiB
+ *  between a solo house and 64 partners of 64 pledge coins (TOPUP, ADMIT and the pledge ESCROW_MERGE, the largest with
+ *  a merged coin of 127 parts: 46), ceil(1.15 x the second-highest), less the read's 10: 36. It is 49, so that a block
+ *  of rewrites puts at most 14 MB in the block's side DB batch with the before-images at every record size the rules
+ *  allow, by its walk units alone (an op of base 0 at each house, the worst: 13.9 MB at the most; 31 TOPUPs at
+ *  213,305-byte records, 13.3 MB). */
+static const uint64_t HOUSE_PARTNERS_WRITE_UNITS = 49;
+/** A block's write of a house's header group: its header record ('D', CHouseHeader, at most 734 bytes) and its two
+ *  index keys ('E' and 'G'; HouseDB::WriteHouseHeaderRecords), with their before-images in the block's undo record,
+ *  1,640 bytes at the most, written once a house a block whatever the ops before it. Charged once a house a block, to
+ *  the first transaction whose commit may write the group (HeaderWritesByTx, BlockWalkMeter), and to each REGISTER
+ *  for its new house: the group's bytes at 35 a walk unit (a walk budget's 14 MB), rounded up. */
+static const uint64_t HOUSE_HEADER_WRITE_UNITS = 47;
+/** The byte terms' rate: a block's side DB writes at this many bytes a walk unit, so a walk budget's writes come to
+ *  14 MB at the most (HOUSE_HEADER_WRITE_UNITS, ISSUED_TOKEN_WRITE_UNITS, NewHousePartnersUnits). */
+static const uint64_t WALK_WRITE_BYTES_A_UNIT = 35;
+/** A REGISTER's new partner record ('P'): its bytes as the walk units count them (HousePartnersBytes: one pledge coin
+ *  and one tranche a founding partner, as the REGISTER writes it), at WALK_WRITE_BYTES_A_UNIT, rounded up. A new
+ *  record has no before-image. Payload bytes only; 0 for any other op. */
+uint64_t NewHousePartnersUnits(const CTransaction& tx);
+/** A block's write of an issued token's record ('T', CIssuedToken, at most 281 bytes; its key 33) with its
+ *  before-image in the block's undo record, written once a token a block whatever the ops before it: charged once a
+ *  token a block, to the first transaction whose commit may rewrite it (TokensRewrittenByTx, BlockWalkMeter), at
+ *  WALK_WRITE_BYTES_A_UNIT, rounded up. A token's creation (CREATE, CREATE_V2, a pool's LP share at POOL_CREATE) is
+ *  paid by its weight. */
+static const uint64_t ISSUED_TOKEN_WRITE_UNITS = 19;
+/** House's partner record in bytes as the walk units count it (HOUSE_PARTNERS_HEAD_BYTES and the rest above): at least
+ *  its serialized size. */
+uint64_t HousePartnersBytes(const CHouse& house);
+/** The walk units of a block's rewrite of a partner record: HOUSE_PARTNERS_WRITE_UNITS a KiB of the record as the block
+ *  found it, at least one KiB (null: none at the block's start, one KiB). */
+uint64_t HousePartnersWriteUnits(const CHouse* pHouseAtStart);
+/** A block's first read of a house's partner record counts this many walk units a KiB of the record's bytes as the
+ *  block found it (HousePartnersBytes, in whole KiB rounded up, at least one): the shortfall ledger's read rate. */
+static const uint64_t HOUSE_PARTNERS_READ_UNITS = SHORTFALL_LEDGER_READ_UNITS;
+/** The walk units of a block's first read of a partner record: HOUSE_PARTNERS_READ_UNITS a KiB of the record as the
+ *  block found it, at least one KiB; none for a house with no record at the block's start (null). */
+uint64_t HousePartnersReadUnits(const CHouse* pHouseAtStart);
+/** The house whose partner record tx may rewrite (its leading house id), 0 for none: TOPUP, ADMIT, EXIT, WINDDOWN, CLOSE
+ *  and RECLAIM; a pledge ESCROW_MERGE; and the ops whose first at a house takes its snapshot (MaterializeInsolvency,
+ *  which writes each partner's live money: a note CLAIM, SWAP_CLAIM, TOKEN_COLLECT or CLAIM_COLLECT, a deposit CLAIM),
+ *  with fSnapshot set for these. Payload bytes only. */
+uint32_t PartnersRewrittenByTx(const CTransaction& tx, bool& fSnapshot);
+/** The houses a transaction names: its house slots and the house whose status it reads (GetHouseStateKeys), and a house
+ *  op's leading house id (the slot-free ones too: RATE, ESCROW_MERGE, the member ops), REGISTER and REGISTER_MO aside.
+ *  Payload bytes only, never a record. Sorted, each once, 0 left out. */
+std::vector<uint32_t> HousesNamedByTx(const CTransaction& tx);
+/** The house whose whole record (its partner record with it) tx's check reads though tx doesn't name it (its leading
+ *  house id), 0 for none: a CLAIM_REGISTER, the note form and the deposit form, and a TOKEN_KEYSET. Payload bytes
+ *  only. */
+uint32_t PartnersReadByTx(const CTransaction& tx);
+/** The houses whose header group ('D' with its 'E' and 'G' keys) the block's commit may write for tx: a house-slot
+ *  op's houses (GetHouseSlotSet), and the leading house of an op whose row writes its house without a slot
+ *  (APPLY_HOUSE_SET: ESCROW_MERGE; TOKEN_CLAIM and both CLAIM_REGISTER rows, whose totals the block adds to the
+ *  header at its end). A REGISTER's new house aside (BlockWalkMeter charges the op). Payload bytes only. Sorted, each
+ *  once, 0 left out. */
+std::vector<uint32_t> HeaderWritesByTx(const CTransaction& tx);
+/** The existing tokens whose record ('T') the block's commit may rewrite for tx: MINT, BURN, BURN_V2, FREEZE,
+ *  UNFREEZE, ROTATE_ISSUER and ROTATE_FREEZE their token; POOL_ADD and POOL_REMOVE their pool's LP share. Payload bytes
+ *  only (each form's token id leads its payload). */
+std::vector<uint256> TokensRewrittenByTx(const CTransaction& tx);
+/** A block's op on an existing bill reads the bill's record ('B') and rewrites it: BILL_READ_UNITS and BILL_WRITE_UNITS
+ *  walk units a KiB of the record as the block found it (its stored bytes, in whole KiB rounded up, at least one). The
+ *  read is the partner record's read rate. The base sweep's bill case (20 runs: the 10 KiB between nine bill ops at 0
+ *  links and at 46 links with a 4,096-byte body) gave the write 12; it is 43, so that a block of such ops puts at most
+ *  14 MB in the block's side DB batch with the before-images at every record size the rules allow (CLAIMs, the
+ *  smallest base: 13.9 MB at the most, at 10 KiB records; 619 CLAIMs of the largest bills, 13.7 MB). A bill ISSUE pays
+ *  it on its new record. */
+static const uint64_t BILL_READ_UNITS = HOUSE_PARTNERS_READ_UNITS;
+static const uint64_t BILL_WRITE_UNITS = 43;
+/** A bill's record in bytes as stored (its serialized size). */
+uint64_t BillRecordBytes(const CBill& bill);
+/** The walk units of a block's op on a bill: the read and the rewrite of its record as the block found it; none for no
+ *  bill at the block's start (null). */
+uint64_t BillRecordUnits(const CBill* pBillAtStart);
+/** The bytes of the record a bill ISSUE with this payload writes: BillRecordBytes of the bill it makes, from its body,
+ *  its three keys and its reference house (which picks the layout); every other field is fixed width. */
+uint64_t BillIssueRecordBytes(const BillIssue& issue);
+/** The walk units of a new bill's record, which a bill ISSUE writes: BILL_WRITE_UNITS a KiB of BillIssueRecordBytes,
+ *  rounded up, at least one KiB; 0 for any other transaction or a payload that doesn't decode. Payload bytes only. */
+uint64_t BillIssueWriteUnits(const CTransaction& tx);
+/** The bill whose record tx's check reads and whose effects rewrite it: the leading bill id of every bill op but ISSUE
+ *  (the op table's BILL_ID keys, the same bytes as the bill slot's), 0 for none. Payload bytes only. */
+uint32_t BillReadByTx(const CTransaction& tx);
+/** Each house a settlement names costs this many walk units beyond its row's base and what the meter charges for the
+ *  house's records (its ledger and partner record reads): the per-house work of a settlement's checks and effects, its
+ *  till (the 30-day ECX and USD windows, each attested token's record and charter entry, the pending swaps) and status
+ *  reads, and its record's rewrite, measured at houses at their largest such state (the base sweep's settle case:
+ *  MAX_CHARTER_TOKENS attested tokens, 31 day records in both series, a pending swap; NET of 3 houses against NET of
+ *  100, 20 runs, ceil(1.15 x the second-highest)). */
+static const uint64_t SETTLE_HOUSE_UNITS = 249;
+/** A settlement's per-house walk units: SETTLE_HOUSE_UNITS for each house its payload names (SettleSlotHouses: an
+ *  EXCHANGE's two, a NET's vHouseID); 0 for any other transaction or a payload whose houses don't read. Payload bytes
+ *  only. */
+uint64_t SettleHouseUnits(const CTransaction& tx);
+/** A swap PROTEST's search for its lapse height (HouseSwapLapseHeight) reads at most CLOCK_SEARCH_MAX_READS clock
+ *  records (it halves a range of heights below 2^32), each priced as a point read (PLEDGE_COIN_READ_UNITS). */
+static const uint64_t CLOCK_SEARCH_MAX_READS = 32;
+static const uint64_t CLOCK_SEARCH_READ_UNITS = PLEDGE_COIN_READ_UNITS;
+/** The walk units of a swap PROTEST's search from the family rules' switch at nHeight, where it runs:
+ *  CLOCK_SEARCH_MAX_READS x CLOCK_SEARCH_READ_UNITS, whatever it reads; 0 for every other transaction and below the
+ *  switch. */
+uint64_t ClockSearchUnits(const CTransaction& tx, int nHeight);
+/** An op's walk units for what it carries: its row's nKiBWalkUnits for each KiB of the tx's weight / 4 (inputs,
+ *  outputs and payload alike), rounded up once; 0 for a row without them. */
+uint64_t TxKiBWalkUnits(const OpRule& rule, const CTransaction& tx);
+/** Each issued input whose frozen-units record ('F', IssuedFrozenKey) is there when it's spent costs this many walk
+ *  units: ConnectIssuedTx reads the record and erases it, and the block's commit reads its before-image into the undo
+ *  record (the base sweep's token case: TRANSFERs of 800 such inputs, against one; 20 runs, ceil(1.15 x the
+ *  second-highest)). */
+static const uint64_t FROZEN_ERASE_UNITS = 119;
+/** The walk units of tx's spends of frozen-units records: FROZEN_ERASE_UNITS for each input fnFrozen says has one at the
+ *  block's start (the meter's point read). The block start's records are all there is to charge: a FREEZE or UNFREEZE
+ *  writes records only under coins no transaction in its block spends (CheckBlockCreditSlots' bad-blk-freeze-spend).
+ *  Only the transactions that may spend issued coins are asked about (IssuedAnnexAllowed: a record exists only under
+ *  an unspent issued coin); 0 for every other transaction. */
+uint64_t IssuedFrozenUnits(const CTransaction& tx, const std::function<bool(const COutPoint&)>& fnFrozen);
+/** The walk units of a house's escrow coins beyond what TxWalkUnits and weight price, from the base sweep's house case
+ *  (one run each, at the ledger reference's lowest rate, times 1.15; the 20-run sweep's ceil(1.15 x the second-highest)
+ *  is at or below each: 21, 31 and 8):
+ *  - ESCROW_LIST_COIN_UNITS: a spent coin that isn't a pledge (a CHANGE or RESERVE coin): its list entry looked up and
+ *    dropped, and the entry's before-image read at commit (ESCROW_MERGE of 500 coins of a list of 4,096).
+ *  - ESCROW_LIST_WALK_UNITS: a listed coin where the checks walk both lists, reading each coin again and looking it up
+ *    on each list (WINDDOWN of two lists of 4,096, net of the coins' own units).
+ *  - ESCROW_PLEDGE_COIN_UNITS: a stored pledge whose coin those checks read (CLOSE of 64 partners' 64 coins each). */
+static const uint64_t ESCROW_LIST_COIN_UNITS = 33;
+static const uint64_t ESCROW_LIST_WALK_UNITS = 46;
+static const uint64_t ESCROW_PLEDGE_COIN_UNITS = 9;
+/** The escrow units of tx, for an op whose row may spend its house's escrow coins at nHeight (OpMaySpendHouseEscrow:
+ *  WINDDOWN from the switch, RECLAIM, RELEASE, CLOSE, ESCROW_MERGE, the waterfall's claims and collects; each names its
+ *  house first in its payload), from the house's block-start record (fnHouseAtStart, which the meter reads for the op
+ *  already): ESCROW_LIST_COIN_UNITS for each input that isn't one of the house's pledge coins (a partner's pledge
+ *  outpoint or merged coin; a funding input is charged too); and where the checks walk every pledge and both lists
+ *  (CLOSE, WINDDOWN, and RECLAIM at an insolvent house: TxWalkUnits' walks), ESCROW_PLEDGE_COIN_UNITS for each stored
+ *  pledge outpoint and ESCROW_LIST_WALK_UNITS for each listed coin. 0 for every other transaction, and for one whose
+ *  house has no block-start record (its check refuses it). */
+uint64_t EscrowCoinSpendUnits(const CTransaction& tx, int nHeight,
+                              const std::function<bool(uint32_t, CHouse&)>& fnHouseAtStart);
+/** A block's walk units, transaction by transaction: ConnectBlock's, from the block's start, and the block assembler's,
+ *  from the tip (its template's start), by this one function:
+ *  - each transaction's TxWalkUnits;
+ *  - for each house a transaction names (HousesNamedByTx) that no earlier one in the block named: 10 x ceil(E / 64),
+ *    E its shortfall ledger's entries at the start (fnEntries: ShortfallLedgerEntries, the record's length, no decode),
+ *    plus SHORTFALL_LEDGER_BLOCK_READ_UNITS if E > 0;
+ *  - for each house a transaction names or reads the whole record of (PartnersReadByTx) whose partner record no
+ *    earlier one in the block read: HousePartnersReadUnits of its block-start partner record;
+ *  - for each SWAP_PAY and SWAP_CLAIM (either may rewrite its house's ledger): 10 x ceil((E + 1) / 64), plus
+ *    SHORTFALL_LEDGER_BLOCK_READ_UNITS if E > 0;
+ *  - for each house whose ledger a SWAP_PAY or SWAP_CLAIM may rewrite that no earlier one in the block may:
+ *    SHORTFALL_LEDGER_STORE_UNITS x ceil((E + 1) / 64), the ledger's store in the block's batch. A block writes each
+ *    house's ledger once at most (its final bytes, with one before-image), so it is charged once, at the block-start E;
+ *  - for each house whose partner record a transaction may rewrite (PartnersRewrittenByTx; a snapshot op only where the
+ *    block-start record is insolvent and not yet materialized) that no earlier one in the block may:
+ *    HousePartnersWriteUnits of the block-start record. A block writes each house's partner record once at most
+ *    (its final bytes, if they changed), so it is charged once, at the record's block-start size;
+ *  - for each house whose header group a transaction's commit may write (HeaderWritesByTx) that no earlier one in the
+ *    block may: HOUSE_HEADER_WRITE_UNITS. A block writes each house's header group once at most (its final bytes, with
+ *    one before-image), so it is charged once; and for each REGISTER, HOUSE_HEADER_WRITE_UNITS for its new house and
+ *    NewHousePartnersUnits for its new partner record;
+ *  - for each token whose record a transaction's commit may rewrite (TokensRewrittenByTx) that no earlier one in the
+ *    block may: ISSUED_TOKEN_WRITE_UNITS, once a token a block;
+ *  - for each bill a transaction reads (BillReadByTx) that no earlier one in the block read: BillRecordUnits of the
+ *    block-start bill (fnBillAtStart). The bill slot keeps a block to one op a bill (CheckBlockCreditSlots), so a bill
+ *    grows in a block by one endorsement at most;
+ *  - for each bill ISSUE, the new record's write (BillIssueWriteUnits);
+ *  - for each family op, its row's base walk units (OpRule::nBaseWalkUnits): the op's fixed part, measured;
+ *  - for each op whose row has walk units a tranche (OpRule::nTrancheWalkUnits: the ops that read their house's
+ *    counted capital), that many for each escrow tranche of its slot's house at the block's start;
+ *  - for each op that may spend its house's escrow coins, EscrowCoinSpendUnits from the block-start house record;
+ *  - for each swap PROTEST from the family rules' switch, its search's reads (ClockSearchUnits);
+ *  - for each op whose row has walk units a KiB (OpRule::nKiBWalkUnits), that many for each KiB of the tx's weight / 4
+ *    (TxKiBWalkUnits);
+ *  - for each settlement, SettleHouseUnits for each house its payload names;
+ *  - for each transaction that may spend issued coins, IssuedFrozenUnits for each input with a frozen-units record at
+ *    the block's start (fnFrozenAtStart).
+ *  Every rewrite in the block is charged at the block-start E: a rewrite adds one entry at most (SwapSettle; SwapClaim
+ *  only takes away) and its prune only shrinks the ledger, and from the switch the block's adds are at the block's
+ *  clock value and join its one entry there (an entry takes any sum in the money range), so no rewrite in the block
+ *  reads or writes more than E + 1 entries. The checks' reads take the block-start ledger, decoded once a house a block
+ *  (ShortfallLedgerBlockScope).
+ *  What the block names decides it, never which records the checks read. fUnits false: no units (and no reads), only
+ *  the houses named, for the ledger read guard (ShortfallLedgerChargedScope). */
+class BlockWalkMeter
+{
+public:
+    /** fnFrozenAtStart: is there a frozen-units record under this coin at the block's start (IssuedFrozenUnits' point
+     *  read)? ConnectBlock and the block assembler pass the units DB as the block found it; a test that builds no
+     *  issued coins may leave it out (no frozen units). */
+    BlockWalkMeter(int nHeight, std::function<bool(uint32_t, CHouse&)> fnHouseAtStart,
+                   std::function<uint64_t(uint32_t)> fnEntries, std::function<bool(uint32_t, CBill&)> fnBillAtStart,
+                   bool fUnits, std::function<bool(const COutPoint&)> fnFrozenAtStart = nullptr);
+    /** The houses transactions not yet in the block (the rest of a package) name, those whose partner records they read
+     *  and those whose partner records they rewrite, and those whose shortfall ledgers they rewrite, and those whose
+     *  header groups they may write; and the bills they read. */
+    struct Pending {
+        std::set<uint32_t> setNamed;
+        std::set<uint32_t> setPartnersRead;
+        std::set<uint32_t> setPartners;
+        std::set<uint32_t> setLedgers;
+        std::set<uint32_t> setHeaders;
+        std::set<uint256> setTokens;
+        std::set<uint32_t> setBills;
+    };
+    /** The units tx adds after the block's transactions so far and those in pending; its houses join pending. Nothing
+     *  is charged. */
+    uint64_t Units(const CTransaction& tx, Pending& pending) const;
+    /** Charge tx: its units join the block's and its houses are named from here on. Returns its units. */
+    uint64_t Add(const CTransaction& tx);
+    uint64_t Total() const { return nTotal; }
+    const std::set<uint32_t>& Named() const { return setNamed; }
+    /** The houses whose partner record read the block has charged: those named and PartnersReadByTx's. */
+    const std::set<uint32_t>& PartnersRead() const { return setPartnersRead; }
+    /** The houses whose partner record rewrite the block has charged (fUnits false: every house a transaction may
+     *  rewrite it for, snapshot ops' included, no record read). */
+    const std::set<uint32_t>& PartnersCharged() const { return setPartners; }
+    /** The houses whose shortfall ledger store (SHORTFALL_LEDGER_STORE_UNITS) the block has charged (fUnits false:
+     *  every house a SWAP_PAY or SWAP_CLAIM leads with, no record read). */
+    const std::set<uint32_t>& LedgersStored() const { return setLedgers; }
+    /** The houses whose header group write (HOUSE_HEADER_WRITE_UNITS) the block has charged (fUnits false: every house
+     *  HeaderWritesByTx gives, no record read). */
+    const std::set<uint32_t>& HeadersCharged() const { return setHeaders; }
+    /** The tokens whose record write (ISSUED_TOKEN_WRITE_UNITS) the block has charged (fUnits false: every token
+     *  TokensRewrittenByTx gives). */
+    const std::set<uint256>& TokensCharged() const { return setTokens; }
+    /** The bills whose record read and rewrite the block has charged (fUnits false: every bill a transaction reads, no
+     *  record read). */
+    const std::set<uint32_t>& BillsCharged() const { return setBills; }
+private:
+    uint64_t Entries(uint32_t nHouseID) const;
+    int nHeight;
+    std::function<bool(uint32_t, CHouse&)> fnHouseAtStart;
+    std::function<uint64_t(uint32_t)> fnEntries;
+    std::function<bool(uint32_t, CBill&)> fnBillAtStart;
+    bool fUnits;
+    std::function<bool(const COutPoint&)> fnFrozenAtStart;
+    uint64_t nTotal = 0;
+    std::set<uint32_t> setNamed;
+    std::set<uint32_t> setPartnersRead;
+    std::set<uint32_t> setPartners;
+    std::set<uint32_t> setLedgers;
+    std::set<uint32_t> setHeaders;
+    std::set<uint256> setTokens;
+    std::set<uint32_t> setBills;
+    mutable std::map<uint32_t, uint64_t> mapEntries;   //!< fnEntries' answers, read once a house
+};
+
 struct SidechainDeposit;
 struct SidechainWithdrawal;
 /** A deposit FreeBank does not credit becomes a withdrawal row paid to an L1 script (D-2026-11-19-1). */
 static const std::string DEPOSIT_REFUND_TAG = "refund:";            // strRefundDestination sentinel prefix
-static const CAmount DEPOSIT_REFUND_MAINCHAIN_FEE = 10000;          // to the eCash miners, as the row's mainchainFee
+static const size_t DEPOSIT_REFUND_ORDER_BYTES = 17;               // the sentinel's text after the tag: "%010d:%06u"
+/** D-2026-12-30-1: a refund's fee, set when it is queued, is DEPOSIT_REFUND_MAINCHAIN_FEE doubled for every
+ *  DEPOSIT_REFUND_FEE_STEP refunds waiting (Q), at most DEPOSIT_REFUND_FEE_MAX_DOUBLINGS times (2,560,000 from Q = 40).
+ *  It goes to the eCash miners, as the row's mainchainFee. */
+static const CAmount DEPOSIT_REFUND_MAINCHAIN_FEE = 10000;
+static const unsigned int DEPOSIT_REFUND_FEE_STEP = 5;
+static const unsigned int DEPOSIT_REFUND_FEE_MAX_DOUBLINGS = 8;
+static const uint64_t DEPOSIT_REFUND_WAITING_COUNTED = DEPOSIT_REFUND_FEE_STEP * DEPOSIT_REFUND_FEE_MAX_DOUBLINGS;
 static const unsigned int DEPOSIT_REFUND_MAX_INDEX = 1000000;       // the sentinel's index field is 6 digits
-static const unsigned int MAX_REFUNDS_PER_BUNDLE = 20;              // refunds ride after user withdrawals, FIFO
+/** D-2026-12-30-1: a bundle's first places go to waiting refunds, first in, first out, up to this many; then user
+ *  withdrawals by fee; then more refunds in what weight is left. */
+static const unsigned int RESERVED_REFUND_PLACES = 20;
+CAmount DepositRefundFee(uint64_t nWaiting);
 CScript WithdrawalPayoutScript(const SidechainWithdrawal& w);
 bool WithdrawalPayoutRefused(const SidechainWithdrawal& w);
 bool IsDepositRefund(const SidechainWithdrawal& w);
-bool MakeDepositRefund(const SidechainDeposit& d, int nHeight, unsigned int nIndex, SidechainWithdrawal& refund);
-void OrderWithdrawalsForBundle(std::vector<SidechainWithdrawal>& vWithdrawal);
+bool MakeDepositRefund(const SidechainDeposit& d, int nHeight, unsigned int nIndex, uint64_t nWaiting,
+                       SidechainWithdrawal& refund);
 uint32_t WithdrawalBundleLockTime(const uint256& hashPrevBundle);
 
 class CPubKey;
@@ -418,6 +746,8 @@ class CPubKey;
  *  pubkey, sig), so a changed approver set needs no special case: a different key is a different entry. ConnectBlock
  *  and TestBlockValidity never open a scope, so block validation runs the plain check. */
 bool FbVerifyStrict(const CPubKey& pubkey, const uint256& hash, const std::vector<unsigned char>& vchSig);
+/** FbVerifyStrict's calls so far, cached or not (block cost: the signature-check count's unit tests). */
+uint64_t FbVerifyStrictCalls();
 /** Opens the FreeBank signature cache for this thread until it goes out of scope (nests). */
 class FbSigCacheScope {
 public:
@@ -439,6 +769,16 @@ bool HouseRateOpOf(const CTransaction& mtx, uint32_t& nHouseID, bool& fSetKey);
 bool AcceptToMemoryPool(CTxMemPool& pool, CValidationState &state, const CTransactionRef &tx,
                         bool* pfMissingInputs, std::list<CTransactionRef>* plTxnReplaced,
                         bool bypass_limits, const CAmount nAbsurdFee);
+
+enum class OpPath : uint8_t;   // consensus/validation.h
+/** The score a refusal gives the peer that sent it, from its reason's class (refusal_ban.h) and its path. Called
+ *  where a refusal leaves validation for a peer: AcceptToMemoryPool's exit (OpPath::ATMP), and ConnectTip's,
+ *  ProcessNewBlock's and ProcessNewBlockHeaders' (OpPath::BLOCK). On the mempool's paths it only lowers: a listed
+ *  reason that isn't BYTES or HELD scores 0. On the block path every refusal scores 100, but L1 and CORE10 (10) and
+ *  ZERO (0); a NODE reason never gets here (state.Error, or a damaged read's abort), but a noclock reason issued
+ *  at height <= 1, where no node has a clock yet (100). Same code, reason, corruption flag and debug message; a valid
+ *  state and state.Error are left alone. Marks read the reason, never the score. */
+void ScoreRefusal(CValidationState& state, OpPath path);
 
 /** Convert CValidationState to a human-readable message for logging */
 std::string FormatStateMessage(const CValidationState &state);
@@ -557,6 +897,43 @@ bool CheckBlockCreditSlots(const CBlock& block, CValidationState& state);
  *  connected (its parent is the active tip in ConnectTip, TestBlockValidity and VerifyDB) or tip + 1 (mempool, wallet,
  *  RPC). Needs cs_main unless nSwitchTime is 0 or LATER_RULE_NEVER. */
 bool LaterRuleOn(int64_t nSwitchTime, int nHeight);
+/** Do the gold and USD rules (D-2026-12-23-3, -4) apply at nHeight? The one reader of nNativeTokenHeight (through
+ *  Consensus::Params::NativeTokensOn): never on a public network until the build is complete. */
+bool NativeTokensOn(int nHeight);
+/** Do the family refactor's rule changes apply at nHeight? The one reader of nFamilyRuleHeight (through
+ *  Consensus::Params::FamilyRulesOn): never on a public network until the refactor is complete. Each caller keeps the
+ *  rule it replaces for blocks below the switch. */
+bool FamilyRulesOn(int nHeight);
+
+struct TokenEffects;
+/** A failed-house claim registration's contextual check (validation_claim.cpp; D-2026-12-24-4), the note form
+ *  (NOTE_OP_CLAIM_REGISTER) and the deposit form (DEPOSIT_OP_CLAIM_REGISTER) alike. fnGetHouseConfirmed reads the
+ *  CONFIRMED house; fnGetInputCoin resolves the tx's inputs. On success the claim record and the house's count go to
+ *  eff (no house record is written). fSkipStateFree: the stale sweep, which skips the holder's signature. */
+bool CheckFailedClaimRegister(const CTransaction& tx, CValidationState& state, int nHeight,
+                              const std::function<bool(uint32_t, CHouse&)>& fnGetHouseConfirmed,
+                              const std::function<bool(const COutPoint&, Coin&)>& fnGetInputCoin,
+                              TokenEffects& eff, OpPath path, bool fSkipStateFree);
+/** Tests only: how many registration signature hashes CheckFailedClaimRegister has computed (the sweep computes none). */
+uint64_t FailedClaimRegisterSigHashesForTest();
+struct CFailedClaim;
+/** A failed-house claim record as confirmed (HouseDB). The only record reader a COLLECT is given, in a block and in the
+ *  mempool alike, so a registration in the same block reads as unknown wherever it sits. */
+bool ConfirmedFailedClaim(uint32_t nHouseID, const COutPoint& out, CFailedClaim& rec);
+/** A failed-house COLLECT's contextual check (validation_claim.cpp; NOTE_OP_CLAIM_COLLECT, D-2026-12-24-4): a slot op.
+ *  fnGetHouse reads the block's house; fnGetCoin the escrow inputs; fnGetClaimConfirmed the confirmed records
+ *  (ConfirmedFailedClaim). On success the paid records go to eff, the house to houseOut (fHouseChanged), and
+ *  *pnPinnedPayouts, when given, is how many leading outputs consensus pinned (the escrow change, the payouts and the
+ *  relayers' fees), which policy's dust rule skips. */
+bool CheckFailedClaimCollect(const CTransaction& tx, CValidationState& state, int nHeight,
+                             const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                             const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
+                             const std::function<bool(uint32_t, const COutPoint&, CFailedClaim&)>& fnGetClaimConfirmed,
+                             TokenEffects& eff, CHouse& houseOut, bool& fHouseChanged, OpPath path,
+                             size_t* pnPinnedPayouts = nullptr);
+/** Tests only: the coins the mempool's stale sweep has read through its unit-accounting view (a pooled registration adds
+ *  none). */
+uint64_t StaleSweepCoinReadsForTest();
 
 /** Verify BMM for this block with the mainchain */
 /** The BMM check of a (non-genesis) block, with its coinbase's
@@ -593,6 +970,7 @@ bool L1BlockBelowDepositStart(const uint256& hashMainBlock);
 void MaybeReproposeWithdrawalBundle();
 
 enum class L1Answer;
+class L1BlockEventsMemo;
 /** The pending bundle's outcome on the L1 as of hashMainBlock
  *  (see validation.cpp). Used by ConnectBlock and the block builder. */
 L1Answer GetBundleOutcomeOnL1(const SidechainWithdrawalBundle& bundle, const CBlockIndex* pindexPrev,
@@ -615,7 +993,7 @@ std::set<uint256> PendingBundleM6ids();
  *  what does it credit (see validation.cpp)? For a block whose own L1 block is
  *  hashBlockMain. Used by ConnectBlock and the block builder. */
 L1Answer CheckDepositWithL1(const SidechainDeposit& d, const uint256& hashBlockMain, CAmount& nCredit,
-                            std::string& strWhy);
+                            std::string& strWhy, L1BlockEventsMemo* pMemo = nullptr);
 
 /** Context-independent validity checks */
 bool CheckBlock(const CBlock& block, CValidationState& state, const Consensus::Params& consensusParams, bool fCheckMerkleRoot = true, bool fCheckBMM = true);
@@ -668,6 +1046,13 @@ void ReplayLogLine(const std::string& strLine);   // one line; a no-op until Rep
  *  key prefix. */
 extern int g_nReplayLogByMeaning;
 
+/** The last connected block's side DB commit, its regtest write kinds log line (FBWRITES, which reads the block's
+ *  undo record back; 0 elsewhere) and its regtest cap log lines (FB6CAPS, all of them; 0 elsewhere), in microseconds;
+ *  -debug=bench logs the first two. */
+extern std::atomic<int64_t> g_nLastSideDBCommitMicros;
+extern std::atomic<int64_t> g_nLastSideDBKindsLogMicros;
+extern std::atomic<int64_t> g_nLastCapsLogMicros;
+
 /** The reject reason's prefix when InvalidateBlock refuses a disconnect deeper than the kept side-DB undo records. */
 static const char* const SIDEDB_UNDO_PRUNED = "sidedb-undo-pruned";
 
@@ -711,10 +1096,86 @@ void UpdateUncommittedBlockStructures(CBlock& block, const CBlockIndex* pindexPr
 std::vector<unsigned char> GenerateCoinbaseCommitment(CBlock& block, const CBlockIndex* pindexPrev, const Consensus::Params& consensusParams);
 /** CVE-2025-46598: the most legacy signature operations an unconfirmed
  *  transaction may run (in its scriptSigs, the scripts it spends and their P2SH
- *  redeem scripts), as Core 30's policy. */
+ *  redeem scripts), as Core 30's policy. From the family rules' switch, a block's
+ *  transactions too (ConnectBlock). */
 static const unsigned int MAX_TX_LEGACY_SIGOPS = 2500;
+/** From the family rules' switch, the most legacy signature operations a block's transactions may run together, each
+ *  counted as GetSpentLegacySigOps counts it (the per-block budget). */
+static const unsigned int MAX_BLOCK_LEGACY_SIGOPS = 20000;
+/** Block cost, part 3: from the family rules' switch, the most signature checks a block's transactions may make
+ *  together, and one transaction alone (a fifth; the pool's bound too), each counted as GetTxCheckUnits counts it,
+ *  before any of them runs. The block's count also holds UNITS_WALK for each of its walk units. */
+static const uint64_t MAX_BLOCK_SIG_CHECKS = 30000;
+static const uint64_t MAX_TX_SIG_CHECKS = 6000;
+/** The count is kept in units, CHECK_UNITS a check, so that it can weigh work smaller than a check: the caps above in
+ *  units. */
+static const uint64_t CHECK_UNITS = 1000;
+static const uint64_t MAX_BLOCK_CHECK_UNITS = MAX_BLOCK_SIG_CHECKS * CHECK_UNITS;
+static const uint64_t MAX_TX_CHECK_UNITS = MAX_TX_SIG_CHECKS * CHECK_UNITS;
+/** What a script's hash op counts (OP_RIPEMD160, OP_SHA1, OP_SHA256, OP_HASH160, OP_HASH256, on up to 520 bytes, every
+ *  hash it makes included), in units. */
+static const uint64_t UNITS_HASH_OP = 34;
+/** The bytes a signature digest hashes count one unit for each SIGNED_BYTES_PER_UNIT, rounded up once per tx. A script
+ *  code counts only its bytes past SCRIPT_CODE_FREE_BYTES: a legacy one LEGACY_SCRIPT_CODE_PASSES times, a witness v0
+ *  one WITNESS_SCRIPT_CODE_PASSES times. */
+static const uint64_t SIGNED_BYTES_PER_UNIT = 9;
+static const uint64_t SCRIPT_CODE_FREE_BYTES = 520;
+static const uint64_t LEGACY_SCRIPT_CODE_PASSES = 6;
+static const uint64_t WITNESS_SCRIPT_CODE_PASSES = 2;
+/** Each script an input runs counts UNITS_SCRIPT_BYTE for each of its bytes past its own allowance: a scriptSig
+ *  SCRIPTSIG_FREE_BYTES, the spent script SPENT_SCRIPT_FREE_BYTES, a witness v0 script WITNESS_SCRIPT_FREE_BYTES (a
+ *  P2SH redeem script, at most MAX_SCRIPT_ELEMENT_SIZE, counts none). */
+static const uint64_t UNITS_SCRIPT_BYTE = 4;
+static const uint64_t SCRIPTSIG_FREE_BYTES = 1650;
+static const uint64_t SPENT_SCRIPT_FREE_BYTES = 57;
+static const uint64_t WITNESS_SCRIPT_FREE_BYTES = 3600;
+/** What each OP_ROLL, OP_3DUP, OP_2OVER, OP_2DUP and OP_PICK in a script that runs counts, in units (each at its most:
+ *  OP_ROLL at the deepest item, the copies of 520-byte items). */
+static const uint64_t UNITS_OP_ROLL = 26;
+static const uint64_t UNITS_OP_3DUP = 7;
+static const uint64_t UNITS_OP_2OVER = 6;
+static const uint64_t UNITS_OP_2DUP = 5;
+static const uint64_t UNITS_OP_PICK = 5;
+/** From the family rules' switch, each of a block's walk units (BlockWalkMeter's, which MAX_BLOCK_WALK_UNITS caps) counts
+ *  this many units in the block's signature-check count (MAX_BLOCK_CHECK_UNITS), so that the block's checks and its
+ *  walks share one budget of time: at block level, the side DB's commit to disk included, a walk unit (a pledge or list
+ *  entry walked, 64 ledger entries) takes at most about as long as 38.7 units of checks (a block of CLAIMs rewriting
+ *  46-link bills), and this is 1.15 times that, rounded up. A transaction's own count (GetTxCheckUnits,
+ *  MAX_TX_CHECK_UNITS) holds none: walk units are charged from the house records at the block's start, so only
+ *  ConnectBlock and the block assembler count them, both through BlockWalkMeter. */
+static const uint64_t UNITS_WALK = 45;
 /** The legacy signature operations tx runs, counted accurately (inputs in view). */
 unsigned int GetSpentLegacySigOps(const CTransaction& tx, const CCoinsViewCache& view);
+/** GetTxCheckUnits' parts, for its tests and logs. */
+struct CheckUnitParts {
+    uint64_t nLegacySigOps = 0;    // as GetSpentLegacySigOps counts them
+    uint64_t nWitnessSigOps = 0;   // as CountWitnessSigOps counts them under the flags
+    uint64_t nHashOps = 0;
+    uint64_t nSignedBytes = 0;
+    uint64_t nScriptBytes = 0;     // the scripts' bytes past their allowances
+    uint64_t nOpUnits = 0;         // the weighed stack ops' units
+    uint64_t nColumn = 0;          // OpChecks
+    uint64_t nRefunds = 0;         // withdrawal refund requests
+};
+/** Block cost, part 3: the signature checks tx can make, in units (CHECK_UNITS a check; the checks' weights in
+ *  consensus_ops.h), from its bytes and the coins it spends (in view), before any check runs:
+ *  - each legacy signature operation (GetSpentLegacySigOps' scripts: the scriptSig, the spent script, a P2SH redeem
+ *    script) and each witness one (CountWitnessSigOps under flags), a check; none for a coinbase;
+ *  - each hash op in those scripts and in a witness v0 script (GetWitnessV0Script, under flags), UNITS_HASH_OP;
+ *  - its op's column (OpChecks) and CHECKS_REFUND_REQUEST for each withdrawal refund request it carries;
+ *  - the bytes its signature digests can hash: for each legacy signature operation in a script X, the legacy digest
+ *    with an empty script code (LegacySignatureDigestSize) and LEGACY_SCRIPT_CODE_PASSES times X's bytes past
+ *    SCRIPT_CODE_FREE_BYTES; for each witness one in a witness v0 script W, WITNESS_SCRIPT_CODE_PASSES times W's bytes
+ *    past SCRIPT_CODE_FREE_BYTES; a unit for each SIGNED_BYTES_PER_UNIT, rounded up;
+ *  - UNITS_SCRIPT_BYTE for each byte of the scriptSig, the spent script and a witness v0 script (under flags) past
+ *    SCRIPTSIG_FREE_BYTES, SPENT_SCRIPT_FREE_BYTES and WITNESS_SCRIPT_FREE_BYTES;
+ *  - each OP_ROLL, OP_3DUP, OP_2OVER, OP_2DUP and OP_PICK in the scriptSig, the spent script, a P2SH redeem script and
+ *    a witness v0 script (under flags), its UNITS_OP_ weight.
+ *  Without pParts, a count past MAX_TX_CHECK_UNITS may stop early (any such count refuses the tx); with it, every part
+ *  is counted. */
+uint64_t GetTxCheckUnits(const CTransaction& tx, const CCoinsViewCache& view, int flags, CheckUnitParts* pParts = nullptr);
+/** A count in units as checks, to three decimals. */
+std::string FormatCheckUnits(uint64_t nUnits);
 /** The coinbase output index of the witness commitment, or -1 if there is none. */
 int GetWitnessCommitmentIndex(const CBlock& block);
 
@@ -738,6 +1199,8 @@ CScript GenerateBlockVersionCommit(const int32_t nVersion);
 /** fRequireUnspent=false only for VerifyDB's level-4 reconnect, where the
  *  refunded row is already SPENT because level 3 left the sidechain DB alone. */
 bool VerifyWithdrawalRefundRequest(const uint256& id, const std::vector<unsigned char>& vchSig, SidechainWithdrawal& withdrawal, bool fRequireUnspent = true);
+/** VerifyWithdrawalRefundRequest's key recoveries so far (block cost: the signature-check count's unit tests). */
+uint64_t WithdrawalRefundRecoverCalls();
 
 /** RAII wrapper for VerifyDB: Verify consistency of the block and coin databases */
 class CVerifyDB {
@@ -747,8 +1210,17 @@ public:
     bool VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview, int nCheckLevel, int nCheckDepth);
 };
 
-/** Replay blocks that aren't fully applied to the database. */
-bool ReplayBlocks(const CChainParams& params, CCoinsView* view);
+/** Replay blocks that aren't fully applied to the database. pfDamaged: set when the replay read a damaged record (the
+ *  start is refused; -reindex). */
+bool ReplayBlocks(const CChainParams& params, CCoinsView* view, bool* pfDamaged = nullptr);
+
+/** A path that read a damaged record (damage.h) stops the node: AbortNode with the open scope's first damaged record and
+ *  the -reindex advice, as state.Error, so the block is never marked invalid and no peer is scored. */
+bool DamageAbort(CValidationState& state);
+/** Is state DamageAbort's error? (state.Error keeps an earlier reason, so a path resets the state before aborting.) */
+bool IsDamageAbort(const CValidationState& state);
+/** DamageAbort's text, for a path with no CValidationState (start-up, replay). */
+std::string DamageAdvice();
 
 /** Find the last common block between the parameter chain and a locator. */
 CBlockIndex* FindForkInGlobalIndex(const CChain& chain, const CBlockLocator& locator);
@@ -858,7 +1330,7 @@ static const int MAIN_BLOCK_CACHE_PIN_MIN_VERSION = 22500;
 //! version; a file that requires less (v1.2.3 and older, and builds whose bid
 //! was the merkle root) keeps its withdrawal-bundle and deposit entries but
 //! loses its verified-BMM ones, so those blocks are checked again.
-static const int BMM_CACHE_S5X2_MIN_VERSION = 1021100;
+static const int BMM_CACHE_S5X2_MIN_VERSION = 1021200;
 
 void DumpMainBlockCache();
 
@@ -977,9 +1449,13 @@ bool ReconsiderSideBlocksOfReturnedL1Blocks();
 /** NX-46: after a refresh of the L1 list, handle its reorg (HandleMainchainReorg) and clear the marks whose L1 block came
  *  back, then activate the best chain if any cleared. Every refresh site outside an import uses it. Not with cs_main. */
 void HandleL1ListRefresh(bool fReorg, const std::vector<uint256>& vOrphan);
-/** CR1-11: was pindex (or the failed ancestor its FAILED_CHILD mark comes from) failed only because its L1 anchor was
- *  orphaned (BLOCK_FAILED_ORPHAN_L1)? Then a header on it, or a copy of it, comes from a peer that hasn't seen the L1
- *  reorg yet: refuse it, but score nothing and don't disconnect. Requires cs_main. */
+/** How pindex (or the failed ancestor its FAILED_CHILD mark comes from, the nearest FAILED_VALID one) failed: NONE (no
+ *  failure mark), PLAIN, ORPHAN_L1 (only because its L1 anchor was orphaned, BLOCK_FAILED_ORPHAN_L1, CR1-11) or SELF
+ *  (only by one of our own self-checks, BLOCK_FAILED_SELF). A header on an ORPHAN_L1 or SELF block, or a copy of it,
+ *  is refused at 0 without a disconnect. Requires cs_main. */
+enum class BlockFailKind { NONE, PLAIN, ORPHAN_L1, SELF };
+BlockFailKind FailedKind(const CBlockIndex* pindex);
+/** CR1-11: FailedKind(pindex) == ORPHAN_L1. Requires cs_main. */
 bool FailedOnlyForOrphanedL1(const CBlockIndex* pindex);
 
 /** Handle the mainchain orphans queued during the block import (ThreadImport

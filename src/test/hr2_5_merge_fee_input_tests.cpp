@@ -50,7 +50,7 @@
 
 bool TipCoin(const COutPoint& out, Coin& coin);   // validation.cpp (UR3-9): ATMP's confirmed-coin resolver
 bool MaterializeInsolvency(CHouse& house, int nHeight, const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                           bool fMempool);   // validation_credit.cpp
+                           OpPath path);   // validation_credit.cpp
 
 namespace {
 
@@ -157,14 +157,14 @@ struct Hr25Setup : public TestChain100Setup {
         outPledge = Escrow(nID, h.houseID, 10 * COIN);
         p.vOutPledge.push_back(outPledge);
         p.amountPledge = 10 * COIN;
-        h.vEscrowTranche.emplace_back(0u, 10 * COIN, 1u);
-        h.vPartner.push_back(p);
+        h.vEscrowTranche.Edit().emplace_back(0u, 10 * COIN, 1u);
+        h.vPartner.Add(p);
         outC1 = Escrow(nID, h.houseID, COIN);
         outC2 = Escrow(nID, h.houseID, COIN);
         h.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, outC1);
         h.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, outC2);
         const int nSpend = chainActive.Height() + 1;
-        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, TipCoin, false));
+        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, TipCoin, OpPath::BLOCK));
         BOOST_REQUIRE_EQUAL(h.amountInsolventPot, 12 * COIN);
         BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
         CHouse hRead;

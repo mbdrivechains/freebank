@@ -59,7 +59,7 @@ bool TipCoin(const COutPoint& out, Coin& coin);   // validation.cpp (UR3-9): ATM
 extern std::atomic<bool> g_fSideDBsAheadOfCoins;
 void NoteSideDBsAheadOfCoins();
 bool MaterializeInsolvency(CHouse& house, int nHeight, const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                           bool fMempool);   // validation_credit.cpp
+                           OpPath path);   // validation_credit.cpp
 
 namespace {
 
@@ -164,14 +164,14 @@ struct Hr24Setup : public TestChain100Setup {
         outPledge = Escrow(nID, h.houseID, 10 * COIN);
         p.vOutPledge.push_back(outPledge);
         p.amountPledge = 10 * COIN;
-        h.vEscrowTranche.emplace_back(0u, 10 * COIN, 1u);
-        h.vPartner.push_back(p);
+        h.vEscrowTranche.Edit().emplace_back(0u, 10 * COIN, 1u);
+        h.vPartner.Add(p);
         outC1 = Escrow(nID, h.houseID, COIN);
         outC2 = Escrow(nID, h.houseID, COIN);
         h.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, outC1);
         h.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, outC2);
         const int nSpend = chainActive.Height() + 1;
-        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, TipCoin, false));
+        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, TipCoin, OpPath::BLOCK));
         BOOST_REQUIRE_EQUAL(h.amountInsolventPot, 12 * COIN);
         BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
         CHouse hRead;
@@ -197,7 +197,7 @@ BOOST_AUTO_TEST_CASE(hr2_4_no_spent_set_carried_from_a_tip_behind_the_side_dbs)
     {
         LOCK(cs_main);
         CHouse h = SeedHouse(241, (uint32_t)chainActive.Height(), outPledge, outC1, outC2);
-        h.vPartner[0].vOutPledge.push_back(outP2);
+        h.vPartner.Edit(0).vOutPledge.push_back(outP2);
         BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
         for (const COutPoint& o : {outPledge, outP2, outC1, outC2})
             mtx.vin.push_back(CTxIn(o));
@@ -214,7 +214,7 @@ BOOST_AUTO_TEST_CASE(hr2_4_no_spent_set_carried_from_a_tip_behind_the_side_dbs)
         BOOST_REQUIRE(phousetree->GetHouse(241, hRead));
         CAmount amountLive = 0;
         std::string strReject;
-        BOOST_REQUIRE_MESSAGE(HouseTxSpendsEveryLiveEscrow(hRead, CTransaction(mtx), TipCoin, amountLive, strReject, true, true),
+        BOOST_REQUIRE_MESSAGE(HouseTxSpendsEveryLiveEscrow(hRead, CTransaction(mtx), TipCoin, amountLive, strReject, true, OpPath::ATMP),
                               "HR2-4 setup: the walk at the tip behind the side DBs refused: " + strReject);
         BOOST_REQUIRE_EQUAL(amountLive, 12 * COIN);   // P (10) + C1 + C2; P2 not live here
 
@@ -232,7 +232,7 @@ BOOST_AUTO_TEST_CASE(hr2_4_no_spent_set_carried_from_a_tip_behind_the_side_dbs)
         BOOST_REQUIRE(phousetree->GetHouse(241, hRead));
         CAmount amountLive = 0;
         std::string strReject;
-        BOOST_REQUIRE_MESSAGE(HouseTxSpendsEveryLiveEscrow(hRead, CTransaction(mtx), TipCoin, amountLive, strReject, true, true),
+        BOOST_REQUIRE_MESSAGE(HouseTxSpendsEveryLiveEscrow(hRead, CTransaction(mtx), TipCoin, amountLive, strReject, true, OpPath::ATMP),
                               "HR2-4: the walk at the new tip refused: " + strReject);
         BOOST_CHECK_MESSAGE(amountLive == 12 * COIN + nP2,
                             strprintf("HR2-4: at the new tip the walk counted %d live, not %d: the pledge whose coin was "

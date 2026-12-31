@@ -15,6 +15,7 @@
 #include <pool.h>
 #include <settle.h>
 #include <consensus/consensus.h>
+#include <consensus_ops.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
 #include <consensus/validation.h>
@@ -25,6 +26,13 @@
 #include <utilmoneystr.h>
 
 #include <algorithm>
+
+// No family rules' switch is read here (gateway docs/freebank/fr1/optable.md 3.0, part 3): the tip sweep re-runs the
+// contextual checks and CheckSwitchByteRules at a crossing, never CheckTxInputs, so a rule read here would never leave
+// the pool after a reorg across the switch. Route a byte rule through CheckSwitchByteRules, a state rule through its
+// op's contextual check. The one exception is WINDDOWN's escrow spend (OpMaySpendHouseEscrow), whose contextual check
+// refuses any escrow input below the switch so the sweep can evict it. A use below fails to compile.
+#define FamilyRulesOn FamilyRulesOn_is_not_read_in_CheckTxInputs
 
 bool IsFinalTx(const CTransaction &tx, int nBlockHeight, int64_t nBlockTime)
 {
@@ -288,6 +296,77 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state, bool fChe
     return true;
 }
 
+bool FamilyOpTrueScriptSigsEmpty(const CTransaction& tx, const CCoinsViewCache& inputs)
+{
+    for (const CTxIn& in : tx.vin) {
+        if (in.scriptSig.empty())
+            continue;   // the coin is read only for an input that carries a scriptSig
+        const CScript& script = inputs.AccessCoin(in.prevout).out.scriptPubKey;
+        if (IsGoldUnpayableScript(script) && !script.IsUnspendable())
+            return false;
+    }
+    return true;
+}
+
+// The four demand-term pins, one place each (CheckDemandTermsPinned). CheckTxInputs passes the payloads it decoded.
+static bool DepositDemandTermsPinned(const DepositDemand& d, const Coin& coin, CValidationState& state)
+{
+    if (coin.nHouseID != d.nHouseID || coin.nDepositPrincipal != d.nPrincipal || coin.nDepositRateBps != d.nRateBps ||
+            coin.nDepositMaturityHeight != d.nMaturityHeight || coin.nDepositOriginationHeight != d.nOriginationHeight)
+        return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-terms-mismatch");
+    return true;
+}
+
+static bool DepositProtestTermsPinned(const DepositProtest& pr, const Coin& coin, CValidationState& state)
+{
+    if (coin.nHouseID != pr.nHouseID || coin.nDepositPrincipal != pr.nPrincipal || coin.nDepositRateBps != pr.nRateBps ||
+            coin.nDepositMaturityHeight != pr.nMaturityHeight ||
+            coin.nDepositOriginationHeight != pr.nOriginationHeight || coin.nDemandHeight != pr.nDemandTag)
+        return state.DoS(100, false, REJECT_INVALID, "bad-deposit-protest-terms-mismatch");
+    return true;
+}
+
+/** nDemandTagIn: the tag the spent notes carry. Only an upgrade (a pre-auth demand of plain-demanded notes) restates
+ *  a prior height. */
+static bool NoteDemandTermsPinned(const NoteDemand& d, uint32_t nDemandTagIn, CValidationState& state)
+{
+    const bool fUpgrade = nDemandTagIn != 0 && d.fPreAuth && !NoteDemandIsPreAuth(nDemandTagIn);
+    if (fUpgrade && d.nPriorDemandHeight != NoteDemandHeightOf(nDemandTagIn))
+        return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-upgrade-prior");
+    return true;
+}
+
+static bool NoteProtestTermsPinned(const NoteProtest& pro, uint32_t nDemandTagIn, CValidationState& state)
+{
+    if (pro.nDemandTag != (nDemandTagIn | NOTE_DEMAND_PROTESTED_BIT))
+        return state.DoS(100, false, REJECT_INVALID, "bad-note-protest-tag-mismatch");
+    return true;
+}
+
+bool CheckDemandTermsPinned(const CTransaction& tx, const Coin& coin, CValidationState& state)
+{
+    if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && coin.fDeposit) {
+        if (tx.nDepositOp == DEPOSIT_OP_DEMAND) {
+            DepositDemand d;
+            return !DecodeDepositPayload(tx.vchDepositPayload, d) || DepositDemandTermsPinned(d, coin, state);
+        }
+        if (tx.nDepositOp == DEPOSIT_OP_PROTEST) {
+            DepositProtest pr;
+            return !DecodeDepositPayload(tx.vchDepositPayload, pr) || DepositProtestTermsPinned(pr, coin, state);
+        }
+    } else if (tx.nVersion == TRANSACTION_NOTE_VERSION && coin.fNote) {
+        if (tx.nNoteOp == NOTE_OP_DEMAND) {
+            NoteDemand d;
+            return !DecodeNotePayload(tx.vchNotePayload, d) || NoteDemandTermsPinned(d, coin.nDemandHeight, state);
+        }
+        if (tx.nNoteOp == NOTE_OP_PROTEST) {
+            NoteProtest pro;
+            return !DecodeNotePayload(tx.vchNotePayload, pro) || NoteProtestTermsPinned(pro, coin.nDemandHeight, state);
+        }
+    }
+    return true;   // an undecodable payload is CheckTransaction's refusal, not this one's
+}
+
 bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee)
 {
     // are the actual inputs available?
@@ -311,6 +390,9 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
     CKeyID expectedNoteKeyID;
     bool fHaveExpectedNote = false;
     bool fNoteDischarge = false;
+    // A discharge that restates token choices may spend the payer's issued-token coins, to deliver them (draft 4 G;
+    // issued.cpp IsTokenDischarge, the same two forms, lets its annex carry them).
+    bool fTokenDischarge = false;
     // A discharge has no single holder: each burned coin is pinned to the entry its custody demand id names (ids
     // strictly ascending, shape), by that entry's keyid. vDischargeTag[k] is entry k's demand tag (protested marker
     // normalized away), uniform across its coins; vDischargeCoins[k] counts them.
@@ -327,6 +409,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             NoteRedeem r;
             if (DecodeNotePayload(tx.vchNotePayload, r)) {
                 fNoteDischarge = r.fPreAuthDischarge != 0;
+                fTokenDischarge = r.fPreAuthDischarge == NOTE_DISCHARGE_CHOICE;
                 if (!fNoteDischarge) {
                     vchNoteKey = r.vchHolderPubKey;
                 } else {
@@ -343,6 +426,10 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
         } else if (tx.nNoteOp == NOTE_OP_CLAIM) {
             NoteClaim c;
             if (DecodeNotePayload(tx.vchNotePayload, c)) vchNoteKey = c.vchHolderPubKey;
+        } else if (tx.nNoteOp == NOTE_OP_CLAIM_REGISTER) {
+            // A failed-house claim registration burns the holder's notes, as CLAIM does (D-2026-12-24-4).
+            FailedClaimRegister r;
+            if (DecodeNotePayload(tx.vchNotePayload, r)) vchNoteKey = r.vchHolderPubKey;
         } else if (tx.nNoteOp == NOTE_OP_DEMAND) {
             NoteDemand d;
             if (DecodeNotePayload(tx.vchNotePayload, d)) vchNoteKey = d.vchHolderPubKey;
@@ -389,6 +476,10 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
         } else if (tx.nDepositOp == DEPOSIT_OP_CLAIM) {
             DepositClaim c;
             if (DecodeDepositPayload(tx.vchDepositPayload, c)) { expectedDepositScript = DepositScriptForPubKey(c.vchHolderPubKey); vchDepositHolderKey = c.vchHolderPubKey; fHaveExpectedDeposit = true; }
+        } else if (tx.nDepositOp == DEPOSIT_OP_CLAIM_REGISTER) {
+            // A failed-house claim registration burns the holder's receipt, as CLAIM does (D-2026-12-24-4).
+            FailedClaimRegister r;
+            if (DecodeDepositPayload(tx.vchDepositPayload, r)) { expectedDepositScript = DepositScriptForPubKey(r.vchHolderPubKey); vchDepositHolderKey = r.vchHolderPubKey; fHaveExpectedDeposit = true; }
         } else if (tx.nDepositOp == DEPOSIT_OP_DEMAND) {
             DepositDemand d;
             if (DecodeDepositPayload(tx.vchDepositPayload, d)) { expectedDepositScript = DepositScriptForPubKey(d.vchHolderPubKey); vchDepositHolderKey = d.vchHolderPubKey; fHaveExpectedDeposit = true; fDepositDemandOp = true; depositDemand = d; }
@@ -399,6 +490,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             DepositDischarge dc;
             if (DecodeDepositPayload(tx.vchDepositPayload, dc)) {
                 fDepositDischargeOp = true;
+                fTokenDischarge = !dc.vChoice.empty();
                 for (const DepositDischargeEntry& e : dc.vEntries)
                     vDepositDischargeKey.push_back(e.vchHolderPubKey);
             }
@@ -513,6 +605,14 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
         const Coin& coin = inputs.AccessCoin(prevout);
         assert(!coin.IsSpent());
 
+        // The coin form (coins.h nCoinForm): every coin is created with form 0 and no other form has a meaning, so a
+        // coin of any other form can't be spent. First, before any family's spend logic, so a form a later fork adds stays
+        // refused on every spend path the fork doesn't open. This covers every spend: ConnectBlock runs CheckTxInputs on
+        // every non-coinbase transaction, and AcceptToMemoryPool on every transaction it admits. No coin has another
+        // form in this release, so this changes no block's validity.
+        if (coin.nCoinForm != COIN_FORM_V0)
+            return state.DoS(100, false, REJECT_INVALID, "bad-txns-coin-form");
+
         // If prev is coinbase, check that it's matured
         if (coin.IsCoinBase() && nSpendHeight - coin.nHeight < COINBASE_MATURITY) {
             return state.Invalid(false,
@@ -539,9 +639,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
                                             (unsigned int)settle.nCountBNotes;
             if (i < nBundleEnd) {
                 const bool fSideA = i < settle.nCountANotes;
-                if (!coin.fNote || coin.fPoolEscrow || coin.fLpShare || coin.fHouseEscrow ||
-                        coin.fBill || coin.fBillEscrow || coin.fDeposit || coin.IsAssetColoured() ||
-                        coin.fCustody)
+                if (!coin.fNote || coin.HasNonNoteCreditTag())
                     return state.DoS(100, false, REJECT_INVALID, "bad-settle-tagged-input");
                 if (coin.nHouseID != (fSideA ? settle.nHouseA : settle.nHouseB))
                     return state.DoS(100, false, REJECT_INVALID, "bad-settle-bundle-issuer");
@@ -554,9 +652,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
                     return state.DoS(100, false, REJECT_INVALID, "bad-settle-units-overflow");
                 nUnits += coin.nNoteUnits;
             } else {
-                if (coin.fNote || coin.fPoolEscrow || coin.fLpShare || coin.fHouseEscrow ||
-                        coin.fBill || coin.fBillEscrow || coin.fDeposit || coin.IsAssetColoured() ||
-                        coin.fCustody)
+                if (coin.fNote || coin.HasNonNoteCreditTag())
                     return state.DoS(100, false, REJECT_INVALID, "bad-settle-tagged-input");
             }
         }
@@ -566,9 +662,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
         if (fHaveSettleNet) {
             if (i < vNetBundleOfInput.size()) {
                 const size_t k = vNetBundleOfInput[i];
-                if (!coin.fNote || coin.fPoolEscrow || coin.fLpShare || coin.fHouseEscrow ||
-                        coin.fBill || coin.fBillEscrow || coin.fDeposit || coin.IsAssetColoured() ||
-                        coin.fCustody)
+                if (!coin.fNote || coin.HasNonNoteCreditTag())
                     return state.DoS(100, false, REJECT_INVALID, "bad-settle-tagged-input");
                 if (coin.nHouseID != settleNet.vBundle[k].nIssuer)
                     return state.DoS(100, false, REJECT_INVALID, "bad-settle-bundle-issuer");
@@ -580,9 +674,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
                     return state.DoS(100, false, REJECT_INVALID, "bad-settle-units-overflow");
                 vNetUnitsIn[k] += coin.nNoteUnits;
             } else {
-                if (coin.fNote || coin.fPoolEscrow || coin.fLpShare || coin.fHouseEscrow ||
-                        coin.fBill || coin.fBillEscrow || coin.fDeposit || coin.IsAssetColoured() ||
-                        coin.fCustody)
+                if (coin.fNote || coin.HasNonNoteCreditTag())
                     return state.DoS(100, false, REJECT_INVALID, "bad-settle-tagged-input");
             }
         }
@@ -592,8 +684,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
         // holder's P2PKH and that holder's scriptSig authorizes the spend; demanded and protested coins are already
         // in a demand), and its units are burned: a bill transaction makes no note outputs.
         if (fHaveHRetireNotes && coin.fNote) {
-            if (coin.fPoolEscrow || coin.fLpShare || coin.fHouseEscrow || coin.fBill || coin.fBillEscrow ||
-                    coin.fDeposit || coin.IsAssetColoured() || coin.fCustody)
+            if (coin.HasNonNoteCreditTag())
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretirenotes-tagged-input");
             if (coin.nHouseID != hretireNotes.nOwnerHouseID)
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretirenotes-issuer");
@@ -639,18 +730,12 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
         // and SWAP_CLAIM, and the v14 deposit CLAIM. House txs cannot spend
         // asset- or bill-colored coins.
         if (coin.fHouseEscrow) {
-            const bool fReclaim = tx.nVersion == TRANSACTION_HOUSE_VERSION &&
-                    (tx.nHouseOp == HOUSE_OP_RECLAIM || tx.nHouseOp == HOUSE_OP_CLOSE);   // CLOSE takes it all
-            const bool fRelease = tx.nVersion == TRANSACTION_HOUSE_VERSION &&
-                    (tx.nHouseOp == HOUSE_OP_RELEASE || tx.nHouseOp == HOUSE_OP_ESCROW_MERGE);   // and the merge
-            // A token COLLECT pays token holders from the same pot.
-            const bool fClaim = tx.nVersion == TRANSACTION_NOTE_VERSION &&
-                    (tx.nNoteOp == NOTE_OP_CLAIM || tx.nNoteOp == NOTE_OP_TOKEN_COLLECT ||
-                     tx.nNoteOp == NOTE_OP_SWAP_CLAIM);   // a pending swap / shortfall claims from the same pot
-            // A deposit CLAIM (v14) pays the subordinated tranche FROM the escrow
-            // pot too, so it may spend house escrow (like the note CLAIM).
-            const bool fDepClaim = tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_CLAIM;
-            if (!fReclaim && !fRelease && !fClaim && !fDepClaim)
+            // The op table's escrow column says which ops (ESC_SPENDS): RECLAIM, CLOSE, RELEASE, ESCROW_MERGE, the
+            // note CLAIM, token COLLECT, SWAP_CLAIM and failed-house COLLECT, the deposit CLAIM, and from the family
+            // rules' switch (ESC_FROM_SWITCH) WINDDOWN, whose contextual check spends the lists and never a pledge.
+            // Below the switch a WINDDOWN's escrow input is refused here, 100 in a block; on the mempool path RULE-A's
+            // exit scorer gives it 0, as a peer a block ahead relays it in good faith.
+            if (!OpMaySpendHouseEscrow(GetOpRule(tx), nSpendHeight))
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-spend-house-coin");
             if (nHouseIDIn != 0 && coin.nHouseID != nHouseIDIn)
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-inputs-mixed");
@@ -725,7 +810,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
         }
 
         // Note guard: a note coin is locked to its house's v13 TRANSFER /
-        // REDEEM / CLAIM / DEMAND / PROTEST / LOCK / SWAP (its base value is
+        // REDEEM / CLAIM / DEMAND / PROTEST / LOCK / SWAP / CLAIM_REGISTER (its base value is
         // dust; the claim amount is nNoteUnits) - or its pool's v15 CREATE /
         // ADD_LIQ / SWAP (the trader/provider side; pool custody coins take the
         // fPoolEscrow branch above instead), a decoded settle or repay in kind
@@ -746,7 +831,8 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             const bool fNoteOpOK = tx.nVersion == TRANSACTION_NOTE_VERSION &&
                     (tx.nNoteOp == NOTE_OP_TRANSFER || tx.nNoteOp == NOTE_OP_REDEEM ||
                      tx.nNoteOp == NOTE_OP_CLAIM || tx.nNoteOp == NOTE_OP_DEMAND ||
-                     tx.nNoteOp == NOTE_OP_PROTEST || tx.nNoteOp == NOTE_OP_LOCK || tx.nNoteOp == NOTE_OP_SWAP);
+                     tx.nNoteOp == NOTE_OP_PROTEST || tx.nNoteOp == NOTE_OP_LOCK || tx.nNoteOp == NOTE_OP_SWAP ||
+                     tx.nNoteOp == NOTE_OP_CLAIM_REGISTER);
             const bool fPoolOpOK = tx.nVersion == TRANSACTION_POOL_VERSION &&
                     (tx.nPoolOp == POOL_OP_CREATE || tx.nPoolOp == POOL_OP_ADD_LIQ ||
                      tx.nPoolOp == POOL_OP_SWAP);
@@ -799,12 +885,11 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             // Discharge carve-out: a DISCHARGE compares the tag with the
             // PROTESTED marker normalized away. A holder may protest a SUBSET
             // of a demand's coins (consensus keeps no per-demand registry to
-            // forbid it), splitting one demand into marked and unmarked coins -
-            // but the pre-auth digest binds the demand's FULL unit vector, so a
-            // discharge must burn them all in one tx. Without the normalization
-            // a partially-protested demand becomes permanently undischargeable
-            // and the teeth fire against a house that cannot pay - the exact
-            // injustice the pre-auth exists to rule out. The marker still
+            // forbid it), splitting one demand into marked and unmarked coins.
+            // The normalization lets one discharge retire both parts together.
+            // (A discharge burns at most each entry's pre-authorised sum, not
+            // exactly it - validation_note.cpp - so the parts could also go in
+            // separate discharges.) The marker still
             // reaches the contextual layer per-coin (the discharge lowers
             // nProtestOpen by the marked inputs it counts via fnGetCoin); only
             // THIS equality relaxes, and only for a discharge - a PROTEST must
@@ -832,9 +917,9 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             nNoteUnitsIn += coin.nNoteUnits;
         }
         else if (tx.nVersion == TRANSACTION_NOTE_VERSION &&
-                (coin.IsAssetColoured() || coin.fBill || coin.fBillEscrow ||
+                ((coin.IsAssetColoured() && !(coin.fIssued && fTokenDischarge)) || coin.fBill || coin.fBillEscrow ||
                  (coin.fHouseEscrow && tx.nNoteOp != NOTE_OP_CLAIM && tx.nNoteOp != NOTE_OP_TOKEN_COLLECT &&
-                  tx.nNoteOp != NOTE_OP_SWAP_CLAIM))) {
+                  tx.nNoteOp != NOTE_OP_SWAP_CLAIM && tx.nNoteOp != NOTE_OP_CLAIM_COLLECT))) {
             return state.DoS(100, false, REJECT_INVALID, "bad-note-colored-input");
         }
 
@@ -849,7 +934,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
 
         // Deposit-receipt guard: a receipt coin (dust base value; the claim is
         // the tagged principal + accrued) is locked to its house's v14
-        // TRANSFER, WITHDRAW, CLAIM, DEMAND, PROTEST or DISCHARGE. Any other
+        // TRANSFER, WITHDRAW, CLAIM, DEMAND, PROTEST, DISCHARGE or CLAIM_REGISTER. Any other
         // spender (a plain tx, a bill/house/note/asset tx, or an ORIGINATE) is
         // a claim drain and rejected. All receipt inputs must share one house;
         // deposit txs cannot spend asset/bill/note coins, and only a CLAIM may
@@ -858,12 +943,14 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             if (tx.nVersion != TRANSACTION_DEPOSIT_VERSION ||
                     (tx.nDepositOp != DEPOSIT_OP_TRANSFER && tx.nDepositOp != DEPOSIT_OP_WITHDRAW &&
                      tx.nDepositOp != DEPOSIT_OP_CLAIM && tx.nDepositOp != DEPOSIT_OP_DEMAND &&
-                     tx.nDepositOp != DEPOSIT_OP_PROTEST && tx.nDepositOp != DEPOSIT_OP_DISCHARGE))
+                     tx.nDepositOp != DEPOSIT_OP_PROTEST && tx.nDepositOp != DEPOSIT_OP_DISCHARGE &&
+                     tx.nDepositOp != DEPOSIT_OP_CLAIM_REGISTER))
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-spend-deposit-coin");
             if (nDepositHouseIn != 0 && coin.nHouseID != nDepositHouseIn)
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-inputs-mixed-house");
             // Which receipts each op may take. A demanded receipt (on custody) leaves only by PROTEST,
-            // DISCHARGE or an insolvency CLAIM; a plain one never by those first two; DEMAND takes a plain one.
+            // DISCHARGE or an insolvency CLAIM or claim registration; a plain one never by those first two; DEMAND
+            // takes a plain one.
             const bool fDemanded = coin.nDemandHeight != 0;
             if (fDemanded && (tx.nDepositOp == DEPOSIT_OP_TRANSFER || tx.nDepositOp == DEPOSIT_OP_WITHDRAW ||
                               tx.nDepositOp == DEPOSIT_OP_DEMAND))
@@ -886,23 +973,18 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
                       NoteCustodyKeyIs(coin.out.scriptPubKey, vDepositDischargeKey[nDepositIn])))
                     return state.DoS(100, false, REJECT_INVALID, "bad-deposit-input-not-holder");
             }
-            // The payload's terms (and, for PROTEST, the spent tag) are what AddCoins re-tags from: pinned here.
-            if (fDepositDemandOp && (coin.nHouseID != depositDemand.nHouseID ||
-                    coin.nDepositPrincipal != depositDemand.nPrincipal || coin.nDepositRateBps != depositDemand.nRateBps ||
-                    coin.nDepositMaturityHeight != depositDemand.nMaturityHeight ||
-                    coin.nDepositOriginationHeight != depositDemand.nOriginationHeight))
-                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-terms-mismatch");
-            if (fDepositProtestOp && (coin.nHouseID != depositProtest.nHouseID ||
-                    coin.nDepositPrincipal != depositProtest.nPrincipal || coin.nDepositRateBps != depositProtest.nRateBps ||
-                    coin.nDepositMaturityHeight != depositProtest.nMaturityHeight ||
-                    coin.nDepositOriginationHeight != depositProtest.nOriginationHeight ||
-                    coin.nDemandHeight != depositProtest.nDemandTag))
-                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-protest-terms-mismatch");
+            // The payload's terms (and, for PROTEST, the spent tag) are what AddCoins re-tags from: pinned here
+            // (CheckDemandTermsPinned).
+            if (fDepositDemandOp && !DepositDemandTermsPinned(depositDemand, coin, state))
+                return false;
+            if (fDepositProtestOp && !DepositProtestTermsPinned(depositProtest, coin, state))
+                return false;
             nDepositHouseIn = coin.nHouseID;
             nDepositIn++;
         }
         else if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION &&
-                (coin.IsAssetColoured() || coin.fBill || coin.fBillEscrow || coin.fNote ||
+                ((coin.IsAssetColoured() && !(coin.fIssued && fTokenDischarge)) || coin.fBill || coin.fBillEscrow ||
+                 coin.fNote ||
                  (coin.fHouseEscrow && tx.nDepositOp != DEPOSIT_OP_CLAIM))) {
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-colored-input");
         }
@@ -1034,8 +1116,8 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
     if (tx.nVersion == TRANSACTION_HOUSE_VERSION) {
         // Structure per op: RECLAIM and RELEASE spend >= 1 of the house's
         // escrow coins, ESCROW_MERGE 2..MAX_HOUSE_ESCROW_MERGE_INPUTS, CLOSE
-        // any number (plus plain fee inputs); every other house op spends plain
-        // coins only. The payload's nHouseID must match the spent coins' tag;
+        // and (from the family rules' switch) WINDDOWN any number (plus plain
+        // fee inputs); every other house op spends plain coins only. The payload's nHouseID must match the spent coins' tag;
         // the partner-index ownership check is contextual
         // (CheckHouseOperation).
         if (tx.nHouseOp == HOUSE_OP_RECLAIM) {
@@ -1070,6 +1152,15 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             if (nHouseEscrowIn == 0)
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-release-inputs");
             if (rel.nHouseID != nHouseIDIn)
+                return state.DoS(100, false, REJECT_INVALID, "bad-house-input-id-mismatch");
+        } else if (tx.nHouseOp == HOUSE_OP_WINDDOWN && nHouseEscrowIn != 0) {
+            // Its escrow inputs (the two lists) reach here only from the family rules' switch: the spend guard above
+            // refuses them below it. They are the payload's house's, as CLOSE's are; the contextual check takes the
+            // list membership and the pledges.
+            HouseWinddown wd;
+            if (!DecodeHousePayload(tx.vchHousePayload, wd))
+                return state.DoS(100, false, REJECT_INVALID, "bad-house-winddown-payload");
+            if (wd.nHouseID != nHouseIDIn)
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-input-id-mismatch");
         } else {
             if (nHouseEscrowIn != 0)
@@ -1147,8 +1238,8 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             // what AddCoins re-stamps, so an unchecked value would let an
             // upgrade back-date its own clock and mint interest.
             if (fUpgrade) {
-                if (d.nPriorDemandHeight != NoteDemandHeightOf(nDemandHeightIn))
-                    return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-upgrade-prior");
+                if (!NoteDemandTermsPinned(d, nDemandHeightIn, state))   // CheckDemandTermsPinned
+                    return false;
                 // A plain demand is the option clause's queue (it only
                 // exists at Deferred), so its upgrade must keep accruing from the
                 // demand: the re-issue carries the QUEUE marker. Mode 1 here would
@@ -1201,8 +1292,8 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             // The re-issue carries the input tag PLUS the protested marker -
             // that is the one bit a protest is allowed to change, and the only
             // way a later discharge can know it is retiring this protest.
-            if (pro.nDemandTag != (nDemandHeightIn | NOTE_DEMAND_PROTESTED_BIT))
-                return state.DoS(100, false, REJECT_INVALID, "bad-note-protest-tag-mismatch");
+            if (!NoteProtestTermsPinned(pro, nDemandHeightIn, state))   // CheckDemandTermsPinned
+                return false;
         }
         else if (tx.nNoteOp == NOTE_OP_SWAP) {
             // The holder hands in undemanded notes of one house, all of them (no note outputs), exactly the payload's
@@ -1279,6 +1370,30 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
             // min(U, U*pot/units)) is contextual - it needs the insolvency
             // snapshot from the house record. (MINT / TRANSFER spending
             // escrow is already rejected by the coin-loop guard above.)
+        }
+        else if (tx.nNoteOp == NOTE_OP_CLAIM_REGISTER) {
+            // D-2026-12-24-4: one or more notes of the payload's house, every one on the holder's key (pinned above).
+            // The house escrow guard above refuses any escrow input.
+            FailedClaimRegister r;
+            if (!DecodeNotePayload(tx.vchNotePayload, r))
+                return state.DoS(100, false, REJECT_INVALID, "bad-claim-register-payload");
+            if (nNoteIn == 0)
+                return state.DoS(100, false, REJECT_INVALID, "bad-claim-register-inputs");
+            if (r.nHouseID != nNoteHouseIn)
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-input-house-mismatch");
+        }
+        else if (tx.nNoteOp == NOTE_OP_CLAIM_COLLECT) {
+            // D-2026-12-24-4: a failed-house COLLECT spends no notes (the coin-loop guard already refuses them; this
+            // names the reason), and only its own house's escrow.
+            if (nNoteIn != 0)
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-collect-spends-note");
+            if (nHouseEscrowIn != 0) {
+                FailedClaimCollect c;
+                if (!DecodeNotePayload(tx.vchNotePayload, c))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-collect-payload");
+                if (nHouseIDIn != c.nHouseID)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-collect-escrow-mismatch");
+            }
         }
         else if (tx.nNoteOp == NOTE_OP_LOCK) {
             // The token MINT RECORD. The status / members-only / approver
@@ -1410,6 +1525,17 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-input-house-mismatch");
             if (nHouseEscrowIn != 0 && nHouseIDIn != c.nHouseID)
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-claim-escrow-mismatch");
+        }
+        else if (tx.nDepositOp == DEPOSIT_OP_CLAIM_REGISTER) {
+            // D-2026-12-24-4: exactly one receipt of the payload's house, on the holder's key (pinned above); a
+            // demanded one too, as CLAIM takes. The house escrow guard above refuses any escrow input.
+            FailedClaimRegister r;
+            if (!DecodeDepositPayload(tx.vchDepositPayload, r))
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-claim-register-payload");
+            if (nDepositIn != 1)
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-claim-register-inputs");
+            if (r.nHouseID != nDepositHouseIn)
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-input-house-mismatch");
         }
     }
 
@@ -1570,6 +1696,13 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
     if (!MoneyRange(txfee_aux)) {
         return state.DoS(100, false, REJECT_INVALID, "bad-txns-fee-outofrange");
     }
+    // A failed-house claim registration's fee floor (D-2026-12-24-4: with its burn, the price of a registration).
+    if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_CLAIM_REGISTER &&
+            txfee_aux < FAILED_CLAIM_REGISTER_FEE)
+        return state.DoS(100, false, REJECT_INVALID, "bad-claim-register-fee-floor");
+    if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_CLAIM_REGISTER &&
+            txfee_aux < FAILED_CLAIM_REGISTER_FEE)
+        return state.DoS(100, false, REJECT_INVALID, "bad-deposit-claim-register-fee-floor");
 
     txfee = txfee_aux;
     return true;

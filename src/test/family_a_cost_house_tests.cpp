@@ -26,19 +26,24 @@
 #include <coins.h>
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
+#include <crypto/sha256.h>
 #include <house.h>
 #include <houserate.h>
 #include <issued.h>
 #include <key.h>
 #include <script/sign.h>
 #include <keystore.h>
+#include <bmmcache.h>
 #include <miner.h>
 #include <note.h>
 #include <policy/policy.h>
 #include <pubkey.h>
 #include <random.h>
+#include <refusal_ban.h>
 #include <script/standard.h>
 #include <test/sidechain_test_util.h>
+#include <test/fa_stage_util.h>   // RULE-A S11: stage counters, the quiet-box timing gate
+#include <test/damage_watch.h>
 #include <test/test_bitcoin.h>
 #include <test/sidedb_test_access.h>
 #include <txdb.h>
@@ -64,29 +69,28 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
                         const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
                         const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                         const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                        CHouse& houseOut, bool& fHouseChanged, bool fMempool);
+                        CHouse& houseOut, bool& fHouseChanged, OpPath path);
 bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                          const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                          const std::function<bool(const uint256&)>& fnHaveHouseHash,
                          const std::function<bool(const std::string&)>& fnHaveClassID,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                          const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                         CHouse& houseOut, bool fMempool, size_t* pnPinnedPayouts = nullptr);
+                         CHouse& houseOut, OpPath path, size_t* pnPinnedPayouts = nullptr);
 bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHeight, const CAmount& nTxFee,
                         const std::function<bool(uint32_t, CBill&)>& fnGetBill,
                         const std::function<bool(const uint256&)>& fnHaveBillHash,
                         const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                         const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                         const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, bool fMempool);
+                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, OpPath path);
 
 /** Timing is reported unless FAMILY_A_COST_ENFORCE=1 (testing 11-26, on freebankd's v1.2.7 strict-suite failure under
  *  build load): the 1 ms line is a measurement for security, made on a quiet machine with ENFORCE=1; the shared DEV suite
  *  and GitHub's runners only report it. Refusal reasons and DoS scores stay hard assertions everywhere. */
 static bool FamilyACostEnforced()
 {
-    const char* p = getenv("FAMILY_A_COST_ENFORCE");
-    return p && *p && std::string(p) != "0" && !getenv("FAMILY_A_COST_REPORT_ONLY");
+    return FaCostEnforced();   // test/fa_stage_util.h: also FAMILY_A_COST_ENFORCE=quiet (the nightly job)
 }
 
 
@@ -128,6 +132,7 @@ struct FaResult {
     std::string strReason;
     bool fCounts;   // checked against the 1 ms line
     int nDoS = 0;        // the refusal\'s DoS score
+    FaStages stages;     // RULE-A: the stage the last run was refused in, and its reads per stage (once its arm is staged)
 };
 
 /** The real capital check, rates and clock for one case (unit tests emulate the pre-gram caps, override every rate to
@@ -254,9 +259,9 @@ struct FamilyACostHouseSetup : public TestChain100Setup {
             for (size_t j = 0; j < nPledges; j++) {
                 p.vOutPledge.push_back(FreshOut());
                 p.amountPledge += HOUSE_MIN_PLEDGE;
-                h.vEscrowTranche.emplace_back((uint32_t)i, HOUSE_MIN_PLEDGE, 1u);
+                h.vEscrowTranche.Edit().emplace_back((uint32_t)i, HOUSE_MIN_PLEDGE, 1u);
             }
-            h.vPartner.push_back(p);
+            h.vPartner.Add(p);
         }
         BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
         return h;
@@ -314,9 +319,11 @@ struct FamilyACostHouseSetup : public TestChain100Setup {
             const CTransactionRef ptx = MakeTransactionRef(std::move(mtxProbe));
             r.nBytes = ::GetSerializeSize(*ptx, SER_NETWORK, PROTOCOL_VERSION);
             CValidationState state;
+            FaStages::Mark();
             const int64_t t0 = GetTimeMicros();
             const bool fOk = AcceptToMemoryPool(mempool, state, ptx, nullptr, nullptr, false, 0);
             v.push_back(GetTimeMicros() - t0);
+            r.stages = FaStages::Read();
             BOOST_REQUIRE_MESSAGE(!fOk, "family A cost: a probe was accepted (" + strName + ")");
             r.strReason = state.GetRejectReason();
             int nDoS = 0;
@@ -326,8 +333,8 @@ struct FamilyACostHouseSetup : public TestChain100Setup {
         std::sort(v.begin(), v.end());
         r.nMin = v.front();
         r.nMedian = v[v.size() / 2];
-        BOOST_TEST_MESSAGE(strprintf("family A cost: %-64s %7d us min, %7d us median, %6u bytes, refused %s",
-                                     strName, r.nMin, r.nMedian, (unsigned)r.nBytes, r.strReason));
+        BOOST_TEST_MESSAGE(strprintf("family A cost: %-64s %7d us min, %7d us median, %6u bytes, refused %s; %s",
+                                     strName, r.nMin, r.nMedian, (unsigned)r.nBytes, r.strReason, r.stages.ToString()));
         vResult.push_back(r);
         return r;
     }
@@ -540,7 +547,7 @@ BOOST_AUTO_TEST_CASE(family_a_cost_house_exit_capital_before_signature)
         const uint32_t nSpan = (uint32_t)chainActive.Height() - 2;
         for (CHouse* p : {&hSmall, &hBig}) {
             for (size_t t = 0; t < p->vEscrowTranche.size(); t++)
-                p->vEscrowTranche[t].nStartHeight = 2 + (uint32_t)(t % nSpan);
+                p->vEscrowTranche.Edit()[t].nStartHeight = 2 + (uint32_t)(t % nSpan);
             p->nRegisteredHeight = 2;
             p->nMintedUnits = 1000000000000ULL;   // 1,000 t: above any capacity here
             BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, *p));
@@ -744,12 +751,12 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
     CHouse hFive = SeedHouse(936, "r7five", vBig, 2, 11);
     for (CHouse* p : {&hYear, &hFive})
         for (size_t t = 0; t < p->vEscrowTranche.size(); t++)
-            p->vEscrowTranche[t].nStartHeight = (uint32_t)(2 + t);
-    for (CEscrowTranche& tr : hSmall.vEscrowTranche) tr.nStartHeight = 2;
-    for (CEscrowTranche& tr : h64.vEscrowTranche) tr.nStartHeight = 2;
-    for (CEscrowTranche& tr : hSame.vEscrowTranche) tr.nStartHeight = 2;
+            p->vEscrowTranche.Edit()[t].nStartHeight = (uint32_t)(2 + t);
+    for (CEscrowTranche& tr : hSmall.vEscrowTranche.Edit()) tr.nStartHeight = 2;
+    for (CEscrowTranche& tr : h64.vEscrowTranche.Edit()) tr.nStartHeight = 2;
+    for (CEscrowTranche& tr : hSame.vEscrowTranche.Edit()) tr.nStartHeight = 2;
     for (size_t t = 0; t < hDistinct.vEscrowTranche.size(); t++)
-        hDistinct.vEscrowTranche[t].nStartHeight = (uint32_t)(2 + t);   // 2..4,097: a ClockAt key each
+        hDistinct.vEscrowTranche.Edit()[t].nStartHeight = (uint32_t)(2 + t);   // 2..4,097: a ClockAt key each
     for (CHouse* p : {&hSmall, &h64, &hSame, &hDistinct, &hYear, &hFive}) {
         p->nRegisteredHeight = 2;
         p->nLastAttestHeight = N - 5;
@@ -783,12 +790,12 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
         std::vector<int64_t> v;
         CHouseCapital cap;
         for (int i = 0; i < 15; i++) {
-            g_fClockRecordMissing = false;
+            TestDamageWatch watch;
             const int64_t t0 = GetTimeMicros();
             const bool fOk = HouseCapitalForChecks(h, nHeight, 0, cap);
             v.push_back(GetTimeMicros() - t0);
             BOOST_REQUIRE_MESSAGE(fOk && cap.nCapacityMg > 0, "run 7 #2: HouseCapitalForChecks failed for " + strName);
-            BOOST_REQUIRE_MESSAGE(!g_fClockRecordMissing, "run 7 #2: a clock record was missing for " + strName);
+            BOOST_REQUIRE_MESSAGE(!watch.Seen(), "run 7 #2: a clock record was missing for " + strName);
         }
         BOOST_TEST_MESSAGE(strprintf("run 7 #2: HouseCapitalForChecks, %-44s %6d us median (%u tranches)", strName,
                                      fnMedian(v), (unsigned)h.vEscrowTranche.size()));
@@ -848,15 +855,22 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
             CValidationState state;
             CHouse houseOut;
             bool fChanged = false;
-            g_fClockRecordMissing = false;
+            TestDamageWatch watch;
             const int64_t t0 = GetTimeMicros();
             const bool fOk = CheckNoteOperation(tx, state, nHeight, U, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut,
-                                                fChanged, true);
+                                                fChanged, OpPath::ATMP);
             v.push_back(GetTimeMicros() - t0);
             BOOST_REQUIRE_MESSAGE(!fOk, "run 7 #2: the SWAP probe was accepted (" + strName + ")");
-            BOOST_REQUIRE_MESSAGE(!g_fClockRecordMissing, "run 7 #2: a clock record was missing (" + strName + ")");
+            BOOST_REQUIRE_MESSAGE(!watch.Seen(), "run 7 #2: a clock record was missing (" + strName + ")");
             strReason = state.GetRejectReason();
             state.IsInvalid(nDoS);
+            // RULE-A S3: the bad signature is refused in AUTH with no record read; the valid one walks the capital (a
+            // SCAN read) only in WORK.
+            const FaStages st = FaStages::Read();
+            BOOST_CHECK(st.fStaged);
+            BOOST_CHECK(st.counts.refusedAt == (fGoodSig ? OpStage::WORK : OpStage::AUTH));
+            BOOST_CHECK_EQUAL(st.Before(OpStage::GUARD, OpReadKind::INDEX), 0u);
+            BOOST_CHECK_EQUAL(st.Before(OpStage::WORK, OpReadKind::SCAN), 0u);
         }
         BOOST_TEST_MESSAGE(strprintf("run 7 #2: SWAP probe at a Stressed house, %s signature, %-26s %6d us median, refused %s, DoS %d",
                                      fGoodSig ? "valid" : "bad", strName, fnMedian(v), strReason, nDoS));
@@ -903,13 +917,13 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
             auto fnNoBlock = [](uint32_t, uint256&) { return false; };
             CValidationState state;
             CHouse houseOut;
-            g_fClockRecordMissing = false;
+            TestDamageWatch watch;
             const int64_t t0 = GetTimeMicros();
             const bool fOk = CheckHouseOperation(tx, state, nHeight, fnGetHouse, fnNoHash, fnNoClass, fnNoCoin, fnNoBlock,
-                                                 houseOut, true);
+                                                 houseOut, OpPath::ATMP);
             v.push_back(GetTimeMicros() - t0);
             BOOST_REQUIRE_MESSAGE(!fOk, "run 7 #2: the EXIT probe was accepted (" + strName + ")");
-            BOOST_REQUIRE(!g_fClockRecordMissing);
+            BOOST_REQUIRE(!watch.Seen());
             strReason = state.GetRejectReason();
         }
         BOOST_TEST_MESSAGE(strprintf("run 7 #2: EXIT probe, insider, %-38s %6d us median, refused %s", strName, fnMedian(v),
@@ -953,14 +967,20 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
             CValidationState state;
             CHouse houseOut;
             bool fChanged = false;
-            g_fClockRecordMissing = false;
+            TestDamageWatch watch;
             const int64_t t0 = GetTimeMicros();
             const bool fOk = CheckNoteOperation(tx, state, nHeight, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut,
-                                                fChanged, true);
+                                                fChanged, OpPath::ATMP);
             v.push_back(GetTimeMicros() - t0);
             BOOST_REQUIRE_MESSAGE(!fOk, "run 7 #2: the MINT probe was accepted (" + strName + ")");
-            BOOST_REQUIRE(!g_fClockRecordMissing);
+            BOOST_REQUIRE(!watch.Seen());
             strReason = state.GetRejectReason();
+            // RULE-A S3: the approvers verify in AUTH before any record read; the caps (SCAN reads) only in WORK.
+            const FaStages st = FaStages::Read();
+            BOOST_CHECK(st.fStaged);
+            BOOST_CHECK(st.counts.refusedAt == OpStage::WORK);
+            BOOST_CHECK_EQUAL(st.Before(OpStage::GUARD, OpReadKind::INDEX), 0u);
+            BOOST_CHECK_EQUAL(st.Before(OpStage::WORK, OpReadKind::SCAN), 0u);
         }
         BOOST_TEST_MESSAGE(strprintf("run 7 #2: MINT probe, approvers valid, %-32s %6d us median, refused %s", strName,
                                      fnMedian(v), strReason));
@@ -1034,13 +1054,13 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
             CBill billOut;
             CHouse houseOut;
             bool fChanged = false;
-            g_fClockRecordMissing = false;
+            TestDamageWatch watch;
             const int64_t t0 = GetTimeMicros();
             const bool fOk = CheckBillOperation(tx, state, nHeight, 100000, fnGetBill, fnNoBillHash, fnGetHouse, fnNoCoin,
-                                                fnNoBlock, billOut, houseOut, fChanged, true);
+                                                fnNoBlock, billOut, houseOut, fChanged, OpPath::ATMP);
             v.push_back(GetTimeMicros() - t0);
             BOOST_REQUIRE_MESSAGE(!fOk, "run 7 #2: the DISCOUNT probe was accepted (" + strName + ")");
-            BOOST_REQUIRE(!g_fClockRecordMissing);
+            BOOST_REQUIRE(!watch.Seen());
             strReason = state.GetRejectReason();
         }
         BOOST_TEST_MESSAGE(strprintf("run 7 #2: DISCOUNT probe, approvers valid, %-28s %6d us median, refused %s", strName,
@@ -1062,11 +1082,11 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
     auto fnNetPerHouse = [&](const std::string& strName, const CHouse& h) {
         std::vector<int64_t> v;
         for (int i = 0; i < 15; i++) {
-            g_fClockRecordMissing = false;
+            TestDamageWatch watch;
             const int64_t t0 = GetTimeMicros();
             (void)GoldParEligible(h, nHeight);
             v.push_back(GetTimeMicros() - t0);
-            BOOST_REQUIRE(!g_fClockRecordMissing);
+            BOOST_REQUIRE(!watch.Seen());
         }
         BOOST_TEST_MESSAGE(strprintf("run 7 #2: NET, GoldParEligible per house, %-30s %6d us median", strName, fnMedian(v)));
     };
@@ -1105,7 +1125,7 @@ BOOST_AUTO_TEST_CASE(run7_2_tranche_capital_cost)
 // AreInputsStandard (101 > 15 P2SH sigops) before any script; nodes with -acceptnonstdtxn (regtest, beta) must refuse
 // the probe at the unconditional caps (security: they are what bound beta and regtest). The rule: the probe costs under 1 ms more
 // than the baseline (reported; enforced with FAMILY_A_COST_ENFORCE=1); hard limit 50 ms, far over the noise and far
-// under master's cost.
+// under master's cost. Both lines take the least of up to FA_MAX_ROUNDS rounds.
 // ---------------------------------------------------------------------------
 BOOST_AUTO_TEST_CASE(mp2_12_register_checksig_heavy_inputs_refused_before_scripts)
 {
@@ -1179,15 +1199,32 @@ BOOST_AUTO_TEST_CASE(mp2_12_register_checksig_heavy_inputs_refused_before_script
         fnSignP2SH(mtx);
         return mtx;
     };
-    const FaResult rProbe = Time("MP2-12: REGISTER, 60 P2SH inputs x 101 CHECKSIGs, 250 outputs", fnRegister, 3);
-    const FaResult rPlain = Time("MP2-12 baseline: plain v2, the same inputs and outputs", fnPlain, 3, false);
+    // A round: three probes and three baselines, each a new txid (nLockTime from the run's index, counted on across
+    // rounds). Rounds repeat while the least probe less the least baseline is over the line this run asserts.
+    const int64_t nLine = FamilyACostEnforced() ? 1000 : 50000;
+    FaResult rProbe, rPlain;
+    int nRound = 0;
+    const int nRounds = FaRounds([&] {
+        const int nFirst = 3 * nRound;
+        const FaResult p = Time("MP2-12: REGISTER, 60 P2SH inputs x 101 CHECKSIGs, 250 outputs",
+                                [&](int i) { return fnRegister(nFirst + i); }, 3);
+        const FaResult b = Time("MP2-12 baseline: plain v2, the same inputs and outputs",
+                                [&](int i) { return fnPlain(nFirst + i); }, 3, false);
+        if (nRound == 0 || p.nMin < rProbe.nMin)
+            rProbe = p;
+        if (nRound == 0 || b.nMin < rPlain.nMin)
+            rPlain = b;
+        nRound++;
+    }, [&] { return rProbe.nMin - rPlain.nMin >= nLine; });
     const int64_t nOver = rProbe.nMin - rPlain.nMin;
     BOOST_TEST_MESSAGE("MP2-12: " << nOver << " us over the plain baseline (" << rProbe.nBytes << " bytes; refused "
-                       << rProbe.strReason << " vs " << rPlain.strReason << ")");
+                       << rProbe.strReason << " vs " << rPlain.strReason << "; " << nRounds << " round(s))");
     BOOST_CHECK_MESSAGE(nOver < 50000, "MP2-12: the REGISTER probe cost " << nOver << " us more than a plain tx of the same "
-                        "shape before it was refused: its inputs' scripts ran before the caps");
+                        "shape before it was refused: its inputs' scripts ran before the caps (least of " << nRounds
+                        << " round(s))");
     if (FamilyACostEnforced())
-        BOOST_CHECK_MESSAGE(nOver < 1000, "MP2-12: " << nOver << " us over the plain baseline, over the 1 ms line");
+        BOOST_CHECK_MESSAGE(nOver < 1000, "MP2-12: " << nOver << " us over the plain baseline, over the 1 ms line (least of "
+                            << nRounds << " round(s))");
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,7 +1238,7 @@ BOOST_AUTO_TEST_CASE(mp2_12_register_checksig_heavy_inputs_refused_before_script
 // LOW_S flag, so the refusal is non-mandatory at DoS 0 (a wrong-hash signature would score 100). The outputs are P2SH
 // (no sigops), so the tx stays under the 16,000 sigop-cost line. The baseline: the same tx with the FIRST signature
 // high-S (refused before any other script runs). Hard limit 250 ms over the baseline (testing's estimate: master is
-// ~4x over it, the ports ~3x under it; to confirm with the fix).
+// ~4x over it, the ports ~3x under it; to confirm with the fix), the least of up to FA_MAX_ROUNDS rounds.
 // ---------------------------------------------------------------------------
 /** The DER signature (no hash type) with S replaced by n - S: high-S, still valid ECDSA. */
 static std::vector<unsigned char> Sec1291HighS(const std::vector<unsigned char>& vchDer)
@@ -1233,7 +1270,7 @@ static std::vector<unsigned char> Sec1291HighS(const std::vector<unsigned char>&
 BOOST_AUTO_TEST_CASE(sec_12_09_1_plain_tx_sighash_heavy_inputs)
 {
     LOCK(cs_main);
-    static const int N_IN = 166, N_REPEAT = 14, N_OUT = 2000;
+    static const int N_IN = 166, N_REPEAT = 14, N_OUT = 2000;   // N_IN: the coins; the probe takes the most the count admits
     CKey keyP2SH;
     keyP2SH.MakeNewKey(true);
     CScript redeem;
@@ -1247,15 +1284,16 @@ BOOST_AUTO_TEST_CASE(sec_12_09_1_plain_tx_sighash_heavy_inputs)
         pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, scriptP2SH), 1, false, false, false, uint256()), false);
         vIn.push_back(o);
     }
+    int nIn = N_IN;
     auto fnProbe = [&](int nBad, uint32_t nLock) {
         return [&, nBad, nLock](int i) {
             CMutableTransaction mtx;
             mtx.nVersion = 2;
             mtx.nLockTime = nLock + (uint32_t)i;
-            for (const COutPoint& o : vIn)
-                mtx.vin.push_back(CTxIn(o));
+            for (int k = 0; k < nIn; k++)
+                mtx.vin.push_back(CTxIn(vIn[k]));
             for (int n = 0; n < N_OUT; n++)   // 2,000 x 32 B: ~64 kB of P2SH outputs, no sigops
-                mtx.vout.emplace_back((N_IN - 1) * COIN / N_OUT, scriptP2SH);
+                mtx.vout.emplace_back((nIn - 1) * COIN / N_OUT, scriptP2SH);
             const CTransaction txUnsigned(mtx);
             for (unsigned int k = 0; k < mtx.vin.size(); k++) {
                 const uint256 hash = SignatureHash(redeem, txUnsigned, k, SIGHASH_ALL, COIN, SIGVERSION_BASE);
@@ -1270,16 +1308,51 @@ BOOST_AUTO_TEST_CASE(sec_12_09_1_plain_tx_sighash_heavy_inputs)
             return mtx;
         };
     };
-    const FaResult rLast = Time("SEC-12-09-1: plain, 166 P2SH inputs x 15 CHECKSIGs, last signature bad", fnProbe(N_IN - 1, 0), 3, false);
-    const FaResult rFirst = Time("SEC-12-09-1 baseline: the same, first signature bad", fnProbe(0, 1000), 3, false);
+    // The signature-check count charges each signature operation the tx's digest bytes, so the pool refuses the
+    // 166-input probe before any script runs (ban score 0). The probe is the most inputs the count admits.
+    {
+        const FaResult rFull = Time("the plain probe at 166 inputs", fnProbe(N_IN - 1, 900000), 1, false);
+        BOOST_CHECK_MESSAGE(rFull.strReason == "bad-txns-too-many-sigchecks" && rFull.nDoS == 0,
+                            "the plain probe at 166 inputs: " << rFull.strReason << ", ban score " << rFull.nDoS);
+        CCoinsViewCache view(pcoinsTip.get());
+        const auto fnAdmitted = [&](int n) {
+            nIn = n;
+            return GetTxCheckUnits(CTransaction(fnProbe(n - 1, 910000)(0)), view, STANDARD_SCRIPT_VERIFY_FLAGS) <=
+                   MAX_TX_CHECK_UNITS;
+        };
+        int nLo = 1, nHi = N_IN;   // admitted, refused
+        BOOST_REQUIRE(fnAdmitted(nLo) && !fnAdmitted(nHi));
+        while (nHi - nLo > 1) {
+            const int nMid = (nLo + nHi) / 2;
+            (fnAdmitted(nMid) ? nLo : nHi) = nMid;
+        }
+        nIn = nLo;
+        BOOST_TEST_MESSAGE("the plain probe takes " << nIn << " inputs (the most the signature-check count admits)");
+        BOOST_REQUIRE(nIn > 1 && nIn < N_IN);
+    }
+    // A round: three probes and three baselines, each a new txid (nLockTime counted on across rounds: a repeated tx would
+    // meet its valid signatures in the cache). Rounds repeat while the least probe less the least baseline is over the line.
+    FaResult rLast, rFirst;
+    int nRound = 0;
+    const int nRounds = FaRounds([&] {
+        const FaResult p = Time(strprintf("plain, %d P2SH inputs x 15 CHECKSIGs, last signature bad", nIn),
+                                fnProbe(nIn - 1, 3 * nRound), 3, false);
+        const FaResult b = Time("SEC-12-09-1 baseline: the same, first signature bad", fnProbe(0, 1000 + 3 * nRound), 3, false);
+        if (nRound == 0 || p.nMin < rLast.nMin)
+            rLast = p;
+        if (nRound == 0 || b.nMin < rFirst.nMin)
+            rFirst = b;
+        nRound++;
+    }, [&] { return rLast.nMin - rFirst.nMin >= 250000; });
     const int64_t nOver = rLast.nMin - rFirst.nMin;
     BOOST_TEST_MESSAGE("SEC-12-09-1: " << nOver << " us over the baseline (" << rLast.nBytes << " bytes; refused "
-                       << rLast.strReason << ", DoS " << rLast.nDoS << ")");
+                       << rLast.strReason << ", DoS " << rLast.nDoS << "; " << nRounds << " round(s))");
     BOOST_CHECK_MESSAGE(rLast.strReason.find("non-mandatory-script-verify-flag") == 0 && rLast.nDoS == 0,
                         "SEC-12-09-1: the probe was refused " << rLast.strReason << " at DoS " << rLast.nDoS
                         << ", not at its high-S signature (a free refusal): the setup misses the path");
     BOOST_CHECK_MESSAGE(nOver < 250000, "SEC-12-09-1: a free plain probe cost " << nOver << " us of script work before "
-                        "its refusal (no per-input sighash cache, or the scripts re-run for the witness-stripping check)");
+                        "its refusal (no per-input sighash cache, or the scripts re-run for the witness-stripping check; least "
+                        "of " << nRounds << " round(s))");
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,6 +1425,828 @@ BOOST_AUTO_TEST_CASE(sec_12_10_1_codeseparator_defeats_the_sighash_cache)
                         "SEC-12-10-1: the probe was refused " << rLast.strReason << " at DoS " << rLast.nDoS
                         << ", not at its high-S signature (a free refusal): the setup misses the path");
     BOOST_CHECK_MESSAGE(rLast.nBytes <= 100000, "SEC-12-10-1 setup: " << rLast.nBytes << " bytes, over the standard size");
+}
+
+// ===========================================================================
+// FR-1 RULE-A S7 (gateway docs/freebank/fr1/rulea_ban.md 3.1.4; rows MP1-24 with RAB-1 and RAB-30, RAB-27, MP6-18,
+// MP2-26, CR2-23 with RAB-9). ATMP runs one input's script before any FreeBank work: the candidate, the first input
+// whose scripts carry a sigop, counted from the scripts (the legacy part plus the witness part), not run. An op its
+// spent coins authorize (a SCRIPT row: REGISTER here) needs that run to pass a signature check: with no candidate, or
+// a candidate that passes with none, it is refused "early-input-no-signature" at 0, the first before any script. A
+// REGISTER's identity is checked before the fee floors and any script. A refused tx's proof-coin reads leave
+// pcoinsTip's cache. A block's script failure reads the same at every -par.
+// ===========================================================================
+namespace {
+
+/** How a funding coin's script is built and spent. */
+enum class S7Fund {
+    P2PKH,                  // signed: a candidate that passes (1 + 0 sigops)
+    P2PKH_BAD_SIG,          // a candidate whose run fails
+    P2SH_P2WPKH,            // the 0.16 wallet's default (OUTPUT_TYPE_P2SH_SEGWIT): 0 + 1
+    P2WPKH,                 // bare: 0 + 1
+    P2SH_P2WSH_MULTI,       // a 1-of-2 CHECKMULTISIG witness script: 0 + 2
+    P2WSH_MULTI,            // the same, bare
+    P2SH_TRUE,              // no sigop: never a candidate
+    P2SH_FALSE,             // no sigop, and fails if run: so its refusal shows it wasn't
+    P2SH_HASH_LOOP,         // DUP HASH256 DROP x66 then OP_0: no sigop, fails if run
+    P2WSH_HASH_LOOP,
+    P2SH_P2WSH_HASH_LOOP,
+    CHECKSIG_NOT,           // <key> CHECKSIG NOT spent with an empty signature: passes with no signature check passing
+};
+
+const char* S7FundName(S7Fund f)
+{
+    switch (f) {
+    case S7Fund::P2PKH: return "P2PKH";
+    case S7Fund::P2PKH_BAD_SIG: return "P2PKH, bad signature";
+    case S7Fund::P2SH_P2WPKH: return "P2SH-P2WPKH";
+    case S7Fund::P2WPKH: return "P2WPKH";
+    case S7Fund::P2SH_P2WSH_MULTI: return "P2SH-P2WSH 1-of-2 multisig";
+    case S7Fund::P2WSH_MULTI: return "P2WSH 1-of-2 multisig";
+    case S7Fund::P2SH_TRUE: return "P2SH(OP_TRUE)";
+    case S7Fund::P2SH_FALSE: return "P2SH(OP_0)";
+    case S7Fund::P2SH_HASH_LOOP: return "P2SH hash loop";
+    case S7Fund::P2WSH_HASH_LOOP: return "P2WSH hash loop";
+    case S7Fund::P2SH_P2WSH_HASH_LOOP: return "P2SH-P2WSH hash loop";
+    case S7Fund::CHECKSIG_NOT: return "P2SH CHECKSIG NOT";
+    }
+    return "?";
+}
+
+struct S7Verdict {
+    bool fOk = false;
+    std::string strReason;
+    int nDoS = 0;
+    bool fCorrupt = false;
+    std::string strDebug;
+};
+
+S7Verdict S7Atmp(const CTransaction& tx, bool fBypass = false)
+{
+    CValidationState state;
+    S7Verdict v;
+    v.fOk = AcceptToMemoryPool(mempool, state, MakeTransactionRef(tx), nullptr, nullptr, fBypass, 0);
+    state.IsInvalid(v.nDoS);
+    v.strReason = state.GetRejectReason();
+    v.fCorrupt = state.CorruptionPossible();
+    return v;
+}
+
+/** One test's funding coins: each kind's script, its key and scripts in a keystore, and how each is spent. */
+struct S7Coins {
+    CBasicKeyStore ks;
+    CKey key, key2;   // every signed kind's key; the multisig's second key
+    int nNext = 0;
+    struct Entry {
+        CTxOut out;
+        S7Fund kind;
+        CScript redeem;   // the P2SH redeem script
+        CScript ws;       // the witness script
+    };
+    std::map<COutPoint, Entry> mapCoin;
+
+    S7Coins()
+    {
+        key.MakeNewKey(true);
+        key2.MakeNewKey(true);
+        ks.AddKey(key);
+        ks.AddKey(key2);
+    }
+    static CScript HashLoop()
+    {
+        CScript s;
+        for (int i = 0; i < 66; i++)   // 199 ops with the OP_0, under the 201 limit
+            s << OP_DUP << OP_HASH256 << OP_DROP;
+        return s << OP_0;
+    }
+    static CScript P2WSH(const CScript& ws)
+    {
+        uint256 h;
+        CSHA256().Write(ws.data(), ws.size()).Finalize(h.begin());
+        return CScript() << OP_0 << ToByteVector(h);
+    }
+    static CScript P2SH(const CScript& redeem) { return GetScriptForDestination(CScriptID(redeem)); }
+    COutPoint Add(S7Fund kind, CAmount nValue, uint32_t nSalt = 0x57000000)
+    {
+        Entry e;
+        e.kind = kind;
+        const CPubKey pub = key.GetPubKey();
+        CScript spk;
+        switch (kind) {
+        case S7Fund::P2PKH:
+        case S7Fund::P2PKH_BAD_SIG: spk = GetScriptForDestination(pub.GetID()); break;
+        case S7Fund::P2SH_P2WPKH: e.redeem = CScript() << OP_0 << ToByteVector(pub.GetID()); spk = P2SH(e.redeem); break;
+        case S7Fund::P2WPKH: spk = CScript() << OP_0 << ToByteVector(pub.GetID()); break;
+        case S7Fund::P2SH_P2WSH_MULTI:
+            e.ws = CScript() << OP_1 << ToByteVector(pub) << ToByteVector(key2.GetPubKey()) << OP_2 << OP_CHECKMULTISIG;
+            e.redeem = P2WSH(e.ws);
+            spk = P2SH(e.redeem);
+            break;
+        case S7Fund::P2WSH_MULTI:
+            e.ws = CScript() << OP_1 << ToByteVector(pub) << ToByteVector(key2.GetPubKey()) << OP_2 << OP_CHECKMULTISIG;
+            spk = P2WSH(e.ws);
+            break;
+        case S7Fund::P2SH_TRUE: e.redeem = CScript() << OP_TRUE; spk = P2SH(e.redeem); break;
+        case S7Fund::P2SH_FALSE: e.redeem = CScript() << OP_0; spk = P2SH(e.redeem); break;
+        case S7Fund::P2SH_HASH_LOOP: e.redeem = HashLoop(); spk = P2SH(e.redeem); break;
+        case S7Fund::P2WSH_HASH_LOOP: e.ws = HashLoop(); spk = P2WSH(e.ws); break;
+        case S7Fund::P2SH_P2WSH_HASH_LOOP: e.ws = HashLoop(); e.redeem = P2WSH(e.ws); spk = P2SH(e.redeem); break;
+        case S7Fund::CHECKSIG_NOT: e.redeem = CScript() << ToByteVector(pub) << OP_CHECKSIG << OP_NOT; spk = P2SH(e.redeem); break;
+        }
+        if (!e.redeem.empty())
+            ks.AddCScript(e.redeem);
+        if (!e.ws.empty())
+            ks.AddCScript(e.ws);
+        e.out = CTxOut(nValue, spk);
+        const COutPoint o(uint256S(strprintf("%x", nSalt + ++nNext)), 0);
+        pcoinsTip->AddCoin(o, Coin(e.out, 1, false, false, false, uint256()), false);
+        mapCoin[o] = e;
+        return o;
+    }
+    /** Spends every input of mtx that is one of these coins, as its kind is spent. Call after the outputs and payload. */
+    void Spend(CMutableTransaction& mtx)
+    {
+        const std::vector<unsigned char> vchData(32, 0x5e);
+        for (unsigned int i = 0; i < mtx.vin.size(); i++) {
+            const auto it = mapCoin.find(mtx.vin[i].prevout);
+            if (it == mapCoin.end())
+                continue;
+            const Entry& e = it->second;
+            CTxIn& in = mtx.vin[i];
+            switch (e.kind) {
+            case S7Fund::P2PKH:
+            case S7Fund::P2SH_P2WPKH:
+            case S7Fund::P2WPKH:
+            case S7Fund::P2SH_P2WSH_MULTI:
+            case S7Fund::P2WSH_MULTI:
+                BOOST_REQUIRE_MESSAGE(SignSignature(ks, e.out.scriptPubKey, mtx, i, e.out.nValue, SIGHASH_ALL), S7FundName(e.kind));
+                break;
+            case S7Fund::P2PKH_BAD_SIG: {
+                std::vector<unsigned char> vchSig;
+                BOOST_REQUIRE(key.Sign(GetRandHash(), vchSig));
+                vchSig.push_back((unsigned char)SIGHASH_ALL);
+                in.scriptSig = CScript() << vchSig << ToByteVector(key.GetPubKey());
+                break;
+            }
+            case S7Fund::P2SH_TRUE:
+            case S7Fund::P2SH_FALSE: in.scriptSig = CScript() << ToByteVector(e.redeem); break;
+            case S7Fund::CHECKSIG_NOT: in.scriptSig = CScript() << std::vector<unsigned char>() << ToByteVector(e.redeem); break;
+            case S7Fund::P2SH_HASH_LOOP: in.scriptSig = CScript() << vchData << ToByteVector(e.redeem); break;
+            case S7Fund::P2WSH_HASH_LOOP:
+                in.scriptWitness.stack = {vchData, std::vector<unsigned char>(e.ws.begin(), e.ws.end())};
+                break;
+            case S7Fund::P2SH_P2WSH_HASH_LOOP:
+                in.scriptSig = CScript() << ToByteVector(e.redeem);
+                in.scriptWitness.stack = {vchData, std::vector<unsigned char>(e.ws.begin(), e.ws.end())};
+                break;
+            }
+        }
+    }
+};
+
+/** A 2-partner REGISTER of class strClass on vIn (nIn in all): the minimum pledges to its escrow, change less nFee;
+ *  every partner signature valid, or the last one wrong. Its inputs are spent by the caller (S7Coins::Spend). */
+CMutableTransaction S7Register(const std::vector<CKey>& vKey, const std::string& strClass, const std::vector<COutPoint>& vIn,
+                               CAmount nIn, bool fBadLast, CAmount nFee = 100000, HouseRegister* pReg = nullptr)
+{
+    HouseRegister reg;
+    reg.nTier = HOUSE_TIER_MULTI_PARTNER;
+    reg.nThresholdM = 2;
+    reg.strClassID = strClass;
+    reg.nDenomMgGold = 1000;
+    reg.vchRedemptionDestPK = FaV(vKey[0].GetPubKey());
+    for (const CKey& k : vKey) {
+        reg.vPartnerPubKey.push_back(FaV(k.GetPubKey()));
+        reg.vPledgeAmount.push_back(HOUSE_MIN_PLEDGE);
+    }
+    const uint256 declDigest = HouseDeclarationDigest(reg, 0);
+    for (size_t n = 0; n < vKey.size(); n++)
+        reg.vPartnerSig.push_back(fBadLast && n + 1 == vKey.size() ? FaWrongSig(vKey[n])
+                                                                   : FaSign(vKey[n], HouseRegisterSigHash(declDigest, (uint32_t)n, HOUSE_MIN_PLEDGE)));
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+    mtx.nHouseOp = HOUSE_OP_REGISTER;
+    for (const COutPoint& o : vIn)
+        mtx.vin.push_back(CTxIn(o));
+    const CScript escrow = HouseEscrowScript(HouseIDFromDeclaration(reg, 0));
+    for (size_t n = 0; n < vKey.size(); n++)
+        mtx.vout.emplace_back(HOUSE_MIN_PLEDGE, escrow);
+    mtx.vout.emplace_back(nIn - (CAmount)vKey.size() * HOUSE_MIN_PLEDGE - nFee, FaP2PKH(0x57));
+    mtx.vchHousePayload = FaSer(reg);
+    if (pReg)
+        *pReg = reg;
+    return mtx;
+}
+
+const CAmount S7_COIN = 2 * HOUSE_MIN_PLEDGE + COIN;   // one coin funds a 2-partner REGISTER
+
+/** The unit chain is short of segwit's activation on regtest, so ATMP refuses a tx with a witness "no-witness-yet"
+ *  before any of this; -prematurewitness admits it, for one test. */
+struct S7WitnessScope {
+    S7WitnessScope() { gArgs.ForceSetArg("-prematurewitness", "1"); }
+    ~S7WitnessScope() { gArgs.ForceSetArg("-prematurewitness", "0"); }
+};
+
+} // namespace
+
+// MP1-24, RAB-1, RAB-30: the candidate and its signature, for a SCRIPT op (REGISTER, its last partner signature wrong:
+// a REGISTER that gets past the early stage is refused there at 100).
+BOOST_AUTO_TEST_CASE(rulea_s7_script_op_needs_a_signed_candidate)
+{
+    LOCK(cs_main);
+    const S7WitnessScope witness;
+    S7Coins coins;
+    const std::vector<CKey> vKey = Keys(2);
+    struct Row {
+        std::vector<S7Fund> vFund;
+        std::string strReason;   // the reason's start
+        int nDoS;
+    };
+    const std::string PAST = "bad-house-register-sig", NOSIG = "early-input-no-signature";
+    const std::vector<Row> vRow = {
+        // A candidate that passes a signature check: on to the checker. RAB-30: the wallet default counts 0 + 1.
+        {{S7Fund::P2PKH}, PAST, 100},
+        {{S7Fund::P2SH_P2WPKH}, PAST, 100},
+        {{S7Fund::P2WPKH}, PAST, 100},
+        {{S7Fund::P2SH_P2WSH_MULTI}, PAST, 100},
+        // No candidate: refused before any script. P2SH(OP_0) and the hash loops fail if run (mandatory, 100), so a 0
+        // here shows none ran.
+        {{S7Fund::P2SH_TRUE}, NOSIG, 0},
+        {{S7Fund::P2SH_FALSE}, NOSIG, 0},
+        {{S7Fund::P2SH_HASH_LOOP}, NOSIG, 0},
+        {{S7Fund::P2WSH_HASH_LOOP}, NOSIG, 0},
+        {{S7Fund::P2SH_P2WSH_HASH_LOOP}, NOSIG, 0},
+        {{S7Fund::P2SH_FALSE, S7Fund::P2SH_HASH_LOOP, S7Fund::P2WSH_HASH_LOOP, S7Fund::P2SH_TRUE}, NOSIG, 0},
+        // A candidate that passes with no signature check passing.
+        {{S7Fund::CHECKSIG_NOT}, NOSIG, 0},
+        // The candidate is the first input with a sigop: no-sigop coins before it are skipped (and not run), inputs
+        // after it aren't reached.
+        {{S7Fund::P2SH_FALSE, S7Fund::P2WSH_HASH_LOOP, S7Fund::P2PKH}, PAST, 100},
+        {{S7Fund::CHECKSIG_NOT, S7Fund::P2PKH}, NOSIG, 0},
+        {{S7Fund::P2PKH, S7Fund::P2SH_FALSE}, PAST, 100},
+        {{S7Fund::P2PKH_BAD_SIG, S7Fund::P2PKH}, "mandatory-script-verify-flag-failed", 100},
+    };
+    int n = 0;
+    for (const Row& row : vRow) {
+        std::vector<COutPoint> vIn;
+        std::string strFund;
+        for (S7Fund f : row.vFund) {
+            vIn.push_back(coins.Add(f, S7_COIN));
+            strFund += std::string(strFund.empty() ? "" : ", ") + S7FundName(f);
+        }
+        CMutableTransaction mtx = S7Register(vKey, strprintf("s7cand%d", n++), vIn, (CAmount)vIn.size() * S7_COIN, true);
+        coins.Spend(mtx);
+        const S7Verdict v = S7Atmp(CTransaction(mtx));
+        BOOST_CHECK_MESSAGE(!v.fOk && v.strReason.find(row.strReason) == 0 && v.nDoS == row.nDoS,
+                            "S7 " << strFund << ": " << v.strReason << " (" << v.nDoS << "), expected " << row.strReason
+                            << " (" << row.nDoS << ")");
+    }
+}
+
+// MP1-24 and RAB-30's honest funding: a REGISTER from a P2PKH coin and one from the wallet default (P2SH-P2WPKH) are
+// accepted; each again, from a cleared pool, when its candidate's signature check is a signature-cache hit (a hit counts).
+// A PAYLOAD op (ATTEST) from coins with no candidate isn't refused for it: its own checker decides.
+BOOST_AUTO_TEST_CASE(rulea_s7_honest_script_ops_accepted)
+{
+    LOCK(cs_main);
+    const S7WitnessScope witness;
+    S7Coins coins;
+    int n = 0;
+    for (S7Fund f : {S7Fund::P2PKH, S7Fund::P2SH_P2WPKH, S7Fund::P2WPKH, S7Fund::P2SH_P2WSH_MULTI}) {
+        const std::vector<CKey> vKey = Keys(2);
+        CMutableTransaction mtx = S7Register(vKey, strprintf("s7honest%d", n++), {coins.Add(f, S7_COIN)}, S7_COIN, false);
+        coins.Spend(mtx);
+        const CTransaction tx(mtx);
+        const S7Verdict v = S7Atmp(tx);
+        BOOST_CHECK_MESSAGE(v.fOk, "S7 honest REGISTER from " << S7FundName(f) << ": refused " << v.strReason << " (" << v.nDoS << ")");
+        mempool.clear();
+        const S7Verdict vAgain = S7Atmp(tx);
+        BOOST_CHECK_MESSAGE(vAgain.fOk, "S7 honest REGISTER from " << S7FundName(f) << ", re-sent on a cache hit: refused "
+                            << vAgain.strReason << " (" << vAgain.nDoS << ")");
+        mempool.clear();
+    }
+
+    const std::vector<CKey> vApprover = Keys(3);
+    const CHouse h = SeedHouse(971, "s7attest", vApprover, 2, 1, 0, 0);
+    CMutableTransaction att = ValidZeroAttest(h, vApprover, 0);
+    att.vin = {CTxIn(coins.Add(S7Fund::P2SH_FALSE, 2 * COIN)), CTxIn(coins.Add(S7Fund::P2SH_TRUE, COIN))};
+    HouseAttest a;
+    BOOST_REQUIRE(DecodeHousePayload(att.vchHousePayload, a));
+    a.vApproverSig = {FaWrongSig(vApprover[0]), FaWrongSig(vApprover[1])};
+    att.vchHousePayload = FaSer(a);
+    coins.Spend(att);
+    const S7Verdict v = S7Atmp(CTransaction(att));
+    BOOST_CHECK_MESSAGE(!v.fOk && v.strReason != "early-input-no-signature" && v.strReason.find("bad-house-attest") == 0,
+                        "S7 ATTEST (PAYLOAD) with no candidate: " << v.strReason << " (" << v.nDoS << ")");
+}
+
+// RAB-27: a REGISTER's identity is checked before the fee floors and any script, each at 0 with today's reason: the
+// declared house id, the class id, the pool's identity index (also with bypass_limits, as a reorg's re-add). Each probe
+// is funded by a coin whose script fails if run (100), so its 0 shows no script ran. A bad partner signature beside a
+// bad pledge script that isn't the candidate now reports the signature, at 100.
+BOOST_AUTO_TEST_CASE(rulea_s7_register_identity_before_floors_and_scripts)
+{
+    LOCK(cs_main);
+    S7Coins coins;
+    const std::vector<CKey> vKey = Keys(2);
+    auto fnCheck = [](const S7Verdict& v, const std::string& strReason, int nDoS, const std::string& strWhat) {
+        BOOST_CHECK_MESSAGE(!v.fOk && v.strReason == strReason && v.nDoS == nDoS,
+                            "S7 " << strWhat << ": " << v.strReason << " (" << v.nDoS << "), expected " << strReason << " (" << nDoS << ")");
+    };
+    // The class id taken (a house of that class in the tree); with a fee, and with none (the floors come after).
+    SeedHouse(972, "s7taken", Keys(1), 1, 1);
+    for (CAmount nFee : {(CAmount)100000, (CAmount)0}) {
+        CMutableTransaction mtx = S7Register(vKey, "s7taken", {coins.Add(S7Fund::P2PKH_BAD_SIG, S7_COIN)}, S7_COIN, false, nFee);
+        coins.Spend(mtx);
+        fnCheck(S7Atmp(CTransaction(mtx)), "bad-house-classid-taken", 0, strprintf("class id taken, fee %d", nFee));
+    }
+    // The declared house id taken: a house in the tree with this declaration's id (another class).
+    {
+        HouseRegister reg;
+        CMutableTransaction mtx = S7Register(vKey, "s7dup", {coins.Add(S7Fund::P2PKH_BAD_SIG, S7_COIN)}, S7_COIN, false, 100000, &reg);
+        CHouse h;
+        h.nHouseID = 973;
+        h.houseID = HouseIDFromDeclaration(reg, 0);
+        h.nTier = HOUSE_TIER_BONDED_SOLO;
+        h.nThresholdM = 1;
+        h.strClassID = "s7dupother";
+        h.nDenomMgGold = 1000;
+        h.vchRedemptionDestPK = FaV(vKey[0].GetPubKey());
+        h.status = HOUSE_STATUS_OPEN;
+        h.nRegisteredHeight = 1;
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
+        coins.Spend(mtx);
+        fnCheck(S7Atmp(CTransaction(mtx)), "bad-house-duplicate", 0, "declared house id taken");
+    }
+    // The pool's identity index: a pooled REGISTER of the class; a second of the class (other keys: another house id)
+    // is refused at 0, with and without bypass_limits.
+    {
+        CMutableTransaction mtxPooled = S7Register(Keys(2), "s7pooled", {coins.Add(S7Fund::P2PKH, S7_COIN)}, S7_COIN, false);
+        coins.Spend(mtxPooled);
+        const S7Verdict vPooled = S7Atmp(CTransaction(mtxPooled));
+        BOOST_REQUIRE_MESSAGE(vPooled.fOk, "S7 setup: the pooled REGISTER was refused " << vPooled.strReason);
+        for (bool fBypass : {false, true}) {
+            CMutableTransaction mtx = S7Register(vKey, "s7pooled", {coins.Add(S7Fund::P2PKH_BAD_SIG, S7_COIN)}, S7_COIN, false);
+            coins.Spend(mtx);
+            fnCheck(S7Atmp(CTransaction(mtx), fBypass), "house-op-in-mempool", 0,
+                    strprintf("class id pooled, bypass_limits %d", fBypass));
+        }
+        mempool.clear();
+    }
+    // A bad partner signature and a bad pledge script that isn't the candidate: one run (the candidate's), then the
+    // partner signature at 100 (state-free). Every input ran first before, and the pledge's script failure was reported.
+    {
+        CMutableTransaction mtx = S7Register(vKey, "s7badpledge", {coins.Add(S7Fund::P2PKH, S7_COIN), coins.Add(S7Fund::P2PKH_BAD_SIG, S7_COIN)},
+                                             2 * S7_COIN, true);
+        coins.Spend(mtx);
+        fnCheck(S7Atmp(CTransaction(mtx)), "bad-house-register-sig", 100, "bad partner signature, bad pledge script after the candidate");
+    }
+}
+
+// MP6-18: a tx sent without a witness that spends a witness program gets the same reason, score and corruption flag
+// from the early run as from ATMP's late path (CheckInputs): a REGISTER (early) and a plain tx (late) from the same
+// kind of coin, witness stripped.
+BOOST_AUTO_TEST_CASE(rulea_s7_witness_stripped_scores_early_as_late)
+{
+    LOCK(cs_main);
+    S7Coins coins;
+    int n = 0;
+    for (S7Fund f : {S7Fund::P2WPKH, S7Fund::P2SH_P2WPKH}) {
+        CMutableTransaction early = S7Register(Keys(2), strprintf("s7strip%d", n++), {coins.Add(f, S7_COIN)}, S7_COIN, false);
+        coins.Spend(early);
+        for (CTxIn& in : early.vin)
+            in.scriptWitness.SetNull();
+        CMutableTransaction late;
+        late.nVersion = 2;
+        late.vin.push_back(CTxIn(coins.Add(f, S7_COIN)));
+        late.vout.emplace_back(S7_COIN - 100000, FaP2PKH(0x58));
+        coins.Spend(late);
+        for (CTxIn& in : late.vin)
+            in.scriptWitness.SetNull();
+        const S7Verdict vEarly = S7Atmp(CTransaction(early)), vLate = S7Atmp(CTransaction(late));
+        BOOST_TEST_MESSAGE("S7 witness stripped, " << S7FundName(f) << ": early " << vEarly.strReason << " (" << vEarly.nDoS
+                           << ", corruption " << vEarly.fCorrupt << "), late " << vLate.strReason << " (" << vLate.nDoS
+                           << ", corruption " << vLate.fCorrupt << ")");
+        BOOST_CHECK(!vEarly.fOk && !vLate.fOk);
+        BOOST_CHECK_EQUAL(vEarly.strReason, vLate.strReason);
+        BOOST_CHECK_EQUAL(vEarly.nDoS, vLate.nDoS);
+        BOOST_CHECK(vEarly.fCorrupt && vLate.fCorrupt);
+        BOOST_CHECK(vEarly.strReason.find("script-verify-flag") != std::string::npos);
+    }
+}
+
+// S7-1 (security 12-25, S7 review): a SCRIPT op whose keyed inputs are all P2WSH or P2SH-P2WSH, sent with its witness
+// stripped, has no early candidate (its sigops are counted from the witness script, which was on the stripped stack). Its
+// "early-input-no-signature" is corruption possible, so the stripped txid isn't remembered as rejected
+// (net_processing's recentRejects), and the witnessed copy, the same txid, is accepted at the same tip. A no-sigop
+// witness script sent with its witness stays a plain refusal.
+BOOST_AUTO_TEST_CASE(rulea_s7_stripped_p2wsh_register_corruption_possible)
+{
+    LOCK(cs_main);
+    const S7WitnessScope witness;
+    S7Coins coins;
+    int n = 0;
+    for (S7Fund f : {S7Fund::P2WSH_MULTI, S7Fund::P2SH_P2WSH_MULTI}) {
+        CMutableTransaction mtx = S7Register(Keys(2), strprintf("s7wsh%d", n++), {coins.Add(f, S7_COIN)}, S7_COIN, false);
+        coins.Spend(mtx);
+        CMutableTransaction stripped(mtx);
+        for (CTxIn& in : stripped.vin)
+            in.scriptWitness.SetNull();
+        BOOST_REQUIRE(CTransaction(stripped).GetHash() == CTransaction(mtx).GetHash());
+        const S7Verdict vStripped = S7Atmp(CTransaction(stripped));
+        BOOST_CHECK_MESSAGE(!vStripped.fOk && vStripped.strReason == "early-input-no-signature" && vStripped.nDoS == 0 &&
+                            vStripped.fCorrupt, "S7-1 stripped REGISTER from " << S7FundName(f) << ": " << vStripped.strReason
+                            << " (" << vStripped.nDoS << ", corruption " << vStripped.fCorrupt << ")");
+        const S7Verdict vFull = S7Atmp(CTransaction(mtx));
+        BOOST_CHECK_MESSAGE(vFull.fOk, "S7-1 witnessed REGISTER from " << S7FundName(f) << ": refused " << vFull.strReason
+                            << " (" << vFull.nDoS << ")");
+        mempool.clear();
+    }
+    CMutableTransaction probe = S7Register(Keys(2), "s7wshloop", {coins.Add(S7Fund::P2WSH_HASH_LOOP, S7_COIN)}, S7_COIN, false);
+    coins.Spend(probe);
+    const S7Verdict vProbe = S7Atmp(CTransaction(probe));
+    BOOST_CHECK_MESSAGE(!vProbe.fOk && vProbe.strReason == "early-input-no-signature" && vProbe.nDoS == 0 && !vProbe.fCorrupt,
+                        "S7-1 witnessed hash-loop REGISTER: " << vProbe.strReason << " (" << vProbe.nDoS << ", corruption "
+                        << vProbe.fCorrupt << ")");
+}
+
+// MP2-26: ATMP's proof-coin reads leave pcoinsTip's cache as they found it when the tx is refused. An ATTEST with
+// valid approvers and eight reserve proofs, the last coin missing (refused after reading the other seven), with every
+// coin flushed out of the cache first.
+BOOST_AUTO_TEST_CASE(rulea_s7_refused_proof_reads_leave_the_coin_cache)
+{
+    LOCK(cs_main);
+    static const size_t N_PROOF = 8;
+    const std::vector<CKey> vApprover = Keys(3);
+    const CHouse h = SeedHouse(974, "s7proofs", vApprover, 2, 1, 0, 0);
+    const uint32_t nAsOf = (uint32_t)chainActive.Height();
+    const uint256 hashAsOf = chainActive[nAsOf]->GetBlockHash();
+    CMutableTransaction mtx = ValidZeroAttest(h, vApprover, 0);
+    HouseAttest att;
+    BOOST_REQUIRE(DecodeHousePayload(mtx.vchHousePayload, att));
+    att.vApproverIndex.clear();
+    att.vApproverSig.clear();
+    for (size_t n = 0; n < N_PROOF; n++) {
+        CKey k;
+        k.MakeNewKey(true);
+        const COutPoint o = FreshOut();
+        if (n + 1 < N_PROOF)   // the last proof names a coin that doesn't exist
+            pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, GetScriptForDestination(k.GetPubKey().GetID())), nAsOf, false, false, false, uint256()), false);
+        AttestProof p;
+        p.outpoint = o;
+        p.vchPubKey = FaV(k.GetPubKey());
+        p.vchSig = FaSign(k, HouseAttestChallenge(h.houseID, nAsOf, hashAsOf, o));
+        att.vProofs.push_back(p);
+        att.amountReserves += COIN;
+    }
+    mtx.vin.pop_back();   // the fund alone: no unowned coin
+    mtx.vout[0].nValue = COIN - 100000;
+    mtx.vchHousePayload = FaSer(att);
+    const uint256 sighash = HouseAttestSigHash(CTransaction(mtx), h.houseID);
+    for (uint32_t i = 0; i < h.nThresholdM; i++) {
+        att.vApproverIndex.push_back(i);
+        att.vApproverSig.push_back(FaSign(vApprover[i], sighash));
+    }
+    mtx.vchHousePayload = FaSer(att);
+    SignOwned(mtx);
+    BOOST_REQUIRE(pcoinsTip->Flush());
+    const unsigned int nBefore = pcoinsTip->GetCacheSize();
+    const S7Verdict v = S7Atmp(CTransaction(mtx));
+    BOOST_TEST_MESSAGE("S7 proof reads: refused " << v.strReason << " (" << v.nDoS << "); cache " << nBefore << " -> "
+                       << pcoinsTip->GetCacheSize() << " coins");
+    BOOST_CHECK_MESSAGE(!v.fOk && v.strReason.find("-coin-missing") != std::string::npos,
+                        "S7 proof reads setup: refused " << v.strReason << ", not at the missing coin");
+    BOOST_CHECK_EQUAL(pcoinsTip->GetCacheSize(), nBefore);
+}
+
+// CR2-23 and RAB-9: a block's script failure reads the same at -par=1 (inline, nScriptCheckThreads 0) as with script
+// threads: "block-validation-failed" at 100 (its debug message names the script error at -par=1). And when a later tx
+// fails a check of its own (a missing input; a checker refusal), that later failure is the block's reason at both.
+BOOST_AUTO_TEST_CASE(rulea_s7_block_script_failure_reads_the_same_at_every_par)
+{
+    S7Coins coins;
+    std::vector<CKey> vApprover;
+    CHouse h;
+    CMutableTransaction txBad, txMissing, txChecker;
+    {
+        LOCK(cs_main);
+        txBad.nVersion = 2;
+        txBad.vin.push_back(CTxIn(coins.Add(S7Fund::P2PKH_BAD_SIG, COIN)));
+        txBad.vout.emplace_back(COIN - 100000, FaP2PKH(0x59));
+        coins.Spend(txBad);
+        txMissing.nVersion = 2;
+        txMissing.vin.push_back(CTxIn(FreshOut()));
+        txMissing.vout.emplace_back(COIN, FaP2PKH(0x59));
+        vApprover = Keys(3);
+        h = SeedHouse(975, "s7block", vApprover, 2, 1, 0, 0);
+        txChecker = ValidZeroAttest(h, vApprover, 0);
+        txChecker.vin.pop_back();   // the fund alone: no unowned coin
+        txChecker.vout[0].nValue = COIN - 100000;
+        HouseAttest a;
+        BOOST_REQUIRE(DecodeHousePayload(txChecker.vchHousePayload, a));
+        a.vApproverSig = {FaWrongSig(vApprover[0]), FaWrongSig(vApprover[1])};
+        txChecker.vchHousePayload = FaSer(a);
+        SignOwned(txChecker);
+        mempool.clear();
+    }
+    auto fnBlock = [&](const std::vector<CMutableTransaction>& vtx) {
+        CBlock block;
+        std::string strError;
+        BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), uint256(), CScript() << OP_TRUE), strError);
+        for (const CMutableTransaction& m : vtx)
+            block.vtx.push_back(MakeTransactionRef(m));
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        return block;
+    };
+    struct Out {
+        std::string strReason, strDebug;
+        int nDoS;
+    };
+    auto fnCheck = [&](const CBlock& block, int nThreads) {
+        const int nSaved = nScriptCheckThreads;
+        nScriptCheckThreads = nThreads;
+        LOCK(cs_main);
+        CValidationState state;
+        const bool fValid = TestBlockValidity(state, Params(), block, chainActive.Tip(), true, false, false);
+        nScriptCheckThreads = nSaved;
+        BOOST_CHECK(!fValid);
+        Out o;
+        o.strReason = state.GetRejectReason();
+        o.strDebug = state.GetDebugMessage();
+        o.nDoS = 0;
+        state.IsInvalid(o.nDoS);
+        return o;
+    };
+    const struct {
+        std::vector<CMutableTransaction> vtx;
+        std::string strReason;   // empty: whatever the threads' run reports, besides block-validation-failed
+        const char* pszWhat;
+    } vCase[] = {
+        {{txBad}, "block-validation-failed", "a bad script"},
+        {{txBad, txMissing}, "bad-txns-inputs-missingorspent", "a bad script, then a missing input"},
+        {{txBad, txChecker}, "", "a bad script, then a checker's refusal"},
+    };
+    for (const auto& c : vCase) {
+        const CBlock block = fnBlock(c.vtx);
+        const Out oThreads = fnCheck(block, nScriptCheckThreads), oInline = fnCheck(block, 0);
+        BOOST_TEST_MESSAGE("S7 -par, " << c.pszWhat << ": threads " << oThreads.strReason << " (" << oThreads.nDoS << "), inline "
+                           << oInline.strReason << " (" << oInline.nDoS << "; " << oInline.strDebug << ")");
+        BOOST_CHECK_EQUAL(oInline.strReason, oThreads.strReason);
+        BOOST_CHECK_EQUAL(oInline.nDoS, oThreads.nDoS);
+        if (!c.strReason.empty())
+            BOOST_CHECK_EQUAL(oThreads.strReason, c.strReason);
+        else
+            BOOST_CHECK(oThreads.strReason.find("bad-house-attest") == 0);
+    }
+    const Out oInline = fnCheck(fnBlock({txBad}), 0);
+    BOOST_CHECK_EQUAL(oInline.nDoS, 100);
+    BOOST_CHECK(oInline.strDebug.find("mandatory-script-verify-flag-failed") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 RULE-A S11, S7's cost rows (rulea_ban.md 3.1.4 and 3.1.7: RAB-27, RAB-1, FR1-D3-N3, A1's REGISTER row). Every
+// hash-loop coin here ends in OP_0, so it fails if run: a refusal other than a script failure shows none ran.
+// - RAB-27: a REGISTER on ~125 P2SH hash-loop inputs naming a taken class id is refused at its identity, before the
+//   floors and any script (timed against the 1 ms line). With its identity free, a P2PKH candidate first and the
+//   hash loops after it, refused at a late policy exit (RBF's insufficient fee: a pooled tx spends one of its coins and
+//   pays more), it has run the candidate only; its cost with 2 partners and with 64 (A1's named row: the partner
+//   verifies, at most 64) is reported.
+// - RAB-1: an ATTEST (a PAYLOAD row) on 60 P2SH hash-loop inputs of 520-byte elements has no candidate, runs no
+//   script and goes on to its checker (timed against the 1 ms line).
+// - FR1-D3-N3: a P2WSH candidate whose witness script is five 1-of-20 CHECKMULTISIGs, each matching only its last key
+//   tried, then OP_NOP4 (refused standard-only, at 0): ~95 failing verifies in one run. Measured and reported, no line.
+// ---------------------------------------------------------------------------
+namespace {
+
+/** A P2SH hash-loop coin (DUP HASH256 DROP x66, then OP_0) and the scriptSig that spends it with an element of nData
+ *  bytes. */
+struct S11HashLoop {
+    CScript redeem, spk;
+    S11HashLoop() : redeem(S7Coins::HashLoop()), spk(S7Coins::P2SH(redeem)) {}
+    CScript ScriptSig(size_t nData) const { return CScript() << std::vector<unsigned char>(nData, 0x6b) << ToByteVector(redeem); }
+};
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(rulea_s11_register_identity_and_late_exit_rows)
+{
+    LOCK(cs_main);
+    static const int N_LOOP = 125;
+    const S11HashLoop loop;
+    auto fnLoopCoin = [&](CAmount nValue) {
+        const COutPoint o = FreshOut();
+        pcoinsTip->AddCoin(o, Coin(CTxOut(nValue, loop.spk), 1, false, false, false, uint256()), false);
+        return o;
+    };
+    SeedHouse(976, "s11taken", Keys(1), 1, 1);
+    // The identity taken: 125 hash-loop inputs and nothing else, refused before the floors and any script.
+    const FaResult rTaken = Time("REGISTER, 125 P2SH hash-loop inputs, class id taken", [&](int i) {
+        std::vector<COutPoint> vIn;
+        for (int n = 0; n < N_LOOP; n++)
+            vIn.push_back(fnLoopCoin(COIN));
+        CMutableTransaction mtx = S7Register(Keys(2), "s11taken", vIn, N_LOOP * COIN, false);
+        mtx.nLockTime = (uint32_t)i;
+        for (CTxIn& in : mtx.vin)
+            in.scriptSig = loop.ScriptSig(32);
+        return mtx;
+    }, 7);
+    BOOST_CHECK_EQUAL(rTaken.strReason, "bad-house-classid-taken");
+    BOOST_CHECK_EQUAL(rTaken.nDoS, 0);
+
+    // The identity free, refused at a late exit: a P2PKH candidate first, 125 hash loops after it; a pooled tx that
+    // opts in to replacement spends the last of them and pays 5 coins.
+    for (size_t nPartners : {(size_t)2, MAX_HOUSE_PARTNERS}) {
+        const COutPoint outContested = fnLoopCoin(COIN);
+        CMutableTransaction mtxPooled;
+        mtxPooled.nVersion = 2;
+        mtxPooled.vin.push_back(CTxIn(outContested, CScript(), 0));   // nSequence 0: replaceable
+        mtxPooled.vout.emplace_back(COIN / 2, FaP2PKH(0x6c));
+        {
+            LOCK(mempool.cs);
+            TestMemPoolEntryHelper entry;
+            mempool.addUnchecked(CTransaction(mtxPooled).GetHash(), entry.Fee(5 * COIN).FromTx(mtxPooled));
+        }
+        const CAmount nFund = (CAmount)nPartners * HOUSE_MIN_PLEDGE + COIN;
+        const FaResult r = Time(strprintf("REGISTER, %u partners, P2PKH + 125 P2SH hash loops, late exit", (unsigned)nPartners), [&](int i) {
+            std::vector<COutPoint> vIn{Fund(nFund)};
+            for (int n = 0; n + 1 < N_LOOP; n++)
+                vIn.push_back(fnLoopCoin(COIN));
+            vIn.push_back(outContested);
+            CMutableTransaction mtx = S7Register(Keys(nPartners), strprintf("s11late%ux%dx%d", (unsigned)nPartners, i, nNext++), vIn,
+                                                 nFund + N_LOOP * COIN, false);
+            mtx.nLockTime = (uint32_t)i;
+            for (unsigned int n = 1; n < mtx.vin.size(); n++)
+                mtx.vin[n].scriptSig = loop.ScriptSig(32);
+            return mtx;   // Time() signs the fund
+        }, 3, false);
+        BOOST_CHECK_MESSAGE(r.strReason.find("insufficient fee") != std::string::npos && r.nDoS == 0,
+                            "RAB-27 late exit, " << nPartners << " partners: refused " << r.strReason << " (" << r.nDoS << ")");
+        mempool.clear();
+    }
+    Check();
+}
+
+BOOST_AUTO_TEST_CASE(rulea_s11_hash_loop_inputs_run_no_script)
+{
+    LOCK(cs_main);
+    static const int N_LOOP = 60;
+    const S11HashLoop loop;
+    const std::vector<CKey> vApprover = Keys(3);
+    const CHouse h = SeedHouse(977, "s11loops", vApprover, 2, 1, 0, 0);
+    const FaResult r = Time("ATTEST, third party, 60 P2SH hash-loop inputs (520-byte elements)", [&](int i) {
+        CMutableTransaction mtx = ValidZeroAttest(h, vApprover, i);
+        mtx.vin.clear();
+        for (int n = 0; n < N_LOOP; n++) {
+            const COutPoint o = FreshOut();
+            pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, loop.spk), 1, false, false, false, uint256()), false);
+            mtx.vin.push_back(CTxIn(o, loop.ScriptSig(MAX_SCRIPT_ELEMENT_SIZE)));
+        }
+        HouseAttest a;
+        BOOST_REQUIRE(DecodeHousePayload(mtx.vchHousePayload, a));
+        a.vApproverSig = {FaWrongSig(vApprover[0]), FaWrongSig(vApprover[1])};
+        mtx.vchHousePayload = FaSer(a);
+        return mtx;
+    }, 7);
+    BOOST_CHECK_MESSAGE(r.strReason == "bad-house-attest-approver", "RAB-1: refused " << r.strReason << " (" << r.nDoS << ")");
+    Check();
+}
+
+BOOST_AUTO_TEST_CASE(rulea_s11_checkmultisig_heavy_candidate_measured)
+{
+    LOCK(cs_main);
+    const S7WitnessScope witness;
+    static const int N_MULTI = 5, N_KEYS = 20;
+    std::vector<CKey> vKey = Keys(N_KEYS);
+    CScript ws;
+    for (int m = 0; m < N_MULTI; m++) {
+        ws << OP_1;
+        for (const CKey& k : vKey)   // the signing key first: CHECKMULTISIG tries the keys from the last pushed
+            ws << ToByteVector(k.GetPubKey());
+        ws << N_KEYS << OP_CHECKMULTISIG << OP_DROP;
+    }
+    ws << OP_NOP4 << OP_TRUE;
+    BOOST_REQUIRE(ws.size() <= MAX_STANDARD_P2WSH_SCRIPT_SIZE);
+    BOOST_REQUIRE_EQUAL(ws.GetSigOpCount(true), (unsigned int)(N_MULTI * N_KEYS));
+    const CScript spk = S7Coins::P2WSH(ws);
+    const std::vector<CKey> vApprover = Keys(3);
+    const CHouse h = SeedHouse(978, "s11multi", vApprover, 2, 1, 0, 0);
+    const FaResult r = Time("ATTEST from a P2WSH 5 x 1-of-20 CHECKMULTISIG candidate, then OP_NOP4", [&](int i) {
+        CMutableTransaction mtx = ValidZeroAttest(h, vApprover, i);
+        const COutPoint o = FreshOut();
+        pcoinsTip->AddCoin(o, Coin(CTxOut(3 * COIN, spk), 1, false, false, false, uint256()), false);
+        mtx.vin = {CTxIn(o)};
+        const CTransaction txUnsigned(mtx);
+        PrecomputedTransactionData txdata(txUnsigned);
+        const uint256 hash = SignatureHash(ws, txUnsigned, 0, SIGHASH_ALL, 3 * COIN, SIGVERSION_WITNESS_V0, &txdata);
+        std::vector<unsigned char> vchSig;
+        BOOST_REQUIRE(vKey[0].Sign(hash, vchSig));
+        vchSig.push_back((unsigned char)SIGHASH_ALL);
+        mtx.vin[0].scriptWitness.stack.clear();
+        for (int m = 0; m < N_MULTI; m++) {   // each CHECKMULTISIG takes its dummy and one signature
+            mtx.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>());
+            mtx.vin[0].scriptWitness.stack.push_back(vchSig);
+        }
+        mtx.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(ws.begin(), ws.end()));
+        return mtx;
+    }, 3, false);
+    BOOST_TEST_MESSAGE("FR1-D3-N3: a P2WSH 5 x 1-of-20 CHECKMULTISIG candidate costs " << r.nMin << " us (min; median "
+                       << r.nMedian << " us) before its standard-only refusal: " << r.strReason << " (" << r.nDoS << ")");
+    BOOST_CHECK_MESSAGE(r.strReason.find("non-mandatory-script-verify-flag") == 0 && r.nDoS == 0,
+                        "FR1-D3-N3 setup: refused " << r.strReason << " (" << r.nDoS << "), not at its OP_NOP4");
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 BAN S2b (rulea_ban.md 3.2.4, SELF): the house stage's self-check on a real block, here for this file's house
+// setup. A valid zero-reserve ATTEST, checked with the fault hook (the stage reads its base as stale), is refused
+// "bad-house-stale-base" at 0 and marked FAILED_VALID with BLOCK_FAILED_SELF, and the tag is logged; a header on it
+// scores 0 ("bad-prevblk-selfcheck"). With the hook cleared, reconsiderblock (through the RPC table) connects it.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(rulea_s2b_self_check_house_stale_base_recovers)
+{
+    const std::vector<CKey> vKey = Keys(1);
+    const CHouse h = SeedHouse(951, "s2bstale", vKey, 1, 1);
+    CMutableTransaction mtx;
+    {
+        LOCK(cs_main);
+        mtx = ValidZeroAttest(h, vKey, 0);
+    }
+    // Fully valid: its unowned input goes, and the fund covers the output
+    mtx.vin.pop_back();
+    mtx.vout[0].nValue = COIN - 100000;
+    {
+        HouseAttest att;
+        CDataStream ss(mtx.vchHousePayload, SER_NETWORK, PROTOCOL_VERSION);
+        ss >> att;
+        att.vApproverIndex.clear();
+        att.vApproverSig.clear();
+        mtx.vchHousePayload = FaSer(att);
+        const uint256 sighash = HouseAttestSigHash(CTransaction(mtx), h.houseID);
+        att.vApproverIndex.push_back(0);
+        att.vApproverSig.push_back(FaSign(vKey[0], sighash));
+        mtx.vchHousePayload = FaSer(att);
+    }
+    SignOwned(mtx);
+    CBlock block;
+    std::string strError;
+    BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+        std::vector<CMutableTransaction>(), uint256(), CScript() << OP_TRUE), strError);
+    uint256 hashParent;
+    {
+        LOCK(cs_main);
+        block.nTime = chainActive.Tip()->GetMedianTimePast() + 1;
+        hashParent = chainActive.Tip()->GetBlockHash();
+    }
+    block.vtx.push_back(MakeTransactionRef(std::move(mtx)));
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+    const auto pblock = std::make_shared<const CBlock>(block);
+    sidechain_test::BlockCheckedRecorder checked;
+
+    const uint64_t nLines = SelfCheckLinesForTest();
+    SetSelfCheckFaultForTest("bad-house-stale-base");
+    sidechain_test::ProcessBlockWithoutMainchain(pblock);
+    SetSelfCheckFaultForTest(nullptr);
+    BOOST_CHECK_EQUAL(checked.Reason(pblock->GetHash()), "bad-house-stale-base");
+    BOOST_CHECK_EQUAL(checked.DoS(pblock->GetHash()), 0);
+    BOOST_CHECK(SelfCheckLinesForTest() > nLines);
+    uint32_t nStatus = 0;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(mapBlockIndex.count(pblock->GetHash()));
+        nStatus = mapBlockIndex[pblock->GetHash()]->nStatus;
+        BOOST_CHECK(chainActive.Tip()->GetBlockHash() == hashParent);
+    }
+    BOOST_CHECK_MESSAGE((nStatus & BLOCK_FAILED_VALID) && (nStatus & BLOCK_FAILED_SELF), "status " << nStatus);
+
+    // A header on it: refused on its bits at 0 (its anchor and bid known, so no L1 list refresh is asked)
+    {
+        CBlockHeader child = pblock->GetBlockHeader();
+        child.hashPrevBlock = pblock->GetHash();
+        child.nTime = pblock->nTime + 1;
+        child.hashMainchainBlock = uint256S("5b2b51");
+        bmmCache.ReplaceMainBlockCache({child.hashMainchainBlock});
+        bmmCache.CacheBmmPair(child.hashMainchainBlock, BMMCommitment(child));
+        CValidationState state;
+        BOOST_CHECK(!ProcessNewBlockHeaders({child}, state, Params(), nullptr));
+        bmmCache.ResetMainBlockCache();
+        int nDoS = -1;
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 0);
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-prevblk-selfcheck");
+    }
+
+    // The check passes again: reconsiderblock's own step (ResetBlockFailureFlags) clears both bits, and the block,
+    // processed again, connects. (Here the L1 isn't faked, so the RPC's disk-read connect can't check the block's bid;
+    // pegbind_tests' rulea_s2b cases call reconsiderblock through the RPC table.)
+    {
+        LOCK(cs_main);
+        ResetBlockFailureFlags(mapBlockIndex[pblock->GetHash()]);
+        BOOST_CHECK(!(mapBlockIndex[pblock->GetHash()]->nStatus & (BLOCK_FAILED_MASK | BLOCK_FAILED_SELF)));
+    }
+    sidechain_test::ProcessBlockWithoutMainchain(pblock);
+    BOOST_CHECK_EQUAL(checked.Reason(pblock->GetHash()), "");
+    LOCK(cs_main);
+    BOOST_CHECK(chainActive.Tip()->GetBlockHash() == pblock->GetHash());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -90,6 +90,8 @@ public:
     /** Regtest (-housepooltime, -dollarpooltime) and unit tests only: when each later rule switches on
      *  (D-2026-11-05-3; Consensus::LATER_RULE_NEVER = never, 0 = from genesis). */
     void UpdateLaterRuleTimes(int64_t nNotePoolTime, int64_t nDollarPoolTime);
+    void UpdateNativeTokenHeight(int nNativeTokenHeight);
+    void UpdateFamilyRuleHeight(int nFamilyRuleHeight);
     /** Regtest -realclock: the credit layer's windows (GOLD_B.md §6) count the real chain clock (600 s of active time
      *  per clock block) instead of blocks, as on every public network. */
     void UpdateClockIsHeight(bool fClockIsHeight) { consensus.fClockIsHeight = fClockIsHeight; }
@@ -153,9 +155,18 @@ void UpdateChainDormantForTest(bool fDormant);
 
 /** No forks (D-2026-11-05-3): regtest and unit tests only, when each later rule switches on. */
 void UpdateLaterRuleTimes(int64_t nNotePoolTime, int64_t nDollarPoolTime);
+/** Regtest only (-nativetokenheight): the gold and USD switch height (Consensus::Params::nNativeTokenHeight). */
+void UpdateNativeTokenHeight(int nNativeTokenHeight);
+/** Regtest only (-familyruleheight): the family rules' switch height (Consensus::Params::nFamilyRuleHeight). */
+void UpdateFamilyRuleHeight(int nFamilyRuleHeight);
 
 /** Regtest only (-realclock): the real chain clock instead of block counts. */
 void UpdateClockIsHeight(bool fClockIsHeight);
+
+/** A gram schedule GramAt can read: non-empty, its first step at height 0, its heights strictly rising (GramAt takes
+ *  the last step at or below a height), and every step's nTillMinBps non-zero (the till caps divide by it). Every
+ *  network's schedule and each test updater asserts it. */
+bool GramScheduleIsValid(const std::vector<Consensus::GramStep>& v);
 
 /** Unit tests only: the creation burn (D-2026-11-04-1, 3b) on every gram step. */
 void UpdateCreateFeeForTest(int64_t nCreateFeeSats);

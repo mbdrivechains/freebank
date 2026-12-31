@@ -1,0 +1,9 @@
+# The bundled libsecp256k1 (src/secp256k1) and what it is checked against. Change this file, the subtree or
+# src/test/data/secp_equiv.json only as contrib/devtools/secp256k1-update.md says; local CI runs
+# contrib/devtools/secp256k1-pin-check.sh against it.
+upstream_tag=v0.8.0
+upstream_commit=6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d
+tree=ad8f91b605a0bc4ad4df97059c4131792abca5ed
+configure_args=ac_configure_args="${ac_configure_args} --disable-shared --with-pic --enable-benchmark=no --enable-module-recovery --enable-module-ecdh --disable-module-extrakeys --disable-module-schnorrsig --disable-module-musig --disable-module-ellswift --disable-module-silentpayments --disable-examples"
+golden_sha256=47528f20acf92d246d09ae48f679e3539045a0dc9b879a2cd8736dc1dc80d1fa
+second_source=the annotated tag v0.8.0 (object 18f07c42218765cd46148d74d9fe575795f56dce) has a good signature by key 6A8F9C266528E25AEB1D7731C2371D91CB716EA7 (Sebastian Falbesoner), fetched by fingerprint from keys.openpgp.org and keyserver.ubuntu.com and listed in upstream SECURITY.md; cross-check: the release's signed tarball libsecp256k1-0.8.0.tar.gz (SHA-256 dd685546f9e717b9adde329acd5a4cd8083d40f710fdb0a603ee5a83f908132b, signed by the same key) unpacks to files equal to this tree

@@ -271,14 +271,14 @@ mkdir -p "$DISTSRC"
     make --jobs="$JOBS" ${V:+V=1}
 
     # Core v26's checks (contrib/guix/devtools; FreeBank's own contrib/devtools copies are 0.16-era)
-    BINS="src/freebankd src/freebank-cli src/freebank-tx"
+    BINS="src/freebankd src/freebank-cli src/freebank-tx src/fbrules/fbrules"   # fbrules: the rules program a miner's checker pins (FBRULES-1)
     python3 contrib/guix/devtools/security-check.py $BINS
     python3 contrib/guix/devtools/symbol-check.py $BINS
 
     mkdir -p "$OUTDIR"
 
     # The release layout BitWindow downloads (docs-local/release-linux.sh): freebank/bin/{freebankd,freebank-cli,
-    # freebank-tx} stripped, COPYING, README.md, NOTICE.md; asset freebank-<version>-x86_64-linux-gnu.tar.gz.
+    # freebank-tx,fbrules} stripped, COPYING, README.md, NOTICE.md; asset freebank-<version>-x86_64-linux-gnu.tar.gz.
     # The easynet build: freebank-easynet/ with the same files plus EASYNET.md; asset freebank-easynet-<version>-<host>.
     STAGE="${PWD}/installed/${PKG}"
     mkdir -p "${STAGE}/bin"

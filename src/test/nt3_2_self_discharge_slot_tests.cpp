@@ -160,8 +160,8 @@ struct Nt32Setup : public TestChain100Setup {
             p.status = HOUSE_PARTNER_ACTIVE;
             p.vOutPledge.push_back(FreshOut());
             p.amountPledge += HOUSE_MIN_PLEDGE;
-            h.vEscrowTranche.emplace_back((uint32_t)i, HOUSE_MIN_PLEDGE, 1u);
-            h.vPartner.push_back(p);
+            h.vEscrowTranche.Edit().emplace_back((uint32_t)i, HOUSE_MIN_PLEDGE, 1u);
+            h.vPartner.Add(p);
         }
         if (fDeferred)
             h.nDeferInvokedHeight = (uint32_t)nTip - 1;

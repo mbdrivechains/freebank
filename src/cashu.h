@@ -41,10 +41,25 @@ bool CashuVerifyDLEQ(const CPubKey& A, const CPubKey& B_, const CPubKey& C_, con
 bool CashuVerifyProof(const CPubKey& A, const std::vector<unsigned char>& secret, const CPubKey& C,
                       const CashuScalar& e, const CashuScalar& s, const CashuScalar& r);
 
+/** The calls so far (block cost: the signature-check count's unit tests): CashuVerifyDLEQ's, the hash-to-curve
+ *  counters tried (each a point parse), and CashuPointSub's. */
+uint64_t CashuVerifyDLEQCalls();
+uint64_t CashuHashToCurveTries();
+uint64_t CashuPointSubCalls();
+
 /** out = a - b (points). The token claim's signing key: P = B_ - Y, whose private key is the blinding factor r. */
 bool CashuPointSub(const CPubKey& a, const CPubKey& b, CPubKey& out);
 
 /** A holder's token, back to what the mint signed: B_ = Y + r*G and C_ = C + r*A. */
 bool CashuReblind(const CPubKey& A, const CPubKey& Y, const CPubKey& C, const CashuScalar& r, CPubKey& B_, CPubKey& C_);
+
+/** out = k*P (compressed), the product CashuReblind and CashuVerifyProof take of r and A: through secp256k1_ecdh, with a
+ *  hash function that returns the whole point. False for k = 0, k >= n or a P that does not parse; out is then left
+ *  untouched. */
+bool CashuMulSecret(const CPubKey& P, const CashuScalar& k, CPubKey& out);
+
+/** Tests only (null in the node): called inside CashuMulSecret with secp256k1_ecdh's return value, then with the
+ *  product's bytes, before CashuMulSecret reads either. */
+extern void (*g_cashu_mul_secret_hook)(const void* p, size_t n);
 
 #endif // FREEBANK_CASHU_H

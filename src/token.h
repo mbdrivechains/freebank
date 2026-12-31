@@ -21,6 +21,9 @@
 // mint signed; E the height from which the chain counts the house insolvent (HouseInsolventSince).
 
 #include <amount.h>
+#include <credittrailer.h>   // SerVectorTrailer (the claim's keyset txids)
+#include <consensus/consensus.h>
+#include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/script.h>
 #include <serialize.h>
@@ -50,10 +53,16 @@ static const size_t MAX_TOKEN_CLAIM_ENTRIES = 64;
  *  at most MAX_TOKEN_CLAIM_ENTRIES_RELAY entries and hashes its secrets within 2 x entries + TOKEN_CLAIM_RELAY_EXTRA_TRIES
  *  hash-to-curve tries in all: at most 96 tries (about 0.64 ms), and an honest 32-entry claim needs 64 +/- 8, so it is
  *  essentially never refused. The holder's Cashu wallet makes the secrets (a random one needs 2 tries on average), so
- *  FreeBank's wallet splits a larger claim at 32. Policy only; consensus keeps 64 entries and 2^16 tries per secret. */
+ *  FreeBank's wallet splits a larger claim at 32. Policy only; consensus keeps 64 entries, and 2^16 tries per secret
+ *  below the family rules' switch, TokenClaimBlockTryBudget from it. */
 static const size_t MAX_TOKEN_CLAIM_ENTRIES_RELAY = 32;
 static const uint32_t TOKEN_CLAIM_RELAY_EXTRA_TRIES = 32;
 inline uint32_t TokenClaimRelayTryBudget(size_t nEntries) { return 2 * (uint32_t)nEntries + TOKEN_CLAIM_RELAY_EXTRA_TRIES; }
+/** Block cost, part 3: from the family rules' switch, a claim's secrets hash to the curve within 2 x entries +
+ *  TOKEN_CLAIM_BLOCK_EXTRA_TRIES tries in all (CheckTokenOperation), as its op column counts them (CHECKS_CURVE_TRY
+ *  each). Wider than relay's budget, so a claim relay took is never refused for it in a block. */
+static const uint32_t TOKEN_CLAIM_BLOCK_EXTRA_TRIES = 128;
+inline uint32_t TokenClaimBlockTryBudget(size_t nEntries) { return 2 * (uint32_t)nEntries + TOKEN_CLAIM_BLOCK_EXTRA_TRIES; }
 /** A house's claim total T. A CLAIM is checked against the
  *  CONFIRMED T only (T <= MAX_TOKEN_CLAIM_CONFIRMED_TOTAL - its sum), and ConnectBlock adds the block's claims at the
  *  flush, which stops with a system error past TOKEN_CLAIM_FLUSH_MAX. The gap between them, 3 x 2^61, is about 96
@@ -180,6 +189,11 @@ struct TokenClaimEntry {
 struct NoteTokenClaim {
     uint32_t nHouseID;
     std::vector<TokenClaimEntry> vEntry;
+    /** From the family rules' switch, each entry's keyset record by the txid of its KEYSET (an optional trailer,
+     *  credittrailer.h; one per entry when present). An entry's nKeysetID hashes the mint keys alone, so a reorg can
+     *  put another record (other amounts) under it; the txid fixes the record, and with it the key the DLEQ checks.
+     *  Required from the switch, refused below it. The funders' input signatures cover it, not TokenClaimSigHash. */
+    std::vector<uint256> vKeysetTxid;
 
     NoteTokenClaim() : nHouseID(0) {}
 
@@ -188,6 +202,7 @@ struct NoteTokenClaim {
     inline void SerializationOp(Stream& s, Operation ser_action) {
         READWRITE(nHouseID);
         READWRITE(vEntry);
+        SerVectorTrailer(s, vKeysetTxid, ser_action);
     }
 };
 
@@ -275,6 +290,110 @@ struct CTokenClaim {
     }
 };
 
+/** D-2026-12-24-4 (switch-on, FamilyRulesOn): a failed house pays its note and deposit claims in two steps. A
+ *  registration, which takes no house slot, burns the holder's notes or receipt and writes one of these records; a
+ *  COLLECT, which takes the house's slot, pays registered claims at the insolvency snapshot's fixed amounts and sets
+ *  nCollectHeight. Keyed by (house id, the outpoint of the first burned note, or of the receipt): a coin is spent once,
+ *  and the holder's signatures fix it. Kept once paid, as token claims are. */
+static const uint8_t FAILED_CLAIM_NOTE = 1;      // nAmount is note units
+static const uint8_t FAILED_CLAIM_DEPOSIT = 2;   // nAmount is the receipt's principal
+struct CFailedClaim {
+    uint8_t nKind;
+    uint64_t nAmount;
+    uint64_t nWeight;   // a deposit's TermClockMaturity(origination, maturity), fixed at registration; 0 for notes
+    std::vector<unsigned char> vchPayoutScript;
+    uint16_t nFeeBps;
+    std::vector<unsigned char> vchRelayerScript;
+    uint32_t nHeight;
+    uint32_t nCollectHeight;   // 0 = not paid
+
+    CFailedClaim() : nKind(0), nAmount(0), nWeight(0), nFeeBps(0), nHeight(0), nCollectHeight(0) {}
+
+    ADD_SERIALIZE_METHODS
+    template <typename Stream, typename Operation>
+    inline void SerializationOp(Stream& s, Operation ser_action) {
+        READWRITE(nKind);
+        READWRITE(nAmount);
+        READWRITE(nWeight);
+        READWRITE(vchPayoutScript);
+        READWRITE(nFeeBps);
+        READWRITE(vchRelayerScript);
+        READWRITE(nHeight);
+        READWRITE(nCollectHeight);
+    }
+
+    friend bool operator==(const CFailedClaim& a, const CFailedClaim& b)
+    {
+        return a.nKind == b.nKind && a.nAmount == b.nAmount && a.nWeight == b.nWeight &&
+               a.vchPayoutScript == b.vchPayoutScript && a.nFeeBps == b.nFeeBps &&
+               a.vchRelayerScript == b.vchRelayerScript && a.nHeight == b.nHeight && a.nCollectHeight == b.nCollectHeight;
+    }
+};
+/** A house's registered claims, CHouse::nFailedClaimRegs, a count. A registration is checked against the CONFIRMED
+ *  count only (refused at FAILED_CLAIM_REGS_CONFIRMED_MAX or more), and ConnectBlock adds the block's registrations at
+ *  the flush, which stops with a system error past UINT32_MAX. The gap, 2^31, is far wider than the transactions any
+ *  block can hold, so no block reaches the flush limit. A COLLECT pays only confirmed records, each once, so the paid
+ *  count never passes the registered one. */
+static const uint32_t FAILED_CLAIM_REGS_CONFIRMED_MAX = 1U << 31;
+static_assert((uint64_t)std::numeric_limits<uint32_t>::max() - FAILED_CLAIM_REGS_CONFIRMED_MAX >
+                  MAX_BLOCK_WEIGHT / MIN_TRANSACTION_WEIGHT,
+              "one block's registrations must not reach the flush limit");
+
+/** A failed-house claim registration's payload, the same for the note form (NOTE_OP_CLAIM_REGISTER, note.h) and the
+ *  deposit form (DEPOSIT_OP_CLAIM_REGISTER, deposit.h). The holder names the payout script COLLECT will pay and the
+ *  relayer's fee terms (TOKEN_CLAIM's: nFeeBps of the payout to vchRelayerScript, empty iff nFeeBps is 0); both
+ *  scripts are ones a house can pay (IsHousePayableScript), at most 34 bytes. vchHolderSig is the holder's signature
+ *  over the whole transaction (NoteClaimRegisterSigHash, DepositClaimRegisterSigHash). */
+struct FailedClaimRegister {
+    uint32_t nHouseID;                              // leading - guard convention
+    std::vector<unsigned char> vchHolderPubKey;     // the burned coins' key (CheckTxInputs pins every one to it)
+    std::vector<unsigned char> vchPayoutScript;
+    uint16_t nFeeBps;
+    std::vector<unsigned char> vchRelayerScript;
+    std::vector<unsigned char> vchHolderSig;
+
+    FailedClaimRegister() : nHouseID(0), nFeeBps(0) {}
+
+    ADD_SERIALIZE_METHODS
+    template <typename Stream, typename Operation>
+    inline void SerializationOp(Stream& s, Operation ser_action) {
+        READWRITE(nHouseID);
+        READWRITE(vchHolderPubKey);
+        READWRITE(vchPayoutScript);
+        READWRITE(nFeeBps);
+        READWRITE(vchRelayerScript);
+        READWRITE(vchHolderSig);
+    }
+};
+/** A registration's price (D-2026-12-24-4, a price on dust registrations): vout[0] burns at least
+ *  FAILED_CLAIM_REGISTER_BURN sats to a bare OP_RETURN, which no block producer gets back, and the fee is at least
+ *  FAILED_CLAIM_REGISTER_FEE. The burned note coins' or receipt's own 1,000-sat dust value covers both. */
+static const CAmount FAILED_CLAIM_REGISTER_BURN = 700;
+static const CAmount FAILED_CLAIM_REGISTER_FEE = 300;
+
+/** A failed-house COLLECT's payload (NOTE_OP_CLAIM_COLLECT, note.h; D-2026-12-24-4). It pays the registered claims
+ *  vClaim, each the key (the first burned outpoint) of a CONFIRMED CFailedClaim of nHouseID, notes and deposits mixed,
+ *  from the house's escrow at the insolvency snapshot's fixed amounts. Outputs, in order, as TOKEN_COLLECT's: vout[0]
+ *  escrow change if fEscrowChange; then, for each claim, its payout (if above 0) and its relayer fee (if above 0);
+ *  anything after is the sender's (no escrow script). Anyone may send it: every amount and script is fixed. */
+struct FailedClaimCollect {
+    uint32_t nHouseID;   // leading - guard convention
+    uint8_t fEscrowChange;
+    std::vector<COutPoint> vClaim;
+
+    FailedClaimCollect() : nHouseID(0), fEscrowChange(0) {}
+
+    ADD_SERIALIZE_METHODS
+    template <typename Stream, typename Operation>
+    inline void SerializationOp(Stream& s, Operation ser_action) {
+        READWRITE(nHouseID);
+        READWRITE(fEscrowChange);
+        READWRITE(vClaim);
+    }
+};
+/** A COLLECT pays 1 to 100 claims (TOKEN_COLLECT's bound). */
+static const size_t MAX_FAILED_CLAIM_COLLECT_ENTRIES = 100;
+
 /** What token ops read: the confirmed records (plus, in ConnectBlock, the block's staged POST records). */
 struct TokenView {
     std::function<bool(uint32_t, uint64_t, CTokenKeyset&)> fnGetKeyset;
@@ -283,16 +402,33 @@ struct TokenView {
     std::function<bool(uint32_t, const uint256&, CTokenClaim&)> fnGetClaim;
 };
 
+/** The keyset records a pooled token POST's or CLAIM's keyset-dependent checks (a POST's posting signature and its
+ *  amounts' keys, a CLAIM's DLEQs) last passed against: one hash over each keyset record the op read, whole (not
+ *  TokenKeysetID, which hashes the mint keys only), in the order read. hashPassed: in, from the last pass (null: none);
+ *  hashRead: out, the records read now. On SWEEP, Seen() skips those checks: the same records give the same verdict.
+ *  CheckTokenOperation takes it; the mempool keeps one per pooled POST and CLAIM (validation.cpp). */
+struct TokenKeysetMemo {
+    uint256 hashPassed;
+    uint256 hashRead;
+    bool Seen() const { return !hashPassed.IsNull() && hashPassed == hashRead; }
+};
+
 /** One block's token record writes (records are only added, or a claim's collect height set), and the claim totals
- *  each house gains (claims take no house slot: their totals are added to the house at the block's end). */
+ *  each house gains (claims take no house slot: their totals are added to the house at the block's end). The failed
+ *  house's note and deposit claim records ride here too, with their registration counts, in the same way. */
 struct TokenEffects {
     std::map<std::pair<uint32_t, uint64_t>, CTokenKeyset> mapKeyset;
     std::map<uint32_t, std::pair<uint64_t, uint32_t>> mapClaimTotals;   // house -> (amount claimed, claims)
     std::map<std::pair<uint32_t, std::vector<unsigned char>>, CTokenMark> mapIssued;
     std::map<std::pair<uint32_t, uint256>, CTokenMark> mapSpent;
     std::map<std::pair<uint32_t, uint256>, CTokenClaim> mapClaim;
+    std::map<std::pair<uint32_t, COutPoint>, CFailedClaim> mapFailedClaim;
+    std::map<uint32_t, uint32_t> mapFailedClaimTotals;   // house -> claims registered in this block
 
-    bool empty() const { return mapKeyset.empty() && mapIssued.empty() && mapSpent.empty() && mapClaim.empty(); }
+    bool empty() const
+    {
+        return mapKeyset.empty() && mapIssued.empty() && mapSpent.empty() && mapClaim.empty() && mapFailedClaim.empty();
+    }
 };
 
 //

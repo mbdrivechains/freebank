@@ -5,6 +5,7 @@
 #include <issued.h>
 #include <rpc/server.h>
 #include <rpc/client.h>
+#include <test/sidechain_test_util.h>
 
 #include <base58.h>
 #include <bill.h>
@@ -512,9 +513,9 @@ BOOST_AUTO_TEST_CASE(rpc_txtouniv_weight_and_credit)
     BOOST_CHECK_EQUAL(CreditOpName(TRANSACTION_SETTLE_VERSION, 2), "op_2"); // PRESENT is reserved
     const std::vector<std::pair<int, int>> vLastOp = {
         {TRANSACTION_BILL_VERSION, BILL_OP_TITLE_RELEASE}, {TRANSACTION_HOUSE_VERSION, HOUSE_OP_MAX},
-        {TRANSACTION_NOTE_VERSION, NOTE_OP_PROTEST}, {TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_DISCHARGE},
+        {TRANSACTION_NOTE_VERSION, NOTE_OP_PROTEST}, {TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_CLAIM_REGISTER},
         {TRANSACTION_POOL_VERSION, POOL_OP_RETIRE}, {TRANSACTION_SETTLE_VERSION, SETTLE_OP_EXCHANGE},
-        {TRANSACTION_TOKEN_VERSION, ISSUED_OP_POOL_SWAP}};
+        {TRANSACTION_TOKEN_VERSION, ISSUED_OP_ROTATE_FREEZE}};   // GU-1 (D-2026-12-23-3/-4): ops 13-16
     // Gold B retired house ops 16 (TILL), 17 (EQUITY, D-2026-11-07-3) and 18 (TILL_DECLARE) and token ops 7-8 (issuer
     // BOND / UNBOND): no names.
     const auto fnRetired = [](int nVersion, int nOp) {
@@ -679,6 +680,29 @@ BOOST_AUTO_TEST_CASE(rpc_formatdepositaddress_canonical)
         BOOST_CHECK(ParseFullDepositAddress(strOut, strPaid));
         BOOST_CHECK_EQUAL(strPaid, c.second);
     }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_house_vault_arguments)
+{
+    // GU-1's vault RPCs refuse bad arguments before they read anything (D-2026-12-23-3); a good one reaches the house
+    // lookup (an empty house DB here).
+    sidechain_test::SideDBScope sidedb;
+    const std::string a = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23";
+    const auto fnMsg = [](const std::string& strCmd) -> std::string {
+        try { CallRPC(strCmd); } catch (const std::runtime_error& e) { return e.what(); }
+        return "";
+    };
+    BOOST_CHECK_THROW(CallRPC("gethousevaultmessage 1 1"), std::runtime_error);   // the address is required
+    BOOST_CHECK_EQUAL(fnMsg("gethousevaultmessage 1 0 " + a), "chain_id must be positive");
+    BOOST_CHECK_EQUAL(fnMsg("gethousevaultmessage 1 -5 " + a), "chain_id must be positive");
+    BOOST_CHECK_EQUAL(fnMsg("gethousevaultmessage 1 1 0x2c75"), "address must be 20 bytes of hex (an Ethereum address)");
+    BOOST_CHECK_EQUAL(fnMsg("gethousevaultmessage 1 1 0x" + std::string(40, 'g')),
+                      "address must be 20 bytes of hex (an Ethereum address)");
+    BOOST_CHECK_EQUAL(fnMsg("gethousevaultmessage 1 1 0x" + std::string(40, '0')), "address is zero");
+    BOOST_CHECK_EQUAL(fnMsg("gethousevaultmessage 999 1 " + a), "Unknown house!");
+    BOOST_CHECK_EQUAL(fnMsg("gethousevaultmessage 999 1 2C7536E3605D9C16A7A3D7B1898E529396A65C23"), "Unknown house!");   // no 0x, any case
+    BOOST_CHECK_THROW(CallRPC("gethousevault"), std::runtime_error);
+    BOOST_CHECK_THROW(CallRPC("gethousevault 1 true 2"), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

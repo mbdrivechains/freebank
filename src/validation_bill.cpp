@@ -21,6 +21,7 @@
 #include <consensus/params.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>
 #include <core_io.h>
 #include <cuckoocache.h>
 #include <hash.h>
@@ -87,13 +88,17 @@ static bool BillVerifyStrict(const std::vector<unsigned char>& vchPubKey,
     return FbVerifyStrict(CPubKey(vchPubKey), hash, vchSig);
 }
 
-static int RefHouseAnchor(uint32_t nRefHouseID, int nHeight, const std::function<bool(uint32_t, CHouse&)>& fnGetHouse)
+static int RefHouseAnchor(uint32_t nRefHouseID, int nHeight,
+                          const std::function<bool(uint32_t, CHouseHeader&)>& fnGetHouseHeader)
 {
-    CHouse ref;
-    if (nRefHouseID == 0 || !HouseAtBlockStart(nRefHouseID, ref, fnGetHouse) ||   // as of the block's start
-            HouseEffectiveStatus(ref, nHeight) != HOUSE_STATUS_INSOLVENT)
+    OpRead(OpReadKind::INDEX, "RefHouseAnchor");
+    CHouseHeader ref;   // its header alone
+    if (nRefHouseID == 0 || !ReadHouseHeader(ReadView::BlockStart, nRefHouseID, ref, fnGetHouseHeader))   // block start
         return 0;
-    return (int)HouseInsolventSince(ref, nHeight);
+    const HouseClock clock = DeriveHouseClock(ref, nHeight);
+    if (HouseEffectiveStatus(clock) != HOUSE_STATUS_INSOLVENT)
+        return 0;
+    return (int)clock.E().ValueOr(DEADLINE_IF_UNKNOWN);
 }
 
 /** D-2026-11-20-1 (switch-on): a bill repays at one price whoever holds it. The part paid in sECX (nRestMg: the face,
@@ -103,7 +108,7 @@ static int RefHouseAnchor(uint32_t nRefHouseID, int nHeight, const std::function
  *  The owner house's ask counts nowhere: a holder could move a bill into a house of its own and post any first ask, or
  *  defer that house to push the drawee onto op 10. */
 static bool BillRepaymentOwed(const CBill& bill, uint64_t nRestMg, uint64_t nRateNamed, int nHeight,
-                              const std::function<bool(uint32_t, CHouse&)>& fnGetHouse, CValidationState& state,
+                              const std::function<bool(uint32_t, CHouseHeader&)>& fnGetHouseHeader, CValidationState& state,
                               const std::string& strPrefix, CAmount& amountOwed)
 {
     amountOwed = 0;
@@ -111,7 +116,7 @@ static bool BillRepaymentOwed(const CBill& bill, uint64_t nRestMg, uint64_t nRat
         return true;
     uint64_t nPrice = 0;
     if (!BoundHouseRate(bill.nRefHouseID, nRateNamed, nHeight, HouseRateKind::ASK30, state, strPrefix, nPrice,
-                        RefHouseAnchor(bill.nRefHouseID, nHeight, fnGetHouse)))
+                        RefHouseAnchor(bill.nRefHouseID, nHeight, fnGetHouseHeader)))
         return false;
     CAmount amountBondShare = std::max<CAmount>(bill.amountEscrow, 0);
     if (bill.amount > 0 && nRestMg < (uint64_t)bill.amount)
@@ -127,15 +132,37 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
                         const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                         const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                         const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, bool fMempool)
+                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, OpPath path)
 {
-    const MempoolRefusalScoresZero scoreZero(state, fMempool);   // no ban on the mempool path
+    return CheckBillOperation(tx, state, nHeight, nTxFee, fnGetBill, fnHaveBillHash, fnGetHouse, HouseHeaderVia(fnGetHouse),
+                              fnGetProofCoin, fnGetBlockHash, billOut, houseOut, fHouseChanged, path);
+}
+
+bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHeight, const CAmount& nTxFee,
+                        const std::function<bool(uint32_t, CBill&)>& fnGetBill,
+                        const std::function<bool(const uint256&)>& fnHaveBillHash,
+                        const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                        const std::function<bool(uint32_t, CHouseHeader&)>& fnGetHouseHeader,
+                        const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
+                        const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
+                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, OpPath path)
+{
+    const MempoolRefusalScoresZero scoreZero(state, path);   // no ban on the mempool's paths
+    // RULE-A's stages (consensus_ops.h): each arm decodes in BYTES, reads the bill and the house (its authorizers'
+    // keys) and verifies its authorizer in AUTH, then reads status, clock and rates in GUARD, and walks state in WORK.
+    // ISSUE (a SCRIPT row: its drawer and acceptor keys name themselves) and the NONE rows (ENDORSE, HCLAIM_ESCROW,
+    // TITLE_RELEASE) read their guards in GUARD with nothing moved.
+    OpStages stages(tx, path);
+    const bool fMempool = (path != OpPath::BLOCK);   // the mempool's paths (ATMP, the sweep)
     fHouseChanged = false;
 
     if (tx.nBillOp == BILL_OP_ISSUE) {
         BillIssue issue;
         if (!DecodeBillPayload(tx.vchBillPayload, issue))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-issue-payload");
+        // The acceptance expires from the family rules' switch.
+        if (const char* pszExpiry = ApprovalExpiryRefusal(issue.nExpiryHeight, nHeight))
+            return state.DoS(100, false, REJECT_INVALID, std::string("bad-bill-issue-") + pszExpiry);
 
         // Shape (CheckTransaction) guarantees >= 2 outputs before we get here;
         // guard anyway so this contextual check is self-contained.
@@ -143,6 +170,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-issue-vout-size");
 
         const uint256 billID = BillIDFromBody(issue.vchEncryptedBody);
+        stages.Enter(OpStage::GUARD);   // a SCRIPT row: nothing moves; the id's index and the reference house's rate
         if (fnHaveBillHash(billID))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-duplicate");
 
@@ -164,17 +192,16 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         // bond (the bond is the holder's default-recovery collateral).
         // The reference house whose ask governs sECX repayment while the bill is privately held (GOLD_B.md §3). It
         // must exist and have posted a rate, so "the drawee can always discharge" holds from issue.
-        CHouse houseRef;
+        CHouseHeader houseRef;   // its header alone
         {
             uint64_t nRefBid = 0, nRefAsk = 0;
-            if (issue.nRefHouseID == 0 || !fnGetHouse(issue.nRefHouseID, houseRef))
+            if (issue.nRefHouseID == 0 || !fnGetHouseHeader(issue.nRefHouseID, houseRef))
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-issue-ref-house");
-            if (!HouseRateForChecks(issue.nRefHouseID, nHeight, nRefBid, nRefAsk))
+            if (!HouseRateForChecks(ReadView::SoFar, issue.nRefHouseID, nHeight, nRefBid, nRefAsk))
                 return state.DoS(0, false, REJECT_INVALID, "bad-bill-issue-ref-no-rate");
         }
-        const uint256 sighash = BillIssueSigHash(billID, issue.amount,
-                tx.vout[1].nValue, issue.nMaturityHeight, issue.nGraceBlocks,
-                issue.vchDrawerPubKey, issue.vchAcceptorPubKey, issue.vchHolderPubKey, issue.nRefHouseID,
+        // With an expiry the drawer and acceptor sign BillIssueSigHashV2, which covers it.
+        const uint256 sighash = BillIssueDigest(issue, billID, tx.vout[1].nValue,
                 houseRef.houseID);   // the reference house's permanent id
         if (!FbVerifyStrict(CPubKey(issue.vchDrawerPubKey), sighash, issue.vchDrawerSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-issue-drawer-sig");
@@ -205,6 +232,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!DecodeBillPayload(tx.vchBillPayload, endorse))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-endorse-payload");
 
+        // A NONE row: the endorser signs the link, not this tx. Nothing moves, and nothing past the bill is read.
+        stages.Enter(OpStage::AUTH);
         CBill bill;
         if (!fnGetBill(endorse.nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
@@ -231,7 +260,9 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!FbVerifyStrict(CPubKey(endorse.endorsement.vchFrom), sighash, endorse.endorsement.vchSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-endorse-sig");
 
-        // Fee escalation past the soft cap
+        // From the family rules' switch, the chain's cap (before it, none); then the fee escalation past the soft cap
+        if (FamilyRulesOn(nHeight) && bill.vEndorsement.size() + 1 > BILL_ENDORSE_MAX_LINKS)
+            return state.DoS(100, false, REJECT_INVALID, "bad-bill-endorse-chain-full");
         if (nTxFee < BillEndorseFeeFloor(bill.vEndorsement.size() + 1))
             return state.DoS(10, false, REJECT_INVALID, "bad-bill-endorse-fee");
 
@@ -247,6 +278,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!DecodeBillPayload(tx.vchBillPayload, retire))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-retire-payload");
 
+        stages.Enter(OpStage::AUTH);
         CBill bill;
         if (!fnGetBill(retire.nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
@@ -263,6 +295,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         const uint256 sighash = BillRetireSigHash(tx, bill.billID, false);   // the acceptor signs the whole tx
         if (!FbVerifyStrict(CPubKey(bill.vchAcceptorPubKey), sighash, retire.vchAcceptorSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-retire-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
 
         // Retirement is the drawee paying face to the current holder. The face is mg, paid in sECX at the reference
         // house's highest ask of the last 30 days (GOLD_B.md §3).
@@ -271,7 +305,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         // with the floor a drag leaves the holder the bond, exactly what a default gives. The bond is the least repaid.
         // D-2026-11-20-1: the same price as ops 7, 9 and 10 (BillRepaymentOwed).
         CAmount amountRetireFloor = 0;
-        if (!BillRepaymentOwed(bill, (uint64_t)bill.amount, retire.nRateNamed, nHeight, fnGetHouse, state, "bad-bill-retire",
+        if (!BillRepaymentOwed(bill, (uint64_t)bill.amount, retire.nRateNamed, nHeight, fnGetHouseHeader, state, "bad-bill-retire",
                                amountRetireFloor))
             return false;
         if (BillValuePaidTo(tx, bill.vchHolderPubKey) < amountRetireFloor)
@@ -287,6 +321,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!DecodeBillPayload(tx.vchBillPayload, claim))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-claim-payload");
 
+        stages.Enter(OpStage::AUTH);
         CBill bill;
         if (!fnGetBill(claim.nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
@@ -298,15 +333,18 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (bill.nOwnerHouseID != 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-claim-house-held");
 
-        // Default: only past maturity + grace (uint64 sum - cannot wrap), in clock time (TermDeadlineHeight)
-        if ((uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nHeight))
-            return state.DoS(10, false, REJECT_INVALID, "bad-bill-claim-early");
-
         // The holder signs the exact output set - where the escrow goes is
-        // the holder's choice, the signature is the authorization
+        // the holder's choice, the signature is the authorization. It goes before the clock read.
         const uint256 sighash = BillClaimSigHash(tx, bill.billID, false);   // the holder signs the whole tx
         if (!FbVerifyStrict(CPubKey(bill.vchHolderPubKey), sighash, claim.vchHolderSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-claim-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+
+        // Default: only past maturity + grace (uint64 sum - cannot wrap), in clock time (TermDeadlineHeight)
+        if ((uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nHeight)
+                .ValueOr(DEADLINE_IF_UNKNOWN))
+            return state.DoS(10, false, REJECT_INVALID, "bad-bill-claim-early");
 
         billOut = bill;
         billOut.status = BILL_STATUS_DEFAULTED;
@@ -324,6 +362,9 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-payload");
 
         // -- 12: the bill ------------------------------------------------
+        // AUTH: the bill and the house (the seller's and the approvers' keys), the compares against them and the tx's
+        // bytes, and both authorizers (26). The clock, status, rate and member reads follow them (GUARD, WORK).
+        stages.Enter(OpStage::AUTH);
         CBill bill;
         if (!fnGetBill(d.nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
@@ -331,17 +372,6 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-inactive");
         if (bill.nOwnerHouseID != 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-already-held");
-        if ((uint32_t)nHeight >= TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, 0, nHeight))   // matured (clock time)
-            return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-matured");
-        // A house buys no bill whose maturity PLUS grace lies further ahead than the collection window
-        // (FAILED_HOUSE_DESIGN.md B(i)), so a failed house's book always runs off - repaid, or defaulted and its bond
-        // claimed - before its holders are paid.
-        // In clock time: the term left from issue, plus grace, within the collection window.
-        const uint32_t nIssueT = (bill.nIssuedHeight != 0 && bill.nIssuedHeight <= bill.nMaturityHeight) ? bill.nIssuedHeight
-                                                                                                       : bill.nMaturityHeight;
-        const int64_t nLeftT = (int64_t)(bill.nMaturityHeight - nIssueT) + (int64_t)bill.nGraceBlocks - ClockSince(nIssueT, nHeight);
-        if (nLeftT > (int64_t)Params().GetConsensus().nCollectWindow)
-            return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-tenor");
         // The two bill facts every house delta is computed from, pinned to
         // the bill's record, so the house's book moves by exactly this bill's
         // face and maturity. Both are also bound into the shared digest, so a
@@ -353,19 +383,22 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         CHouse house;
         if (!fnGetHouse(d.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-no-house");
-        // Effective-Open only: a Stressed or Deferred house may not expand its
-        // book or its issue while holders are queueing.
-        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
-            return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-house-status");
-        // Members-only: the seller is paid in the house's new notes, so the seller must be a member
-        if (!CheckMembersOnlyOutputs(tx, state, nHeight, house, MembersOnlyMove::ISSUE, nullptr))
-            return false;
         // (No attestation-cadence gate: the house's gold till is exact on-chain.)
         // The title must land on the house's consensus-known custody key, not on
         // any key the approvers feel like naming - that is what makes HRETIRE's
         // "pay the pinned custody key" a real constraint later.
         if (d.vchCustodyPubKey != house.vchRedemptionDestPK)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-custody-key");
+        // From the family rules' switch a house buys no bill it accepted itself, through its custody key or a partner's
+        // key in its record: that would be the house lending to itself against its own promise to pay. (The rate key
+        // lives in the units DB, which this check doesn't read.)
+        if (FamilyRulesOn(nHeight)) {
+            bool fOwn = bill.vchAcceptorPubKey == house.vchRedemptionDestPK;
+            for (const HousePartner& p : house.vPartner)
+                fOwn = fOwn || bill.vchAcceptorPubKey == p.vchPubKey;
+            if (fOwn)
+                return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-own-acceptance");
+        }
 
         // -- 16: payment equality, and no side payment --------------------
         // The seller is paid EXACTLY the price, in the note leg, and is paid
@@ -390,9 +423,6 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-seller-side-payment");
         }
 
-        // Issuing needs a rate posted within GramParams::nRateRefreshSecs (GOLD_B.md §1).
-        if (!HouseRateFreshForChecks(house.nHouseID, nHeight, (int64_t)Params().GetConsensus().GramAt(nHeight).nRateRefreshSecs))
-            return state.DoS(0, false, REJECT_INVALID, "bad-bill-discount-rate-stale");
         // The cheaper checks first: the link and the authorization (25/26) come before the capital read (tranches,
         // rate days) and the reserve proofs (17-19), out of number order.
         // -- 25: the link ----------------------------------------------------
@@ -403,7 +433,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             return state.DoS(10, false, REJECT_INVALID, "bad-bill-discount-height");
         // The stored link signature is the CLASSIC endorse digest, so the
         // endorsement chain stays verifiable from CBill alone by anyone who
-        // never saw the discount payload.
+        // never saw the discount payload. A standing signature (over the link, not this tx): it authorizes nothing.
         if (!BillVerifyStrict(d.endorsement.vchFrom,
                 BillEndorseSigHash(bill.billID, d.endorsement.vchFrom, d.endorsement.vchTo, nAtHeight,
                                    (uint32_t)bill.vEndorsement.size()),   // the link's index
@@ -420,8 +450,39 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!BillVerifyStrict(bill.vchHolderPubKey, BillDiscountSellerSigHash(sighashDiscount, d.endorsement),
                               d.vchSellerSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-seller-sig");
+        stages.Authorized();
         if (!VerifyHouseApprovers(house, d.vApproverIndex, d.vApproverSig, sighashDiscount,
                 house.nThresholdM, state, "bad-bill-discount-approvers"))
+            return false;
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+
+        // -- 12 (clock time): not matured, and the tenor --------------------
+        if ((uint32_t)nHeight >= TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, 0, nHeight)
+                .ValueOr(DEADLINE_IF_UNKNOWN))   // matured (clock time)
+            return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-matured");
+        // A house buys no bill whose maturity PLUS grace lies further ahead than the collection window
+        // (FAILED_HOUSE_DESIGN.md B(i)), so a failed house's book always runs off - repaid, or defaulted and its bond
+        // claimed - before its holders are paid.
+        // In clock time: the term left from issue, plus grace, within the collection window.
+        const uint32_t nIssueT = (bill.nIssuedHeight != 0 && bill.nIssuedHeight <= bill.nMaturityHeight) ? bill.nIssuedHeight
+                                                                                                       : bill.nMaturityHeight;
+        const int64_t nLeftT = (int64_t)(bill.nMaturityHeight - nIssueT) + (int64_t)bill.nGraceBlocks - ClockSince(nIssueT, nHeight)
+                .ValueOr(CLOCK_IF_UNKNOWN);
+        if (nLeftT > (int64_t)Params().GetConsensus().nCollectWindow)
+            return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-tenor");
+        // -- 13/14: the house's status --------------------------------------
+        // Effective-Open only: a Stressed or Deferred house may not expand its
+        // book or its issue while holders are queueing.
+        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
+            return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-house-status");
+        // Issuing needs a rate posted within GramParams::nRateRefreshSecs (GOLD_B.md §1).
+        if (!HouseRateFreshForChecks(ReadView::SoFar, house.nHouseID, nHeight, (int64_t)Params().GetConsensus().GramAt(nHeight).nRateRefreshSecs))
+            return state.DoS(0, false, REJECT_INVALID, "bad-bill-discount-rate-stale");
+
+        stages.Enter(OpStage::WORK);
+        // Members-only: the seller is paid in the house's new notes, so the seller must be a member
+        if (!CheckMembersOnlyOutputs(tx, state, nHeight, house, MembersOnlyMove::ISSUE, nullptr))
             return false;
 
         // -- 17: capital cap - the NOTE_OP_MINT conjunct verbatim ----------
@@ -436,12 +497,15 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         // A discount mints, so it needs the till floor too (GOLD_B.md §5) - read from the sECX this discount itself
         // proves unspent (its reserve proofs), as MINT's; no proofs, a till of 0. Discounting is the main way a house
         // issues, so attest-then-spend must not work here.
+        // From the gold and USD switch the proofs may show gold and USD tokens too (D-2026-12-23-3, draft 4 F and I).
         CAmount amountTill = 0;
+        HouseTillTokens vTillTokens;
         if (!d.vReserveProofs.empty() &&
                 !VerifyReserveProofs(house.houseID, d.nAsOfHeight, d.vReserveProofs, tx.vin, nHeight, fnGetProofCoin,
-                                     fnGetBlockHash, amountTill, state, "bad-bill-discount-reserve", fMempool))
+                                     fnGetBlockHash, amountTill, state, "bad-bill-discount-reserve", path,
+                                     NativeTokensOn(nHeight) ? &vTillTokens : nullptr, house.nHouseID))
             return false;
-        if (house.nMintedUnits + nPrice > TillCapUnits(house, nHeight, amountTill))
+        if (house.nMintedUnits + nPrice > TillCapUnits(house, nHeight, amountTill, &vTillTokens))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-reserve-cap");
 
         // -- 20: book envelope ---------------------------------------------
@@ -464,7 +528,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         house.nLoanBookFace += (uint64_t)d.amountFace;
         house.SetLoanWtMaturity(house.LoanWtMaturity() +
                 (unsigned __int128)(uint64_t)d.amountFace *
-                (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, d.nBillMaturityHeight));
+                (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, d.nBillMaturityHeight)
+                        .ValueOr((uint64_t)(d.nBillMaturityHeight - bill.nIssuedHeight)));
 
         // -- 22: post-state match funding -----------------------------------
         // Derived, non-terminal, self-curing: the house must not END this op
@@ -480,7 +545,10 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if ((uint64_t)d.nExpiryHeight > (uint64_t)nHeight + BILL_DISCOUNT_MAX_EXPIRY_AHEAD)
             return state.DoS(10, false, REJECT_INVALID, "bad-bill-discount-expiry-far");
 
-        // -- 24: a discount IS an endorsement, so the endorse fee floor applies
+        // -- 24: a discount IS an endorsement, so the chain's cap (from the family rules' switch) and the endorse
+        //        fee floor apply
+        if (FamilyRulesOn(nHeight) && bill.vEndorsement.size() + 1 > BILL_ENDORSE_MAX_LINKS)
+            return state.DoS(100, false, REJECT_INVALID, "bad-bill-discount-chain-full");
         if (nTxFee < BillEndorseFeeFloor(bill.vEndorsement.size() + 1))
             return state.DoS(10, false, REJECT_INVALID, "bad-bill-discount-fee");
 
@@ -517,6 +585,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (fRetire && hr.nUnitsBurned > (uint64_t)hr.amountFace)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretireescrow-units");
 
+        stages.Enter(OpStage::AUTH);
         CBill bill;
         if (!fnGetBill(nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
@@ -528,20 +597,26 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         CHouse house;
         if (!fnGetHouse(nOwnerHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-" + strOp + "-no-house");
-        const char chEff = HouseEffectiveStatus(house, nHeight);
-        if (chEff != HOUSE_STATUS_DEFERRED && chEff != HOUSE_STATUS_INSOLVENT)
-            return state.DoS(10, false, REJECT_INVALID, "bad-bill-" + strOp + "-house-not-failed");   // flips with no tx
-        // A CLOSEd house has no escrow left to join: its book is settled for good.
+        // A CLOSEd house has no escrow left to join: its book is settled for good. (A closed house is insolvent, so
+        // it never fails the status check below as well.)
         if (HouseClosed(house))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-" + strOp + "-house-closed");
-
-        // The money: vout[0] is the house's escrow, carrying at least what is owed in sECX.
-        CAmount amountOwed = 0;
+        // Op 10's authorizer, the acceptor, before the status read. Op 11 is a NONE row (anyone, once defaulted).
         if (fRetire) {
             if (!BillVerifyStrict(bill.vchAcceptorPubKey,
                     BillHRetireEscrowSigHash(tx, bill.billID),   // the acceptor signs the whole tx
                     hr.vchAcceptorSig))
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretireescrow-sig");
+            stages.Authorized();
+        }
+        stages.Enter(OpStage::GUARD);
+        const char chEff = HouseEffectiveStatus(house, nHeight);
+        if (chEff != HOUSE_STATUS_DEFERRED && chEff != HOUSE_STATUS_INSOLVENT)
+            return state.DoS(10, false, REJECT_INVALID, "bad-bill-" + strOp + "-house-not-failed");   // flips with no tx
+
+        // The money: vout[0] is the house's escrow, carrying at least what is owed in sECX.
+        CAmount amountOwed = 0;
+        if (fRetire) {
             // What's left after the notes burned at par is mg, paid in sECX at the bound price.
             // D-2026-11-20-1: at the reference house's 30-day highest ask with the bond's share as a floor, as ops 3,
             // 7 and 9. The owner's ask counts nowhere, so a failing owner dragging it down changes nothing, and a
@@ -553,14 +628,15 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             if (fInsolvent && hr.nUnitsBurned != 0)
                 return state.DoS(10, false, REJECT_INVALID, "bad-bill-hretireescrow-notes-insolvent");   // flips with no tx
             const uint64_t nRestMg = (uint64_t)(hr.amountFace - (CAmount)hr.nUnitsBurned);
-            if (!BillRepaymentOwed(bill, nRestMg, hr.nRateNamed, nHeight, fnGetHouse, state, "bad-bill-hretireescrow",
+            if (!BillRepaymentOwed(bill, nRestMg, hr.nRateNamed, nHeight, fnGetHouseHeader, state, "bad-bill-hretireescrow",
                                    amountOwed))
                 return false;
             if (fInsolvent)
                 amountOwed = std::max(amountOwed, bill.amountEscrow);
         } else {
             // Anyone, but only once the drawee has defaulted (op 8's maturity gate); the whole bond goes in.
-            if ((uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nHeight))
+            if ((uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nHeight)
+                    .ValueOr(DEADLINE_IF_UNKNOWN))
                 return state.DoS(10, false, REJECT_INVALID, "bad-bill-hclaimescrow-early");
             amountOwed = bill.amountEscrow;
         }
@@ -581,7 +657,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
 
         // The book exit, exactly ops 7/8's.
         const unsigned __int128 nWeight =
-                (unsigned __int128)(uint64_t)amountFace * (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, nMaturity);
+                (unsigned __int128)(uint64_t)amountFace * (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, nMaturity)
+                        .ValueOr((uint64_t)(nMaturity - bill.nIssuedHeight));
         if (house.nLoanBookFace < (uint64_t)amountFace || house.LoanWtMaturity() < nWeight)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-" + strOp + "-book-underflow");
         house.nLoanBookFace -= (uint64_t)amountFace;
@@ -589,7 +666,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (fRetire)
             house.nMintedUnits -= hr.nUnitsBurned;
         // The money joins the locked till: RELEASE frees it on recovery; the pot holds it at insolvency.
-        house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, COutPoint(tx.GetHash(), 0));
+        if (!ApplyEscrowLists(house, tx, nHeight, state))
+            return false;
 
         billOut = bill;
         billOut.status = fRetire ? BILL_STATUS_RETIRED : BILL_STATUS_DEFAULTED;
@@ -603,28 +681,38 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
     if (tx.nBillOp == BILL_OP_TITLE_RELEASE) {
         // The title of a bill that has ended. Not at a failed house's bill: after op 11 the title sits with the
         // house's custody key, and its 10,000 sats must not reach the operator either. No state changes; the stale
-        // sweep re-runs this, so a reorg that makes the bill ACTIVE again evicts a pooled release.
+        // sweep re-runs this, so a reorg that makes the bill ACTIVE again evicts a pooled release, and a house whose
+        // status flips (with no tx) has its pooled releases judged again.
         BillTitleRelease r;
         if (!DecodeBillPayload(tx.vchBillPayload, r))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-titlerelease-payload");
+        stages.Enter(OpStage::AUTH);   // a NONE row: nothing moves
         CBill bill;
         if (!fnGetBill(r.nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
         if (bill.status == BILL_STATUS_ACTIVE)
             return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-bill-titlerelease-active");
-        if (bill.nEscrowHouseID != 0)
+        // With the family rules on, one rule for every house-held title: the title house is the escrow house after ops
+        // 10/11 (dense ids are never reused), else the house hclaimHouseID names (op 8; ops 7 and 9 from the switch).
+        // The release waits while that house is failed and is valid once it recovers. Before the switch an escrowed
+        // bill's title is never released.
+        const bool fFamily = FamilyRulesOn(nHeight);
+        const bool fEscrow = bill.nEscrowHouseID != 0;
+        if (fEscrow && !fFamily)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-titlerelease-escrowed");
         // After op 8 the title sits with the op-8 house's custody key; while that house is Deferred, Insolvent or
-        // closed its 10,000 sats must not reach the operator. Its status as of the block's start, so the order of the
-        // block doesn't matter.
-        if (bill.hclaimHouseID.IsNull() != (r.nHClaimHouseID == 0))
+        // closed its 10,000 sats must not reach the operator. A closed house is stored Insolvent (HouseClosed), so its
+        // header's status says so. Its status as of the block's start, so the order of the block doesn't matter.
+        if (fEscrow ? r.nHClaimHouseID != bill.nEscrowHouseID : bill.hclaimHouseID.IsNull() != (r.nHClaimHouseID == 0))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-titlerelease-house");
+        stages.Enter(OpStage::GUARD);
         if (r.nHClaimHouseID != 0) {
-            CHouse houseHC;
-            if (!HouseAtBlockStart(r.nHClaimHouseID, houseHC, fnGetHouse) || houseHC.houseID != bill.hclaimHouseID)
+            CHouseHeader houseHC;
+            if (!ReadHouseHeader(ReadView::BlockStart, r.nHClaimHouseID, houseHC, fnGetHouseHeader) ||
+                    (!fEscrow && houseHC.houseID != bill.hclaimHouseID))
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-titlerelease-house");
             const char chHC = HouseEffectiveStatus(houseHC, nHeight);
-            if (HouseClosed(houseHC) || chHC == HOUSE_STATUS_DEFERRED || chHC == HOUSE_STATUS_INSOLVENT)
+            if (chHC == HOUSE_STATUS_DEFERRED || chHC == HOUSE_STATUS_INSOLVENT)
                 return state.DoS(10, false, REJECT_INVALID, "bad-bill-titlerelease-house-failed");   // flips with no tx
         }
         billOut = bill;
@@ -645,6 +733,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (hn.nUnitsBurned == 0 || hn.amountFace <= 0 || hn.nUnitsBurned > (uint64_t)hn.amountFace)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretirenotes-units");
 
+        stages.Enter(OpStage::AUTH);
         CBill bill;
         if (!fnGetBill(hn.nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
@@ -659,6 +748,13 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         CHouse house;
         if (!fnGetHouse(hn.nOwnerHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretirenotes-no-house");
+
+        if (!BillVerifyStrict(bill.vchAcceptorPubKey,
+                BillHRetireNotesSigHash(tx, bill.billID),   // the acceptor signs the whole tx
+                hn.vchAcceptorSig))
+            return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretirenotes-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
         // Once the house is Deferred or Insolvent the sECX part must go into its escrow - op 10, not this op
         // (FAILED_HOUSE_DESIGN.md A).
         {
@@ -666,18 +762,13 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             if (chEff == HOUSE_STATUS_DEFERRED || chEff == HOUSE_STATUS_INSOLVENT)   // 10: status flips with no tx
                 return state.DoS(10, false, REJECT_INVALID, "bad-bill-hretirenotes-house-failed");
         }
-
-        if (!BillVerifyStrict(bill.vchAcceptorPubKey,
-                BillHRetireNotesSigHash(tx, bill.billID),   // the acceptor signs the whole tx
-                hn.vchAcceptorSig))
-            return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretirenotes-sig");
         // Notes burn at par (one unit for 1 mg of face); the rest of face is mg, owed to the current holder - the
         // custody key the discount pinned - in sECX at the bound price (no price needed when notes cover it all).
         const CAmount amountRestMg = hn.amountFace - (CAmount)hn.nUnitsBurned;
         CAmount amountRest = 0;
         // D-2026-11-20-1: the reference house's price with the bond's share as a floor (BillRepaymentOwed)
         if (amountRestMg > 0 &&
-                !BillRepaymentOwed(bill, (uint64_t)amountRestMg, hn.nRateNamed, nHeight, fnGetHouse, state,
+                !BillRepaymentOwed(bill, (uint64_t)amountRestMg, hn.nRateNamed, nHeight, fnGetHouseHeader, state,
                                    "bad-bill-hretirenotes", amountRest))
             return false;
         if (BillValuePaidTo(tx, bill.vchHolderPubKey) < amountRest)
@@ -694,7 +785,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         // The book exit, exactly op 7's.
         const unsigned __int128 nWeight =
                 (unsigned __int128)(uint64_t)hn.amountFace *
-                (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, hn.nBillMaturityHeight);
+                (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, hn.nBillMaturityHeight)
+                        .ValueOr((uint64_t)(hn.nBillMaturityHeight - bill.nIssuedHeight));
         if (house.nLoanBookFace < (uint64_t)hn.amountFace || house.LoanWtMaturity() < nWeight)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretirenotes-book-underflow");
         house.nLoanBookFace -= (uint64_t)hn.amountFace;
@@ -705,6 +797,10 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         billOut = bill;
         billOut.status = BILL_STATUS_RETIRED;
         billOut.nOwnerHouseID = 0;
+        // With the family rules on, the bill records whose custody key holds its title (as op 8 always has), so
+        // TITLE_RELEASE holds the title while that house is failed.
+        if (FamilyRulesOn(nHeight))
+            billOut.hclaimHouseID = house.houseID;
 
         houseOut = house;
         fHouseChanged = true;
@@ -733,6 +829,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         const uint64_t nPrevWtHi     = fRetire ? hr.nPrevLoanWtMatHi : hc.nPrevLoanWtMatHi;
         const uint64_t nPrevWtLo     = fRetire ? hr.nPrevLoanWtMatLo : hc.nPrevLoanWtMatLo;
 
+        stages.Enter(OpStage::AUTH);
         CBill bill;
         if (!fnGetBill(nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
@@ -753,6 +850,24 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!fnGetHouse(nOwnerHouseID, house))
             return state.DoS(100, false, REJECT_INVALID,
                 fRetire ? "bad-bill-hretire-no-house" : "bad-bill-hclaim-no-house");
+
+        // The authorizer before the status and the clock: op 7's acceptor, op 8's quorum.
+        if (fRetire) {
+            if (!BillVerifyStrict(bill.vchAcceptorPubKey,
+                    BillRetireSigHash(tx, bill.billID, true),   // the acceptor signs the whole tx
+                    hr.vchAcceptorSig))
+                return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretire-sig");
+            stages.Authorized();
+        } else {
+            // The QUORUM replaces the single holder signature of op 4: the
+            // custody key alone must never direct the escrow payout.
+            if (!VerifyHouseApprovers(house, hc.vApproverIndex, hc.vApproverSig,
+                    BillClaimSigHash(tx, bill.billID, true, house.houseID),   // the whole tx and the house's id
+                    house.nThresholdM, state, "bad-bill-hclaim-approvers"))
+                return false;
+            stages.Authorized();
+        }
+        stages.Enter(OpStage::GUARD);
         // Valid while the house is Open or Stressed only (FAILED_HOUSE_DESIGN.md A). Once it is Deferred or
         // Insolvent its bills' money goes into its escrow, where the holders it stopped paying can reach it: op 10
         // (the drawee retires) and op 11 (anyone claims the bond) take over. The drawee can still always discharge.
@@ -764,28 +879,19 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         }
 
         if (fRetire) {
-            if (!BillVerifyStrict(bill.vchAcceptorPubKey,
-                    BillRetireSigHash(tx, bill.billID, true),   // the acceptor signs the whole tx
-                    hr.vchAcceptorSig))
-                return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretire-sig");
             // Face paid to the current holder - which check 12 pinned to the
             // house's custody key when the discount happened. D-2026-11-20-1: at the bill's REFERENCE house's
             // 30-day highest ask and never less than the bond, as op 3 - not the owner house's, which the holder may run.
             CAmount amountOwed = 0;
-            if (!BillRepaymentOwed(bill, (uint64_t)amountFace, hr.nRateNamed, nHeight, fnGetHouse, state, "bad-bill-hretire",
+            if (!BillRepaymentOwed(bill, (uint64_t)amountFace, hr.nRateNamed, nHeight, fnGetHouseHeader, state, "bad-bill-hretire",
                                    amountOwed))
                 return false;
             if (BillValuePaidTo(tx, bill.vchHolderPubKey) < amountOwed)
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-hretire-payment");
-        } else {
-            if ((uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nHeight))
-                return state.DoS(10, false, REJECT_INVALID, "bad-bill-hclaim-early");
-            // The QUORUM replaces the single holder signature of op 4: the
-            // custody key alone must never direct the escrow payout.
-            if (!VerifyHouseApprovers(house, hc.vApproverIndex, hc.vApproverSig,
-                    BillClaimSigHash(tx, bill.billID, true, house.houseID),   // the whole tx and the house's id
-                    house.nThresholdM, state, "bad-bill-hclaim-approvers"))
-                return false;
+        } else if ((uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight,
+                                                          (uint64_t)bill.nGraceBlocks + 1, nHeight)
+                                               .ValueOr(DEADLINE_IF_UNKNOWN)) {
+            return state.DoS(10, false, REJECT_INVALID, "bad-bill-hclaim-early");
         }
 
         if (nPrevFace != house.nLoanBookFace || nPrevWtHi != house.nLoanWtMatHi ||
@@ -798,7 +904,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         // safe, but a wrap here would be a silent supply-shaped corruption, so
         // the invariant is ENFORCED rather than assumed.
         const unsigned __int128 nWeight =
-                (unsigned __int128)(uint64_t)amountFace * (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, nMaturity);
+                (unsigned __int128)(uint64_t)amountFace * (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, nMaturity)
+                        .ValueOr((uint64_t)(nMaturity - bill.nIssuedHeight));
         if (house.nLoanBookFace < (uint64_t)amountFace || house.LoanWtMaturity() < nWeight)
             return state.DoS(100, false, REJECT_INVALID,
                 fRetire ? "bad-bill-hretire-book-underflow" : "bad-bill-hclaim-book-underflow");
@@ -808,8 +915,10 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         billOut = bill;
         billOut.status = fRetire ? BILL_STATUS_RETIRED : BILL_STATUS_DEFAULTED;
         billOut.nOwnerHouseID = 0;
-        if (!fRetire)
-            billOut.hclaimHouseID = house.houseID;   // whose custody key now holds it
+        // Whose custody key now holds the title: op 8 always records it; op 7 too with the family rules on, so
+        // TITLE_RELEASE holds the title while that house is failed.
+        if (!fRetire || FamilyRulesOn(nHeight))
+            billOut.hclaimHouseID = house.houseID;
 
         houseOut = house;
         fHouseChanged = true;
@@ -821,6 +930,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!DecodeBillPayload(tx.vchBillPayload, r))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-payload");
 
+        stages.Enter(OpStage::AUTH);
         CBill bill;
         if (!fnGetBill(r.nBillID, bill))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-unknown");
@@ -838,9 +948,6 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-escrowed");
         if (bill.status != BILL_STATUS_ACTIVE && bill.status != BILL_STATUS_DEFAULTED)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-status");
-        if (bill.status == BILL_STATUS_ACTIVE &&
-                (uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nHeight))
-            return state.DoS(10, false, REJECT_INVALID, "bad-bill-recourse-early");
 
         // -- 31: the priors ------------------------------------------------
         // The holder, and what the floor below reads: the status and the bond. A RECOURSE paid for an ACTIVE bill
@@ -881,6 +988,22 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!fLiable)
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-not-liable");
 
+        // -- 34: authorization ----------------------------------------------
+        // The payer alone, a key the bill's record names (drawer or a liable endorser, 32), so it goes before the
+        // clock, the rate and the op-8 house. Holder consent is structurally unnecessary: they are
+        // being paid at their own key, at or above their best alternative.
+        if (!BillVerifyStrict(r.vchPayerPubKey,
+                BillRecourseSigHash(tx, bill.billID),   // the payer signs the whole tx
+                r.vchPayerSig))
+            return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-payer-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+
+        if (bill.status == BILL_STATUS_ACTIVE &&
+                (uint32_t)nHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nHeight)
+                        .ValueOr(DEADLINE_IF_UNKNOWN))
+            return state.DoS(10, false, REJECT_INVALID, "bad-bill-recourse-early");
+
         // -- 33: the floor --------------------------------------------------
         // The floor must cover the holder's best alternative under the ENTIRE
         // op set - a standing invariant that any future op touching bill value
@@ -888,7 +1011,7 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         // The face is mg (valued at the bound payout price); the escrow bond is sats.
         uint64_t nRecoursePrice = 0;
         if (!BoundHouseRate(bill.nRefHouseID, r.nRateNamed, nHeight, HouseRateKind::ASK30, state, "bad-bill-recourse",
-                            nRecoursePrice, RefHouseAnchor(bill.nRefHouseID, nHeight, fnGetHouse)))
+                            nRecoursePrice, RefHouseAnchor(bill.nRefHouseID, nHeight, fnGetHouseHeader)))
             return false;
         const CAmount amountFaceSats = MgToSats((uint64_t)bill.amount, nRecoursePrice);
         CAmount amountFloor = 0;
@@ -907,8 +1030,10 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
         // On a bill op 8 defaulted (D-2026-11-27-3), the op-8 house's custody key is the holder. The payload names that
         // house (nEscrowHouseID, its dense id, checked against the bill's permanent id); its status decides the form.
         // Deferred or Insolvent: the escrow form is forced - vout[0] is the house's escrow, at least the floor, and the
-        // coin joins the reserve lock list (the op takes the house's slot), so the money reaches its holders. Closed:
-        // refused. Otherwise the plain form, paying the holder. A bill op 8 didn't default names 0.
+        // coin joins the reserve lock list (the op takes the house's slot), so the money reaches its holders. Paid
+        // after the insolvency snapshot, the coin is outside the frozen pot: no claim reaches it, and it goes to the
+        // mutual fund at CLOSE (D-2026-11-27-3). Closed: refused. Otherwise the plain form, paying the holder. A bill op
+        // 8 didn't default names 0.
         CHouse houseHC;
         bool fEscrowForm = false;
         // Only the first recourse after op 8 (the custody key still holds the bill) names the house:
@@ -920,7 +1045,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             // The checks read the house as of the block's start (its status decides the form). The escrow form's coin
             // is added to the record as the block has staged it so far (below), which only slot-free writers
             // (ESCROW_MERGE's list edit) can have changed: the escrow form takes the slot (HR1-1).
-            if (!HouseAtBlockStart(r.nEscrowHouseID, houseHC, fnGetHouse) || houseHC.houseID != bill.hclaimHouseID)
+            if (!ReadHouse(ReadView::BlockStart, r.nEscrowHouseID, houseHC, fnGetHouse) ||
+                    houseHC.houseID != bill.hclaimHouseID)
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-escrow-house");
             if (HouseClosed(houseHC))
                 return state.DoS(10, false, REJECT_INVALID, "bad-bill-recourse-house-closed");
@@ -931,22 +1057,19 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             if (tx.vout.empty() || tx.vout[0].scriptPubKey != HouseEscrowScript(houseHC.houseID) ||
                     tx.vout[0].nValue < amountFloor)
                 return state.DoS(10, false, REJECT_INVALID, "bad-bill-recourse-escrow-payment");   // flips with no tx
-        } else if (BillValuePaidTo(tx, bill.vchHolderPubKey) < amountFloor) {
-            return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-payment");
+        } else {
+            // The escrow form's vout[0] at a named op-8 house that has recovered (no longer Deferred or Insolvent) is a
+            // stray escrow coin, refused as one before the holder-payment test (which it would fail too, paying the
+            // house): the status flips with no tx.
+            if (r.nEscrowHouseID != 0 && !tx.vout.empty() && IsHouseEscrowScript(tx.vout[0].scriptPubKey))
+                return state.DoS(10, false, REJECT_INVALID, "bad-bill-recourse-stray-escrow");
+            if (BillValuePaidTo(tx, bill.vchHolderPubKey) < amountFloor)
+                return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-payment");
         }
         for (size_t o = fEscrowForm ? 1 : 0; o < tx.vout.size(); o++) {   // only the escrow form's vout[0] is escrow-shaped
-            if (IsHouseEscrowScript(tx.vout[o].scriptPubKey))   // vout[0] at a house that recovered: flips with no tx
-                return state.DoS(o == 0 && r.nEscrowHouseID != 0 ? 10 : 100, false, REJECT_INVALID,
-                                 "bad-bill-recourse-stray-escrow");
+            if (IsHouseEscrowScript(tx.vout[o].scriptPubKey))
+                return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-stray-escrow");
         }
-
-        // -- 34: authorization ----------------------------------------------
-        // The payer alone. Holder consent is structurally unnecessary: they are
-        // being paid at their own key, at or above their best alternative.
-        if (!BillVerifyStrict(r.vchPayerPubKey,
-                BillRecourseSigHash(tx, bill.billID),   // the payer signs the whole tx
-                r.vchPayerSig))
-            return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-payer-sig");
 
         // Effects: subrogation. No status change, no owner change (it is already 0). The plain form touches no house
         // record and takes no house slot; the escrow form adds its coin to the op-8 house's locked till, where
@@ -961,7 +1084,8 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
             CHouse houseNow;
             if (!fnGetHouse(r.nEscrowHouseID, houseNow) || houseNow.houseID != houseHC.houseID)
                 return state.DoS(100, false, REJECT_INVALID, "bad-bill-recourse-escrow-house");
-            houseNow.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, COutPoint(tx.GetHash(), 0));
+            if (!ApplyEscrowLists(houseNow, tx, nHeight, state))
+                return false;
             houseOut = houseNow;
             fHouseChanged = true;
         }

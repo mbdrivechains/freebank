@@ -16,11 +16,13 @@
 #include <checkpoints.h>
 #include <checkqueue.h>
 #include <creditbind.h>
+#include <consensus/arith.h>   // DivUp (the deferral recovery floor)
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
 #include <consensus/params.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>
 #include <core_io.h>
 #include <cuckoocache.h>
 #include <hash.h>
@@ -42,6 +44,8 @@
 #include <houserate.h>
 #include <crypto/sha256.h>
 #include <house.h>
+#include <damage.h>     // a merged pledge coin whose parts don't sum to it
+#include <readview.h>   // the pledge MERGE reads the house as of the block's start
 #include <note.h>
 #include <token.h>
 #include <cashu.h>
@@ -75,6 +79,7 @@
 #include <boost/thread.hpp>
 #include <boost/bind/placeholders.hpp>
 #include <validation_credit.h>
+#include <consensus_ops.h>
 
 /** True while the house's counted capital covers nUnits of notes and deposits plus what it owes outside notes, compared
  *  unclamped (D-2026-11-29-1). CapitalCapUnits clamps capacity minus owed at 0, so with no notes or deposits left a
@@ -97,25 +102,32 @@ bool CheckHouseMemberOperation(const CTransaction& tx, CValidationState& state, 
                                       const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                                       const std::function<bool(uint32_t, const uint160&, CHouseMember&)>& fnGetMember,
                                       const std::function<uint32_t(uint32_t)>& fnGetCount,
-                                      HouseMemberEffects& effOut, bool fMempool)
+                                      HouseMemberEffects& effOut, OpPath path)
 {
-    const MempoolRefusalScoresZero scoreZero(state, fMempool);   // no ban on the mempool path
+    const MempoolRefusalScoresZero scoreZero(state, path);   // no ban on the mempool's paths
+    // RULE-A's stages (consensus_ops.h), as CheckHouseOperation's arms: the house's key and the approvers in AUTH, then
+    // the count and the per-key records in GUARD.
+    OpStages stages(tx, path);
     HouseMemberOp op;
     if (!IsHouseMemberOp(tx.nHouseOp) || !DecodeHousePayload(tx.vchHousePayload, op))
         return state.DoS(100, false, REJECT_INVALID, "bad-house-member-payload");
+    stages.Enter(OpStage::AUTH);
     CHouse house;
     if (!fnGetHouse(op.nHouseID, house))
         return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
     if (!house.IsMembersOnly())
         return state.DoS(100, false, REJECT_INVALID, "bad-house-member-open-house");
-    // Stale-state refusals (count, priors, record state) score 10, not 100: an honest peer can
-    // relay a correctly signed op that a block has just made stale. The cheap count read goes before the signatures.
-    if (op.nPrevCount != fnGetCount(op.nHouseID))
-        return state.DoS(10, false, REJECT_INVALID, "bad-house-member-prior-count");
     const uint256 sighash = HouseMemberSigHash(tx, house.houseID);
     if (!VerifyHouseApprovers(house, op.vApproverIndex, op.vApproverSig, sighash, house.nThresholdM, state,
                               "bad-house-member-approver"))
         return false;
+    stages.Authorized();
+    stages.Enter(OpStage::GUARD);
+    // Stale-state refusals (count, priors, record state) score 10, not 100: an honest peer can
+    // relay a correctly signed op that a block has just made stale. The count is an index read, so it follows the
+    // approvers.
+    if (op.nPrevCount != fnGetCount(op.nHouseID))
+        return state.DoS(10, false, REJECT_INVALID, "bad-house-member-prior-count");
 
     const std::vector<uint160> vOwn = HouseOwnKeyIDs(house);
     const uint32_t nH = (uint32_t)nHeight;
@@ -154,7 +166,131 @@ static CAmount GetHouseLiabilities(const CHouse& house)
     // outstanding, and so are pending swaps: their notes left circulation but the house still owes them, so a house
     // can't wind down past them.
     return (CAmount)house.nMintedUnits + (CAmount)house.nDepositUnits +
-           (CAmount)HousePendingSwapUnitsForChecks(house.nHouseID);
+           (CAmount)HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID);
+}
+
+bool CheckHouseRegisterIdentity(const HouseRegister& reg, uint8_t nFlags, CValidationState& state,
+                                const std::function<bool(const uint256&)>& fnHaveHouseHash,
+                                const std::function<bool(const std::string&)>& fnHaveClassID)
+{
+    if (fnHaveHouseHash(HouseIDFromDeclaration(reg, nFlags)))
+        return state.DoS(100, false, REJECT_INVALID, "bad-house-duplicate");
+    if (fnHaveClassID(reg.strClassID))
+        return state.DoS(100, false, REJECT_INVALID, "bad-house-classid-taken");
+    return true;
+}
+
+/** A pledge MERGE (ESCROW_MERGE with HOUSE_ESCROW_LIST_PLEDGE, from the family rules' switch): one partner's pledge
+ *  coins into one, the money's heights kept on the partner's record. house: the record so far (staged); the verdict
+ *  reads the house as of the block's start, so no other tx of the block can change it. */
+static bool CheckHousePledgeMerge(const CTransaction& tx, CValidationState& state, int nHeight, CHouse& house,
+                                  const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                                  const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin, bool fMempool,
+                                  CHouse& houseOut)
+{
+    if (!FamilyRulesOn(nHeight))
+        return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-pledge-not-yet");
+    // The block-start record (the house DB in a block; the confirmed record in the pool and the sweep). A house this
+    // block registered has no block-start pledges, so nothing of it is listed yet.
+    CHouse houseStart;
+    const bool fStart = ReadHouse(ReadView::BlockStart, house.nHouseID, houseStart, fnGetHouse);
+    size_t nPartner = houseStart.vPartner.size();
+    std::vector<std::pair<COutPoint, Coin>> vIn;
+    CAmount nSum = 0;
+    for (const CTxIn& in : tx.vin) {
+        Coin coin;
+        if (!fnGetProofCoin(in.prevout, coin) || coin.IsSpent()) {
+            // In the pool: a plain fee coin from a pooled parent (an escrow coin can't be one: unconfirmed-credit-
+            // parent). In a block every input is visible, so an unseen one fails closed.
+            if (!fMempool)
+                return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-input-unseen");
+            continue;
+        }
+        if (!coin.fHouseEscrow)
+            continue;
+        if (coin.fNote || coin.fIssued || coin.nIssuedUnits != 0 || coin.IsAssetColoured() || coin.fBill ||
+                coin.fBillEscrow || coin.fDeposit || coin.fPoolEscrow || coin.fLpShare || coin.fCustody)
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-tagged-input");
+        // Every escrow input is a block-start pledge entry of one partner, the first input's.
+        if (fStart && nPartner == houseStart.vPartner.size()) {
+            for (size_t j = 0; j < houseStart.vPartner.size() && nPartner == houseStart.vPartner.size(); j++) {
+                const std::vector<COutPoint>& v = houseStart.vPartner[j].vOutPledge;
+                if (std::find(v.begin(), v.end(), in.prevout) != v.end())
+                    nPartner = j;
+            }
+        }
+        if (!fStart || nPartner == houseStart.vPartner.size() ||
+                std::find(houseStart.vPartner[nPartner].vOutPledge.begin(),
+                          houseStart.vPartner[nPartner].vOutPledge.end(), in.prevout) ==
+                    houseStart.vPartner[nPartner].vOutPledge.end())
+            return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-merge-not-listed");
+        vIn.emplace_back(in.prevout, coin);
+        nSum += coin.out.nValue;
+        if (!MoneyRange(nSum))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-sum");
+    }
+    if (vIn.size() < 2 || vIn.size() > MAX_HOUSE_ESCROW_MERGE_INPUTS)
+        return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-inputs");
+    if (tx.vout[0].scriptPubKey != HouseEscrowScript(house.houseID) || tx.vout[0].nValue != nSum)
+        return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-output");
+    const HousePartner& pStart = houseStart.vPartner[nPartner];
+    // It spends every pledge coin the partner held at the block's start, the merged coin too: so two pledge MERGEs of
+    // one partner share an input (in a block one is a double spend, in the pool one replaces the other or is refused),
+    // and the partner keeps at most one merged coin. A coin is held if it was live at the parent (in a block
+    // fnGetProofCoin returns a coin unspent at the parent, whatever an earlier tx of the block spent).
+    std::set<COutPoint> setIn;
+    for (const std::pair<COutPoint, Coin>& c : vIn)
+        setIn.insert(c.first);
+    for (const COutPoint& out : pStart.vOutPledge) {
+        Coin coin;
+        if (!setIn.count(out) && fnGetProofCoin(out, coin) && !coin.IsSpent() && coin.fHouseEscrow &&
+                coin.nHouseID == house.nHouseID)
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-pledge-left");
+    }
+    // The new coin's money: the merged coin's record carries over; any other input adds to the founding money (the
+    // REGISTER's own pledges, never late) or to the part at its coin's height.
+    CAmount nFounding = 0;
+    std::map<uint32_t, CAmount> mapPart;
+    for (const std::pair<COutPoint, Coin>& c : vIn) {
+        if (!pStart.outMerged.IsNull() && c.first == pStart.outMerged) {
+            CAmount nRecord = pStart.amountMergedFounding;
+            for (const CPledgePart& part : pStart.vMergedPart) {
+                nRecord += part.amount;
+                mapPart[part.nHeight] += part.amount;
+            }
+            if (nRecord != c.second.out.nValue) {   // the record contradicts the coin: damaged, never carried on
+                DamageScope::Record("house pledge parts");
+                return state.DoS(0, false, REJECT_INVALID, "bad-house-merge-parts-damaged");
+            }
+            nFounding += pStart.amountMergedFounding;
+        } else if (c.first.hash == houseStart.txidRegister) {
+            nFounding += c.second.out.nValue;
+        } else if (c.second.out.nValue > 0) {   // every pledge coin holds at least HOUSE_MIN_PLEDGE; a part holds money
+            mapPart[c.second.nHeight] += c.second.out.nValue;
+        }
+    }
+    if (mapPart.size() > MAX_HOUSE_PLEDGE_PARTS)
+        return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-parts-full");
+
+    // The effect, on the record so far: the inputs leave the partner's pledge list, the merged coin joins it.
+    HousePartner& partner = house.vPartner.Edit(nPartner);
+    std::vector<COutPoint> vRemaining;
+    for (const COutPoint& out : partner.vOutPledge)
+        if (!setIn.count(out))
+            vRemaining.push_back(out);
+    vRemaining.push_back(COutPoint(tx.GetHash(), 0));
+    std::sort(vRemaining.begin(), vRemaining.end());
+    partner.vOutPledge = vRemaining;
+    partner.outMerged = COutPoint(tx.GetHash(), 0);
+    partner.amountMergedFounding = nFounding;
+    partner.vMergedPart.clear();
+    for (const std::pair<const uint32_t, CAmount>& part : mapPart)
+        partner.vMergedPart.emplace_back(part.first, part.second);
+    // amountPledge is cumulative and stays. The partner's fully ramped tranches fold into one (decided on the
+    // block-start record), so tranches stay bounded once merges free pledge outpoints.
+    HouseFoldRampedTranches(houseStart, house, (uint32_t)nPartner, nHeight);
+    houseOut = house;
+    return true;
 }
 
 bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nHeight,
@@ -163,9 +299,15 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const std::string&)>& fnHaveClassID,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                          const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                         CHouse& houseOut, bool fMempool, size_t* pnPinnedPayouts)
+                         CHouse& houseOut, OpPath path, size_t* pnPinnedPayouts)
 {
-    const MempoolRefusalScoresZero scoreZero(state, fMempool);   // no ban on the mempool path
+    const MempoolRefusalScoresZero scoreZero(state, path);   // no ban on the mempool's paths
+    // RULE-A's stages (consensus_ops.h): each arm decodes in BYTES, reads the house (its authorizers' keys) and verifies
+    // its authorizer in AUTH, then reads status, clock and records in GUARD, and walks state in WORK. An op with no
+    // authorizer here (ADMIT, CLOSE, ESCROW_MERGE; a rate POST, whose rate-key signature is ConnectIssuedTx's) reads its
+    // guards in GUARD before any verify.
+    OpStages stages(tx, path);
+    const bool fMempool = (path != OpPath::BLOCK);   // the mempool's paths (ATMP, the sweep)
     if (pnPinnedPayouts)
         *pnPinnedPayouts = 0;
     // Member-list ops change no house record; their callers route them to CheckHouseMemberOperation
@@ -185,11 +327,12 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                 return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-register-pubkey");
         }
 
+        // A SCRIPT row (its partner keys name themselves; the spent coins' scripts authorize): nothing moves, and the
+        // identity's two index reads are GUARD's.
+        stages.Enter(OpStage::GUARD);
+        if (!CheckHouseRegisterIdentity(reg, nFlags, state, fnHaveHouseHash, fnHaveClassID))
+            return false;
         const uint256 houseID = HouseIDFromDeclaration(reg, nFlags);
-        if (fnHaveHouseHash(houseID))
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-duplicate");
-        if (fnHaveClassID(reg.strClassID))
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-classid-taken");
 
         // Founding-partner signatures: each binds the full declaration plus
         // that partner's own pledge (index + amount). These N ECDSA verifies
@@ -198,8 +341,8 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         const uint256 declDigest = HouseDeclarationDigest(reg, nFlags);
         for (size_t i = 0; i < reg.vPartnerPubKey.size(); i++) {
             const uint256 sighash = HouseRegisterSigHash(declDigest, i, reg.vPledgeAmount[i]);
-            // State-free (the declaration and the pledge only), and on the mempool path checked after every pledge
-            // input's script (ATMP), so it keeps its score there.
+            // State-free (the declaration and the pledge only), so it keeps its score on the mempool path too: a bad
+            // partner signature is invalid on every chain. On ATMP it follows the candidate input's signed script.
             if (!FbVerifyStrict(CPubKey(reg.vPartnerPubKey[i]), sighash, reg.vPartnerSig[i]))
                 return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-register-sig");
         }
@@ -218,15 +361,19 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // miss-window (MISS_N * CADENCE blocks) of grace before lazy stress.
         houseOut.nLastAttestHeight = nHeight;
         houseOut.txidRegister = tx.GetHash();
+        std::vector<HousePartner> vPartner;
+        std::vector<CEscrowTranche> vTranche;
         for (size_t i = 0; i < reg.vPartnerPubKey.size(); i++) {
             HousePartner partner;
             partner.vchPubKey = reg.vPartnerPubKey[i];
             partner.amountPledge = reg.vPledgeAmount[i];
             partner.vOutPledge.push_back(COutPoint(tx.GetHash(), i));
             partner.status = HOUSE_PARTNER_ACTIVE;
-            houseOut.vPartner.push_back(partner);
-            houseOut.vEscrowTranche.emplace_back((uint32_t)i, reg.vPledgeAmount[i], (uint32_t)nHeight);   // the ramp
+            vPartner.push_back(partner);
+            vTranche.emplace_back((uint32_t)i, reg.vPledgeAmount[i], (uint32_t)nHeight);   // the ramp
         }
+        houseOut.vPartner.Adopt(std::move(vPartner));
+        houseOut.vEscrowTranche.Adopt(std::move(vTranche));
         return true;
     }
 
@@ -235,9 +382,30 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         if (!DecodeHousePayload(tx.vchHousePayload, topup))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-payload");
 
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(topup.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
+        if (topup.nPartnerIndex >= house.vPartner.size())
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-partner");
+        const HousePartner& partner = house.vPartner[topup.nPartnerIndex];   // reads; the writes go through Edit()
+        if (partner.status != HOUSE_PARTNER_ACTIVE)
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-partner-tail");
+        // Bound pledge outpoints per partner (record size + RECLAIM scan)
+        if (partner.vOutPledge.size() >= MAX_HOUSE_PLEDGE_OUTPOINTS)
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-outpoint-cap");
+
+        if (tx.vout[0].scriptPubKey != HouseEscrowScript(house.houseID))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-escrow");
+
+        // Signature binds the exact output set (escrow value + destination). It goes before the status and the
+        // tranche's clock read.
+        const uint256 sighash = HouseTopupSigHash(tx, house.houseID);
+        if (!FbVerifyStrict(CPubKey(partner.vchPubKey), sighash, topup.vchSig))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+
         // Top-up is RECOVERY CAPITAL: allowed while effectively Open, Stressed
         // OR Deferred (restoring the house is the entire purpose of the
         // suspension window), blocked once wound down or (lazily) insolvent.
@@ -247,17 +415,6 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                     chEff != HOUSE_STATUS_DEFERRED)
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-closed");
         }
-        if (topup.nPartnerIndex >= house.vPartner.size())
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-partner");
-        HousePartner& partner = house.vPartner[topup.nPartnerIndex];
-        if (partner.status != HOUSE_PARTNER_ACTIVE)
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-partner-tail");
-        // Bound pledge outpoints per partner (record size + RECLAIM scan)
-        if (partner.vOutPledge.size() >= MAX_HOUSE_PLEDGE_OUTPOINTS)
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-outpoint-cap");
-
-        if (tx.vout[0].scriptPubKey != HouseEscrowScript(house.houseID))
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-escrow");
         // Bound the tranches (D-2026-11-29-1; the pledge minimum is in the shape check).
         // While the partner's newest tranche is still in its first ramp period (1x), a TOPUP must merge INTO it, and
         // only then: the merged tranche starts at the amount-weighted mean of the two starts, rounded up
@@ -280,23 +437,20 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
             return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-merge-required");
         }
 
-        // Signature binds the exact output set (escrow value + destination)
-        const uint256 sighash = HouseTopupSigHash(tx, house.houseID);
-        if (!FbVerifyStrict(CPubKey(partner.vchPubKey), sighash, topup.vchSig))
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-topup-sig");
-
-        partner.amountPledge += tx.vout[0].nValue;
-        partner.vOutPledge.push_back(COutPoint(tx.GetHash(), 0));
+        // The writes, on this copy's own records (partner, above, is not read past here)
+        HousePartner& partnerOut = house.vPartner.Edit(topup.nPartnerIndex);
+        partnerOut.amountPledge += tx.vout[0].nValue;
+        partnerOut.vOutPledge.push_back(COutPoint(tx.GetHash(), 0));
         if (topup.amountMergePrior != 0) {   // the merge: the grown tranche at the weighted start
-            CEscrowTranche& tr = house.vEscrowTranche[nNewest];
+            CEscrowTranche& tr = house.vEscrowTranche.Edit()[nNewest];
             tr.amount += tx.vout[0].nValue;
             tr.nStartHeight = nMergedStart;
         } else {
-            house.vEscrowTranche.emplace_back(topup.nPartnerIndex, tx.vout[0].nValue, (uint32_t)nHeight);   // the ramp: new escrow at 1x
+            house.vEscrowTranche.Edit().emplace_back(topup.nPartnerIndex, tx.vout[0].nValue, (uint32_t)nHeight);   // the ramp: new escrow at 1x
         }
         // Canonical order: a pledge list is kept sorted on every write path, so
         // every node holds the same record bytes for the same house.
-        std::sort(partner.vOutPledge.begin(), partner.vOutPledge.end());
+        std::sort(partnerOut.vOutPledge.begin(), partnerOut.vOutPledge.end());
         houseOut = house;
         return true;
     }
@@ -308,9 +462,13 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         if (!CPubKey(admit.vchNewPubKey).IsFullyValid())   // a real point
             return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-admit-pubkey");
 
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(admit.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
+        // A NONE row: both signatures are standing (the new partner's and the approvers' digest names the house, the
+        // key, the pledge and the expiry, not this tx), so neither authorizes; the guards go first, then the verifies.
+        stages.Enter(OpStage::GUARD);
         // Membership changes not mid-stress: effective Open strictly
         if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-admit-closed");
@@ -331,6 +489,7 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
             return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-admit-expired");
         if ((uint64_t)admit.nExpiryHeight > (uint64_t)nHeight + HOUSE_ADMIT_APPROVAL_MAX_BLOCKS)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-admit-expiry-far");
+        stages.Enter(OpStage::WORK);
         // New partner accepts (binds own key + pledge); M active partners approve
         const uint256 sighash = HouseAdmitSigHash(house.houseID, admit.vchNewPubKey, tx.vout[0].nValue, admit.nExpiryHeight);
         if (!FbVerifyStrict(CPubKey(admit.vchNewPubKey), sighash, admit.vchNewSig))
@@ -343,9 +502,10 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         partner.vchPubKey = admit.vchNewPubKey;
         partner.amountPledge = tx.vout[0].nValue;
         partner.vOutPledge.push_back(COutPoint(tx.GetHash(), 0));
-        house.vEscrowTranche.emplace_back((uint32_t)house.vPartner.size(), tx.vout[0].nValue, (uint32_t)nHeight);   // the ramp
+        house.vEscrowTranche.Edit().emplace_back((uint32_t)house.vPartner.size(), tx.vout[0].nValue,
+                                                 (uint32_t)nHeight);   // the ramp
         partner.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(partner);
+        house.vPartner.Add(partner);
         houseOut = house;
         return true;
     }
@@ -354,21 +514,22 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         HouseExit ex;
         if (!DecodeHousePayload(tx.vchHousePayload, ex))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-exit-payload");
+        // An expulsion's approval expires from the family rules' switch (a voluntary exit carries no expiry: shape).
+        if (ex.vchPartnerSig.empty())
+            if (const char* pszExpiry = ApprovalExpiryRefusal(ex.nExpiryHeight, nHeight))
+                return state.DoS(100, false, REJECT_INVALID, std::string("bad-house-exit-") + pszExpiry);
 
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(ex.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
-        // No partner leaves mid-stress (escrow is the loss-absorbing layer
-        // the stress machinery exists to hold in place): effective Open only
-        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-exit-closed");
         // Individual exit is a tier-3 affordance (tier-2 sets are fixed;
         // solo houses leave via WINDDOWN)
         if (house.nTier != HOUSE_TIER_MULTI_PARTNER)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-exit-tier");
         if (ex.nPartnerIndex >= house.vPartner.size())
             return state.DoS(100, false, REJECT_INVALID, "bad-house-exit-partner");
-        HousePartner& partner = house.vPartner[ex.nPartnerIndex];
+        const HousePartner& partner = house.vPartner[ex.nPartnerIndex];   // reads; the writes go through Edit()
         if (partner.status != HOUSE_PARTNER_ACTIVE)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-exit-partner-tail");
         // The house must stay able to act: never drop below M active partners.
@@ -391,20 +552,33 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
             fAuthorized = true;
         }
         if (!fAuthorized) {
+            // From the family rules' switch, the partner expelled is not one of its approvers: the house needs M
+            // others to approve (there are at least M, the threshold check above).
+            const std::vector<uint32_t>& vIndex = ex.vApproverIndex;
+            if (FamilyRulesOn(nHeight) && std::find(vIndex.begin(), vIndex.end(), ex.nPartnerIndex) != vIndex.end())
+                return state.DoS(100, false, REJECT_INVALID, "bad-house-exit-self-approver");
             if (!VerifyHouseApprovers(house, ex.vApproverIndex, ex.vApproverSig, sighash,
                     house.nThresholdM, state, "bad-house-exit-approver"))
                 return false;
             fAuthorized = true;
         }
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
 
-        // After the authorization: the capital read walks the tranches and the rate days, so a signature check comes
-        // first. Cap consistency: an exit moves this pledge out of the ACTIVE cap escrow, so the cap must hold after
+        // No partner leaves mid-stress (escrow is the loss-absorbing layer
+        // the stress machinery exists to hold in place): effective Open only
+        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-exit-closed");
+
+        // After the authorization: the capital read walks the tranches and the rate days (and the shortfall ledger), so
+        // a signature check comes first. Cap consistency: an exit moves this pledge out of the ACTIVE cap escrow, so the cap must hold after
         // the exit: the active partners' counted gold capital, without this partner's, must still cover notes and
         // deposits at the 10% floor. The pledge itself stays TAIL-locked as waterfall backing. (Capacity also falls
         // with a lower rate or a protest's ramp restart; those block issuing only.)
+        stages.Enter(OpStage::WORK);
         {
             CHouse houseAfter = house;
-            houseAfter.vPartner[ex.nPartnerIndex].status = HOUSE_PARTNER_TAIL;
+            houseAfter.vPartner.Edit(ex.nPartnerIndex).status = HOUSE_PARTNER_TAIL;
             // Owed counts too, unclamped (CapitalCoversUnits), so EXIT refuses even with N + D == 0.
             if (!CapitalCoversUnits(houseAfter, nHeight, house.nMintedUnits + house.nDepositUnits))
                 return state.DoS(0, false, REJECT_INVALID, "bad-house-exit-cap");
@@ -413,8 +587,9 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // Tail liability: the pledge leaves the cap escrow at once (only active partners' escrow counts toward the cap)
         // but stays locked as real on-chain backing, reachable by the insolvency waterfall, for HOUSE_TAIL_BLOCKS
         // before RECLAIM.
-        partner.status = HOUSE_PARTNER_TAIL;
-        partner.nTailUnlockHeight = (uint32_t)nHeight + HOUSE_TAIL_BLOCKS;
+        HousePartner& partnerOut = house.vPartner.Edit(ex.nPartnerIndex);   // partner, above, is not read past here
+        partnerOut.status = HOUSE_PARTNER_TAIL;
+        partnerOut.nTailUnlockHeight = (uint32_t)nHeight + HOUSE_TAIL_BLOCKS;
         houseOut = house;
         return true;
     }
@@ -423,10 +598,61 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         HouseWinddown wd;
         if (!DecodeHousePayload(tx.vchHousePayload, wd))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-winddown-payload");
+        // The approval expires from the family rules' switch.
+        if (const char* pszExpiry = ApprovalExpiryRefusal(wd.nExpiryHeight, nHeight))
+            return state.DoS(100, false, REJECT_INVALID, std::string("bad-house-winddown-") + pszExpiry);
 
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(wd.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
+        // The loan book must be empty, as at CLOSE and the residual settle. A wound-down house never fails, so ops 10
+        // and 11 (the failed-house routes anyone can drive) never open for a bill left in its book, and a defaulted
+        // one's bond and title could stay stuck. Score 10: the book empties with time (the drawee repays, or the house
+        // claims the bond).
+        if (house.nLoanBookFace != 0)
+            return state.DoS(10, false, REJECT_INVALID, "bad-house-winddown-book-open");
+
+        // The escrow it spends. From the family rules' switch a WINDDOWN spends every live coin on the two
+        // lists, CHANGE and RESERVE, and never a pledge (pledges take the tail): each escrow input must be listed and
+        // in no partner's pledge list, or a majority of approvers could sign away the others' pledges. One key read an
+        // input and the record's own pledge lists, before the approvers. Below the switch it may spend no escrow:
+        // CheckTxInputs refuses one in a block first, so this refusal is the sweep's, after a reorg back below it.
+        const bool fListSpend = FamilyRulesOn(nHeight);
+        CAmount amountChangeIn = 0;   // the CHANGE coins it spends: the partners' (below)
+        {
+            std::set<COutPoint> setPledge;
+            bool fPledgeSet = false;
+            for (const CTxIn& in : tx.vin) {
+                Coin coin;
+                if (!fnGetProofCoin(in.prevout, coin) || coin.IsSpent() || !coin.fHouseEscrow)
+                    continue;
+                if (!fListSpend)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-house-winddown-escrow-input");
+                if (!fPledgeSet) {
+                    for (const HousePartner& p : house.vPartner)
+                        setPledge.insert(p.vOutPledge.begin(), p.vOutPledge.end());
+                    fPledgeSet = true;
+                }
+                const bool fChange = !setPledge.count(in.prevout) &&
+                                     house.EscrowListed(HOUSE_ESCROW_LIST_CHANGE, in.prevout);
+                if (setPledge.count(in.prevout) ||
+                        (!fChange && !house.EscrowListed(HOUSE_ESCROW_LIST_RESERVE, in.prevout)))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-house-winddown-pledge");
+                if (fChange)
+                    amountChangeIn += coin.out.nValue;
+            }
+        }
+
+        // Binds the output set so a leaked/dropped winddown sig is not replayable. The approvers go before the status,
+        // the pending swaps and the shortfall ledger.
+        const uint256 sighash = HouseWinddownSigHash(tx, house.houseID);
+        if (!VerifyHouseApprovers(house, wd.vApproverIndex, wd.vApproverSig, sighash,
+                house.nThresholdM, state, "bad-house-winddown-approver"))
+            return false;
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+
         // Voluntary close from effective Open only (a stressed house resolves
         // through recovery or the waterfall, never a quiet exit)
         if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
@@ -440,31 +666,61 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // nShortfallLapseSecs), solo or multi-partner. It stays Open, so if it fails within the lapse the waterfall
         // pays the claim; once wound down nothing would reach its escrow or a tail-locked pledge. The residual settle's
         // check.
+        stages.Enter(OpStage::WORK);
         {
             const int64_t nLapse = (int64_t)Params().GetConsensus().GramAt(nHeight).nShortfallLapseSecs / 600;
-            if (HouseLiveShortfallMgForChecks(house.nHouseID, ClockAtHeight(nHeight), nLapse) != 0)
+            if (HouseLiveShortfallMgForChecks(ReadView::BlockStart, house.nHouseID, ClockAtHeight(nHeight)
+                    .ValueOr(CLOCK_IF_UNKNOWN), nLapse) != 0)
                 return state.DoS(10, false, REJECT_INVALID, "bad-house-winddown-shortfall");   // 10: it lapses with time
         }
-        // The loan book must be empty, as at CLOSE and the residual settle. A wound-down house never fails, so ops 10
-        // and 11 (the failed-house routes anyone can drive) never open for a bill left in its book, and a defaulted
-        // one's bond and title could stay stuck. Score 10: the book empties with time (the drawee repays, or the house
-        // claims the bond).
-        if (house.nLoanBookFace != 0)
-            return state.DoS(10, false, REJECT_INVALID, "bad-house-winddown-book-open");
 
-        // Binds the output set so a leaked/dropped winddown sig is not replayable.
-        const uint256 sighash = HouseWinddownSigHash(tx, house.houseID);
-        if (!VerifyHouseApprovers(house, wd.vApproverIndex, wd.vApproverSig, sighash,
-                house.nThresholdM, state, "bad-house-winddown-approver"))
-            return false;
+        if (fListSpend) {
+            // Every live listed coin is spent (a list walk: after the approvers). With fListsOnly a pledge input is
+            // unlisted too, a second line behind the check above.
+            CAmount amountLive = 0;
+            std::string strEscrowReject;
+            if (!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetProofCoin, amountLive, strEscrowReject, true, path, true))
+                return state.DoS(100, false, REJECT_INVALID, "bad-house-winddown-" + strEscrowReject);
+            // The CHANGE coins (brassage spreads, claim change) go to the partners by live pledge, CLOSE's pro-rata
+            // rule: vout[0..k-1] pay each partner whose share is above 0, in partner order, exactly its share, to the
+            // key CLOSE pays. The frozen weights CLOSE reads are 0 at a solvent house, so live pledges stand in. The
+            // floor's remainder goes to the fee. RESERVE (the till) stays the approvers' to direct, as at RELEASE.
+            std::vector<CAmount> vLivePledge(house.vPartner.size(), 0);
+            CAmount amountPledgeSum = 0;
+            for (size_t j = 0; j < house.vPartner.size(); j++) {
+                for (const COutPoint& out : house.vPartner[j].vOutPledge) {
+                    Coin coin;
+                    if (fnGetProofCoin(out, coin) && !coin.IsSpent() && coin.fHouseEscrow &&
+                            coin.nHouseID == house.nHouseID)
+                        vLivePledge[j] += coin.out.nValue;
+                }
+                amountPledgeSum += vLivePledge[j];
+            }
+            size_t nPinned = 0;
+            for (size_t j = 0; j < house.vPartner.size(); j++) {
+                const CAmount amountShare = HouseResidualShare(vLivePledge[j], amountChangeIn, amountPledgeSum);
+                if (amountShare <= 0)
+                    continue;
+                if (nPinned >= tx.vout.size() ||
+                        tx.vout[nPinned].scriptPubKey != NoteScriptForPubKey(house.vPartner[j].vchPubKey) ||
+                        tx.vout[nPinned].nValue != amountShare)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-house-winddown-change-payout");
+                nPinned++;
+            }
+            if (pnPinnedPayouts)
+                *pnPinnedPayouts = nPinned;   // as at CLOSE: policy's dust rule skips them
+            if (!ApplyEscrowLists(house, tx, nHeight, state))   // both lists drop what it spent
+                return false;
+        }
 
         // Solo houses have no tail (single issuer): pledge unlocks
         // at this height. Multi-partner pledges take the full tail.
         const bool fSolo = (house.nTier == HOUSE_TIER_BONDED_SOLO ||
                             house.nTier == HOUSE_TIER_ENCUMBERED_SOLO);
         house.status = HOUSE_STATUS_WOUNDDOWN;
-        for (HousePartner& p : house.vPartner) {
-            if (p.status == HOUSE_PARTNER_ACTIVE) {
+        for (size_t i = 0; i < house.vPartner.size(); i++) {
+            if (house.vPartner[i].status == HOUSE_PARTNER_ACTIVE) {
+                HousePartner& p = house.vPartner.Edit(i);
                 p.status = HOUSE_PARTNER_TAIL;
                 p.nTailUnlockHeight = fSolo ? (uint32_t)nHeight : (uint32_t)nHeight + HOUSE_TAIL_BLOCKS;
             }
@@ -481,28 +737,42 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         HouseClose cl;
         if (!DecodeHousePayload(tx.vchHousePayload, cl))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-close-payload");
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(cl.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
-        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_INSOLVENT)
+        // A NONE row (no signature at all): the guards in GUARD, the snapshot and the escrow walk in WORK.
+        stages.Enter(OpStage::GUARD);
+        const HouseClock hclock = DeriveHouseClock(house, nHeight);   // one clock for the op (house_clock.h)
+        if (HouseEffectiveStatus(hclock) != HOUSE_STATUS_INSOLVENT)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-close-not-insolvent");
         if (HouseClosed(house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-close-closed");
-        const uint32_t nCloses = HouseClaimWindowCloses(house, nHeight);
+        const uint32_t nCloses = HouseClaimWindowCloses(hclock).ValueOr(DEADLINE_IF_UNKNOWN);
         if (nCloses == 0 || nHeight < 0 || (uint32_t)nHeight < nCloses)
             return state.DoS(10, false, REJECT_INVALID, "bad-house-close-window-open");
-        if (!HouseCollectionDone(house, nHeight))
+        if (!HouseCollectionDone(hclock, house).ValueOr(false))
             return state.DoS(10, false, REJECT_INVALID, "bad-house-close-collecting");
         // Every bill must have left the book first: once closed, ops 10/11 refuse, so a bill left in the book would be
         // stuck for good. By now every bill is past maturity + grace (the discount tenor cap), so anyone can clear it
         // with op 11.
         if (house.nLoanBookFace != 0)
             return state.DoS(10, false, REJECT_INVALID, "bad-house-close-book-open");
+        // D-2026-12-24-4 (switch-on): the house can't close while a claim registered in time is unpaid, token claims
+        // included. No claim can join in CLOSE's block: registration ends at the claim window's close, where CLOSE may
+        // begin, and the token claim window ends long before.
+        if (FamilyRulesOn(nHeight)) {
+            if (house.nFailedClaimPaid != house.nFailedClaimRegs)
+                return state.DoS(10, false, REJECT_INVALID, "bad-house-close-claims-unpaid");
+            if (house.nTokenCollected != house.nTokenClaims)
+                return state.DoS(10, false, REJECT_INVALID, "bad-house-close-token-claims-unpaid");
+        }
         // No claim ever came: CLOSE is the first waterfall op and takes the snapshot itself.
+        stages.Enter(OpStage::WORK);
         if (house.status != HOUSE_STATUS_INSOLVENT) {
-            if (!InsolvencySwapsSettled(house, nHeight))   // no snapshot while a pending swap can settle
+            if (!HouseSwapsSettled(hclock, house).ValueOr(false))   // no snapshot while a pending swap can settle
                 return state.DoS(0, false, REJECT_INVALID, "bad-house-close-swaps-pending");
-            if (!MaterializeInsolvency(house, nHeight, fnGetProofCoin, fMempool))
+            if (!MaterializeInsolvency(house, hclock, nHeight, fnGetProofCoin, path))
                 return state.DoS(0, false, REJECT_INVALID, "bad-house-close-no-price");
         }
 
@@ -520,7 +790,7 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // CLOSE costs what it spends, a valid one pays for the walk with its inputs.
         CAmount amountLive = 0;
         std::string strEscrowReject;
-        if (!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetProofCoin, amountLive, strEscrowReject, true, fMempool))
+        if (!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetProofCoin, amountLive, strEscrowReject, true, path))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-close-" + strEscrowReject);
 
         // Shares by frozen pledge over every unsettled partner, floor only: no last-share sweep. Review round 1 (G3a):
@@ -558,9 +828,12 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         }
 
         // Closed: every partner settles at once (the partners' settle's marker; its undo reverts them).
-        for (HousePartner& p : house.vPartner)
-            if (p.status != HOUSE_PARTNER_SETTLED)
-                p.status = HOUSE_PARTNER_SETTLED;
+        for (size_t i = 0; i < house.vPartner.size(); i++)
+            if (house.vPartner[i].status != HOUSE_PARTNER_SETTLED)
+                house.vPartner.Edit(i).status = HOUSE_PARTNER_SETTLED;
+        // From the family rules' switch both lists drop what it spent (before it they kept the spent coins).
+        if (FamilyRulesOn(nHeight) && !ApplyEscrowLists(house, tx, nHeight, state))
+            return false;
         houseOut = house;
         return true;
     }
@@ -570,14 +843,27 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         if (!DecodeHousePayload(tx.vchHousePayload, rec))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-reclaim-payload");
 
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(rec.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
         if (rec.nPartnerIndex >= house.vPartner.size())
             return state.DoS(100, false, REJECT_INVALID, "bad-house-reclaim-partner");
-        HousePartner& partner = house.vPartner[rec.nPartnerIndex];
+        // Both paths write this partner (the settle, the snapshot, the tail's pledges): this copy's own record from
+        // here, so partner stays this copy's record through every later write
+        HousePartner& partner = house.vPartner.Edit(rec.nPartnerIndex);
 
-        const char chEff = HouseEffectiveStatus(house, nHeight);
+        // The partner signs the whole tx on both paths: the residual settle's trigger partner the exact (forced) output
+        // set, a tail partner its own destination. So the one verify goes first, before the status read that picks the
+        // path, and before every status, clock, swap and escrow read either path makes.
+        const uint256 sighash = HouseReclaimSigHash(tx, house.houseID);
+        if (!FbVerifyStrict(CPubKey(partner.vchPubKey), sighash, rec.vchSig))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-reclaim-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+
+        const HouseClock hclock = DeriveHouseClock(house, nHeight);   // one clock for the op (house_clock.h)
+        const char chEff = HouseEffectiveStatus(hclock);
 
         // No escrow leaves during the stress window - the pledge layer is
         // exactly what the window exists to hold in place. A suspension is the
@@ -602,28 +888,40 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
             // AND every deposit has been claimed.
             if (house.nMintedUnits != 0 || house.nDepositUnits != 0)
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-settle-notes-outstanding");
-            // Pending swaps and the shortfalls the snapshot counted rank with the notes, so the partners wait for those
-            // claims too (CLOSE still ends a house whose claimants never come).
-            {
-                const uint32_t nEs = HouseInsolventSince(house, nHeight);
-                const int64_t nLapse = (int64_t)Params().GetConsensus().GramAt(nHeight).nShortfallLapseSecs / 600;
-                if (HousePendingSwapUnitsForChecks(house.nHouseID) != 0 ||
-                        HouseLiveShortfallMgForChecks(house.nHouseID, ClockAtHeight(nEs ? (int)nEs : nHeight), nLapse) != 0)
-                    return state.DoS(10, false, REJECT_INVALID, "bad-house-settle-swaps-outstanding");
+            // D-2026-12-24-4 (switch-on): as CLOSE, the partners wait for every registered claim and token claim. A
+            // registered claim keeps its units counted until it is paid, so the check above already holds the settle;
+            // these say so, and cover the token claims. No claim can be registered in the settle's block: with both
+            // counts at zero, no note or receipt is left to burn.
+            if (FamilyRulesOn(nHeight)) {
+                if (house.nFailedClaimPaid != house.nFailedClaimRegs)
+                    return state.DoS(10, false, REJECT_INVALID, "bad-house-settle-claims-unpaid");
+                if (house.nTokenCollected != house.nTokenClaims)
+                    return state.DoS(10, false, REJECT_INVALID, "bad-house-settle-token-claims-unpaid");
             }
             // Collect, then pay (FAILED_HOUSE_DESIGN.md B): the partners come last, after the book has run off too.
-            if (!HouseCollectionDone(house, nHeight))
+            if (!HouseCollectionDone(hclock, house).ValueOr(false))
                 return state.DoS(10, false, REJECT_INVALID, "bad-house-settle-collecting");
             // As CLOSE: the book must be empty (anyone clears a defaulted bill with op 11), or a bill would be stuck.
             if (house.nLoanBookFace != 0)
                 return state.DoS(10, false, REJECT_INVALID, "bad-house-settle-book-open");
+            // Pending swaps and the shortfalls the snapshot counted rank with the notes, so the partners wait for those
+            // claims too (CLOSE still ends a house whose claimants never come). The shortfall ledger is a walk: WORK.
+            stages.Enter(OpStage::WORK);
+            {
+                const int nAnchor = HouseFailureAnchor(hclock).ValueOr(ANCHOR_IF_UNKNOWN);
+                const int64_t nLapse = (int64_t)Params().GetConsensus().GramAt(nHeight).nShortfallLapseSecs / 600;
+                if (HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID) != 0 ||
+                        HouseLiveShortfallMgForChecks(ReadView::BlockStart, house.nHouseID, ClockAtHeight(nAnchor)
+                                .ValueOr(CLOCK_IF_UNKNOWN), nLapse) != 0)
+                    return state.DoS(10, false, REJECT_INVALID, "bad-house-settle-swaps-outstanding");
+            }
             // A zero-liability house can reach (lazy) insolvency with no note
             // claim ever possible - the settle is then the FIRST waterfall op
             // and materializes the snapshot itself (deadlock escape).
             if (house.status != HOUSE_STATUS_INSOLVENT) {
-                if (!InsolvencySwapsSettled(house, nHeight))   // no snapshot while a pending swap can settle
+                if (!HouseSwapsSettled(hclock, house).ValueOr(false))   // no snapshot while a pending swap can settle
                     return state.DoS(0, false, REJECT_INVALID, "bad-house-settle-swaps-pending");
-                if (!MaterializeInsolvency(house, nHeight, fnGetProofCoin, fMempool))
+                if (!MaterializeInsolvency(house, hclock, nHeight, fnGetProofCoin, path))
                     return state.DoS(0, false, REJECT_INVALID, "bad-house-settle-no-price");
             }
 
@@ -638,17 +936,12 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
             if (amountResidual <= 0)
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-settle-no-residual");
 
-            // The trigger partner signs the exact (forced) output set
-            const uint256 sighash = HouseReclaimSigHash(tx, house.houseID);
-            if (!FbVerifyStrict(CPubKey(partner.vchPubKey), sighash, rec.vchSig))
-                return state.DoS(100, false, REJECT_INVALID, "bad-house-reclaim-sig");
-
             // Every still-live escrow coin (pledges + claim change + the reserve lock) must be spent by THIS tx, and
             // (HR1-2) an escrow input the house doesn't list is refused, as CLOSE refuses it: its value would count
             // toward nothing and leave as the trigger partner's change. The same lazy walk as CLOSE.
             CAmount amountLive = 0;
             std::string strEscrowReject;
-            if (!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetProofCoin, amountLive, strEscrowReject, true, fMempool))
+            if (!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetProofCoin, amountLive, strEscrowReject, true, path))
                 return state.DoS(100, false, REJECT_INVALID, "bad-house-settle-" + strEscrowReject);
 
             // Pro-rata shares by pledge over ALL unsettled partners; the last
@@ -700,10 +993,13 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
             // Everyone settles at once. vOutPledge lists and amountPledge stay
             // untouched: the coins are spent, and the lists keep the originals
             // (the block's undo record restores the house on a disconnect).
-            for (HousePartner& p : house.vPartner) {
-                if (p.status != HOUSE_PARTNER_SETTLED)
-                    p.status = HOUSE_PARTNER_SETTLED;
+            for (size_t i = 0; i < house.vPartner.size(); i++) {
+                if (house.vPartner[i].status != HOUSE_PARTNER_SETTLED)
+                    house.vPartner.Edit(i).status = HOUSE_PARTNER_SETTLED;
             }
+            // From the family rules' switch both lists drop what it spent, as at CLOSE.
+            if (FamilyRulesOn(nHeight) && !ApplyEscrowLists(house, tx, nHeight, state))
+                return false;
             houseOut = house;
             return true;
         }
@@ -714,14 +1010,10 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         if ((uint32_t)nHeight < partner.nTailUnlockHeight)
             return state.DoS(10, false, REJECT_INVALID, "bad-house-reclaim-early");
 
-        // The partner signs the whole tx - destination is their choice. HR4-3 (Stage 0 rule A): the signature goes
-        // first, before the other partners' outpoint set (up to 4,032 nodes), the two passes over vin with a proof-coin
-        // read per input, and the capital read below. Before, an unsigned probe spending one of the house's own
-        // anyone-can-spend pledges got all of that for nothing (mempool refusals score 0). Which reason a tx failing two
-        // checks gets may change; whether it is refused does not (the checks it now precedes are DoS 100 too).
-        const uint256 sighash = HouseReclaimSigHash(tx, house.houseID);
-        if (!FbVerifyStrict(CPubKey(partner.vchPubKey), sighash, rec.vchSig))
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-reclaim-sig");
+        // The partner's signature (above, destination their choice) went first (HR4-3, Stage 0 rule A): before the other
+        // partners' outpoint set (up to 4,032 nodes), the two passes over vin with a proof-coin read per input, and the
+        // capital read below. Before, an unsigned probe spending one of the house's own anyone-can-spend pledges got all
+        // of that for nothing (mempool refusals score 0).
 
         // Whitelist the claiming partner's own pledge outpoints, and index
         // every OTHER partner's outpoints once. Then a single pass over vin:
@@ -761,6 +1053,7 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // the house owes outside notes, unclamped and with no N + D != 0 skip (D-2026-11-29-1): with every note
         // swapped, pending swaps and live shortfalls still need the pledge. Wound-down houses proved zero liabilities
         // at WINDDOWN and cannot mint, so no check there.
+        stages.Enter(OpStage::WORK);
         if (chEff == HOUSE_STATUS_OPEN) {
             if (!CapitalCoversUnits(house, nHeight, house.nMintedUnits + house.nDepositUnits))
                 return state.DoS(0, false, REJECT_INVALID, "bad-house-reclaim-cap");
@@ -780,6 +1073,13 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         }
         std::sort(vRemaining.begin(), vRemaining.end());
         partner.vOutPledge = vRemaining;
+        // The merged pledge coin, if this reclaimed it, takes its money's record with it (the 'P' record holds a merged
+        // coin only while it is one of the partner's pledge entries).
+        if (!partner.outMerged.IsNull() && setSpent.count(partner.outMerged)) {
+            partner.outMerged.SetNull();
+            partner.amountMergedFounding = 0;
+            partner.vMergedPart.clear();
+        }
         houseOut = house;
         return true;
     }
@@ -792,20 +1092,15 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
             if (!CPubKey(p.vchPubKey).IsFullyValid())
                 return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-attest-proof-pubkey");
         }
+        // A zero-reserve attestation with proofs: a till of gold and USD tokens alone, from their switch. Its proofs show
+        // the tokens, and the sum check below holds the sECX it proves to amountReserves, 0. Before the switch none.
+        if (att.amountReserves == 0 && !att.vProofs.empty() && !NativeTokensOn(nHeight))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-attest-token-proofs-not-active");
 
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(att.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
-
-        // Attestation is the health-reporting duty of a live house: valid at
-        // effective Open, Stressed, or Deferred (the recovery path - and while
-        // suspended the market needs the numbers MORE, not less), never once
-        // wound down or (lazily) insolvent - effective 'i' must stay absorbing,
-        // so nothing may move the derivation inputs after window expiry.
-        const char chEffStatus = HouseEffectiveStatus(house, nHeight);
-        if (chEffStatus != HOUSE_STATUS_OPEN && chEffStatus != HOUSE_STATUS_STRESSED &&
-                chEffStatus != HOUSE_STATUS_DEFERRED)
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-attest-closed");
 
         // Freshness: as-of must be a real past height, within the staleness
         // window, and strictly after the last accepted attestation (monotone -
@@ -835,20 +1130,39 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                 att.nPrevEpisodeFloorUsed != house.fEpisodeFloorUsed || att.nPrevDeferInEpisode != house.fDeferInEpisode)
             return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-attest-priors");
 
-        // The approvers first, then the reserve proofs (one signature and a coin read each): the cheaper check first.
-        // M-of-N approval over the claim + proof set + exact output set
+        // The approvers first, then the status and the reserve proofs (one signature and a coin read each): the cheaper
+        // check first. M-of-N approval over the claim + proof set + exact output set
         const uint256 sighash = HouseAttestSigHash(tx, house.houseID);
         if (!VerifyHouseApprovers(house, att.vApproverIndex, att.vApproverSig, sighash,
                 house.nThresholdM, state, "bad-house-attest-approver"))
             return false;
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+
+        // Attestation is the health-reporting duty of a live house: valid at
+        // effective Open, Stressed, or Deferred (the recovery path - and while
+        // suspended the market needs the numbers MORE, not less), never once
+        // wound down or (lazily) insolvent - effective 'i' must stay absorbing,
+        // so nothing may move the derivation inputs after window expiry. The clock before the op's writes: a recovery
+        // reads the cure's start and window from it.
+        const HouseClock clockBefore = DeriveHouseClock(house, nHeight);
+        const char chEffStatus = HouseEffectiveStatus(clockBefore);
+        if (chEffStatus != HOUSE_STATUS_OPEN && chEffStatus != HOUSE_STATUS_STRESSED &&
+                chEffStatus != HOUSE_STATUS_DEFERRED)
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-attest-closed");
+        stages.Enter(OpStage::WORK);
 
         // Per-proof verification against the PARENT-chain UTXO state (order-
         // independent within a block; the ConnectBlock closure recovers coins
         // spent earlier in the same block from the block's own undo data). The
         // proof primitive is shared with NOTE_OP_MINT and bill DISCOUNT.
+        // From the gold and USD switch the proofs may show gold and USD tokens too (D-2026-12-23-3, draft 4 F and I):
+        // amountReserves stays the sECX alone; the tokens go on the record as units (vAttestTokens).
         CAmount amountSum = 0;
+        HouseTillTokens vTillTokens;
         if (!VerifyReserveProofs(house.houseID, att.nAsOfHeight, att.vProofs, tx.vin,
-                nHeight, fnGetProofCoin, fnGetBlockHash, amountSum, state, "bad-house-attest", fMempool))
+                nHeight, fnGetProofCoin, fnGetBlockHash, amountSum, state, "bad-house-attest", path,
+                NativeTokensOn(nHeight) ? &vTillTokens : nullptr, house.nHouseID))
             return false;
         if (amountSum != att.amountReserves)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-attest-sum");
@@ -859,12 +1173,16 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         uint32_t nNewStress = 0;
         if (house.nDeferInvokedHeight != 0) {
             uint64_t nTillMg = 0;   // the till alone, without the tranche walk
-            const bool fCap = HouseTillMgForChecks(house, nHeight, amountSum, nTillMg);
+            const bool fCap = HouseTillMgForChecks(house, nHeight, amountSum, nTillMg, &vTillTokens);
             const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
             // The floor covers everything owed at the noteholders' rank - notes, pending swaps and live
             // shortfalls - so a run (holders swapping) can't lower it and lift the deferral while swaps are owed.
-            const unsigned __int128 nFloor = ((unsigned __int128)house.nMintedUnits + HouseOwedOutsideNotesMg(house, nHeight)) *
-                                             gp.nTillMinBps / 10000;
+            // From the family rules' switch it rounds up, so a till short of it by under a mg doesn't lift the
+            // deferral (below the switch it rounds down).
+            const unsigned __int128 nOwedMg =
+                (unsigned __int128)house.nMintedUnits + HouseOwedOutsideNotesMg(house, nHeight);
+            const unsigned __int128 nFloor = FamilyRulesOn(nHeight) ? DivUp(nOwedMg * gp.nTillMinBps, 10000)
+                                                                    : nOwedMg * gp.nTillMinBps / 10000;
             if (!fCap || (unsigned __int128)nTillMg < nFloor)
                 nNewStress = house.nStressSinceHeight ? house.nStressSinceHeight : (uint32_t)nHeight;
         }
@@ -875,50 +1193,15 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // to the published suspension ledger. An attestation that does NOT
         // recover leaves the clause running - and resets the silence clock (it
         // moves nLastAttestHeight below).
-        if (house.nDeferInvokedHeight != 0 && nNewStress == 0) {
-            // A live protest re-arms here (house.cpp) - the SAME demand, so the cure that ran when the suspension began
-            // continues with the time it had left, floored at a day; never a fresh week, so defer / recover cycles
-            // can't buy time. The cure's start was the protest or the previous re-arm. Switch-on: the floor applies
-            // once per episode, and the suspended time counts against the episode's 12 months. (A suspension begun with
-            // no protest live keeps its own per-deferral cap.)
-            const bool fEpisode = house.fDeferInEpisode && HouseEpisodeCountersCurrent(house);
-            if (house.ProtestLive()) {
-                const bool fWasRearm = house.nDeferEndedHeight != 0 && house.nDeferEndedHeight > house.nProtestHeight;
-                const uint32_t nCureStart = fWasRearm ? house.nDeferEndedHeight : house.nProtestHeight;
-                const uint64_t nWindow = (fWasRearm && house.nCureLeft != 0) ? house.nCureLeft : HOUSE_STRESSED_WINDOW;
-                const int64_t nElapsed = ClockSince(nCureStart, (int)house.nDeferInvokedHeight);
-                const uint64_t nLeft = (int64_t)nWindow > nElapsed ? nWindow - (uint64_t)nElapsed : 0;
-                const bool fFloorLeft = !(fEpisode && house.fEpisodeFloorUsed);
-                const uint64_t nFloor = fFloorLeft ? std::min<uint64_t>(144, HOUSE_STRESSED_WINDOW) : 0;
-                if (nLeft < nFloor && fEpisode)
-                    house.fEpisodeFloorUsed = 1;
-                // At least 1: nCureLeft == 0 would read as a fresh cure's full window (HouseCureWindow), so a cure with
-                // no time left and no floor left runs out at the next block.
-                house.nCureLeft = (uint32_t)std::max<uint64_t>(std::max(nLeft, nFloor), 1);
-            }
-            if (fEpisode) {
-                const int64_t nSuspended = ClockSince(house.nDeferInvokedHeight, nHeight);
-                const uint64_t nSum = (uint64_t)house.nEpisodeDeferBlocks + (uint64_t)std::max<int64_t>(nSuspended, 0);
-                house.nEpisodeDeferBlocks = (uint32_t)std::min<uint64_t>(nSum, std::numeric_limits<uint32_t>::max());
-            }
-            // A suspension inside an episode whose protests were all paid while suspended ends
-            // the episode here (the discharges could not: the house was suspended). Undone by the block record.
-            if (house.fDeferInEpisode && house.nProtestOpen == 0)
-                house.nEpisodeEndHeight = (uint32_t)nHeight;
-            house.fDeferInEpisode = 0;
-            house.nDeferCumBlocks += (uint32_t)nHeight > house.nDeferInvokedHeight
-                                   ? (uint32_t)nHeight - house.nDeferInvokedHeight : 0;
-            house.nDeferInvokedHeight = 0;
-            house.nDeferRenewals = 0;
-            // Stamp the episode end: a demanded note paid within nDemandWindow of
-            // THIS height stops accruing here; one paid later accrues until paid
-            // (NoteDemandAccrualWindow).
-            house.nDeferEndedHeight = (uint32_t)nHeight;
-        }
+        // A live protest re-arms with the cure time it had left, the episode's counters move, and the suspension is
+        // lifted (HouseDeferRecovery).
+        if (house.nDeferInvokedHeight != 0 && nNewStress == 0)
+            HouseDeferRecovery(house, clockBefore);
 
         house.nStressSinceHeight = nNewStress;
         house.nLastAttestHeight = (uint32_t)nHeight;
         house.amountLastAttestReserves = att.amountReserves;
+        house.vAttestTokens = vTillTokens;
 
         // Match-funding is NOT gated here: a house whose book has drifted
         // out of match must ALWAYS be able to publish its numbers. Gating
@@ -938,10 +1221,49 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         HouseDefer def;
         if (!DecodeHousePayload(tx.vchHousePayload, def))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-defer-payload");
+        // The approval expires from the family rules' switch.
+        if (const char* pszExpiry = ApprovalExpiryRefusal(def.nExpiryHeight, nHeight))
+            return state.DoS(100, false, REJECT_INVALID, std::string("bad-house-defer-") + pszExpiry);
 
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(def.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
+
+        // The prior must equal the house record (as ATTEST's), so a replayed
+        // invocation fails.
+        if (def.nPrevLastActivation != house.nDeferLastActivation ||
+                def.nPrevEpisodeAnchor != house.nEpisodeAnchor || def.nPrevEpisodeDeferBlocks != house.nEpisodeDeferBlocks ||
+                def.nPrevEpisodeFloorUsed != house.fEpisodeFloorUsed || def.nPrevDeferInEpisode != house.fDeferInEpisode)
+            return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-defer-priors");
+
+        // THE TILL GOES INTO THE POT. A house that stops paying its holders
+        // must put the reserves it last proved where those holders can reach
+        // them: vout[0] must lock at least the house's ATTESTED reserves into
+        // escrow custody, on a FRESH attestation (both checked below, after the
+        // approvers). Consensus sees only what an ATTEST proves, never coins held
+        // in plain keys.
+        //
+        // A house that attested reserves it no longer holds therefore cannot
+        // suspend at all - it must first re-attest, truthfully and lower, and
+        // lock what it actually has: reserves frozen on first detection, which
+        // consensus can enforce only on escrow, never on plain key-signed coins.
+        if (tx.vout[0].scriptPubKey != HouseEscrowScript(house.houseID))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-defer-lock-script");
+        // Only vout[0] may carry the escrow script (any other would enter the
+        // UTXO set untagged and anyone-can-spend).
+        for (size_t o = 1; o < tx.vout.size(); o++) {
+            if (tx.vout[o].scriptPubKey == HouseEscrowScript(house.houseID))
+                return state.DoS(100, false, REJECT_INVALID, "bad-house-defer-stray-escrow");
+        }
+
+        // The approvers go before the status, the episode's cap, the attestation's clock age and the lock's till walk.
+        const uint256 sighash = HouseDeferSigHash(tx, house.houseID);
+        if (!VerifyHouseApprovers(house, def.vApproverIndex, def.vApproverSig, sighash,
+                house.nThresholdM, state, "bad-house-defer-approver"))
+            return false;
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
 
         // The clause is a STRESSED-state tool. Not at Open (nothing to defer -
         // and suspending a healthy house would be pure expropriation), not at
@@ -955,62 +1277,30 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // the till is locked again, queued notes earn the scheduled rate, and
         // nDeferActivations / defer_suspended_blocks stay published.
 
-        // The prior must equal the house record (as ATTEST's), so a replayed
-        // invocation fails.
-        if (def.nPrevLastActivation != house.nDeferLastActivation ||
-                def.nPrevEpisodeAnchor != house.nEpisodeAnchor || def.nPrevEpisodeDeferBlocks != house.nEpisodeDeferBlocks ||
-                def.nPrevEpisodeFloorUsed != house.fEpisodeFloorUsed || def.nPrevDeferInEpisode != house.fDeferInEpisode)
-            return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-defer-priors");
         // Switch-on: a DEFER while a protest is live belongs to that protest's episode.
         // Its suspended time is summed over every deferral in the episode and capped at nSuspensionCap: once the
         // episode has used its 12 months, the house can't suspend again until the protests are paid.
+        // The predicate is ProtestLive(), read before this op writes fDeferInEpisode (HouseEpisodeCapLeft).
         const bool fInEpisode = house.ProtestLive();
         const bool fCountersCurrent = HouseEpisodeCountersCurrent(house);
-        if (fInEpisode && fCountersCurrent &&
-                (uint64_t)house.nEpisodeDeferBlocks >= (uint64_t)Params().GetConsensus().nSuspensionCap)
+        if (fInEpisode && fCountersCurrent && HouseEpisodeCapLeft(house, fInEpisode) == 0)
             return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-defer-episode-cap");
 
-        // THE TILL GOES INTO THE POT. A house that stops paying its holders
-        // must put the reserves it last proved where those holders can reach
-        // them: vout[0] must lock at least the house's ATTESTED reserves into
-        // escrow custody, on a FRESH attestation. Consensus sees only what an
-        // ATTEST proves, never coins held in plain keys.
-        //
-        // A house that attested reserves it no longer holds therefore cannot
-        // suspend at all - it must first re-attest, truthfully and lower, and
-        // lock what it actually has: reserves frozen on first detection, which
-        // consensus can enforce only on escrow, never on plain key-signed coins.
         if (nHeight < 0 || (uint32_t)nHeight < house.nLastAttestHeight ||
-                ClockSince(house.nLastAttestHeight, nHeight) > (int64_t)HOUSE_ATTEST_CADENCE)
+                ClockSince(house.nLastAttestHeight, nHeight).ValueOr(CLOCK_IF_UNKNOWN) > (int64_t)HOUSE_ATTEST_CADENCE)
             return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-defer-attest-stale");
-        if (tx.vout[0].scriptPubKey != HouseEscrowScript(house.houseID))
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-defer-lock-script");
-        if (tx.vout[0].nValue < house.amountLastAttestReserves)
+        // D-2026-12-23-3 (draft 4 C): with tokens in the till, the lock adds their part (at most the sECX) in sECX at
+        // the 30-day highest ask, so moving the till into tokens before trouble saves the house nothing. Token coins
+        // are never escrowed; a house without the sECX can't DEFER and stays on the protest path.
+        stages.Enter(OpStage::WORK);
+        if (tx.vout[0].nValue < HouseDeferLockSats(house, nHeight))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-defer-lock-short");
-        // Only vout[0] may carry the escrow script (any other would enter the
-        // UTXO set untagged and anyone-can-spend).
-        for (size_t o = 1; o < tx.vout.size(); o++) {
-            if (tx.vout[o].scriptPubKey == HouseEscrowScript(house.houseID))
-                return state.DoS(100, false, REJECT_INVALID, "bad-house-defer-stray-escrow");
-        }
 
-        const uint256 sighash = HouseDeferSigHash(tx, house.houseID);
-        if (!VerifyHouseApprovers(house, def.vApproverIndex, def.vApproverSig, sighash,
-                house.nThresholdM, state, "bad-house-defer-approver"))
+        HouseDeferStart(house, (uint32_t)nHeight, fInEpisode);
+        // The till joins RESERVE. Its value is at least 1 sat at every height (CheckHouseTransaction's
+        // "bad-house-defer-vout", before any signature), so ApplyEscrowLists' 0-value refusal never fires here.
+        if (!ApplyEscrowLists(house, tx, nHeight, state))
             return false;
-
-        house.nDeferInvokedHeight = (uint32_t)nHeight;
-        house.nDeferRenewals = 0;
-        house.nDeferActivations++;
-        house.nDeferLastActivation = (uint32_t)nHeight;
-        if (fInEpisode && !fCountersCurrent) {
-            // The episode's first deferral: its counters start here (a stale anchor counted an older episode).
-            house.nEpisodeAnchor = house.nProtestHeight;
-            house.nEpisodeDeferBlocks = 0;
-            house.fEpisodeFloorUsed = 0;
-        }
-        house.fDeferInEpisode = fInEpisode ? 1 : 0;
-        house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, COutPoint(tx.GetHash(), 0));
         houseOut = house;
         return true;
     }
@@ -1018,21 +1308,56 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
     if (tx.nHouseOp == HOUSE_OP_CHARTER) {
         // Gold B (GOLD_B.md §2): the charter's tokens. Approved here by the M-of-N; ConnectIssuedTx applies it to the
         // units DB (the add / remove / related rules). A live house only. The house record doesn't change.
+        std::string strSwitch;   // the gold-and-USD switch first, from bytes and height (CheckOpSwitch)
+        if (!CheckOpSwitch(tx, nHeight, strSwitch))
+            return state.DoS(100, false, REJECT_INVALID, strSwitch);
         HouseCharter ch;
         if (!DecodeHousePayload(tx.vchHousePayload, ch))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-charter-payload");
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(ch.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
         if (ch.houseID != house.houseID)   // signed for this house, not whichever holds the dense id now
             return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-charter-house");
+        if (!VerifyHouseApprovers(house, ch.vApproverIndex, ch.vApproverSig, HouseCharterSigHash(tx),
+                                  house.nThresholdM, state, "bad-house-charter-approver"))
+            return false;
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
         const char chEffStatus = HouseEffectiveStatus(house, nHeight);
         if (chEffStatus != HOUSE_STATUS_OPEN && chEffStatus != HOUSE_STATUS_STRESSED &&
                 chEffStatus != HOUSE_STATUS_DEFERRED)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-charter-closed");
-        if (!VerifyHouseApprovers(house, ch.vApproverIndex, ch.vApproverSig, HouseCharterSigHash(tx),
-                                  house.nThresholdM, state, "bad-house-charter-approver"))
+        houseOut = house;
+        return true;
+    }
+
+    if (tx.nHouseOp == HOUSE_OP_VAULT) {
+        // D-2026-12-23-3: the vault display, approved as the charter is - by the M-of-N, for this house's declared id,
+        // at a live house, from the switch (CheckOpSwitch, first). ConnectIssuedTx applies it to the units DB. The house
+        // record doesn't change; the op takes the house's slot, so no other op of the house shares its block.
+        std::string strSwitch;   // the gold-and-USD switch first, from bytes and height (CheckOpSwitch)
+        if (!CheckOpSwitch(tx, nHeight, strSwitch))
+            return state.DoS(100, false, REJECT_INVALID, strSwitch);
+        HouseVault v;
+        if (!DecodeHousePayload(tx.vchHousePayload, v))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-vault-payload");
+        stages.Enter(OpStage::AUTH);
+        CHouse house;
+        if (!fnGetHouse(v.nHouseID, house))
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
+        if (v.houseID != house.houseID)   // signed for this house, not whichever holds the dense id now
+            return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-vault-house");
+        if (!VerifyHouseApprovers(house, v.vApproverIndex, v.vApproverSig, HouseVaultSigHash(tx),
+                                  house.nThresholdM, state, "bad-house-vault-approver"))
             return false;
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+        const char chEffStatus = HouseEffectiveStatus(house, nHeight);
+        if (chEffStatus != HOUSE_STATUS_OPEN && chEffStatus != HOUSE_STATUS_STRESSED &&
+                chEffStatus != HOUSE_STATUS_DEFERRED)
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-vault-closed");
         houseOut = house;
         return true;
     }
@@ -1042,25 +1367,36 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // Stressed or Deferred too); SETKEY is approved here by the M-of-N. POST's rate-key signature, the spread, the
         // rise cap and the records are ConnectIssuedTx's (the key and the rate live in the units DB). The house record
         // doesn't change.
+        std::string strSwitch;   // the gold-and-USD switch first, from bytes and height (CheckOpSwitch)
+        if (!CheckOpSwitch(tx, nHeight, strSwitch))
+            return state.DoS(100, false, REJECT_INVALID, strSwitch);
         HouseRate rate;
         if (!DecodeHousePayload(tx.vchHousePayload, rate))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-rate-payload");
         if (rate.nKind == HOUSE_RATE_SETKEY && !CPubKey(rate.vchRatePubKey).IsFullyValid())   // a real point
             return state.DoSStateIndependent(100, false, REJECT_INVALID, "bad-house-rate-setkey");
+        // A POST's authorizer is its rate-key signature, which ConnectIssuedTx verifies (the key lives in the units
+        // DB): here it is a NONE form, its one guard read with no verify.
+        if (rate.nKind != HOUSE_RATE_SETKEY)
+            stages.SetForm(OpAuth::NONE);
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(rate.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
         if (rate.houseID != house.houseID)   // signed for this house, not whichever holds the dense id now
             return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, "bad-house-rate-house");
+        if (rate.nKind == HOUSE_RATE_SETKEY) {
+            if (!VerifyHouseApprovers(house, rate.vApproverIndex, rate.vApproverSig,
+                                      HouseRateSigHash(tx), house.nThresholdM, state,
+                                      "bad-house-rate-approver"))
+                return false;
+            stages.Authorized();
+        }
+        stages.Enter(OpStage::GUARD);
         const char chEffStatus = HouseEffectiveStatus(house, nHeight);
         if (chEffStatus != HOUSE_STATUS_OPEN && chEffStatus != HOUSE_STATUS_STRESSED &&
                 chEffStatus != HOUSE_STATUS_DEFERRED)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-rate-closed");
-        if (rate.nKind == HOUSE_RATE_SETKEY &&
-                !VerifyHouseApprovers(house, rate.vApproverIndex, rate.vApproverSig,
-                                      HouseRateSigHash(tx), house.nThresholdM, state,
-                                      "bad-house-rate-approver"))
-            return false;
         houseOut = house;
         return true;
     }
@@ -1069,13 +1405,20 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         // Value-neutral consolidation of ONE list,
         // each list into its own kind (RELEASE frees the reserve on recovery; the change stays in the pot), checked by
         // outpoint membership and failing closed: every escrow input must be on that list, and vout[0] must be the
-        // house's escrow holding exactly their sum. Any status: the money stays where the holders reach it.
+        // house's escrow holding exactly their sum. Any status: the money stays where the holders reach it. From the
+        // family rules' switch, the third kind: one partner's pledge coins (CheckHousePledgeMerge).
         HouseEscrowMerge m;
         if (!DecodeHousePayload(tx.vchHousePayload, m))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-merge-payload");
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(m.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
+        // A NONE row (no signature): the input walk, its own coins and list keys; a pledge MERGE also reads the
+        // block-start record and the partner's pledge coins.
+        stages.Enter(OpStage::WORK);
+        if (m.nList == HOUSE_ESCROW_LIST_PLEDGE)
+            return CheckHousePledgeMerge(tx, state, nHeight, house, fnGetHouse, fnGetProofCoin, fMempool, houseOut);
         const uint8_t nList = m.nList == HOUSE_ESCROW_LIST_RESERVE ? HOUSE_ESCROW_LIST_RESERVE : HOUSE_ESCROW_LIST_CHANGE;
         std::set<COutPoint> setMerged;
         CAmount nSum = 0;
@@ -1118,16 +1461,15 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         HouseRelease rel;
         if (!DecodeHousePayload(tx.vchHousePayload, rel))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-release-payload");
+        // The approval expires from the family rules' switch.
+        if (const char* pszExpiry = ApprovalExpiryRefusal(rel.nExpiryHeight, nHeight))
+            return state.DoS(100, false, REJECT_INVALID, std::string("bad-house-release-") + pszExpiry);
 
+        stages.Enter(OpStage::AUTH);
         CHouse house;
         if (!fnGetHouse(rel.nHouseID, house))
             return state.DoS(100, false, REJECT_INVALID, "bad-house-unknown");
 
-        // The till comes back only once the clause has been LIFTED - i.e. the
-        // house is effectively Open again and can pay its queue. While Stressed,
-        // Deferred or Insolvent it stays where the holders can reach it.
-        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
-            return state.DoS(100, false, REJECT_INVALID, "bad-house-release-not-open");
         if (house.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE) == 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-house-release-nothing-locked");
 
@@ -1149,6 +1491,14 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
         if (!VerifyHouseApprovers(house, rel.vApproverIndex, rel.vApproverSig, sighash,
                 house.nThresholdM, state, "bad-house-release-approver"))
             return false;
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+
+        // The till comes back only once the clause has been LIFTED - i.e. the
+        // house is effectively Open again and can pay its queue. While Stressed,
+        // Deferred or Insolvent it stays where the holders can reach it. After the approvers: a status read.
+        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
+            return state.DoS(100, false, REJECT_INVALID, "bad-house-release-not-open");
 
         // Drop the outpoints this tx actually spent (partial release is fine).
         house.EscrowListRemoveSpent(HOUSE_ESCROW_LIST_RESERVE, tx);

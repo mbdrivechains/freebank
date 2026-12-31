@@ -13,7 +13,9 @@
 #include <deposit.h>
 #include <issued.h>
 #include <pool.h>
+#include <token.h>
 
+#include <consensus/family_outputs.h>   // the family scripts and their tags, shared with consensus
 #include <consensus/validation.h>
 #include <validation.h>
 #include <coins.h>
@@ -86,34 +88,12 @@ bool IsStandard(const CScript& scriptPubKey, txnouttype& whichType, const bool w
     return whichType != TX_NONSTANDARD && whichType != TX_WITNESS_UNKNOWN;
 }
 
-/** FreeBank's script families - each an OP_TRUE coin whose only protection is the tag consensus gives it (or, for the
- *  mutual fund, a spend rule of its own). */
-static bool IsFreeBankFamilyScript(const CScript& script)
-{
-    return IsHouseEscrowScript(script) || IsBillEscrowScript(script) || IsNotePreAuthScript(script) ||
-           IsPoolEscrowScript(script) || IsTokenPoolScript(script);
-}
-
 /** The tags whose coin value consensus fixes, so the dust rule can't apply to them. Not an issued-token output: its
  *  value is the payer's choice (ISSUED_COIN_VALUE is the wallet's, issued.h), so it meets the dust rule (MP1-12). */
 static bool HasFreeBankTag(const Coin& coin)
 {
     return coin.fBill || coin.fBillEscrow || coin.fHouseEscrow || coin.fNote || coin.fDeposit || coin.fPoolEscrow ||
            coin.fLpShare || coin.fCustody;
-}
-
-/** The tag consensus would give output i of tx - AddCoins itself, run on a scratch view, so policy and consensus
- *  share one decision (no second list to keep in step). Placeholder dense ids stand in for the ones connect assigns. */
-static std::vector<Coin> FreeBankOutputTags(const CTransaction& tx)
-{
-    CCoinsView viewEmpty;
-    CCoinsViewCache scratch(&viewEmpty);
-    AddCoins(scratch, tx, 1, AssetTags(), 1 /* nBillID placeholder */, 1 /* nHouseID placeholder */, false);
-    std::vector<Coin> v;
-    v.reserve(tx.vout.size());
-    for (size_t i = 0; i < tx.vout.size(); i++)
-        v.push_back(scratch.AccessCoin(COutPoint(tx.GetHash(), (uint32_t)i)));
-    return v;
 }
 
 /** A sidechain object output (OP_RETURN AC DC F6 6F <serialization>): a withdrawal's record, at most this big. */
@@ -232,20 +212,6 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
     return true;
 }
 
-/** Each script family takes its own family's tag - a note tag on an escrow script is not escrow.
- *  House, bill and pool escrow share ONE shape (<32-byte push> OP_DROP OP_TRUE; house.cpp, bill.cpp, pool.cpp) and
- *  consensus tells them apart by tag only, never by script: that shape matches any of the three escrow tags. */
-static bool FamilyTagMatches(const CScript& script, const Coin& coin)
-{
-    if (IsHouseEscrowScript(script))   // == IsBillEscrowScript == IsPoolEscrowScript
-        return coin.fHouseEscrow || coin.fBillEscrow || coin.fPoolEscrow;
-    if (IsNotePreAuthScript(script))
-        return coin.fNote || coin.fDeposit;   // demanded notes and receipts both re-issue onto pre-auth custody
-    if (IsTokenPoolScript(script))
-        return coin.fCustody;
-    return false;
-}
-
 bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason, size_t nPinnedPayouts)
 {
     const bool fFreeBankTx = tx.nVersion >= TRANSACTION_BILL_VERSION && tx.nVersion <= TRANSACTION_TOKEN_VERSION;
@@ -254,16 +220,23 @@ bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason, siz
         fHaveFamily = fHaveFamily || IsFreeBankFamilyScript(out.scriptPubKey);
     if (!fHaveFamily && !fFreeBankTx)
         return true;
-    const std::vector<Coin> vTag = FreeBankOutputTags(tx);
+    const std::vector<Coin> vTag = FamilyOutputTags(tx);
     // Policy only: a house CLOSE and a whole-house residual settle (RECLAIM at an insolvent house) pay each partner's
     // share at P2PKH and the rest to the mutual fund EXACTLY - consensus pins every one of those outputs, whatever its
-    // size. A 1-sat rounding remainder in the fund, or a share below dust, would make the op non-standard, so stock
+    // size. From the family rules' switch a WINDDOWN pins the CHANGE coins' shares the same way (P2PKH, no fund). A 1-sat rounding remainder in the fund, or a share below dust, would make the op non-standard, so stock
     // nodes would never relay or mine it and the partners' whole residual would stay held. Their P2PKH and fund outputs
     // skip the dust rule (one CLOSE per house; a RECLAIM takes the house's slot). Only the outputs consensus pins
     // (nPinnedPayouts, from the house check): a tail partner's RECLAIM pins none, and outputs after the pinned ones
     // are the payer's (MP1-13).
     const bool fPinnedPayouts = tx.nVersion == TRANSACTION_HOUSE_VERSION &&
-                                (tx.nHouseOp == HOUSE_OP_CLOSE || tx.nHouseOp == HOUSE_OP_RECLAIM);
+                                (tx.nHouseOp == HOUSE_OP_CLOSE || tx.nHouseOp == HOUSE_OP_RECLAIM ||
+                                 tx.nHouseOp == HOUSE_OP_WINDDOWN);
+    // A failed-house COLLECT (D-2026-12-24-4) and a TOKEN_COLLECT pin each claim's payout (at least what is owed) and
+    // relayer fee (exactly) to the claim record's scripts, which are house-payable. A claim below dust would make it
+    // non-standard, so a collector would have to top it up from its own coins: their pinned outputs (nPinnedPayouts,
+    // from the op's check) skip the dust rule as CLOSE's do, and the collector's own outputs after them don't.
+    const bool fCollectPinned = tx.nVersion == TRANSACTION_NOTE_VERSION &&
+                                (tx.nNoteOp == NOTE_OP_CLAIM_COLLECT || tx.nNoteOp == NOTE_OP_TOKEN_COLLECT);
     for (size_t o = 0; o < tx.vout.size(); o++) {
         const CScript& script = tx.vout[o].scriptPubKey;
         if (IsFreeBankFamilyScript(script)) {
@@ -278,6 +251,8 @@ bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason, siz
                                (script.size() == 25 && script[0] == OP_DUP && script[1] == OP_HASH160 &&
                                 script[2] == 20 && script[23] == OP_EQUALVERIFY && script[24] == OP_CHECKSIG)))
             continue;   // a P2PKH share (consensus forces the shares onto P2PKH) or the fund
+        if (fCollectPinned && o < nPinnedPayouts && IsHousePayableScript(script))
+            continue;   // a claim's payout or relayer fee
         if (fFreeBankTx && !script.IsUnspendable() && IsDust(tx.vout[o], ::dustRelayFee) &&
                 (o >= vTag.size() || !HasFreeBankTag(vTag[o]))) {
             reason = "dust";

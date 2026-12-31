@@ -549,17 +549,22 @@ static std::pair<uint256, int64_t> bmmTimeBoxHeader;
 static const int64_t BMM_PEER_START_SECONDS = 120;
 static std::pair<uint256, int64_t> bmmTimeBoxPending;
 
-// The PEER refusal's time box: without one, an inbound peer that announced one
-// header it never served (or reconnected every two minutes with a high
-// starting height) would stop bidding for good. Honest catch-up moves our tip
-// within seconds; once the tip has stood still this long while peers claim
-// more, bid anyway (worst case: one stale bid). The box is keyed on our tip and
-// reset whenever the verdict is not PEER, so a stale signal cannot pre-open it
-// for a later, real one. Guarded by csBMMRpc (get_block_template is the only
-// caller).
+// The tip's refusal budget: a tip that has stood still this long gets a bid,
+// whatever peers claim. Every refusal that rests on what peers claim or on a
+// lone better header (PEER, HEADER, and IBD while the node has peers) counts
+// against one box keyed on our tip. It starts at the first BMMRefuseWhileBehind
+// call that sees the tip, refusing or not (engines call often, so about when the
+// tip arrived), and only a new tip resets it: a change of verdict or evidence
+// never does. Without one budget, a withheld header and a peer that drops and
+// reconnects could hold BMM off a tip for good (separate PEER and header boxes,
+// each reset by the other's grounds, refused in turn without end), and in IBD a
+// peer's starting height of any age refused with no box at all. Honest catch-up
+// moves our tip within seconds; once it has stood still this long, bid anyway
+// (worst case: one stale bid). IBD with no peers at all stays refused: that rests
+// on no peer's claim. Guarded by csBMMRpc (get_block_template is the only caller).
 static const int64_t BMM_PEER_STALL_SECONDS = 300;
-struct BMMPeerBox { uint256 hashTip; int64_t nStart = 0; };
-static BMMPeerBox bmmTimeBoxPeer;
+struct BMMTipBox { uint256 hashTip; int64_t nStart = 0; };
+static BMMTipBox bmmTipBox;
 
 // How many cached eCash blocks get_bmm_inclusions scans without a pinned T: the
 // engine's 10-block connect horizon plus the tip.
@@ -663,11 +668,64 @@ static bool BMMWithinTimeBox(std::pair<uint256, int64_t>& box, const uint256& ke
     return nNow - box.second < BMM_REFUSAL_SECONDS;
 }
 
-/** Refuse while this node is behind (JudgeBMMBehind): -10 in initial block
- *  download, -40 while a peer has or claims a better chain (until our tip has
- *  stood still BMM_PEER_STALL_SECONDS), -40 for a better header no peer vouches
- *  for (time-boxed from when it stands alone, so a header that never connects
- *  cannot stop bidding). */
+/** get_block_template's "behind" verdict from what BMMRefuseWhileBehind read: the lone header's box, the regtest
+ *  lone-node exception, JudgeBMMBehind, then the tip's refusal budget (bmmTipBox). Updates both boxes. Not static so
+ *  net_tests can drive it under mocktime with evidence of its choosing. Guarded by csBMMRpc. */
+BMMBehind BMMBehindVerdict(const std::string& strMethod, bool fIBD, const PeerTipEvidence& evidence,
+                           const uint256& hashTip, const uint256& hashBetterHeader, int nTipHeight, int nBestHeaderHeight)
+{
+    const int64_t nNow = GetTime();
+    // The budget's box is keyed on our tip alone and written only here, when the tip changes, whatever this call's
+    // verdict: neither a verdict change nor new evidence restarts it.
+    if (bmmTipBox.hashTip != hashTip) {
+        bmmTipBox.hashTip = hashTip;
+        bmmTipBox.nStart = nNow;
+    }
+
+    // The header's time box starts when no peer vouches for it any more. Peer evidence resets it, so peer claims and a
+    // lone header can take turns; the tip's budget bounds them together.
+    const bool fPeerEvidence = evidence.nBestKnownHeight >= 0 || evidence.nRecentStartingHeight >= 0
+        || (fIBD && evidence.nStartingHeight >= 0);
+    bool fHeaderBoxOpen = false;
+    if (hashBetterHeader.IsNull() || fPeerEvidence)
+        bmmTimeBoxHeader = std::make_pair(uint256(), (int64_t)0);
+    else
+        fHeaderBoxOpen = BMMWithinTimeBox(bmmTimeBoxHeader, hashBetterHeader);
+
+    // A lone regtest node (the integration gates, a local bench) starts a chain
+    // on its own: with no peer and no better header it is not behind, as
+    // Bitcoin Core's getblocktemplate allows on regtest.
+    // By network, not MineBlocksOnDemand (main and easynet inherit it from CBetaParams). On a public network a node
+    // with no peers waits for one: a seed starts the chain peered with a second node (net_tests
+    // bmm_behind_judgement), and an isolated node never bids BMM on a tip it can't check.
+    if (Params().NetworkIDString() == CBaseChainParams::REGTEST && evidence.nPeers == 0 && hashBetterHeader.IsNull())
+        return BMMBehind::NO;
+    const BMMBehind behind = JudgeBMMBehind(fIBD, evidence, fHeaderBoxOpen);
+    if (behind == BMMBehind::NO)
+        return behind;
+    // IBD with no peers at all rests on no peer's claim: refused however long the tip stands still.
+    if (behind == BMMBehind::IBD && evidence.nPeers == 0)
+        return behind;
+    // Every other refusal rests on peer claims or a lone better header (in IBD with peers, JudgeBMMBehind refuses only
+    // on an announced block, a starting height or the header box). A tip that has stood still for the budget gets a
+    // bid: a withheld header or reconnecting peers can't hold BMM off it.
+    if (nNow - bmmTipBox.nStart >= BMM_PEER_STALL_SECONDS) {
+        LogPrintf("%s: our tip %d has stood still for %ds (%s; peers claim %d, better header %d); not refusing\n",
+                  strMethod, nTipHeight, nNow - bmmTipBox.nStart,
+                  behind == BMMBehind::IBD ? "initial block download" :
+                  behind == BMMBehind::PEER ? "a peer has or claims more" : "a better header is not connected",
+                  std::max(evidence.nBestKnownHeight, evidence.nStartingHeight), nBestHeaderHeight);
+        return BMMBehind::NO;
+    }
+    return behind;
+}
+
+/** Refuse while this node is behind (BMMBehindVerdict): -10 in initial block
+ *  download, -40 while a peer has or claims a better chain, -40 for a better
+ *  header no peer vouches for (time-boxed from when it stands alone, so a header
+ *  that never connects cannot stop bidding). Peer claims and a lone header refuse
+ *  only until our tip has stood still BMM_PEER_STALL_SECONDS, together; IBD with
+ *  no peers refuses until the node syncs. */
 static void BMMRefuseWhileBehind(const std::string& strMethod)
 {
     AssertLockNotHeld(cs_main);
@@ -695,52 +753,16 @@ static void BMMRefuseWhileBehind(const std::string& strMethod)
         }
     }
 
-    // The header's time box starts when no peer vouches for it any more.
-    const bool fPeerEvidence = evidence.nBestKnownHeight >= 0 || evidence.nRecentStartingHeight >= 0
-        || (fIBD && evidence.nStartingHeight >= 0);
-    bool fHeaderBoxOpen = false;
-    if (hashBetterHeader.IsNull() || fPeerEvidence)
-        bmmTimeBoxHeader = std::make_pair(uint256(), (int64_t)0);
-    else
-        fHeaderBoxOpen = BMMWithinTimeBox(bmmTimeBoxHeader, hashBetterHeader);
-
     const int nAhead = std::max(std::max(evidence.nBestKnownHeight, evidence.nStartingHeight), nBestHeaderHeight);
-    // A lone regtest node (the integration gates, a local bench) starts a chain
-    // on its own: with no peer and no better header it is not behind, as
-    // Bitcoin Core's getblocktemplate allows on regtest.
-    // By network, not MineBlocksOnDemand (main and easynet inherit it from CBetaParams). On a public network a node
-    // with no peers waits for one: a seed starts the chain peered with a second node (net_tests
-    // bmm_behind_judgement), and an isolated node never bids BMM on a tip it can't check.
-    if (Params().NetworkIDString() == CBaseChainParams::REGTEST && evidence.nPeers == 0 && hashBetterHeader.IsNull())
-        return;
-    const BMMBehind behind = JudgeBMMBehind(fIBD, evidence, fHeaderBoxOpen);
-    if (behind != BMMBehind::PEER)
-        bmmTimeBoxPeer = BMMPeerBox();
-    switch (behind) {
+    switch (BMMBehindVerdict(strMethod, fIBD, evidence, hashTip, hashBetterHeader, nTipHeight, nBestHeaderHeight)) {
     case BMMBehind::NO:
         return;
     case BMMBehind::IBD:
         throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, strprintf("%s: in initial block download "
             "(side tip %d, best seen %d, %d peers); try again when synced", strMethod, nTipHeight, nAhead, evidence.nPeers));
-    case BMMBehind::PEER: {
-        const int64_t nNow = GetTime();
-        const int nClaimed = std::max(evidence.nBestKnownHeight, evidence.nRecentStartingHeight);
-        // Keyed on our tip only: the claimed height comes from version
-        // messages, which a reconnecting peer can raise at will to keep
-        // restarting the box. A stale signal cannot
-        // pre-open it: the box is reset whenever the verdict is not PEER.
-        if (bmmTimeBoxPeer.hashTip != hashTip) {
-            bmmTimeBoxPeer.hashTip = hashTip;
-            bmmTimeBoxPeer.nStart = nNow;
-        }
-        if (nNow - bmmTimeBoxPeer.nStart >= BMM_PEER_STALL_SECONDS) {
-            LogPrintf("%s: peers have claimed height %d for %ds and our tip %d has not moved; not refusing\n",
-                      strMethod, nClaimed, nNow - bmmTimeBoxPeer.nStart, nTipHeight);
-            return;
-        }
+    case BMMBehind::PEER:
         throw JSONRPCError(RPC_BMM_RETRY, strprintf("%s: a peer has a better side chain (side tip %d, peer at %d); "
             "try again when synced", strMethod, nTipHeight, std::max(evidence.nBestKnownHeight, evidence.nRecentStartingHeight)));
-    }
     case BMMBehind::HEADER:
         throw JSONRPCError(RPC_BMM_RETRY, strprintf("%s: a better side-chain header is known but not connected yet "
             "(side tip %d, header %d); try again", strMethod, nTipHeight, nBestHeaderHeight));
@@ -810,8 +832,10 @@ UniValue get_block_template(const JSONRPCRequest& request)
             "\nA BMM block template for an outside BMM engine (BitWindow). The block builds on the side tip\n"
             "and commits to the current eCash tip T. Every call for the same (T, side tip) returns the same\n"
             "block; mempool and coinbase-tag changes apply from the next round. Needs the enforcer transport.\n"
-            "Retryable refusals use code -40. Never answers while this node is behind: -10 in initial block\n"
+            "Retryable refusals use code -40. Refuses while this node is behind: -10 in initial block\n"
             "download, -40 while a peer has or claims a better side chain or a better header is not connected.\n"
+            "What peers claim and an unconnected header refuse for at most 300 s per side tip, together: a side tip\n"
+            "that has stood still that long gets a template. Initial block download with no peers refuses until synced.\n"
             "Sequence for an engine: 1. get_block_template (on each new L1 tip T). 2. Bid for critical_hash on L1\n"
             "(an M8 BMM request for T's child block). 3. After each new L1 block, get_bmm_inclusions critical_hash.\n"
             "4. When it lists an L1 block, connect_block block \"that hash\". Run the node with -bmmbidder=engine so\n"
@@ -1642,20 +1666,22 @@ UniValue listdepositrefunds(const JSONRPCRequest& request)
         throw std::runtime_error(
             "listdepositrefunds\n"
             "\nRead only. A deposit to FreeBank that names no valid FreeBank address isn't credited on FreeBank.\n"
-            "FreeBank's rules send its value back on eCash, less a fixed fee, through the normal withdrawal process,\n"
-            "which takes at least about six weeks of eCash miners' votes. It goes to the eCash address the deposit\n"
-            "named or, if it named none, to the deposit transaction's single other output. If the deposit was sent from\n"
-            "an exchange or another service, that output may be the service's or someone else's, not yours. If neither\n"
-            "applies, or too little is left after the fee, it stays locked in FreeBank's treasury for good. This is a\n"
-            "rule of the software: FreeBank's developers can't send, stop or speed up a refund. This lists the rows the\n"
-            "rule has made, oldest first.\n"
+            "FreeBank's rules send its value back on eCash, less a fee, through the normal withdrawal process, which\n"
+            "takes at least about six weeks of eCash miners' votes. The fee is set by the rules when the refund is\n"
+            "queued: 0.0001 ECX while fewer than 5 refunds are waiting, doubling for every 5 more, to at most 0.0256 ECX.\n"
+            "It goes to eCash miners. The refund goes to the eCash address the deposit named or, if it named none, to\n"
+            "the deposit transaction's single other output. If the deposit was sent from an exchange or another\n"
+            "service, that output may be the service's or someone else's, not yours. If neither applies, or the deposit\n"
+            "is too small to pay the fee and leave a payable amount, it stays locked in FreeBank's treasury for good.\n"
+            "This is a rule of the software: FreeBank's developers can't send, stop or speed up a refund. This lists\n"
+            "the rows the rule has made, oldest first.\n"
             "\nResult:\n"
             "[\n"
             "  {\n"
             "    \"id\": \"hex\",            (string) the withdrawal row's id\n"
             "    \"destination\": \"str\",   (string) the eCash destination it pays\n"
             "    \"amount\": n,              (numeric) the deposit's value\n"
-            "    \"mainchain_fee\": n,       (numeric) the fixed fee, to the eCash miners\n"
+            "    \"mainchain_fee\": n,       (numeric) the fee set when the refund was queued, to the eCash miners\n"
             "    \"status\": \"str\",        (string) the row's withdrawal status\n"
             "    \"order\": \"str\"          (string) FreeBank height and place of the deposit record (the queue order)\n"
             "  }, ...\n"
@@ -1728,12 +1754,11 @@ UniValue getpegstatus(const JSONRPCRequest& request)
         }
     }
     result.pushKV("pending", pending);
-    CAmount nShortfall = 0;
-    int64_t nEvents = 0;
-    if (psidechaintree)
-        psidechaintree->GetShortfallTotal(nShortfall, nEvents);
-    result.pushKV("shortfall_sats", nShortfall);
-    result.pushKV("shortfall_events", nEvents);
+    // An unreadable total is recorded as damage: the RPC scope returns the database error instead of this result
+    const std::pair<CAmount, int64_t> total = psidechaintree ? psidechaintree->GetShortfallTotal().ValueOr(
+        std::make_pair((CAmount)0, (int64_t)0)) : std::make_pair((CAmount)0, (int64_t)0);
+    result.pushKV("shortfall_sats", total.first);
+    result.pushKV("shortfall_events", total.second);
     return result;
 }
 
@@ -2073,6 +2098,34 @@ UniValue getbill(const JSONRPCRequest& request)
 }
 
 
+/** A house status as the RPCs name it (gethouse "status", gethousevault "removed_status"). */
+static std::string HouseStatusName(char s)
+{
+    if (s == HOUSE_STATUS_OPEN) return "open";
+    if (s == HOUSE_STATUS_STRESSED) return "stressed";
+    if (s == HOUSE_STATUS_DEFERRED) return "deferred";
+    if (s == HOUSE_STATUS_INSOLVENT) return "insolvent";
+    if (s == HOUSE_STATUS_WOUNDDOWN) return "wounddown";
+    return "unknown";
+}
+
+std::string HouseEscrowListWarning(const CHouse& house)
+{
+    std::string strOut;
+    for (const uint8_t nList : {HOUSE_ESCROW_LIST_RESERVE, HOUSE_ESCROW_LIST_CHANGE}) {
+        const uint64_t nCount = house.EscrowListCount(nList);
+        if (nCount <= HOUSE_ESCROW_LIST_WARN)
+            continue;
+        const bool fReserve = nList == HOUSE_ESCROW_LIST_RESERVE;
+        const char* pszList = fReserve ? "reserve" : "change";
+        strOut += strprintf("%shouse %u's %s list holds %u of %u: merge it now (mergehouseescrow %u %s), or %s may be "
+                            "refused.", strOut.empty() ? "" : " ", house.nHouseID, pszList, nCount,
+                            HOUSE_ESCROW_LIST_MAX, house.nHouseID, pszList,
+                            fReserve ? "a DEFER" : "a REDEEM or a DISCHARGE");
+    }
+    return strOut;
+}
+
 static UniValue HouseToJSON(const CHouse& house)
 {
     UniValue obj(UniValue::VOBJ);
@@ -2096,6 +2149,10 @@ static UniValue HouseToJSON(const CHouse& house)
     obj.pushKV("tokenclaimed", house.nTokenClaimed);
     obj.pushKV("tokenclaims", (int64_t)house.nTokenClaims);
     obj.pushKV("tokencollected", (int64_t)house.nTokenCollected);
+    // A failed house's two-step note and deposit claims (D-2026-12-24-4): registered, and paid by a COLLECT. CLOSE
+    // waits until both pairs are equal.
+    obj.pushKV("failed_claims_registered", (uint64_t)house.nFailedClaimRegs);
+    obj.pushKV("failed_claims_paid", (uint64_t)house.nFailedClaimPaid);
     // Term-deposit accounting: the D in the shared capital cap (notes plus
     // deposits), and the weighted-average REMAINING term (blocks) of the deposit
     // book - the market's view of the maturity profile. matchfundingok is the
@@ -2138,8 +2195,11 @@ static UniValue HouseToJSON(const CHouse& house)
         const int nNext = chainActive.Height() + 1;
         const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nNext);
         CHouseCapital cap;
-        const bool fCap = HouseCapitalForChecks(house, nNext, HouseAttestedTillSats(house, nNext), cap);
-        const uint64_t nPending = HousePendingSwapUnitsForChecks(house.nHouseID);
+        bool fCap = HouseCapitalForChecks(house, nNext, HouseAttestedTillSats(house, nNext), cap);
+        const HouseTillTokens vAttTokens = HouseAttestedTillTokens(house, nNext);   // D-2026-12-23-3: S + min(K, S)
+        if (fCap && !vAttTokens.empty())
+            fCap = HouseTillMgForChecks(house, nNext, HouseAttestedTillSats(house, nNext), cap.nTillMg, &vAttTokens);
+        const uint64_t nPending = HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID);
         const uint64_t nCapitalCap = fCap && cap.nCapacityMg > nPending ? cap.nCapacityMg - nPending : 0;
         const uint64_t nCapitalNotes = nCapitalCap > house.nDepositUnits ? nCapitalCap - house.nDepositUnits : 0;
         const uint64_t nTillGross = fCap ? (uint64_t)((unsigned __int128)cap.nTillMg * 10000 / gp.nTillMinBps) : 0;
@@ -2155,21 +2215,13 @@ static UniValue HouseToJSON(const CHouse& house)
     obj.pushKV("tillratiobps", (uint64_t)GoldTillRatioBps(house, chainActive.Height() + 1));
     obj.pushKV("brassagebps", (uint64_t)GoldBrassageBps(house, chainActive.Height() + 1));
 
-    static const auto StatusName = [](char s) -> std::string {
-        if (s == HOUSE_STATUS_OPEN) return "open";
-        if (s == HOUSE_STATUS_STRESSED) return "stressed";
-        if (s == HOUSE_STATUS_DEFERRED) return "deferred";
-        if (s == HOUSE_STATUS_INSOLVENT) return "insolvent";
-        if (s == HOUSE_STATUS_WOUNDDOWN) return "wounddown";
-        return "unknown";
-    };
-    obj.pushKV("status", StatusName(house.status));
+    obj.pushKV("status", HouseStatusName(house.status));
     // The consensus-operative status at the current tip: stressed /
     // insolvent are usually DERIVED (missed cadence, window expiry), not
     // stored - display must not go stale between transitions and txs.
     {
         const int nTipHeight = chainActive.Height();
-        obj.pushKV("effective_status", StatusName(HouseEffectiveStatus(house, nTipHeight)));
+        obj.pushKV("effective_status", HouseStatusName(HouseEffectiveStatus(house, nTipHeight)));
         // The merged three-origin derivation (HouseStressOrigin), never a
         // hand-rolled copy here that could miss an origin.
         const uint32_t nStress = HouseStressOrigin(house, nTipHeight);
@@ -2191,7 +2243,8 @@ static UniValue HouseToJSON(const CHouse& house)
             house.nNoCureHeight == 0) {
             const uint64_t nWindow = HouseCureWindow(house, nStress);
             obj.pushKV("cure_window", nWindow);
-            obj.pushKV("cure_insolvent_height", (uint64_t)ClockDeadlineHeight(nStress, nWindow, nTipHeight + 1));
+            obj.pushKV("cure_insolvent_height", (uint64_t)ClockDeadlineHeight(nStress, nWindow, nTipHeight + 1)
+                    .ValueOr(DEADLINE_IF_UNKNOWN));
         }
         if (house.nCureLeft != 0)
             obj.pushKV("cure_left", (uint64_t)house.nCureLeft);
@@ -2203,11 +2256,20 @@ static UniValue HouseToJSON(const CHouse& house)
         if (house.nEpisodeEndHeight != 0) {
             obj.pushKV("episode_end_height", (uint64_t)house.nEpisodeEndHeight);
             obj.pushKV("next_cure_height", (uint64_t)ClockDeadlineHeight(house.nEpisodeEndHeight,
-                                                                         HOUSE_CURE_SPACING_BLOCKS, nTipHeight + 1));
+                                                                         HOUSE_CURE_SPACING_BLOCKS, nTipHeight + 1)
+                                                                                 .ValueOr(DEADLINE_IF_UNKNOWN));
         }
         obj.pushKV("attest_deadline", (uint64_t)nDeadline);
         obj.pushKV("lastattestheight", (uint64_t)house.nLastAttestHeight);
         obj.pushKV("lastattestreserves", ValueFromAmount(house.amountLastAttestReserves));
+        UniValue attestTokens(UniValue::VARR);   // D-2026-12-23-3: the gold and USD tokens the last ATTEST proved
+        for (const auto& t : house.vAttestTokens) {
+            UniValue e(UniValue::VOBJ);
+            e.pushKV("tokenid", t.first.GetHex());
+            e.pushKV("units", t.second);
+            attestTokens.push_back(e);
+        }
+        obj.pushKV("lastattesttokens", attestTokens);
         // Settlement: the per-house cadence stamp + the derived
         // par-eligibility the clearing board keys its "par lamp" on.
         obj.pushKV("lastsettleheight", (uint64_t)house.nLastSettleHeight);
@@ -2223,6 +2285,9 @@ static UniValue HouseToJSON(const CHouse& house)
         }
         obj.pushKV("escrowchangeoutputs", house.EscrowListCount(HOUSE_ESCROW_LIST_CHANGE));
         obj.pushKV("reservelockoutputs", house.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE));
+        const std::string strListWarning = HouseEscrowListWarning(house);
+        if (!strListWarning.empty())
+            obj.pushKV("escrow_list_warning", strListWarning);
         // Option-clause state. The suspension counters are published: no rule
         // limits how often a house suspends (nSuspensionCap bounds how long it
         // stays suspended: per suspension, or summed over the suspensions of one
@@ -2249,9 +2314,11 @@ static UniValue HouseToJSON(const CHouse& house)
                 obj.pushKV("collection_done", HouseCollectionDone(house, nTipHeight + 1));
                 // Payouts wait for an empty loan book, at most to the backstop (D-2026-11-27-1).
                 const Consensus::Params& cp = Params().GetConsensus();
-                obj.pushKV("collection_window_ends", (uint64_t)ClockDeadlineHeight(nE, cp.nCollectWindow, nTipHeight + 1));
+                obj.pushKV("collection_window_ends", (uint64_t)ClockDeadlineHeight(nE, cp.nCollectWindow, nTipHeight + 1)
+                        .ValueOr(DEADLINE_IF_UNKNOWN));
                 obj.pushKV("collection_backstop", (uint64_t)ClockDeadlineHeight(nE, (uint64_t)cp.nCollectWindow +
-                                                                                 cp.nCollectBackstop, nTipHeight + 1));
+                                                                                 cp.nCollectBackstop, nTipHeight + 1)
+                                                                                         .ValueOr(DEADLINE_IF_UNKNOWN));
                 obj.pushKV("claim_window_closes", (uint64_t)HouseClaimWindowCloses(house, nTipHeight + 1));
             }
             obj.pushKV("closed", HouseClosed(house));
@@ -2266,6 +2333,10 @@ static UniValue HouseToJSON(const CHouse& house)
         obj.pushKV("defer_ended_height", (uint64_t)house.nDeferEndedHeight);
         obj.pushKV("defer_suspended_blocks", (uint64_t)house.DeferSuspendedBlocks(nTipHeight));
     }
+    // Draft 4 B (D-2026-12-23-3): the public counts of gold-choice and USD-choice demands the house discharged without
+    // paying the whole amount in the holder's named tokens.
+    obj.pushKV("gold_choice_paid_short", (uint64_t)house.nGoldChoicePaidShort);
+    obj.pushKV("usd_choice_paid_short", (uint64_t)house.nUsdChoicePaidShort);
     obj.pushKV("registeredheight", (uint64_t)house.nRegisteredHeight);
     obj.pushKV("txidregister", house.txidRegister.ToString());
 
@@ -2281,6 +2352,21 @@ static UniValue HouseToJSON(const CHouse& house)
         if (p.status == HOUSE_PARTNER_TAIL)
             po.pushKV("tailunlockheight", (uint64_t)p.nTailUnlockHeight);
         po.pushKV("pledgeoutputs", (uint64_t)p.vOutPledge.size());
+        if (!p.outMerged.IsNull()) {   // a pledge MERGE's coin and the heights its money came in at
+            UniValue m(UniValue::VOBJ);
+            m.pushKV("txid", p.outMerged.hash.ToString());
+            m.pushKV("vout", (uint64_t)p.outMerged.n);
+            m.pushKV("founding", ValueFromAmount(p.amountMergedFounding));
+            UniValue parts(UniValue::VARR);
+            for (const CPledgePart& part : p.vMergedPart) {
+                UniValue a(UniValue::VOBJ);
+                a.pushKV("height", (uint64_t)part.nHeight);
+                a.pushKV("amount", ValueFromAmount(part.amount));
+                parts.push_back(a);
+            }
+            m.pushKV("parts", parts);
+            po.pushKV("mergedpledge", m);
+        }
         partners.push_back(po);
     }
     obj.pushKV("partners", partners);
@@ -2308,6 +2394,134 @@ UniValue listhouses(const JSONRPCRequest& request)
     return ret;
 }
 
+UniValue SwapRecordToJSON(const uint256& hashLock, const CSwapRecord& r, const UniValue& activeNow)
+{
+    UniValue o(UniValue::VOBJ);
+    o.pushKV("hash_lock", HexStr(hashLock.begin(), hashLock.end()));
+    o.pushKV("houseid", (uint64_t)r.nHouseID);
+    o.pushKV("units_mg", r.nUnits);
+    o.pushKV("chain_id", r.nChainID);
+    o.pushKV("contract", "0x" + HexStr(r.vchContract));
+    o.pushKV("eth_address", "0x" + HexStr(r.vchEthAddress));
+    o.pushKV("bid_at_demand", r.nBid0);
+    o.pushKV("demand_height", (uint64_t)r.nDemandHeight);
+    o.pushKV("deadline_active", r.nDeadlineActive);
+    o.pushKV("active_now", activeNow);
+    o.pushKV("status", r.nStatus == SWAP_DONE ? "done" : r.nStatus == SWAP_PAID ? "paid" :
+                       r.nStatus == SWAP_PROTESTED ? "protested" : r.nStatus == SWAP_CLAIMED ? "claimed" : "pending");
+    o.pushKV("shortfall_mg", r.nShortfallMg);
+    o.pushKV("settle_time", r.nSettleTime);
+    o.pushKV("bid_at_deadline", r.nBidT ? UniValue(r.nBidT) : NullUniValue);
+    return o;
+}
+
+/** One house's swap records (UNITS_SWAP, keyed by the hash lock and kept for good) from the units DB at the tip,
+ *  oldest demand first. Swaps aren't indexed by house, so this reads every swap record. */
+static std::vector<std::pair<uint256, CSwapRecord>> HouseSwapRecords(uint32_t nHouseID)
+{
+    AssertLockHeld(cs_main);
+    std::vector<std::pair<uint256, CSwapRecord>> vOut;
+    CUnitsView units(punitsdb.get());
+    const UnitsKey prefix(UNITS_SWAP);
+    for (const std::pair<UnitsKey, UnitsValue>& kv : units.Scan(prefix, prefix, std::numeric_limits<size_t>::max())) {
+        CSwapRecord r;
+        UnitsTypeHook<CSwapRecord>(kv.first);
+        try {
+            CDataStream ss(kv.second, SER_DISK, CLIENT_VERSION);
+            ss >> r;
+        } catch (const std::exception&) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "unreadable swap record");
+        }
+        if (r.nHouseID != nHouseID)
+            continue;
+        if (kv.first.v.size() != 1 + 32)
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "malformed swap key");
+        uint256 hashLock;
+        std::copy(kv.first.v.begin() + 1, kv.first.v.end(), hashLock.begin());   // SwapKey: the prefix, then H's bytes
+        vOut.emplace_back(hashLock, r);
+    }
+    std::sort(vOut.begin(), vOut.end(), [](const std::pair<uint256, CSwapRecord>& a, const std::pair<uint256, CSwapRecord>& b) {
+        return a.second.nDemandHeight != b.second.nDemandHeight ? a.second.nDemandHeight < b.second.nDemandHeight
+                                                                : a.first < b.first;
+    });
+    return vOut;
+}
+
+/** The SWAP op that opened hashLock's record, found in the active chain's block at its demand height (the record keeps
+ *  no txid). Null if that block's data isn't on disk (pruned). */
+static uint256 SwapDemandTxid(const uint256& hashLock, uint32_t nDemandHeight)
+{
+    AssertLockHeld(cs_main);
+    if ((int)nDemandHeight > chainActive.Height())
+        return uint256();
+    const CBlockIndex* pindex = chainActive[nDemandHeight];
+    if (!pindex || !(pindex->nStatus & BLOCK_HAVE_DATA))
+        return uint256();
+    CBlock block;
+    if (!ReadBlockFromDisk(block, pindex, Params().GetConsensus()))
+        return uint256();
+    // A block holds at most one swap op per hash lock (CheckBlockCreditSlots), so in the block that opened the record
+    // the only one naming hashLock is the SWAP.
+    for (const CTransactionRef& tx : block.vtx) {
+        uint256 h;
+        if (NoteSwapOpHashLock(*tx, h) && h == hashLock)
+            return tx->GetHash();
+    }
+    return uint256();
+}
+
+static UniValue ActiveNowJSON()
+{
+    CChainClock clock;
+    return ChainClockForChecks(ReadView::SoFar, clock) ? UniValue(clock.nActiveTime) : NullUniValue;
+}
+
+UniValue listswaps(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() < 1 || request.params.size() > 2)
+        throw std::runtime_error(
+            "listswaps houseid ( \"pending\" )\n"
+            "\nThe gold swaps demanded from this house (Gold B), from the swap records the chain keeps for good, oldest\n"
+            "demand first. Each entry is getswap's record plus the SWAP op's txid.\n"
+            "\nArguments:\n"
+            "1. houseid      (numeric, required) the house ID number\n"
+            "2. \"pending\"    (string, optional) only the swaps not yet done, paid or claimed (status pending or protested)\n"
+            "\nResult:\n"
+            "[\n"
+            "  {\n"
+            "    \"hash_lock\" ... \"bid_at_deadline\"   getswap's fields\n"
+            "    \"demand_txid\": \"hex\"|null   (string) the SWAP op, found in the block at demand_height; null if that\n"
+            "                                 block's data isn't on disk (pruned)\n"
+            "  }, ...\n"
+            "]\n"
+            "\nExamples:\n"
+            + HelpExampleCli("listswaps", "1 \"pending\"")
+            + HelpExampleRpc("listswaps", "1, \"pending\"")
+        );
+    const uint32_t nHouseID = request.params[0].get_int();
+    bool fPending = false;
+    if (request.params.size() > 1 && !request.params[1].isNull()) {
+        if (request.params[1].get_str() != "pending")
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "The filter is \"pending\" or nothing");
+        fPending = true;
+    }
+    LOCK(cs_main);
+    CHouse house;
+    if (!phousetree->GetHouse(nHouseID, house))
+        throw JSONRPCError(RPC_MISC_ERROR, "Unknown house!");
+    const UniValue activeNow = ActiveNowJSON();
+    UniValue arr(UniValue::VARR);
+    for (const std::pair<uint256, CSwapRecord>& p : HouseSwapRecords(nHouseID)) {
+        if (fPending && !p.second.Open())
+            continue;
+        UniValue o = SwapRecordToJSON(p.first, p.second, activeNow);
+        const uint256 txid = SwapDemandTxid(p.first, p.second.nDemandHeight);
+        o.pushKV("demand_txid", txid.IsNull() ? NullUniValue : UniValue(txid.GetHex()));
+        arr.push_back(o);
+    }
+    return arr;
+}
+
 UniValue gethouse(const JSONRPCRequest& request)
 {
     if (request.fHelp || request.params.size() != 1)
@@ -2326,6 +2540,26 @@ UniValue gethouse(const JSONRPCRequest& request)
             "                           the house not suspended, or the recovery that ended the suspension it was paid in\n"
             "  \"next_cure_height\"       (numeric) the first height a new protest gets a cure: 180 days from\n"
             "                           episode_end_height (both absent until an episode has ended)\n"
+            "\nThe holder's token choice (from the gold and USD switch):\n"
+            "  \"gold_choice_paid_short\" (numeric) gold-choice demands the house discharged without paying the whole\n"
+            "                           amount in the gold tokens the holder named (in sECX after the first hour, or\n"
+            "                           tokens worth less)\n"
+            "  \"usd_choice_paid_short\"  (numeric) the same for USD-choice demands\n"
+            "\nA partner's merged pledge coin (from the family rules' switch; mergehouseescrow \"pledge\"):\n"
+            "  \"mergedpledge\"           (object) under the partner, only while it has one: \"txid\", \"vout\", \"founding\"\n"
+            "                           (the REGISTER's money in it, never late) and \"parts\" ({\"height\", \"amount\"}: the\n"
+            "                           rest, by the height it came in at, as the late-money split reads it)\n"
+            "\nA failed house's claims (from the family rules' switch):\n"
+            "  \"failed_claims_registered\" (numeric) note and deposit claims registered (paid in two steps)\n"
+            "  \"failed_claims_paid\"   (numeric) of those, the ones a collect has paid. CLOSE waits until these two\n"
+            "                           are equal, and tokencollected equals tokenclaims\n"
+            "\nGold swaps (from the swap records, kept for good; listswaps lists them):\n"
+            "  \"swaps_completed\"        (numeric) swaps the house delivered: s revealed by the deadline (done)\n"
+            "  \"swaps_failed\"           (numeric) swaps it didn't: paid in sECX, or claimed from its escrow\n"
+            "\nThe escrow lists:\n"
+            "  \"escrow_list_warning\"    (string) present when the change or reserve list holds more than 15000\n"
+            "                           coins: from the family rules' switch an add to a list holding 16384 is\n"
+            "                           refused until a merge (mergehouseescrow, anyone's) shortens it\n"
             "\nExamples:\n"
             + HelpExampleCli("gethouse", "1")
             + HelpExampleRpc("gethouse", "1")
@@ -2339,7 +2573,116 @@ UniValue gethouse(const JSONRPCRequest& request)
     if (!phousetree->GetHouse(nHouseID, house))
         throw JSONRPCError(RPC_MISC_ERROR, "Unknown house!");
 
-    return HouseToJSON(house);
+    UniValue o = HouseToJSON(house);
+    uint64_t nCompleted = 0, nFailed = 0;
+    for (const std::pair<uint256, CSwapRecord>& p : HouseSwapRecords(nHouseID)) {
+        if (p.second.nStatus == SWAP_DONE)
+            nCompleted++;
+        else if (p.second.nStatus == SWAP_PAID || p.second.nStatus == SWAP_CLAIMED)
+            nFailed++;
+    }
+    o.pushKV("swaps_completed", nCompleted);
+    o.pushKV("swaps_failed", nFailed);
+    return o;
+}
+
+// D-2026-12-23-3: the house's vault display (the house vault op). Facts the house states; the chain checks only
+// their format.
+UniValue gethousevault(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() < 1 || request.params.size() > 2)
+        throw std::runtime_error(
+            "gethousevault houseid ( include_removed )\n"
+            "\nThe Ethereum addresses this house names, by index (at most 8). Each\n"
+            "signature is the address's own over gethousevaultmessage's EIP-712 typed data for this house, chain\n"
+            "id and address; the chain stores it and checks only its size, so verify it before showing the address\n"
+            "(ecrecover for a key, EIP-1271 for a contract wallet).\n"
+            "With include_removed (default false), the entries the house has removed come too, oldest removal first, so a\n"
+            "removal can't hide an address the house named; every entry then has \"removed\", and a removed one has \"index\" null,\n"
+            "\"removed_height\" (the block whose removal took it out) and \"removed_status\" (the house's status as that block\n"
+            "began, as gethouse names it: \"open\", \"stressed\", \"deferred\").\n"
+            "\nResult: [{\"index\", \"chain_id\", \"address\", \"signature\", \"added_height\"}, ...]\n"
+            "\nExamples:\n"
+            + HelpExampleCli("gethousevault", "1")
+            + HelpExampleCli("gethousevault", "1 true")
+            + HelpExampleRpc("gethousevault", "1")
+        );
+    const uint32_t nHouseID = request.params[0].get_int();
+    const bool fRemoved = request.params.size() > 1 && !request.params[1].isNull() && request.params[1].get_bool();
+    LOCK(cs_main);
+    CHouseVault vault;
+    UniValue arr(UniValue::VARR);
+    const auto fnEntry = [](const CHouseVaultEntry& e, UniValue& o) {
+        o.pushKV("chain_id", e.nChainID);
+        o.pushKV("address", "0x" + HexStr(e.vchAddress));
+        o.pushKV("signature", "0x" + HexStr(e.vchAddressSig));
+        o.pushKV("added_height", (uint64_t)e.nAddedHeight);
+    };
+    if (HouseVaultForChecks(ReadView::SoFar, nHouseID, vault)) {
+        for (size_t i = 0; i < vault.vEntry.size(); i++) {
+            UniValue o(UniValue::VOBJ);
+            o.pushKV("index", (uint64_t)i);
+            fnEntry(vault.vEntry[i], o);
+            if (fRemoved)
+                o.pushKV("removed", false);
+            arr.push_back(o);
+        }
+    }
+    if (fRemoved) {
+        for (const CHouseVaultRemoved& r : HouseVaultRemovedForChecks(ReadView::SoFar, nHouseID)) {
+            UniValue o(UniValue::VOBJ);
+            o.pushKV("index", NullUniValue);
+            fnEntry(r.entry, o);
+            o.pushKV("removed", true);
+            o.pushKV("removed_height", (uint64_t)r.nRemovedHeight);
+            o.pushKV("removed_status", HouseStatusName(r.chStatus));
+            arr.push_back(o);
+        }
+    }
+    return arr;
+}
+
+UniValue gethousevaultmessage(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() != 3)
+        throw std::runtime_error(
+            "gethousevaultmessage houseid chain_id \"address\"\n"
+            "\nWhat an Ethereum address signs to be listed in the house's vault display (addhousevault): the EIP-712\n"
+            "typed data, as the exact JSON eth_signTypedData_v4 takes (D-2026-12-23-3). Domain {name \"FreeBank\", version\n"
+            "\"1\", chainId}; primary type HouseAddress(bytes32 freebankGenesis, bytes32 houseId, address account):\n"
+            "this network's genesis hash and the house's permanent id (gethouse \"househash\"), each as 0x and the hex\n"
+            "they print as, and the address. A key signs it with eth_signTypedData_v4 (switch the wallet to chain_id\n"
+            "first); a contract wallet answers EIP-1271 for its digest, or approves the digest on-chain and lists \"\".\n"
+            "Hex is lower case; the address carries no EIP-55 checksum.\n"
+            "\nArguments:\n"
+            "1. houseid   (numeric, required)\n"
+            "2. chain_id  (numeric, required) the Ethereum chain id, positive\n"
+            "3. address   (string, required) the address to list, 20 bytes of hex, 0x optional, any case\n"
+            "\nResult: the typed data (a JSON object: types, primaryType, domain, message)\n"
+            "\nExamples:\n"
+            + HelpExampleCli("gethousevaultmessage", "1 1 \"0x0000000000000000000000000000000000000001\"")
+            + HelpExampleRpc("gethousevaultmessage", "1, 1, \"0x0000000000000000000000000000000000000001\"")
+        );
+    const uint32_t nHouseID = request.params[0].get_int();
+    const int64_t nChain = request.params[1].get_int64();
+    if (nChain <= 0)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "chain_id must be positive");
+    std::string strAddr = request.params[2].get_str();
+    if (strAddr.size() >= 2 && strAddr[0] == '0' && (strAddr[1] == 'x' || strAddr[1] == 'X'))
+        strAddr = strAddr.substr(2);
+    if (strAddr.size() != 40 || !IsHex(strAddr))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "address must be 20 bytes of hex (an Ethereum address)");
+    const std::vector<unsigned char> vchAddr = ParseHex(strAddr);
+    if (vchAddr == std::vector<unsigned char>(20, 0))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "address is zero");
+    LOCK(cs_main);
+    CHouse house;
+    if (!phousetree->GetHouse(nHouseID, house))
+        throw JSONRPCError(RPC_MISC_ERROR, "Unknown house!");
+    UniValue v;
+    if (!v.read(HouseVaultTypedData(house.houseID, Params().GenesisBlock().GetHash(), (uint64_t)nChain, vchAddr)))
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "typed data failed to parse");
+    return v;
 }
 
 UniValue gettokenclaims(const JSONRPCRequest& request)
@@ -2410,6 +2753,78 @@ UniValue gettokenclaims(const JSONRPCRequest& request)
         c.pushKV("relayer", HexStr(kv.second.vchRelayerScript));
         c.pushKV("height", (int64_t)kv.second.nHeight);
         c.pushKV("collectheight", (int64_t)kv.second.nCollectHeight);
+        list.push_back(c);
+    }
+    obj.pushKV("list", list);
+    return obj;
+}
+
+UniValue getfailedclaims(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() < 1 || request.params.size() > 3)
+        throw std::runtime_error(
+            "getfailedclaims \"id\" ( \"start\" count )\n"
+            "\nA failed house's registered note and deposit claims (the two-step form, D-2026-12-24-4: claimnote and\n"
+            "claimdeposit register, collectclaims pays), in key order from start (\"txid:n\", inclusive; default the\n"
+            "first), at most count (default 100, at most 1000). Each claim's entitlement (sats, before its relayer's share)\n"
+            "is shown once the insolvency snapshot exists.\n"
+            "\nResult:\n"
+            "{ \"insolventsince\": n (E, 0 if not insolvent), \"windowcloses\": n (registrations end), \"registered\": n,\n"
+            "  \"paid\": n, \"snapshot\": true|false,\n"
+            "  \"list\": [ { \"claim\": \"txid:n\", \"kind\": \"note\"|\"deposit\", \"amount\": n (units or principal),\n"
+            "              \"weight\": n (a deposit's clock maturity), \"payout\": \"address\", \"feebps\": n,\n"
+            "              \"relayer\": \"address\", \"height\": n, \"collectheight\": n (0 = unpaid), \"entitlement\": n } ] }\n"
+            + HelpExampleCli("getfailedclaims", "1")
+        );
+    const uint32_t nHouseID = request.params[0].get_int();
+    COutPoint start(uint256(), 0);
+    if (request.params.size() >= 2 && !request.params[1].isNull() && !request.params[1].get_str().empty()) {
+        const std::string s = request.params[1].get_str();
+        int32_t n = -1;
+        if (s.size() < 66 || s[64] != ':' || !IsHex(s.substr(0, 64)) || !ParseInt32(s.substr(65), &n) || n < 0)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "start is a claim's key, \"txid:n\"");
+        start = COutPoint(uint256S(s.substr(0, 64)), (uint32_t)n);
+    }
+    size_t nMax = 100;
+    if (request.params.size() >= 3 && !request.params[2].isNull())
+        nMax = (size_t)std::max(1, std::min(1000, request.params[2].get_int()));
+
+    LOCK(cs_main);
+    CHouse house;
+    if (!phousetree->GetHouse(nHouseID, house))
+        throw JSONRPCError(RPC_MISC_ERROR, "Unknown house!");
+    const int nNext = chainActive.Height() + 1;
+    const uint32_t nE = HouseInsolventSince(house, nNext);
+    const bool fSnapshot = house.status == HOUSE_STATUS_INSOLVENT;
+    auto addr = [](const std::vector<unsigned char>& v) -> std::string {
+        if (v.empty())
+            return "";
+        const CScript script(v.begin(), v.end());
+        CTxDestination dest;
+        return ExtractDestination(script, dest) ? EncodeDestination(dest) : HexStr(v);
+    };
+    UniValue obj(UniValue::VOBJ);
+    obj.pushKV("insolventsince", (int64_t)nE);
+    obj.pushKV("windowcloses", nE ? (int64_t)HouseClaimWindowCloses(house, nNext) : 0);
+    obj.pushKV("registered", (int64_t)house.nFailedClaimRegs);
+    obj.pushKV("paid", (int64_t)house.nFailedClaimPaid);
+    obj.pushKV("snapshot", fSnapshot);
+    UniValue list(UniValue::VARR);
+    for (const auto& kv : phousetree->ListFailedClaims(nHouseID, start, nMax)) {
+        const CFailedClaim& rec = kv.second;
+        UniValue c(UniValue::VOBJ);
+        c.pushKV("claim", strprintf("%s:%u", kv.first.hash.ToString(), kv.first.n));
+        c.pushKV("kind", rec.nKind == FAILED_CLAIM_NOTE ? "note" : rec.nKind == FAILED_CLAIM_DEPOSIT ? "deposit" : "unknown");
+        c.pushKV("amount", rec.nAmount);
+        if (rec.nKind == FAILED_CLAIM_DEPOSIT)
+            c.pushKV("weight", rec.nWeight);
+        c.pushKV("payout", addr(rec.vchPayoutScript));
+        c.pushKV("feebps", (int64_t)rec.nFeeBps);
+        c.pushKV("relayer", addr(rec.vchRelayerScript));
+        c.pushKV("height", (int64_t)rec.nHeight);
+        c.pushKV("collectheight", (int64_t)rec.nCollectHeight);
+        if (fSnapshot)
+            c.pushKV("entitlement", FailedClaimEntitlement(house, rec));
         list.push_back(c);
     }
     obj.pushKV("list", list);
@@ -2685,8 +3100,10 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
             }
             if (coin.fDeposit) {
                 mapSums[coin.nHouseID].nDeposit += coin.nDepositPrincipal;
-                mapSums[coin.nHouseID].nWtMat += (unsigned __int128)coin.nDepositPrincipal *
-                                                 TermClockMaturity(coin.nDepositOriginationHeight, coin.nDepositMaturityHeight);
+                mapSums[coin.nHouseID].nWtMat +=
+                    (unsigned __int128)coin.nDepositPrincipal *
+                    TermClockMaturity(coin.nDepositOriginationHeight, coin.nDepositMaturityHeight)
+                        .ValueOr((uint64_t)(coin.nDepositMaturityHeight - coin.nDepositOriginationHeight));
                 if (NoteDemandIsProtested(coin.nDemandHeight))
                     mapSums[coin.nHouseID].nProtested++;   // one per protested receipt
             }
@@ -2704,7 +3121,7 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
         if (bill.nOwnerHouseID != 0)
             mapBookFace[bill.nOwnerHouseID] += (uint64_t)bill.amount;
     const int nNext = chainActive.Height() + 1;
-    const int64_t nClockNext = ClockAtHeight(nNext);
+    const int64_t nClockNext = ClockAtHeight(nNext).ValueOr(CLOCK_IF_UNKNOWN);
     const int64_t nLapseClock = (int64_t)Params().GetConsensus().GramAt(nNext).nShortfallLapseSecs / 600;
     std::map<uint32_t, uint64_t> mapPendingRec, mapShortRec, mapProtestedSwaps;
     CUnitsView unitsAudit(punitsdb.get());
@@ -2712,6 +3129,7 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
         const UnitsKey prefix(UNITS_SWAP);
         for (const std::pair<UnitsKey, UnitsValue>& kv : unitsAudit.Scan(prefix, prefix, std::numeric_limits<size_t>::max())) {
             CSwapRecord r;
+            UnitsTypeHook<CSwapRecord>(kv.first);
             try {
                 CDataStream ss(kv.second, SER_DISK, CLIENT_VERSION);
                 ss >> r;
@@ -2795,7 +3213,10 @@ UniValue getcreditaudit(const JSONRPCRequest& request)
             const uint64_t nOwedOut64 = (uint64_t)std::min<unsigned __int128>(nOwedOut, (unsigned __int128)UINT64_MAX);
             CHouseCapital capC, capT;
             const bool fC = HouseCapitalForChecks(house, nTipH, 0, capC);
-            const bool fT = HouseCapitalForChecks(house, nTipH, HouseAttestedTillSats(house, nTipH), capT);
+            bool fT = HouseCapitalForChecks(house, nTipH, HouseAttestedTillSats(house, nTipH), capT);
+            const HouseTillTokens vAttTokens = HouseAttestedTillTokens(house, nTipH);   // D-2026-12-23-3
+            if (fT && !vAttTokens.empty())
+                fT = HouseTillMgForChecks(house, nTipH, HouseAttestedTillSats(house, nTipH), capT.nTillMg, &vAttTokens);
             const Consensus::GramParams& gpA = Params().GetConsensus().GramAt(nTipH);
             h.pushKV("caps_height", nTipH);
             h.pushKV("capital_capacity_mg", fC ? UniValue(capC.nCapacityMg) : NullUniValue);
@@ -2872,7 +3293,11 @@ static const CRPCCommand commands[] =
 
     { "houses",             "listhouses",                   &listhouses,                    {}},
     { "houses",             "gethouse",                     &gethouse,                      {"id"}},
+    { "houses",             "gethousevault",                &gethousevault,                 {"houseid", "include_removed"}},
+    { "houses",             "listswaps",                    &listswaps,                     {"houseid", "filter"}},
+    { "houses",             "gethousevaultmessage",         &gethousevaultmessage,          {"houseid", "chain_id", "address"}},
     { "houses",             "gettokenclaims",               &gettokenclaims,                {"id", "start", "count"}},
+    { "houses",             "getfailedclaims",              &getfailedclaims,               {"id", "start", "count"}},
     { "houses",             "listhousemembers",             &listhousemembers,              {"id", "start", "count"}},
 
     { "pools",              "listpools",                    &listpools,                     {}},

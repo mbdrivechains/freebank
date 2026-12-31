@@ -20,6 +20,7 @@
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <validation.h>
+#include <miner.h>
 #include <policy/policy.h>
 #include <policy/fees.h>
 #include <reverse_iterator.h>
@@ -735,6 +736,7 @@ void CTxMemPool::_clear()
     mapMemberOpTxs.clear();
     mapRateOpTxs.clear();
     mapPoolOpTxs.clear();
+    setCharterVaultDoneTxs.clear();
     mapTxOutCoins.clear();
     mapTxStampedOuts.clear();
     nSlotIndexUsage = 0;
@@ -893,6 +895,31 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
 
     assert(totalTxSize == checkTotal);
     assert(innerUsage == cachedInnerUsage);
+    // The rate walks read their index, not mapTx: an op their tests pass and the index lacks would never be evicted
+    // stale nor placed last in a template
+    assert(UnindexedRateWalkOps().empty());
+}
+
+std::vector<uint256> CTxMemPool::UnindexedRateWalkOps() const
+{
+    LOCK(cs);
+    std::vector<uint256> vOut;
+    for (const CTxMemPoolEntry& e : mapTx) {
+        const CTransaction& tx = e.GetTx();
+        if (!IsRateWalkOp(tx) && !IsLastPassOp(tx) && !IsHouseRatePostTx(tx) && !HouseRateOpStaleCountable(tx))
+            continue;
+        const uint256& hash = tx.GetHash();
+        const auto itSlots = mapTxSlots.find(hash);
+        if (itSlots != mapTxSlots.end() && itSlots->second.nRate) {
+            const auto itRate = mapRateOpTxs.find(itSlots->second.nRate);
+            if (itRate != mapRateOpTxs.end() && itRate->second.count(hash))
+                continue;
+        }
+        if (!setCharterVaultDoneTxs.count(hash))
+            vOut.push_back(hash);
+    }
+    std::sort(vOut.begin(), vOut.end());
+    return vOut;
 }
 
 bool CTxMemPool::CompareDepthAndScore(const uint256& hasha, const uint256& hashb)
@@ -1107,6 +1134,7 @@ struct PooledTagCaches {
     HouseTagCache house;
     NoteTagCache note;
     DepositTagCache deposit;
+    PoolTagCache pool;
 };
 
 static Coin PooledOutputCoin(const CTransaction& tx, uint32_t n, PooledTagCaches& caches);
@@ -1175,7 +1203,7 @@ static Coin PooledOutputCoin(const CTransaction& tx, uint32_t n, PooledTagCaches
     // second pool op off it is separately blocked by the one-op-per-pool
     // ATMP guard, so real tags cannot enable a premature chain.
     if (tx.nVersion == TRANSACTION_POOL_VERSION)
-        ApplyPoolCoinTags(tx, n, coin);
+        ApplyPoolCoinTags(tx, n, coin, &caches.pool);
     // Issued-token units: an unconfirmed coin carries its annex's units, so a child can
     // spend it with its units counted.
     ApplyIssuedCoinTags(tx, n, coin);
@@ -1191,6 +1219,13 @@ static Coin PooledOutputCoin(const CTransaction& tx, uint32_t n, PooledTagCaches
 // ---- The slot index and the coins tagged at admission (no admission step scans the pool) ----------------------------
 
 static size_t SlotSetUsage(const std::set<uint256>& set) { return memusage::DynamicUsage(set); }
+
+bool IsRateWalkOp(const CTransaction& tx)
+{
+    if (tx.nVersion == TRANSACTION_HOUSE_VERSION)
+        return IsHouseRateOp(tx.nHouseOp) || tx.nHouseOp == HOUSE_OP_CHARTER || tx.nHouseOp == HOUSE_OP_VAULT;
+    return tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_SWAP_DONE;
+}
 
 void CTxMemPool::AddSlotIndex(const CTransaction& tx)
 {
@@ -1221,6 +1256,12 @@ void CTxMemPool::AddSlotIndex(const CTransaction& tx)
     fnAdd(mapMemberOpTxs, slots.nMember);
     fnAdd(mapRateOpTxs, slots.nRate);
     fnAdd(mapPoolOpTxs, slots.nPool);
+    // The rate walks' index (RateAndStampedOps): the rate-walk ops mapRateOpTxs doesn't hold by house go beside it
+    if (IsRateWalkOp(tx) && slots.nRate == 0) {
+        nSlotIndexUsage -= std::min(nSlotIndexUsage, SlotSetUsage(setCharterVaultDoneTxs));
+        setCharterVaultDoneTxs.insert(hash);
+        nSlotIndexUsage += SlotSetUsage(setCharterVaultDoneTxs);
+    }
     if (!slots.vHouse.empty() || slots.nReader || slots.nMember || slots.nRate || slots.nPool) {
         nSlotIndexUsage += memusage::DynamicUsage(slots.vHouse);
         mapTxSlots[hash] = std::move(slots);
@@ -1270,6 +1311,11 @@ void CTxMemPool::RemoveSlotIndex(const uint256& hash)
         nSlotIndexUsage -= std::min(nSlotIndexUsage, memusage::DynamicUsage(slots.vHouse));
         mapTxSlots.erase(it);
     }
+    if (setCharterVaultDoneTxs.count(hash)) {
+        nSlotIndexUsage -= std::min(nSlotIndexUsage, SlotSetUsage(setCharterVaultDoneTxs));
+        setCharterVaultDoneTxs.erase(hash);
+        nSlotIndexUsage += SlotSetUsage(setCharterVaultDoneTxs);
+    }
     const auto itCoins = mapTxOutCoins.find(hash);
     if (itCoins != mapTxOutCoins.end()) {
         size_t nUsage = memusage::DynamicUsage(itCoins->second);
@@ -1307,6 +1353,22 @@ static std::vector<uint256> SlotTxsOf(const std::map<uint32_t, std::set<uint256>
 std::vector<uint256> CTxMemPool::MemberOpTxs(uint32_t nHouse) const { LOCK(cs); return SlotTxsOf(mapMemberOpTxs, nHouse); }
 std::vector<uint256> CTxMemPool::RateOpTxs(uint32_t nHouse) const { LOCK(cs); return SlotTxsOf(mapRateOpTxs, nHouse); }
 std::vector<uint256> CTxMemPool::PoolOpTxs(uint32_t nPool) const { LOCK(cs); return SlotTxsOf(mapPoolOpTxs, nPool); }
+
+std::vector<CTxMemPool::txiter> CTxMemPool::RateAndStampedOps() const
+{
+    LOCK(cs);
+    std::set<uint256> setTx(setCharterVaultDoneTxs);
+    for (const auto& house : mapRateOpTxs)
+        setTx.insert(house.second.begin(), house.second.end());
+    std::vector<txiter> vOut;
+    vOut.reserve(setTx.size());
+    for (const uint256& hash : setTx) {
+        const txiter it = mapTx.find(hash);
+        if (it != mapTx.end())
+            vOut.push_back(it);
+    }
+    return vOut;
+}
 
 bool CTxMemPool::IsPooledStampedOutput(const COutPoint& out) const
 {
@@ -1348,6 +1410,20 @@ size_t CTxMemPool::DynamicMemoryUsage() const {
     LOCK(cs);
     // Estimate the overhead of mapTx to be 12 pointers + an allocation, as no exact formula for boost::multi_index_contained is implemented.
     return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 12 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(mapLinks) + memusage::DynamicUsage(vTxHashes) + memusage::DynamicUsage(mapSwapTxLock) + memusage::DynamicUsage(mapSwapLockCount) + memusage::DynamicUsage(mapTxWithdrawalIDs) + memusage::DynamicUsage(mapTxIdentityKeys) + memusage::DynamicUsage(mapIdentityKeyTxs) + nIndexVecUsage + memusage::DynamicUsage(mapTxFreezeTargets) + memusage::DynamicUsage(mapFreezeTargetCount) + memusage::DynamicUsage(mapTxMintUnits) + memusage::DynamicUsage(mapPendingMintUnits) + memusage::DynamicUsage(mapTxSlots) + memusage::DynamicUsage(mapHouseSlotTxs) + memusage::DynamicUsage(mapHouseReaderTxs) + memusage::DynamicUsage(mapMemberOpTxs) + memusage::DynamicUsage(mapRateOpTxs) + memusage::DynamicUsage(mapPoolOpTxs) + memusage::DynamicUsage(mapTxOutCoins) + memusage::DynamicUsage(mapTxStampedOuts) + nSlotIndexUsage + memusage::MallocUsage(sizeof(std::pair<const uint256, uint256>) + 4 * sizeof(void*)) * mapWithdrawalTx.size() + cachedInnerUsage;
+}
+
+size_t CTxMemPool::EntriesUsage(const setEntries& entries) const
+{
+    AssertLockHeld(cs);
+    size_t nUsage = 0;
+    for (const txiter& it : entries) {
+        const auto itLinks = mapLinks.find(it);
+        nUsage += memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 12 * sizeof(void*)) + it->DynamicMemoryUsage() +
+                  memusage::IncrementalDynamicUsage(mapLinks) + it->GetTx().vin.size() * memusage::IncrementalDynamicUsage(mapNextTx);
+        if (itLinks != mapLinks.end())
+            nUsage += memusage::DynamicUsage(itLinks->second.parents) + memusage::DynamicUsage(itLinks->second.children);
+    }
+    return nUsage;
 }
 
 void CTxMemPool::RemoveStaged(setEntries &stage, bool updateDescendants, MemPoolRemovalReason reason) {

@@ -42,6 +42,10 @@ bool DecodeIssuedPayload(const std::vector<unsigned char>& vch, T& payload)
 }
 
 template bool DecodeIssuedPayload<IssuedCreate>(const std::vector<unsigned char>&, IssuedCreate&);
+template bool DecodeIssuedPayload<IssuedCreateV2>(const std::vector<unsigned char>&, IssuedCreateV2&);
+template bool DecodeIssuedPayload<IssuedBurnV2>(const std::vector<unsigned char>&, IssuedBurnV2&);
+template bool DecodeIssuedPayload<IssuedRotateIssuer>(const std::vector<unsigned char>&, IssuedRotateIssuer&);
+template bool DecodeIssuedPayload<IssuedRotateFreeze>(const std::vector<unsigned char>&, IssuedRotateFreeze&);
 template bool DecodeIssuedPayload<IssuedMint>(const std::vector<unsigned char>&, IssuedMint&);
 template bool DecodeIssuedPayload<IssuedBurn>(const std::vector<unsigned char>&, IssuedBurn&);
 template bool DecodeIssuedPayload<IssuedFreeze>(const std::vector<unsigned char>&, IssuedFreeze&);
@@ -96,11 +100,33 @@ uint256 IssuedPoolOpToken(const CTransaction& tx)
     return uint256();
 }
 
+uint256 IssuedRotateOpToken(const CTransaction& tx)
+{
+    if (tx.nVersion != TRANSACTION_TOKEN_VERSION)
+        return uint256();
+    if (tx.nIssuedOp == ISSUED_OP_ROTATE_ISSUER) {
+        IssuedRotateIssuer x;
+        return DecodeIssuedPayload(tx.vchIssuedPayload, x) ? x.tokenID : uint256();
+    }
+    if (tx.nIssuedOp == ISSUED_OP_ROTATE_FREEZE) {
+        IssuedRotateFreeze x;
+        return DecodeIssuedPayload(tx.vchIssuedPayload, x) ? x.tokenID : uint256();
+    }
+    return uint256();
+}
+
 namespace {
 
 bool IsCompressedKey(const std::vector<unsigned char>& vch)
 {
     return vch.size() == CPubKey::COMPRESSED_PUBLIC_KEY_SIZE && CPubKey(vch).IsFullyValid();
+}
+
+/** D-2026-12-24-1: a key named in a payload signs when it is named, and only then. With a key: a signature of 1-72 bytes
+ *  (strict DER's bounds are checked at the verify). With none: no signature bytes, so the payload has one form. */
+bool NamedKeySigShapeOK(const std::vector<unsigned char>& vchKey, const std::vector<unsigned char>& vchSig)
+{
+    return vchKey.empty() ? vchSig.empty() : !vchSig.empty() && vchSig.size() <= 72;
 }
 
 /** Upstream id: 1-32 characters, a-z, 0-9 and '-'. */
@@ -112,6 +138,22 @@ bool IsValidUpstream(const std::string& str)
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
             return false;
     return true;
+}
+
+/** 1..nMax bytes of printable ASCII (0x20-0x7e), not starting or ending with a space: shown to holders as written. */
+bool IsPrintableField(const std::string& str, size_t nMax)
+{
+    if (str.empty() || str.size() > nMax || str.front() == ' ' || str.back() == ' ')
+        return false;
+    for (unsigned char c : str)
+        if (c < 0x20 || c > 0x7e)
+            return false;
+    return true;
+}
+
+bool IsAllZero(const std::vector<unsigned char>& vch)
+{
+    return std::all_of(vch.begin(), vch.end(), [](unsigned char c) { return c == 0; });
 }
 
 /** The payload with its signature emptied, re-encoded: what IssuedSigHash binds. */
@@ -162,6 +204,62 @@ bool IssuedSumAnnex(const CTransaction& tx, std::map<uint256, uint64_t>& mapUnit
     return true;
 }
 
+bool DemandTokenChoiceShapeOK(const DemandTokenChoice& c)
+{
+    if (c.nKind != ISSUED_KIND_GOLD_MG && c.nKind != ISSUED_KIND_USD_CENTS)
+        return false;
+    if (c.vTokenID.empty() || c.vTokenID.size() > MAX_DEMAND_CHOICE_TOKENS)
+        return false;
+    for (size_t i = 0; i < c.vTokenID.size(); i++) {
+        if (c.vTokenID[i].IsNull() || (i > 0 && !(c.vTokenID[i - 1] < c.vTokenID[i])))
+            return false;
+    }
+    return true;
+}
+
+const char* DemandBidHeightRefusal(uint32_t nBidHeight, int nHeight, bool fSwitchOn)
+{
+    if (nBidHeight == 0)
+        return fSwitchOn ? "no-bid-height" : nullptr;
+    if (!fSwitchOn)
+        return "bid-height-not-yet";
+    if ((int64_t)nHeight < (int64_t)nBidHeight)
+        return "bid-height";
+    if (DemandBidWindowPassed(nBidHeight, nHeight))
+        return "expired";
+    return nullptr;
+}
+
+bool DemandTxBidHeight(const CTransaction& tx, uint32_t& nBidHeight)
+{
+    nBidHeight = 0;
+    if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_DEMAND) {
+        NoteDemand d;
+        if (!DecodeNotePayload(tx.vchNotePayload, d))
+            return false;
+        nBidHeight = d.nBidHeight;
+        return true;
+    }
+    if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DEMAND) {
+        DepositDemand d;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, d))
+            return false;
+        nBidHeight = d.nBidHeight;
+        return true;
+    }
+    return false;
+}
+
+uint64_t IssuedBurnMinFloor(uint8_t nKind)
+{
+    switch (nKind) {
+    case ISSUED_KIND_USD_CENTS: return ISSUED_BURN_MIN_UNITS;
+    case ISSUED_KIND_GOLD_MG: return ISSUED_BURN_MIN_GOLD_MG;
+    case ISSUED_KIND_GENERAL: return 1;
+    default: return 0;
+    }
+}
+
 uint256 IssuedSigHash(const CTransaction& tx)
 {
     // The whole transaction except the signatures (CreditTxSigHash).
@@ -188,14 +286,32 @@ void ApplyIssuedCoinTags(const CTransaction& tx, uint32_t n, Coin& coin)
         coin.SetIssued(p->tokenID, p->nUnits, p->nFrozen);
 }
 
-/** Which transactions may carry issued units: the v18 MINT, BURN, TRANSFER and pool ops only. A credit op that would
- *  hold or pay tokens needs its own rules first (docs-local/GOLD_USD_SCOPE.md steps 4-6). */
-static bool IssuedAnnexAllowed(const CTransaction& tx)
+/** Draft 4 G (D-2026-12-23-3): a discharge that restates its demands' token choices (a note REDEEM of the second
+ *  discharge form, a deposit DISCHARGE with choices) may deliver the tokens the holders named. Both forms exist only from
+ *  the gold and USD switch: before it CheckNoteOperation and CheckDepositOperation refuse them. tx_verify's coloured-input
+ *  guards read the same two forms from the payloads they decode. */
+static bool IsTokenDischarge(const CTransaction& tx)
+{
+    if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_REDEEM) {
+        NoteRedeem r;
+        return DecodeNotePayload(tx.vchNotePayload, r) && r.fPreAuthDischarge == NOTE_DISCHARGE_CHOICE;
+    }
+    if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DISCHARGE) {
+        DepositDischarge d;
+        return DecodeDepositPayload(tx.vchDepositPayload, d) && !d.vChoice.empty();
+    }
+    return false;
+}
+
+/** Which transactions may carry issued units: the v18 MINT, BURN (both forms), TRANSFER and pool ops, and the token
+ *  discharges above. A credit op that would hold or pay tokens needs its own rules first (docs-local/GOLD_USD_SCOPE.md
+ *  steps 4-6). */
+bool IssuedAnnexAllowed(const CTransaction& tx)
 {
     if (tx.nVersion != TRANSACTION_TOKEN_VERSION)
-        return false;
-    return tx.nIssuedOp == ISSUED_OP_MINT || tx.nIssuedOp == ISSUED_OP_BURN || tx.nIssuedOp == ISSUED_OP_TRANSFER ||
-           IsIssuedPoolOp(tx.nIssuedOp);
+        return IsTokenDischarge(tx);
+    return tx.nIssuedOp == ISSUED_OP_MINT || tx.nIssuedOp == ISSUED_OP_BURN || tx.nIssuedOp == ISSUED_OP_BURN_V2 ||
+           tx.nIssuedOp == ISSUED_OP_TRANSFER || IsIssuedPoolOp(tx.nIssuedOp);
 }
 
 /** A pool op's positional outputs: vout[0] the token custody (an annex entry of the token, nothing frozen), vout[1] the
@@ -244,6 +360,10 @@ bool CheckIssuedShape(const CTransaction& tx, std::string& strReason)
             if (o.tokenID.IsNull() || o.nUnits == 0 || o.nUnits > (uint64_t)MAX_MONEY || o.nFrozen > o.nUnits) {
                 strReason = "bad-issued-annex-units"; return false;
             }
+            // A token discharge delivers unfrozen units only (draft 4 G): its annex carries none frozen.
+            if (tx.nVersion != TRANSACTION_TOKEN_VERSION && o.nFrozen != 0) {
+                strReason = "bad-issued-annex-frozen"; return false;
+            }
             // Units leave only by a BURN, never into an unspendable output.
             const CScript& scriptOut = tx.vout[o.nOut].scriptPubKey;
             if (scriptOut.IsUnspendable()) { strReason = "bad-issued-annex-unspendable"; return false; }
@@ -279,6 +399,73 @@ bool CheckIssuedShape(const CTransaction& tx, std::string& strReason)
         // The house link arrives with the house machine (GOLD_USD_SCOPE.md step 5).
         if (x.nIssuerHouseID != 0) { strReason = "bad-issued-create-house"; return false; }
         if (!tx.vIssuedOut.empty()) { strReason = "bad-issued-annex-op"; return false; }
+        break;
+    }
+    case ISSUED_OP_CREATE_V2: {
+        // D-2026-12-23-3: gold, USD and general tokens, any custodian, Ethereum or off-FreeBank backing.
+        IssuedCreateV2 x;
+        if (!DecodeIssuedPayload(tx.vchIssuedPayload, x)) { strReason = "bad-issued-create-payload"; return false; }
+        if (x.nVersion != ISSUED_CREATE_V2_VERSION) { strReason = "bad-issued-create-version"; return false; }
+        if (x.nKind != ISSUED_KIND_GOLD_MG && x.nKind != ISSUED_KIND_USD_CENTS && x.nKind != ISSUED_KIND_GENERAL) {
+            strReason = "bad-issued-create-kind"; return false;
+        }
+        if (!IsValidAssetTicker(x.strTicker)) { strReason = "bad-issued-create-ticker"; return false; }
+        if (x.nKind == ISSUED_KIND_GENERAL ? !IsPrintableField(x.strUnitName, ISSUED_UNIT_NAME_MAX) || x.nDecimals > ISSUED_DECIMALS_MAX
+                                           : !x.strUnitName.empty() || x.nDecimals != 0) {
+            strReason = "bad-issued-create-unit"; return false;
+        }
+        if (!IsCompressedKey(x.vchIssuerKey)) { strReason = "bad-issued-create-issuer-key"; return false; }
+        if (!x.vchFreezeKey.empty() && !IsCompressedKey(x.vchFreezeKey)) { strReason = "bad-issued-create-freeze-key"; return false; }
+        if (!NamedKeySigShapeOK(x.vchFreezeKey, x.vchFreezeKeySig)) { strReason = "bad-issued-create-freeze-sig"; return false; }
+        if (x.nBackingForm == ISSUED_BACKING_ETHEREUM) {
+            if (x.vchBackingContract.size() != 20 || x.vchBackingAddress.size() != 20 || !x.strBackingStatement.empty()) {
+                strReason = "bad-issued-create-backing"; return false;
+            }
+        } else if (x.nBackingForm == ISSUED_BACKING_OFFCHAIN) {
+            if (!x.vchBackingContract.empty() || !x.vchBackingAddress.empty() ||
+                    !IsPrintableField(x.strBackingStatement, ISSUED_STATEMENT_MAX)) {
+                strReason = "bad-issued-create-backing"; return false;
+            }
+        } else {
+            strReason = "bad-issued-create-backing-form"; return false;
+        }
+        if (x.nBurnForms == 0 || (x.nBurnForms & ~ISSUED_BURN_FORMS_ALL)) { strReason = "bad-issued-create-burn-forms"; return false; }
+        if (x.nBurnMinUnits < IssuedBurnMinFloor(x.nKind) || x.nBurnMinUnits > (uint64_t)MAX_MONEY) {
+            strReason = "bad-issued-create-burn-min"; return false;
+        }
+        if (!IsValidUpstream(x.strUpstream)) { strReason = "bad-issued-create-upstream"; return false; }
+        if (x.nIssuerHouseID != 0) { strReason = "bad-issued-create-house"; return false; }
+        if (!tx.vIssuedOut.empty()) { strReason = "bad-issued-annex-op"; return false; }
+        break;
+    }
+    case ISSUED_OP_BURN_V2: {
+        IssuedBurnV2 x;
+        if (!DecodeIssuedPayload(tx.vchIssuedPayload, x)) { strReason = "bad-issued-burn-payload"; return false; }
+        if (x.tokenID.IsNull() || x.nUnits == 0 || x.nUnits > (uint64_t)MAX_MONEY) { strReason = "bad-issued-burn-units"; return false; }
+        if (x.nForm != ISSUED_BURN_ETHEREUM && x.nForm != ISSUED_BURN_OFFCHAIN) { strReason = "bad-issued-burn-form"; return false; }
+        if (x.vchDest.size() != (x.nForm == ISSUED_BURN_ETHEREUM ? 20U : ISSUED_BURN_REF_SIZE)) {
+            strReason = "bad-issued-burn-dest"; return false;
+        }
+        // Never the zero address (no burn the issuer can never pay, D-2026-11-04-1 (3d)), nor an all-zero reference.
+        if (IsAllZero(x.vchDest)) { strReason = "bad-issued-burn-dest-zero"; return false; }
+        // The token's burn minimum and forms are checked against its record (ConnectIssuedTx).
+        break;
+    }
+    case ISSUED_OP_ROTATE_ISSUER: {
+        // D-2026-12-23-4. The signatures and the token's keys are checked at connect.
+        IssuedRotateIssuer x;
+        if (!DecodeIssuedPayload(tx.vchIssuedPayload, x)) { strReason = "bad-issued-rotate-payload"; return false; }
+        if (x.tokenID.IsNull()) { strReason = "bad-issued-rotate-token"; return false; }
+        if (!IsCompressedKey(x.vchNewKey)) { strReason = "bad-issued-rotate-key"; return false; }
+        if (!NamedKeySigShapeOK(x.vchNewKey, x.vchNewKeySig)) { strReason = "bad-issued-rotate-new-sig"; return false; }
+        break;
+    }
+    case ISSUED_OP_ROTATE_FREEZE: {
+        IssuedRotateFreeze x;
+        if (!DecodeIssuedPayload(tx.vchIssuedPayload, x)) { strReason = "bad-issued-rotate-payload"; return false; }
+        if (x.tokenID.IsNull()) { strReason = "bad-issued-rotate-token"; return false; }
+        if (!x.vchNewKey.empty() && !IsCompressedKey(x.vchNewKey)) { strReason = "bad-issued-rotate-key"; return false; }
+        if (!NamedKeySigShapeOK(x.vchNewKey, x.vchNewKeySig)) { strReason = "bad-issued-rotate-new-sig"; return false; }   // none on a removal
         break;
     }
     case ISSUED_OP_MINT: {
@@ -376,10 +563,13 @@ bool CheckIssuedFlow(const CTransaction& tx, const std::vector<const Coin*>& vSp
     if (vSpent.size() != tx.vin.size()) { strReason = "bad-issued-internal-inputs"; return false; }
 
     std::map<uint256, uint64_t> mapIn;
+    int nAnnexAllowed = -1;   // read at the first issued input, once (a token discharge decodes its payload)
     for (const Coin* coin : vSpent) {
         if (!coin || !coin->fIssued)
             continue;
-        if (!HasIssuedAnnex(tx.nVersion) || !IssuedAnnexAllowed(tx)) {
+        if (nAnnexAllowed < 0)
+            nAnnexAllowed = HasIssuedAnnex(tx.nVersion) && IssuedAnnexAllowed(tx) ? 1 : 0;
+        if (!nAnnexAllowed) {
             strReason = "bad-issued-input-op"; return false;
         }
         uint64_t& n = mapIn[coin->assetID];
@@ -394,7 +584,7 @@ bool CheckIssuedFlow(const CTransaction& tx, const std::vector<const Coin*>& vSp
     std::map<uint256, uint64_t> mapOut, mapFrozenOut;
     if (!IssuedSumAnnex(tx, mapOut, mapFrozenOut)) { strReason = "bad-issued-annex-units"; return false; }
 
-    // What the op itself adds or removes: a MINT's units; a BURN's; the LP shares a pool CREATE / ADD mints and a
+    // What the op itself adds or removes: a MINT's units; a BURN's (either form); the LP shares a pool CREATE / ADD mints and a
     // REMOVE burns.
     uint256 tokenDelta;
     uint64_t nMinted = 0, nBurned = 0;
@@ -405,6 +595,11 @@ bool CheckIssuedFlow(const CTransaction& tx, const std::vector<const Coin*>& vSp
         nMinted = x.nUnits;
     } else if (tx.nVersion == TRANSACTION_TOKEN_VERSION && tx.nIssuedOp == ISSUED_OP_BURN) {
         IssuedBurn x;
+        if (!DecodeIssuedPayload(tx.vchIssuedPayload, x)) { strReason = "bad-issued-burn-payload"; return false; }
+        tokenDelta = x.tokenID;
+        nBurned = x.nUnits;
+    } else if (tx.nVersion == TRANSACTION_TOKEN_VERSION && tx.nIssuedOp == ISSUED_OP_BURN_V2) {
+        IssuedBurnV2 x;
         if (!DecodeIssuedPayload(tx.vchIssuedPayload, x)) { strReason = "bad-issued-burn-payload"; return false; }
         tokenDelta = x.tokenID;
         nBurned = x.nUnits;

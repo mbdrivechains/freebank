@@ -6,13 +6,19 @@
 #define BITCOIN_HOUSE_H
 
 #include <amount.h>
+#include <credittrailer.h>   // SerU32Trailer (the approval expiry)
 #include <pubkey.h>
 #include <primitives/transaction.h>
+#include <readout.h>
 #include <script/script.h>
 #include <serialize.h>
 #include <uint256.h>
 
+#include <atomic>
+#include <cstddef>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -89,16 +95,45 @@ static const uint8_t HOUSE_OP_CHARTER       = 20;
 // conflicts are pooled MERGEs replaces them for free, and an incoming MERGE may replace only other MERGEs, so it can
 // never keep a DEMAND, PROTEST, CLAIM or discharge out.
 static const uint8_t HOUSE_OP_ESCROW_MERGE  = 21;
-static const uint8_t HOUSE_OP_MAX           = HOUSE_OP_ESCROW_MERGE;
+// D-2026-12-23-3 (design draft 4; note 2026-12-23-from-design-vault-display): the house's vault display - up to
+// MAX_HOUSE_VAULT_ENTRIES Ethereum addresses it names as holding its gold, each with that address's signature over
+// HouseVaultTypedData (EIP-712), so the FreeBank app can show the gold tokens there. Facts only: no rule counts them, and the chain
+// checks their format and size, never the signature (it has no keccak, and a contract wallet signs through EIP-1271,
+// which only Ethereum's state can check). ADD and REMOVE take effect at once, approved by the house's M-of-N, at a live
+// house, from the gold and USD switch. Its own op, not a charter kind: its own op count, so a vault op never makes a
+// pooled charter op stale or the reverse.
+static const uint8_t HOUSE_OP_VAULT         = 22;
+static const uint8_t HOUSE_OP_MAX           = HOUSE_OP_VAULT;
 static const uint8_t HOUSE_ESCROW_LIST_CHANGE  = 0;   // CHouse::escrowList[0], HouseDB 'O' keys
 static const uint8_t HOUSE_ESCROW_LIST_RESERVE = 1;   // CHouse::escrowList[1]
+/** The most coins one house's CHANGE or RESERVE list holds from the family rules' switch (ApplyEscrowLists): an add
+ *  to a full list is refused, "bad-escrow-list-full", until an ESCROW_MERGE or a spend of listed coins shortens it. */
+static const uint64_t HOUSE_ESCROW_LIST_MAX = 16384;
+// An ESCROW_MERGE's list value 2, from the family rules' switch: one partner's pledge coins (HousePartner::vOutPledge),
+// not a CHouse::escrowList. The merged coin keeps each pledge's money age (HousePartner::vMergedPart).
+static const uint8_t HOUSE_ESCROW_LIST_PLEDGE  = 2;
 static const size_t MAX_HOUSE_ESCROW_MERGE_INPUTS = 500;
 static const uint8_t HOUSE_CHARTER_ADD     = 0;
 static const uint8_t HOUSE_CHARTER_REMOVE  = 1;
 static const uint8_t HOUSE_CHARTER_RELATED = 2;
 static const size_t MAX_CHARTER_TOKENS = 8;   // live entries (not yet removed) per house
+/** A charter entry's chain id for a FreeBank token (D-2026-12-23-3, from the gold and USD switch): vchContract holds the
+ *  token id's 32 bytes (as the uint256 stores them), and the grams come from the token's kind, never from a declared
+ *  ratio (decimals and grams stay 0). No Ethereum chain has id 0, and a swap never names it (bad-note-swap-payload). */
+static const uint64_t CHARTER_CHAIN_NATIVE = 0;
+static const uint8_t HOUSE_VAULT_ADD    = 0;
+static const uint8_t HOUSE_VAULT_REMOVE = 1;
+static const size_t MAX_HOUSE_VAULT_ENTRIES = 8;   // live entries per house
+/** The address's signature blob, in bytes: 0-520 in practice (an ordinary key signs 65 bytes, a Safe 65 per owner, or
+ *  nothing for a hash it approved on-chain); the bound leaves room beyond that. */
+static const size_t MAX_HOUSE_VAULT_SIG = 1024;
 static const uint8_t HOUSE_RATE_POST   = 0;
 static const uint8_t HOUSE_RATE_SETKEY = 1;
+/** D-2026-12-23-3 (design M), from the gold and USD switch: a POST that also posts the house's USD bid and ask, in cents
+ *  per gram (nUsdBid, nUsdAsk, serialized for this kind only). Both rates meet the spread, the rise cap and the restore
+ *  rule, each in its own series; both pass before either is written. */
+static const uint8_t HOUSE_RATE_POST_USD = 2;
+inline bool IsHouseRatePostKind(uint8_t nKind) { return nKind == HOUSE_RATE_POST || nKind == HOUSE_RATE_POST_USD; }
 /** A related-issuer declaration: "related" = the token's issuer, or whoever controls its backing address, is a
  *  partner or key-holder of the house; or controls, is controlled by or is under common control with one; or is a
  *  close family member of one; or acts for one. 0 is never declared (the shape check refuses it): it means no
@@ -174,6 +209,9 @@ static const uint32_t MAX_HOUSE_THRESHOLD = 24;
 // scan and the on-disk CHouse record size against a top-up flood; a partner
 // wanting more backing coalesces into larger top-ups. Enforced at TOPUP.
 static const size_t MAX_HOUSE_PLEDGE_OUTPOINTS = 64;
+// Parts per partner's merged pledge coin (HousePartner::vMergedPart): the heights its money came in at. A pledge MERGE
+// that would carry more is refused (bad-house-merge-parts-full).
+static const size_t MAX_HOUSE_PLEDGE_PARTS = 128;
 
 // Tail-liability lock: blocks a leaving partner's pledge stays locked
 // (~3 years at 10-minute blocks). PROVISIONAL; GovernX-mutable later.
@@ -268,9 +306,13 @@ static const uint32_t HOUSE_BRASSAGE_MAX_BPS = 400;
 // version blocks in CHouse::SerializationOp name the version each field
 // arrived in. A record with a higher version is a hard read failure, and so is
 // one below 16 (restart with -reindex), so every record a node reads has the
-// whole current layout. The next bump: a v17 field goes in an
-// `if (nSerVersion >= 17)` block, so a v16 record still reads at its own layout
-// with the new field at its default; or the floor goes up too (a reindex).
+// whole current layout. The next bump (v20): its field goes in an
+// `if (nSerVersion >= 20)` block, so a v16-v19 record still reads at its own
+// layout with the new field at its default; or the floor goes up too (a
+// reindex). It also gets a golden instance (format_golden_tests: one per
+// version written and read), and a marked trailer in form 4
+// (SerializeHouseMasterV15) or a place on the form-4 byte-flip test's
+// exemption list; that test fails otherwise.
 // v7: nLastSettleHeight - the per-house settle cadence stamp.
 // v8: the loan book - nLoanBookFace plus the 128-bit maturity-weight accumulator.
 // v10: the house-type flags (members-only houses).
@@ -278,10 +320,24 @@ static const uint32_t HOUSE_BRASSAGE_MAX_BPS = 400;
 // v12: the token holders' claim totals at a failed house (gateway docs/freebank/TOKEN_CLAIM_DESIGN.md).
 /** An ADMIT approval names its last valid height, at most this far ahead (about 7 days of 10-minute blocks). */
 static const uint32_t HOUSE_ADMIT_APPROVAL_MAX_BLOCKS = 1008;
+/** From the family rules' switch, the approval a WINDDOWN, RELEASE, DEFER, an expelling EXIT or a bill ISSUE carries
+ *  names its last valid height (nExpiryHeight), at most this far ahead: ADMIT's and DISCOUNT's bound. */
+static const uint32_t CREDIT_APPROVAL_MAX_BLOCKS = 1008;
+/** An approval expiry trailer (nExpiryHeight: the four house ops here, bill.h's ISSUE) at shape: while the family
+ *  rules' switch is never, none is valid at any height, so a present one is today's refusal of trailing bytes (the
+ *  op's "-payload", DoS 100). Once a height is configured the contextual check judges it against that height. */
+bool ApprovalExpiryShapeOK(uint32_t nExpiryHeight);
 // v16: the two escrow outpoint lists leave the record for one HouseDB key per outpoint ('O'), and vPartner and
 // vEscrowTranche for the 'P' record; the record keeps each list's count where the list was. Disk format 6 carries it.
 // v14: one cure per 180 days (nNoCureHeight, D-2026-11-07-3). v15: the episode counters.
-static const uint8_t HOUSE_SER_VERSION = 16;
+// v17: vAttestTokens, the gold and USD token holdings the last ATTEST proved (D-2026-12-23-3, draft 4 F).
+// v18 (D-2026-12-23-3, draft 4 B): the public counts of token-choice demands paid short.
+// v19 (D-2026-12-24-4): the failed house's two-step claim counts.
+// v20: the lapse the episode's oldest protest enforced (nProtestLapseHeight).
+static const uint8_t HOUSE_SER_VERSION = 20;
+/** A till's token holdings: (token id, unfrozen units), one entry per token, at most MAX_CHARTER_TOKENS (each must be a
+ *  live native entry of the house's charter). */
+typedef std::vector<std::pair<uint256, uint64_t>> HouseTillTokens;
 
 /** Where a house's escrow lists live (HouseDB: 'O' + (nHouseID, nList, outpoint)). */
 class HouseEscrowListSource
@@ -306,6 +362,24 @@ struct HouseEscrowList {
     std::set<COutPoint> setRemoved;   // in the source
 };
 
+/** Money a partner's merged pledge coin holds that came in at one height (a TOPUP's or ADMIT's coin, or a part of an
+ *  earlier merged coin): HR3-2's split tests it at that height, as it tested the coin it came from. */
+struct CPledgePart {
+    uint32_t nHeight;
+    CAmount amount;
+
+    CPledgePart() : nHeight(0), amount(0) {}
+    CPledgePart(uint32_t nHeightIn, CAmount amountIn) : nHeight(nHeightIn), amount(amountIn) {}
+
+    ADD_SERIALIZE_METHODS
+
+    template <typename Stream, typename Operation>
+    inline void SerializationOp(Stream& s, Operation ser_action) {
+        READWRITE(nHeight);
+        READWRITE(amount);
+    }
+};
+
 /** One partner's pledge. Solo houses (tiers 0/1) hold exactly one entry. */
 struct HousePartner {
     std::vector<unsigned char> vchPubKey;  // 33-byte compressed
@@ -326,9 +400,17 @@ struct HousePartner {
     // (HouseResidualShares), so money put in just before a failure can't take the co-partners' surplus. Kept in the
     // 'P' record's version-2 trailer, not in this struct's serialization. 0 until materialized.
     CAmount amountInsolventPar;
+    // The partner's merged pledge coin, which a pledge MERGE made (HOUSE_ESCROW_LIST_PLEDGE; null: none), and the money
+    // in it: the founding money (the REGISTER's own pledges, never late), and the rest by the height each piece came in
+    // at (sorted by height, heights distinct, each amount > 0, at most MAX_HOUSE_PLEDGE_PARTS). Founding plus parts is
+    // the coin's value. Kept in the 'P' record's version-3 trailer, not in this struct's serialization, and read and
+    // written only by SerializeHousePartners and DeserializeHousePartners.
+    COutPoint outMerged;
+    CAmount amountMergedFounding;
+    std::vector<CPledgePart> vMergedPart;
 
     HousePartner() : amountPledge(0), status(HOUSE_PARTNER_ACTIVE), nTailUnlockHeight(0),
-                     amountInsolventPledge(0), amountInsolventPar(0) {}
+                     amountInsolventPledge(0), amountInsolventPar(0), amountMergedFounding(0) {}
 
     ADD_SERIALIZE_METHODS
 
@@ -365,13 +447,269 @@ struct CEscrowTranche {
     }
 };
 
-/** The consensus house record persisted in HouseDB. */
-struct CHouse {
+/** A house record's partners, each behind its own pointer to a const record, so the copies of one house (HouseDB's
+ *  cache, the block's stage, each op's copy) share every partner none of them has changed. Reads are const. The one
+ *  way to change a partner is Edit(i): it first gives this copy a record of its own for partner i alone when another
+ *  copy still holds it, so a change never reaches another copy and costs one partner's record. A copy made of the list
+ *  after an Edit(i) gets its own record for each partner handed out (the editor may still hold a reference to it).
+ *  Add(), Truncate(), Clear() and Adopt() change the list itself. A const reference taken before Edit(i) of the same
+ *  partner can still read the record as it was. */
+class HousePartnerList
+{
+    struct Entry {
+        std::shared_ptr<const HousePartner> p;
+        bool fEdited;   // Edit() handed out a reference to *p: a copy of the list can't share it
+    };
+    std::vector<Entry> m_v;
+    bool m_fChanged = false;   // changed since MarkDecoded(): set by every change to the list or a partner, kept by copies
+
+    // Made non-const here, so Edit()'s const_cast writes a non-const object
+    static std::shared_ptr<const HousePartner> Make(const HousePartner& partner)
+    {
+        return std::make_shared<HousePartner>(partner);
+    }
+    static std::shared_ptr<const HousePartner> Make(HousePartner&& partner)
+    {
+        return std::make_shared<HousePartner>(std::move(partner));
+    }
+    void CopyFrom(const HousePartnerList& o)
+    {
+        std::vector<Entry> v;
+        v.reserve(o.m_v.size());
+        for (const Entry& e : o.m_v)
+            v.push_back(Entry{e.fEdited ? Make(*e.p) : e.p, false});
+        m_v.swap(v);
+    }
+
+public:
+    class const_iterator
+    {
+        std::vector<Entry>::const_iterator m_it;
+
+    public:
+        typedef std::forward_iterator_tag iterator_category;
+        typedef HousePartner value_type;
+        typedef std::ptrdiff_t difference_type;
+        typedef const HousePartner* pointer;
+        typedef const HousePartner& reference;
+
+        explicit const_iterator(std::vector<Entry>::const_iterator it) : m_it(it) {}
+        reference operator*() const { return *m_it->p; }
+        pointer operator->() const { return m_it->p.get(); }
+        const_iterator& operator++()
+        {
+            ++m_it;
+            return *this;
+        }
+        const_iterator operator++(int)
+        {
+            const_iterator it = *this;
+            ++m_it;
+            return it;
+        }
+        bool operator==(const const_iterator& o) const { return m_it == o.m_it; }
+        bool operator!=(const const_iterator& o) const { return m_it != o.m_it; }
+    };
+
+    HousePartnerList() {}
+    HousePartnerList(const HousePartnerList& o) : m_fChanged(o.m_fChanged) { CopyFrom(o); }
+    HousePartnerList(HousePartnerList&& o) noexcept : m_v(std::move(o.m_v)), m_fChanged(o.m_fChanged) { o.m_v.clear(); }
+    HousePartnerList& operator=(const HousePartnerList& o)
+    {
+        if (this != &o) {
+            CopyFrom(o);
+            m_fChanged = o.m_fChanged;
+        }
+        return *this;
+    }
+    HousePartnerList& operator=(HousePartnerList&& o) noexcept
+    {
+        if (this != &o) {
+            m_v = std::move(o.m_v);
+            m_fChanged = o.m_fChanged;
+            o.m_v.clear();
+        }
+        return *this;
+    }
+
+    size_t size() const { return m_v.size(); }
+    bool empty() const { return m_v.empty(); }
+    const HousePartner& operator[](size_t i) const { return *m_v[i].p; }
+    const HousePartner& front() const { return *m_v.front().p; }
+    const HousePartner& back() const { return *m_v.back().p; }
+    const_iterator begin() const { return const_iterator(m_v.begin()); }
+    const_iterator end() const { return const_iterator(m_v.end()); }
+
+    /** Partner i to change, this copy's own record: a fresh one when another copy holds it. */
+    HousePartner& Edit(size_t i)
+    {
+        Entry& e = m_v[i];
+        e.fEdited = true;
+        m_fChanged = true;
+        if (e.p.use_count() > 1) {
+            std::shared_ptr<HousePartner> pOwn = std::make_shared<HousePartner>(*e.p);
+            e.p = pOwn;
+            return *pOwn;
+        }
+        // No other copy holds it: their reads of it came before they let it go
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return const_cast<HousePartner&>(*e.p);   // made non-const by Make() or above
+    }
+    /** A partner joins the list's end. */
+    void Add(const HousePartner& partner)
+    {
+        m_v.push_back(Entry{Make(partner), false});
+        m_fChanged = true;
+    }
+    /** The partners from n on leave the list. */
+    void Truncate(size_t n)
+    {
+        if (n < m_v.size())
+            m_v.erase(m_v.begin() + n, m_v.end());
+        m_fChanged = true;
+    }
+    void Clear()
+    {
+        m_v.clear();
+        m_fChanged = true;
+    }
+    /** Replace the whole list (a decoded or newly built record's). */
+    void Adopt(std::vector<HousePartner>&& v)
+    {
+        std::vector<Entry> vNew;
+        vNew.reserve(v.size());
+        for (HousePartner& partner : v)
+            vNew.push_back(Entry{Make(std::move(partner)), false});
+        m_v.swap(vNew);
+        v.clear();
+        m_fChanged = true;
+    }
+    /** The list is the partner record HouseDB just read and kept the bytes of (HouseDB::ReadHousePartners alone). */
+    void MarkDecoded() { m_fChanged = false; }
+    /** May the list differ from the record it was decoded from (or was it never decoded)? False only when nothing has
+     *  changed it or a partner since MarkDecoded(), in this copy or the copy it was made from. */
+    bool Changed() const { return m_fChanged; }
+    /** Do this copy and o hold the same record for partner i (tests)? */
+    bool SharesWith(const HousePartnerList& o, size_t i) const
+    {
+        return i < m_v.size() && i < o.m_v.size() && m_v[i].p == o.m_v[i].p;
+    }
+
+    template <typename Stream>
+    void Serialize(Stream& s) const   // as a std::vector<HousePartner>
+    {
+        WriteCompactSize(s, m_v.size());
+        for (const Entry& e : m_v)
+            ::Serialize(s, *e.p);
+    }
+};
+
+/** A house record's tranche list, shared whole by the copies of one record (HouseDB's cache, the block's stage, each
+ *  op's copy) until one of them changes it. Reads are const. The one way to change the list is Edit(): it first gives
+ *  this copy a list of its own when another copy still holds the list, so a change never reaches another copy. A copy
+ *  made of a list after its Edit() gets its own list too (the editor may still hold references into it), and Adopt()
+ *  swaps in a whole new list. A tranche is a few bytes, so a pointer for each would cost about what it saves. */
+template <typename T>
+class HouseSharedList
+{
+    std::shared_ptr<const std::vector<T>> m_p;
+    bool m_fEdited = false;   // Edit() handed out a reference into m_p: a copy can't share it
+    bool m_fChanged = false;  // changed since MarkDecoded(): set by Edit() and Adopt(), kept by copies
+
+    static const std::vector<T>& EmptyList()
+    {
+        static const std::vector<T> v;
+        return v;
+    }
+    void CopyFrom(const HouseSharedList& o)
+    {
+        if (o.m_fEdited && o.m_p)
+            m_p = std::make_shared<std::vector<T>>(*o.m_p);
+        else
+            m_p = o.m_p;
+        m_fEdited = false;
+        m_fChanged = o.m_fChanged;
+    }
+
+public:
+    typedef typename std::vector<T>::const_iterator const_iterator;
+
+    HouseSharedList() {}
+    HouseSharedList(const HouseSharedList& o) { CopyFrom(o); }
+    HouseSharedList(HouseSharedList&& o) noexcept : m_p(std::move(o.m_p)), m_fEdited(o.m_fEdited), m_fChanged(o.m_fChanged)
+    {
+        o.m_fEdited = false;
+    }
+    HouseSharedList& operator=(const HouseSharedList& o)
+    {
+        if (this != &o)
+            CopyFrom(o);
+        return *this;
+    }
+    HouseSharedList& operator=(HouseSharedList&& o) noexcept
+    {
+        if (this != &o) {
+            m_p = std::move(o.m_p);
+            m_fEdited = o.m_fEdited;
+            m_fChanged = o.m_fChanged;
+            o.m_fEdited = false;
+        }
+        return *this;
+    }
+
+    const std::vector<T>& Get() const { return m_p ? *m_p : EmptyList(); }
+    size_t size() const { return Get().size(); }
+    bool empty() const { return Get().empty(); }
+    const T& operator[](size_t i) const { return Get()[i]; }
+    const T& front() const { return Get().front(); }
+    const T& back() const { return Get().back(); }
+    const_iterator begin() const { return Get().begin(); }
+    const_iterator end() const { return Get().end(); }
+
+    /** The list to change, this copy's own: a fresh one when another copy holds it. A const reference taken from this
+     *  copy before the call can still read the list as it was. */
+    std::vector<T>& Edit()
+    {
+        m_fEdited = true;
+        m_fChanged = true;
+        if (!m_p || m_p.use_count() > 1) {
+            std::shared_ptr<std::vector<T>> pOwn =
+                m_p ? std::make_shared<std::vector<T>>(*m_p) : std::make_shared<std::vector<T>>();
+            m_p = pOwn;
+            return *pOwn;
+        }
+        // No other copy holds it: their reads of it came before they let it go
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return const_cast<std::vector<T>&>(*m_p);   // made non-const by this class (make_shared above or in Adopt)
+    }
+    /** Replace the whole list (a decoded record's). */
+    void Adopt(std::vector<T>&& v)
+    {
+        m_p = std::make_shared<std::vector<T>>(std::move(v));
+        m_fEdited = false;
+        m_fChanged = true;
+    }
+    /** The list is the partner record HouseDB just read and kept the bytes of (HouseDB::ReadHousePartners alone). */
+    void MarkDecoded() { m_fChanged = false; }
+    /** May the list differ from the record it was decoded from (or was it never decoded)? As HousePartnerList's. */
+    bool Changed() const { return m_fChanged; }
+    /** Do this copy and o hold the same list (tests)? */
+    bool SharesWith(const HouseSharedList& o) const { return m_p && m_p == o.m_p; }
+
+    template <typename Stream>
+    void Serialize(Stream& s) const { s << Get(); }
+};
+
+/** A house record's header: its HouseDB 'D' record, every field but the partners and the escrow tranches (its 'P'
+ *  record, CHouse's own part). HouseDB::GetHouseHeader reads it alone, and the status, clock and claim-count readers take
+ *  it, so a check that reads only the header can't reach a partner field (it doesn't compile). Copies of a CHouse's
+ *  header part (a slice) are headers of the same house. */
+struct CHouseHeader {
     uint32_t nHouseID;                       // dense id (bill nBillID pattern); coin tags carry this
     uint256 houseID;                         // sha256 of the founding declaration - canonical identity
     uint8_t nTier;
     uint32_t nThresholdM;                    // approvals needed for threshold ops (1 for solo)
-    std::vector<HousePartner> vPartner;
+    // (vPartner is CHouse's: the 'P' record)
     // Note-class declaration (embedded at registration)
     std::string strClassID;                  // globally unique, [a-z0-9]{1,16}
     uint64_t nDenomMgGold;                   // smallest unit, mg of gold (declared, nonzero; unread)
@@ -411,11 +749,7 @@ struct CHouse {
     // built on. 0 = a record read from the database (the house as of the block's start); n = the n-th record staged for
     // it in this block (HouseBlockStage). In memory only: never serialized, hashed or compared, and every read resets it.
     uint32_t nStageBase = 0;
-    // vPartner and vEscrowTranche are stored apart from the record, in HouseDB 'P' +
-    // nHouseID (SerializeHousePartners), and a block writes them only when their bytes changed. These are the bytes
-    // as HouseDB decoded them; they come ONLY from HouseDB's decode (GetHouse, GetHouses, or GetHouse's cache after
-    // the last write). A CHouse built any other way has none, so its 'P' is always written. Not serialized.
-    std::shared_ptr<const std::string> pPartnersRead;
+    // (pPartnersRead is CHouse's: the 'P' record's bytes as HouseDB decoded them)
     // Option-clause state. Deferral is DERIVED from these, exactly like
     // Stressed/Insolvent - no automatic writes.
     uint32_t nDeferInvokedHeight;      // 0 = not deferring; height of the current invocation
@@ -537,8 +871,7 @@ struct CHouse {
     // HOUSE_CURE_SPACING_BLOCKS of the last episode's end - plus one: the house is insolvent from the block after that
     // protest (D-2026-11-27-2 (3); 0 = none).
     uint32_t nNoCureHeight;
-    // v14 (the ramp, GOLD_B.md §5): the escrow tranches (bounded by MAX_HOUSE_PLEDGE_OUTPOINTS per partner).
-    std::vector<CEscrowTranche> vEscrowTranche;
+    // v14 (the ramp, GOLD_B.md §5): the escrow tranches are CHouse's (the 'P' record).
     // v14: a suspension's recovery that re-arms a live protest CONTINUES the cure that was
     // running when the suspension began, with the clock blocks it had left (floored at a day): the window from the
     // re-arm (nDeferEndedHeight). 0 = no re-arm recorded (a fresh cure's full HOUSE_STRESSED_WINDOW).
@@ -557,8 +890,30 @@ struct CHouse {
     // while not suspended, or the recovery ATTEST that ends a suspension inside an episode with no protest left. Undone
     // by HouseDB's block record, not from payload priors.
     uint32_t nEpisodeEndHeight;
+    // v17 (D-2026-12-23-3, draft 4 F): the gold and USD token holdings the last accepted ATTEST proved, beside its sECX
+    // (amountLastAttestReserves). Stored as units, so a rate move or a charter removal applies when the till is read
+    // (HouseTokenTillMg). Empty before the switch.
+    HouseTillTokens vAttestTokens;
+    // v18 (D-2026-12-23-3, draft 4 B): the public counts, per kind, of the house-alone discharges of gold-choice and
+    // USD-choice demands paid without the full payable amount in the holder's named tokens (sECX after the hour, or
+    // tokens worth less). One per demand discharged, saturating; a disconnect restores them from the record's
+    // before-image. No consensus rule reads them (gethouse publishes them).
+    uint32_t nGoldChoicePaidShort;
+    uint32_t nUsdChoicePaidShort;
+    // v19 (D-2026-12-24-4, switch-on): the failed house's two-step note and deposit claims (token.h, CFailedClaim).
+    // nFailedClaimRegs counts the claims registered, added at the block's end as the token claim totals are;
+    // nFailedClaimPaid counts those a COLLECT has paid. CLOSE and the whole-house settle wait until the two are equal,
+    // and the token claims are all collected. A disconnect restores both from the record's before-image.
+    uint32_t nFailedClaimRegs;
+    uint32_t nFailedClaimPaid;
+    // v20: the first height the episode's oldest protest could have been made at, the lapse its own check enforced: a
+    // note's or deposit's week from its window start, a swap's day to pay as the first height whose block clock
+    // reached it (HouseSwapLapseHeight). Every protest writes it from the family rules' switch (HouseRecordProtest): a
+    // fresh episode's overwrites it, a live or continued one keeps the earliest. 0: none recorded. HouseFirstLapse
+    // reads it. A disconnect restores it from the record's before-image.
+    uint32_t nProtestLapseHeight;
 
-    CHouse() : nHouseID(0), nTier(0), nThresholdM(1), nDenomMgGold(0),
+    CHouseHeader() : nHouseID(0), nTier(0), nThresholdM(1), nDenomMgGold(0),
                status(HOUSE_STATUS_OPEN), nRegisteredHeight(0), nMintedUnits(0),
                nLastAttestHeight(0), amountLastAttestReserves(0), nStressSinceHeight(0),
                nInsolventHeight(0), nInsolventUnits(0), amountInsolventPot(0),
@@ -572,7 +927,8 @@ struct CHouse {
                nTokenPaid(0), nTokenWriteOff(0), nTokenWriteOffHeight(0), nInsolventSatsPerGram(0),
                nInsolventGoldMg(0), nEquityNegativeHeight(0), nNoCureHeight(0), nCureLeft(0),
                nEpisodeAnchor(0), nEpisodeDeferBlocks(0), fEpisodeFloorUsed(0), fDeferInEpisode(0),
-               nEpisodeEndHeight(0) {}
+               nEpisodeEndHeight(0), nGoldChoicePaidShort(0), nUsdChoicePaidShort(0), nFailedClaimRegs(0),
+               nFailedClaimPaid(0), nProtestLapseHeight(0) {}
 
     bool IsMembersOnly() const { return (nFlags & HOUSE_FLAG_MEMBERS_ONLY) != 0; }
     bool IsRedeemOnly() const { return (nFlags & HOUSE_FLAG_REDEEM_ONLY) != 0; }
@@ -599,17 +955,6 @@ struct CHouse {
         nLoanWtMatLo = (uint64_t)v;
     }
 
-    /** Escrow E: the sum of ACTIVE pledges only (sats). */
-    CAmount ActiveEscrow() const
-    {
-        CAmount total = 0;
-        for (const HousePartner& p : vPartner) {
-            if (p.status == HOUSE_PARTNER_ACTIVE)
-                total += p.amountPledge;
-        }
-        return total;
-    }
-
     /** The escrow lists. Is out on list nList (HOUSE_ESCROW_LIST_*)? Staged changes first, then one read of the
      *  source. */
     bool EscrowListed(uint8_t nList, const COutPoint& out) const;
@@ -625,16 +970,6 @@ struct CHouse {
     /** Each listed outpoint (the staged adds first, then the source's keys in key order) until fn returns false;
      *  false if fn stopped it. CLOSE and the settle walk this way, so a refusal costs only what it read. */
     bool EscrowListForEach(uint8_t nList, const std::function<bool(const COutPoint&)>& fn) const;
-
-    int ActivePartnerCount() const
-    {
-        int n = 0;
-        for (const HousePartner& p : vPartner) {
-            if (p.status == HOUSE_PARTNER_ACTIVE)
-                n++;
-        }
-        return n;
-    }
 
     ADD_SERIALIZE_METHODS
 
@@ -656,8 +991,14 @@ struct CHouse {
         // A record from before the escrow lists left it: restart with -reindex.
         if (ser_action.ForRead() && nSerVersion < 16)
             throw std::ios_base::failure("CHouse: a house record from before RF-6; restart with -reindex");
-        if (ser_action.ForRead())
+        if (ser_action.ForRead()) {
             nStageBase = 0;   // a record read from storage is the block-start record (HR1-1's class guard)
+            // Staged list changes belong to the object read into, never to the stored record: a read starts with none
+            for (HouseEscrowList& list : escrowList) {
+                list.setAdded.clear();
+                list.setRemoved.clear();
+            }
+        }
         READWRITE(nHouseID);
         READWRITE(houseID);
         READWRITE(nTier);
@@ -749,6 +1090,42 @@ struct CHouse {
             READWRITE(fDeferInEpisode);
             READWRITE(nEpisodeEndHeight);
         }
+        // v17: the attested token holdings.
+        if (nSerVersion >= 17) {
+            READWRITE(vAttestTokens);
+        } else if (ser_action.ForRead()) {
+            vAttestTokens.clear();
+        }
+        // v18: the token-choice counts (v17 is the till's token figures).
+        if (nSerVersion >= 18) {
+            READWRITE(nGoldChoicePaidShort);
+            READWRITE(nUsdChoicePaidShort);
+        } else if (ser_action.ForRead()) {
+            nGoldChoicePaidShort = 0;
+            nUsdChoicePaidShort = 0;
+        }
+        // v19: the failed house's claim counts.
+        if (nSerVersion >= 19) {
+            READWRITE(nFailedClaimRegs);
+            READWRITE(nFailedClaimPaid);
+        } else if (ser_action.ForRead()) {
+            nFailedClaimRegs = 0;
+            nFailedClaimPaid = 0;
+        }
+        // v20: the protest's lapse.
+        if (nSerVersion >= 20) {
+            READWRITE(nProtestLapseHeight);
+        } else if (ser_action.ForRead()) {
+            nProtestLapseHeight = 0;
+        }
+    }
+
+    /** Count one token-choice demand paid short (draft 4 B): a USD choice, or a gold one. Saturating. */
+    void CountChoicePaidShort(bool fUsd)
+    {
+        uint32_t& n = fUsd ? nUsdChoicePaidShort : nGoldChoicePaidShort;
+        if (n < std::numeric_limits<uint32_t>::max())
+            n++;
     }
 
     /** Is a protest live? (counter semantics - see the field comments.) */
@@ -766,18 +1143,68 @@ struct CHouse {
     }
 };
 
+/** The consensus house record persisted in HouseDB: its header ('D') and its partner record ('P': the partners and the
+ *  escrow tranches, SerializeHousePartners). Serializing a CHouse writes its header alone, as before the split. */
+struct CHouse : CHouseHeader {
+    HousePartnerList vPartner;   // a partner changes only through vPartner.Edit(i)
+    // v14 (the ramp, GOLD_B.md §5): the escrow tranches (bounded by MAX_HOUSE_PLEDGE_OUTPOINTS per partner).
+    HouseSharedList<CEscrowTranche> vEscrowTranche;   // changed only through vEscrowTranche.Edit()
+    // vPartner and vEscrowTranche are stored apart from the record, in HouseDB 'P' +
+    // nHouseID (SerializeHousePartners), and a block writes them only when their bytes changed. These are the bytes
+    // as HouseDB decoded them; they come ONLY from HouseDB's decode (GetHouse, GetHouses, or GetHouse's cache after
+    // the last write). A CHouse built any other way has none, so its 'P' is always written. Not serialized.
+    std::shared_ptr<const std::string> pPartnersRead;
+
+    /** Escrow E: the sum of ACTIVE pledges only (sats). */
+    CAmount ActiveEscrow() const
+    {
+        CAmount total = 0;
+        for (const HousePartner& p : vPartner) {
+            if (p.status == HOUSE_PARTNER_ACTIVE)
+                total += p.amountPledge;
+        }
+        return total;
+    }
+
+    int ActivePartnerCount() const
+    {
+        int n = 0;
+        for (const HousePartner& p : vPartner) {
+            if (p.status == HOUSE_PARTNER_ACTIVE)
+                n++;
+        }
+        return n;
+    }
+};
+
 /** A house's partner and tranche part, HouseDB 'P' + nHouseID: a version byte, vPartner (with the
  *  pledge lists), vEscrowTranche. The house record ('D') holds the rest. HR3-2: version 2 adds one trailer, each
  *  partner's amountInsolventPar in partner order; it is written only when one of them is non-zero (a house that never
- *  failed with late money keeps the version-1 bytes), and a version-2 record with every amount 0 doesn't read. */
+ *  failed with late money keeps the version-1 bytes), and a version-2 record with every amount 0 doesn't read.
+ *  Version 3, written only when some partner has a merged pledge coin (so a house that never merged its pledges keeps
+ *  its version-1 or version-2 bytes): version 2's layout with the par amounts always present (zeros allowed), then per
+ *  partner its outMerged and, for a non-null one, amountMergedFounding and vMergedPart. A version-3 record doesn't
+ *  read if no partner has a merged coin, if a merged coin isn't one of its partner's vOutPledge entries, or if its
+ *  parts are unsorted, repeat a height, hold an amount outside 1..MAX_MONEY, number more than MAX_HOUSE_PLEDGE_PARTS,
+ *  or sum with the founding amount outside MoneyRange. */
 static const uint8_t HOUSE_PARTNERS_SER_VERSION_NO_PAR = 1;
 static const uint8_t HOUSE_PARTNERS_SER_VERSION = 2;
+static const uint8_t HOUSE_PARTNERS_SER_VERSION_MERGED = 3;
 std::string SerializeHousePartners(const CHouse& house);
+/** Has some partner a merged pledge coin (HousePartner::outMerged)? */
+bool HousePartnersMerged(const CHouse& house);
+/** A partner's merged pledge coin as the 'P' record's version 3 must hold it (no coin: no money in one; a coin: one of
+ *  the partner's vOutPledge entries, at most MAX_HOUSE_PLEDGE_PARTS parts sorted by distinct height, each amount in
+ *  1..MAX_MONEY, the founding amount and the parts summing in MoneyRange). */
+bool HousePledgePartsValid(const HousePartner& p);
 /** Fills house.vPartner and house.vEscrowTranche from a 'P' record's bytes; false if they don't decode. */
 bool DeserializeHousePartners(const std::string& strBytes, CHouse& house);
 /** The whole house as CHouse v15 bytes, the layout that kept vPartner, the two escrow lists (sorted) and
  *  vEscrowTranche inline: getsidedbhashes 4 (HouseDB::HashRecordsByMeaning) hashes a house the same however it is
- *  stored. Regtest hashing only. */
+ *  stored; the partners' par amounts follow when one is non-zero, the v18 counts, marked, when either is non-zero,
+ *  the merged pledge coins, marked, when some partner has one, the v19 claim counts, marked, when either is non-zero,
+ *  and the v17 attested token holdings, marked, when there are any. Every field of the house record reaches it but
+ *  the list counts (it hashes the lists themselves): format_golden_tests' byte-flip test. Regtest hashing only. */
 std::string SerializeHouseMasterV15(const CHouse& house);
 
 //
@@ -878,6 +1305,11 @@ struct HouseExit {
     std::vector<unsigned char> vchPartnerSig;        // may be empty (expulsion)
     std::vector<uint32_t> vApproverIndex;            // may be empty (voluntary)
     std::vector<std::vector<unsigned char>> vApproverSig;
+    /** The approval's last valid height, an optional trailer (credittrailer.h): required from the family rules' switch,
+     *  refused below it, so a payload before the switch keeps its bytes, its binding form and its digests. Bound (not
+     *  stripped), so the approvers' whole-tx signatures cover it. 0: none. An expulsion's only: a voluntary exit
+     *  (vchPartnerSig set) carries none at any height. */
+    uint32_t nExpiryHeight = 0;
 
     HouseExit() : nHouseID(0), nPartnerIndex(0) {}
 
@@ -890,6 +1322,7 @@ struct HouseExit {
         READWRITE(vchPartnerSig);
         READWRITE(vApproverIndex);
         READWRITE(vApproverSig);
+        SerU32Trailer(s, nExpiryHeight, ser_action);
     }
 };
 
@@ -901,6 +1334,10 @@ struct HouseWinddown {
     uint32_t nHouseID;
     std::vector<uint32_t> vApproverIndex;
     std::vector<std::vector<unsigned char>> vApproverSig;
+    /** The approval's last valid height, an optional trailer (credittrailer.h): required from the family rules' switch,
+     *  refused below it, so a payload before the switch keeps its bytes, its binding form and its digests. Bound (not
+     *  stripped), so the approvers' whole-tx signatures cover it. 0: none. */
+    uint32_t nExpiryHeight = 0;
 
     HouseWinddown() : nHouseID(0) {}
 
@@ -911,6 +1348,7 @@ struct HouseWinddown {
         READWRITE(nHouseID);
         READWRITE(vApproverIndex);
         READWRITE(vApproverSig);
+        SerU32Trailer(s, nExpiryHeight, ser_action);
     }
 };
 
@@ -1034,6 +1472,10 @@ struct HouseDefer {
     // in plain keys.
     std::vector<uint32_t> vApproverIndex;
     std::vector<std::vector<unsigned char>> vApproverSig;
+    /** The approval's last valid height, an optional trailer (credittrailer.h): required from the family rules' switch,
+     *  refused below it, so a payload before the switch keeps its bytes, its binding form and its digests. Bound (not
+     *  stripped), so the approvers' whole-tx signatures cover it. 0: none. */
+    uint32_t nExpiryHeight = 0;
 
     HouseDefer() : nHouseID(0), nPrevLastActivation(0), nPrevEpisodeAnchor(0), nPrevEpisodeDeferBlocks(0),
                    nPrevEpisodeFloorUsed(0), nPrevDeferInEpisode(0) {}
@@ -1050,6 +1492,7 @@ struct HouseDefer {
         READWRITE(nPrevDeferInEpisode);
         READWRITE(vApproverIndex);
         READWRITE(vApproverSig);
+        SerU32Trailer(s, nExpiryHeight, ser_action);
     }
 };
 
@@ -1084,6 +1527,10 @@ struct HouseRelease {
     uint32_t nHouseID;
     std::vector<uint32_t> vApproverIndex;
     std::vector<std::vector<unsigned char>> vApproverSig;
+    /** The approval's last valid height, an optional trailer (credittrailer.h): required from the family rules' switch,
+     *  refused below it, so a payload before the switch keeps its bytes, its binding form and its digests. Bound (not
+     *  stripped), so the approvers' whole-tx signatures cover it. 0: none. */
+    uint32_t nExpiryHeight = 0;
 
     HouseRelease() : nHouseID(0) {}
 
@@ -1094,6 +1541,7 @@ struct HouseRelease {
         READWRITE(nHouseID);
         READWRITE(vApproverIndex);
         READWRITE(vApproverSig);
+        SerU32Trailer(s, nExpiryHeight, ser_action);
     }
 };
 
@@ -1147,7 +1595,10 @@ struct HouseRate {
     // (an A->B->A key rotation included), and the rate key's POSTs can't make the partners' SETKEY stale.
     uint64_t nPrevSeq;
 
-    HouseRate() : nHouseID(0), nKind(HOUSE_RATE_POST), nBid(0), nAsk(0), nPrevSeq(0) {}
+    uint64_t nUsdBid;    // HOUSE_RATE_POST_USD only: cents per gram
+    uint64_t nUsdAsk;
+
+    HouseRate() : nHouseID(0), nKind(HOUSE_RATE_POST), nBid(0), nAsk(0), nPrevSeq(0), nUsdBid(0), nUsdAsk(0) {}
 
     ADD_SERIALIZE_METHODS
 
@@ -1163,6 +1614,10 @@ struct HouseRate {
         READWRITE(vApproverSig);
         READWRITE(houseID);
         READWRITE(nPrevSeq);
+        if (nKind == HOUSE_RATE_POST_USD) {   // the kind is read first: the fields follow from it, never from the size
+            READWRITE(nUsdBid);
+            READWRITE(nUsdAsk);
+        }
     }
 };
 
@@ -1199,6 +1654,41 @@ struct HouseCharter {
         READWRITE(nGramsNum);
         READWRITE(nGramsDen);
         READWRITE(nRelated);
+        READWRITE(nIndex);
+        READWRITE(vApproverIndex);
+        READWRITE(vApproverSig);
+        READWRITE(houseID);
+        READWRITE(nPrevSeq);
+    }
+};
+
+/** HOUSE_OP_VAULT payload (D-2026-12-23-3). ADD: an Ethereum chain id (non-zero), an address (20 bytes, not all zero)
+ *  and that address's signature blob over HouseVaultTypedData (0 to MAX_HOUSE_VAULT_SIG bytes; size only is checked);
+ *  nIndex 0. REMOVE: nIndex, the entry to remove, with its chain id and address (it must be that entry), and no blob.
+ *  The M-of-N approvers sign HouseVaultSigHash, which covers the blob. houseID and nPrevSeq as in HouseCharter. */
+struct HouseVault {
+    uint32_t nHouseID;                         // first: the house slot reads payload bytes 0-3
+    uint8_t nKind;                             // HOUSE_VAULT_ADD / _REMOVE
+    uint64_t nChainID;
+    std::vector<unsigned char> vchAddress;     // 20 bytes
+    std::vector<unsigned char> vchAddressSig;  // the address's signature over HouseVaultTypedData
+    uint32_t nIndex;
+    std::vector<uint32_t> vApproverIndex;
+    std::vector<std::vector<unsigned char>> vApproverSig;
+    uint256 houseID;     // the house's declared id, signed with the rest (HouseRate's note)
+    uint64_t nPrevSeq;   // the house's vault-op count this op follows (HouseVaultSeqKey), signed
+
+    HouseVault() : nHouseID(0), nKind(HOUSE_VAULT_ADD), nChainID(0), nIndex(0), nPrevSeq(0) {}
+
+    ADD_SERIALIZE_METHODS
+
+    template <typename Stream, typename Operation>
+    inline void SerializationOp(Stream& s, Operation ser_action) {
+        READWRITE(nHouseID);
+        READWRITE(nKind);
+        READWRITE(nChainID);
+        READWRITE(vchAddress);
+        READWRITE(vchAddressSig);
         READWRITE(nIndex);
         READWRITE(vApproverIndex);
         READWRITE(vApproverSig);
@@ -1255,23 +1745,87 @@ struct HouseRegisterMO {
     }
 };
 
+
+/** The houses a block registers, in the order it registers them, with lookups by id, hash and class id (ConnectBlock's
+ *  reads of the block so far). A block's new houses have distinct ids, hashes and class ids (REGISTER refuses a taken
+ *  hash or class); a lookup finds the first house added with the key, as a scan of Records() in order would. */
+class BlockNewHouses
+{
+    std::vector<CHouse> m_v;
+    std::map<uint32_t, size_t> m_mapID;
+    std::set<uint256> m_setHash;
+    std::set<std::string> m_setClass;
+
+public:
+    void Add(const CHouse& house);
+    /** The new house nID, or nullptr. */
+    const CHouse* Find(uint32_t nID) const;
+    bool HaveHash(const uint256& hash) const { return m_setHash.count(hash) != 0; }
+    bool HaveClass(const std::string& strClassID) const { return m_setClass.count(strClassID) != 0; }
+    const std::vector<CHouse>& Records() const { return m_v; }
+    size_t size() const { return m_v.size(); }
+    bool empty() const { return m_v.empty(); }
+};
 /** HR1-1's class guard (Michael 2026-12-03: the node refuses to save a house record that was built from an out-of-date
  *  copy). The pre-existing houses a block changes, each staged record stamped with its version in the block (1, 2, ...).
  *  A writer builds on Get's copy (the staged record) or on a database read (stamp 0, the block's start, as
- *  HouseAtBlockStart hands out); Stage takes its result only if it was built on the house's current record, so a write
+ *  ReadHouse hands out); Stage takes its result only if it was built on the house's current record, so a write
  *  based on an older copy can't silently drop a same-block change (HR1-1: a slot-free ESCROW_MERGE's list edit). A
  *  refusal logs a BUG: line on every network and makes the block invalid with no peer score. There is no other mutator,
  *  so every write site goes through Stage. */
 class HouseBlockStage
 {
-    std::map<uint32_t, CHouse> mapHouse;
+    /** One house's list changes in this block, relative to pBase (the source its first staged record read from: the
+     *  house database, or none for a house this block registered). */
+    struct StagedLists {
+        const HouseEscrowListSource* pBase = nullptr;
+        std::set<COutPoint> setAdded[2];     // not in pBase
+        std::set<COutPoint> setRemoved[2];   // in pBase
+    };
+    /** The staged records' lists: each house's base with the block's changes over it. */
+    class Source : public HouseEscrowListSource
+    {
+    public:
+        explicit Source(const HouseBlockStage& stageIn) : stage(stageIn) {}
+        bool IsEscrowListed(uint32_t nHouseID, uint8_t nList, const COutPoint& out) const override;
+        std::vector<COutPoint> GetEscrowList(uint32_t nHouseID, uint8_t nList) const override;
+        bool ForEachEscrowListed(uint32_t nHouseID, uint8_t nList,
+                                 const std::function<bool(const COutPoint&)>& fn) const override;
+        uint64_t WriteGeneration() const override;
+    private:
+        const HouseBlockStage& stage;
+    };
+    std::map<uint32_t, CHouse> mapHouse;   // each with no list changes of its own, read through source
+    std::map<uint32_t, CHouseHeader> mapHeader;   // houses staged by their header alone, the same way
+    std::map<uint32_t, StagedLists> mapLists;
+    Source source;
+    uint64_t nGeneration;
+    /** The stale-copy check and the list changes, for either kind of record. */
+    bool StageCommon(const CHouseHeader& record, uint32_t nCurrent, const uint256& txid, CValidationState& state);
+    void StageStamp(CHouseHeader& staged, uint32_t nCurrent);
+    template <typename Record>
+    std::vector<Record> StagedRecords(const std::map<uint32_t, Record>& mapRecord) const;
 public:
-    /** The staged record of house nID (stamped with its version); false if this block hasn't staged it. */
+    HouseBlockStage();
+    HouseBlockStage(const HouseBlockStage&) = delete;
+    HouseBlockStage& operator=(const HouseBlockStage&) = delete;
+    /** The staged record of house nID (stamped with its version); false if this block hasn't staged it. Its lists read
+     *  through this stage, so the copy holds none of the block's list changes. */
     bool Get(uint32_t nID, CHouse& house) const;
-    /** Stage house (built by txid; null for the block's end) if it was built on the current record. */
+    /** Stage house (built by txid; null for the block's end) if it was built on the current record. Its list changes
+     *  join the house's changes in this stage. */
     bool Stage(const CHouse& house, const uint256& txid, CValidationState& state);
-    std::map<uint32_t, CHouse>::const_iterator begin() const { return mapHouse.begin(); }
-    std::map<uint32_t, CHouse>::const_iterator end() const { return mapHouse.end(); }
+    /** The staged header of house nID: its staged record's, or the header staged alone; false if neither. */
+    bool GetHeader(uint32_t nID, CHouseHeader& header) const;
+    /** Stage a house's header alone (built on GetHeader's copy or a header read, as Stage): the block writes only its
+     *  'D' record. Refused (a BUG: line) for a house whose whole record this block staged, and Stage refuses a whole
+     *  record of a house staged by its header: a whole record's writer reads Get's copy. */
+    bool StageHeader(const CHouseHeader& header, const uint256& txid, CValidationState& state);
+    /** Every staged record, in house order, with the block's list changes on it again relative to its base: the
+     *  records as the house database writes them. */
+    std::vector<CHouse> Records() const;
+    /** The headers staged alone, the same way. */
+    std::vector<CHouseHeader> HeaderRecords() const;
 };
 
 /** One member record of a members-only house (HouseDB, spec 4.4), keyed (house, keyid). Active at height h iff
@@ -1392,7 +1946,7 @@ uint256 HouseMemberSigHash(const CTransaction& tx, const uint256& houseID);
 /** The house's own keys, implicit members of a members-only house (spec 4.2): its redemption destination, the key it
  * mints to and presents notes from. Fixed at registration; never stored, so never removable. Partners' personal keys
  * are not implicit members (an exited partner's would stay one forever): add them with MEMBER_ADD. */
-std::vector<uint160> HouseOwnKeyIDs(const CHouse& house);
+std::vector<uint160> HouseOwnKeyIDs(const CHouseHeader& house);
 
 uint256 HouseRegisterSigHash(const uint256& declDigest, uint32_t nPartnerIndex, const CAmount& amountPledge);
 uint256 HouseTopupSigHash(const CTransaction& tx, const uint256& houseID);   // CreditTxSigHash, with the house id
@@ -1411,6 +1965,15 @@ uint256 HouseRateSigHash(const CTransaction& tx);
 /** HOUSE_OP_CHARTER: what the approvers sign - the whole transaction except the signatures (CreditTxSigHash); the
  *  payload carries the house's declared id. */
 uint256 HouseCharterSigHash(const CTransaction& tx);
+/** HOUSE_OP_VAULT: what the approvers sign - the whole transaction except their signatures (CreditTxSigHash), the
+ *  address's signature blob included; the payload carries the house's declared id. */
+uint256 HouseVaultSigHash(const CTransaction& tx);
+/** What a vault address signs (D-2026-12-23-3): the EIP-712 typed data HouseAddress(freebankGenesis, houseId, account)
+ *  in the domain {FreeBank, 1, chainId}, as the JSON eth_signTypedData_v4 takes. The node never checks the signature;
+ *  gethousevaultmessage returns this JSON to the house and the app, so both sign and verify one message. Exact form in
+ *  house.cpp. */
+std::string HouseVaultTypedData(const uint256& houseID, const uint256& hashGenesis, uint64_t nChainID,
+                                const std::vector<unsigned char>& vchAddress);
 
 /** The per-coin reserve-proof challenge: sha256d over a domain tag, the house
  * identity (cross-house replay bar), the as-of height AND that height's block
@@ -1443,99 +2006,38 @@ bool IsMutualFundScript(const CScript& script);
  * locked till (DEFER) plus repayments into escrow (ops 10/11). Defined in validation_credit.cpp. */
 std::vector<COutPoint> HouseEscrowOutpoints(const CHouse& house);
 
-/** HR3-2: the failing episode's start S at nHeight - the earliest of the current episode's starts, each read from
- *  stored fields only (the same at every height once the house is insolvent): the no-cure protest (nNoCureHeight - 1),
- *  HouseStressOrigin, the live suspension (nDeferInvokedHeight), and the raw protest height while the episode it starts
- *  is running (a protest live, or a suspension invoked inside it, fDeferInEpisode) - raw, before a re-arm's max with
- *  nDeferEndedHeight, so S doesn't move later inside one episode. Every candidate belongs to the current episode: an
- *  ended one's heights would set seasoned money aside. 0 if none (the house isn't in trouble). */
-uint32_t HouseFailingEpisodeStart(const CHouse& house, int nHeight);
-/** HR3-2: the lookback L before S, clock blocks: the swap deadline at S's gram (rounded up) plus
- *  HOUSE_CURE_SPACING_BLOCKS - a failure by the no-cure route can come at any time within the spacing after an episode's
- *  end, and the mover's swaps settle within the deadline. */
-uint64_t HouseLateMoneyLookback(uint32_t nEpisodeStart);
-/** HR3-2: is a pledge coin created at nCoinHeight late money for an episode starting at nEpisodeStart (L =
- *  nLookback)? Par iff ClockSince(nCoinHeight, S) < L: a coin at or after S counts 0 (late), and a missing clock record
- *  (-1) fails closed to late (late money only ever stands aside). Nothing is late when nEpisodeStart is 0. */
-bool HousePledgeCoinIsLate(uint32_t nCoinHeight, uint32_t nEpisodeStart, uint64_t nLookback);
+// The house's failure clock: every lifecycle date and the transitions that write its inputs (house_clock.cpp).
+// Its declarations need CHouse complete.
+#include <house_clock.h>
+
 /** HR3-2: partner p's live pledge (its vOutPledge coins: unspent, escrow-tagged, this house's), split into the older
  *  money (amountWeight) and the late money (amountPar: TOPUP and ADMIT coins HousePledgeCoinIsLate; the REGISTER's
- *  founding pledges never are) for an episode starting at nEpisodeStart - the split materialization freezes. Defined in validation_credit.cpp; the wallet's CLOSE and settle builders call it too. */
-void HousePartnerLiveSplit(const CHouse& house, const HousePartner& p, uint32_t nEpisodeStart,
-                           const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                           CAmount& amountWeight, CAmount& amountPar);
+ *  founding pledges never are) for an episode starting at nEpisodeStart - the split materialization freezes. The
+ *  partner's merged pledge coin (HousePartner::outMerged) is split by its money: the founding amount to the weight, each
+ *  part by HousePledgeCoinIsLate at the part's height. False, with the damage recorded (DamageScope), if the merged
+ *  coin's founding amount and parts don't sum to its value: the record is damaged, and the outputs are not set.
+ *  Defined in validation_credit.cpp; the wallet's CLOSE and settle builders call it too. */
+FB_NODISCARD bool HousePartnerLiveSplit(const CHouse& house, const HousePartner& p, uint32_t nEpisodeStart,
+                                        const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
+                                        CAmount& amountWeight, CAmount& amountPar);
 
 /** True if strClassID is [a-z0-9]{1,MAX_HOUSE_CLASS_ID_BYTES}. */
 bool IsValidHouseClassID(const std::string& strClassID);
 
-/** The effective stress origin of a house at nHeight, EARLIEST-WINS across
- * two origins with separate clears:
- *   - the stored nStressSinceHeight (ATTEST-written, only while the house is
- *     suspended: an attestation short of the floor; a recovery clears it);
- *   - the protest origin while nProtestOpen > 0 (cleared ONLY by discharge
- *     to a zero counter - an attestation cannot touch it; reserves are not
- *     redemption). If a deferral episode overlapped the protest, this origin
- *     is max(nProtestHeight, nDeferEndedHeight): the fuse re-arms at the
- *     recovery stamp.
- * A missed attestation is not an origin. 0 if the house is not stressed. */
-uint32_t HouseStressOrigin(const CHouse& house, int nHeight);
-
-/** The consensus status of a house AT nHeight, deriving the height-triggered
- * transitions lazily from stored fields (no sweeps, no automatic state
- * writes):
- *   - no cure:         a fresh protest within HOUSE_CURE_SPACING_BLOCKS of the
- *     last episode's end  ->  Insolvent from nNoCureHeight;
- *   - suspended (nDeferInvokedHeight != 0): Deferred until
- *     HouseDeferInsolventHeight, the earlier of SILENCE (missed MISS_N
- *     cadences, then Consensus::Params::nDeferSilenceWindow more clock blocks;
- *     attesting moves nLastAttestHeight) and the CAP nSuspensionCap clock
- *     blocks from nDeferInvokedHeight (12 months, less what the protest
- *     episode has already used);
- *   - window expiry:   stressed (HouseStressOrigin) for the cure window
- *     (HouseCureWindow, clock blocks)  ->  Insolvent.
- * Stored 'i' (materialized by the first waterfall claim) and 'w' short-
- * circuit. Effective 'i' is absorbing without writes because every op that
- * could change the derivation inputs is rejected at effective 'i'. */
-char HouseEffectiveStatus(const CHouse& house, int nHeight);
-
-/** For a SUSPENDED house: the first height at which it is effectively
- * Insolvent unless it attests before then = nLastAttestHeight +
- * HOUSE_ATTEST_MISS_N * HOUSE_ATTEST_CADENCE + 1 + nDeferSilenceWindow
- * (the silence clock starts the block after the missed-cadence deadline, the
- * same origin an open house's stress clock uses). 0 if not suspended. */
-uint32_t HouseDeferSilenceInsolventHeight(const CHouse& house, int nNow = -1);
-
-/** The cap: the height nSuspensionCap clock blocks after nDeferInvokedHeight (less what the protest episode has
- *  already used, when the suspension began inside one), saturated; 0 if not suspended. */
-uint32_t HouseDeferCapInsolventHeight(const CHouse& house, int nNow = -1);
-
-/** Do the episode counters count the episode now running (nEpisodeAnchor == nProtestHeight != 0)? */
-inline bool HouseEpisodeCountersCurrent(const CHouse& house)
-{
-    return house.nEpisodeAnchor != 0 && house.nEpisodeAnchor == house.nProtestHeight;
-}
-
-/** A discharge that took nProtestOpen to 0 ends the episode here, unless the house is suspended - then the recovery
- *  ATTEST ends it (whichever comes last). Insolvency never ends one: it is
- *  absorbing, and no protest (the only reader of nEpisodeEndHeight) is accepted at an insolvent house. */
-inline void HouseDischargeMaybeEndsEpisode(CHouse& house, uint32_t nHeight)
-{
-    if (house.nProtestOpen == 0 && house.nDeferInvokedHeight == 0)
-        house.nEpisodeEndHeight = nHeight;
-}
-
-/** The height a suspended house turns Insolvent = min(silence, cap); 0 if not suspended. Each span is clock time
- *  (ClockDeadlineHeight), searched up to nNow (the height being judged; -1: estimate from the start). */
-uint32_t HouseDeferInsolventHeight(const CHouse& house, int nNow = -1);
-
 /** Clocks in time (GOLD_B.md §6): the credit layer's windows count clock blocks - 600 s each of chain active time
  *  (houserate.h CChainClock) - so sparse blocks don't stretch them. The server installs g_fnClockAt
- *  (ClockBlocksForChecks); without it, and on regtest, the clock is the height. Stored starts stay real heights. */
-typedef int64_t (*ClockAtFn)(int nHeight);
+ *  (ClockBlocksForChecks); without it, and on regtest, the clock is the height. Stored starts stay real heights.
+ *  Each read is Unknown where a past clock record is missing (a damaged units DB): the read recorded the damage in the
+ *  open DamageScope (damage.h), whose owner discards the verdict. */
+typedef Readout<int64_t> (*ClockAtFn)(int nHeight);
 extern ClockAtFn g_fnClockAt;
-int64_t ClockAtHeight(int nHeight);
-/** Clock blocks from block nStart to block nNow (0 if nNow <= nStart). */
-int64_t ClockSince(uint32_t nStart, int nNow);
+FB_NODISCARD Readout<int64_t> ClockAtHeight(int nHeight);
+/** Clock blocks from block nStart to block nNow (0 if nNow <= nStart). Unknown if either read is. */
+FB_NODISCARD Readout<int64_t> ClockSince(uint32_t nStart, int nNow);
+/** What a caller that folds an Unknown clock read takes instead: the in-band value these reads returned before they
+ *  returned a Readout, so the result is unchanged (and, on an intact DB, never used). */
+static const int64_t CLOCK_IF_UNKNOWN = -1;
+static const uint32_t DEADLINE_IF_UNKNOWN = std::numeric_limits<uint32_t>::max();
 /** D-2026-11-29-1: nNewestOut = the index of the partner's newest escrow tranche (its
  *  last in vEscrowTranche), or vEscrowTranche.size() if it has none. True when a TOPUP must merge into it: it started
  *  less than one ramp period ago (so it still counts at 1x). A partner gains at most one tranche per ramp period. */
@@ -1546,70 +2048,36 @@ bool HouseTopupMergeRequired(const CHouse& house, uint32_t nPartner, int nHeight
  *  than once a period at 1x forever; the weighted start ages the merged lump, and since a merge needs the old part under
  *  one period old, the new money is at most one doubling ahead of its own age. */
 bool HouseTopupMergedStart(CAmount amountOld, uint32_t nStartOld, CAmount amountNew, uint32_t nStartNew, uint32_t& nMergedOut);
+/** The clean ramp periods at which a tranche counts at the capacity read's largest multiple whatever the floor
+ *  (issued_connect.cpp: m = 2^periods, and from this many on the largest). */
+static const int64_t HOUSE_RAMP_FULL_PERIODS = 16;
+/** The fold at partner nPartner's pledge MERGE: its tranches whose clean age (since max(start, the house's last protest,
+ *  the end of its last suspension)) has reached HOUSE_RAMP_FULL_PERIODS ramp periods become one, at the first one's
+ *  position, with their summed amount and the latest of their starts; every tranche it folds counts at the largest
+ *  multiple before and after, and a later protest or suspension end resets them all alike, so capacity doesn't change.
+ *  Which tranches fold is decided on houseStart, the record as of the block's start, so no other tx of the block changes
+ *  it; they fold in house, the record so far (a same-block op only appends a tranche or grows a young one, so the same
+ *  entries are there). Nothing folds (house unchanged) when fewer than two qualify, when the network's gram schedule has
+ *  more than one entry (a later entry's longer period would put a folded tranche, started at the latest of its parts,
+ *  below its oldest part's multiple), when the partner's tranches sum past its amountPledge, when a clock record is
+ *  missing, or when house's entries differ from houseStart's. Returns whether it folded. */
+bool HouseFoldRampedTranches(const CHouse& houseStart, CHouse& house, uint32_t nPartner, int nHeight);
 /** The first height at which nSpan clock blocks have run since block nStart: searched in [nStart, nNow] when they have
  *  run by nNow; otherwise an estimate, nNow plus the clock blocks still to run (exact when the clock is the height).
- *  nNow < nStart estimates from nStart. Saturated at UINT32_MAX. "Reached at nHeight" == nHeight >= the result. */
-uint32_t ClockDeadlineHeight(uint32_t nStart, uint64_t nSpan, int nNow);
+ *  nNow < nStart estimates from nStart. Saturated at UINT32_MAX. "Reached at nHeight" == nHeight >= the result.
+ *  Unknown if a clock read is, the search's included. */
+FB_NODISCARD Readout<uint32_t> ClockDeadlineHeight(uint32_t nStart, uint64_t nSpan, int nNow);
 /** A term from nStart (a bill's issue, a deposit's origination) to the target height nTarget its payload named, plus
  *  nAfter: the first height that much clock time has run, as ClockDeadlineHeight. The term counts nTarget - nStart
  *  clock blocks; nStart 0 or past nTarget counts from nTarget. Exact (nTarget + nAfter) when the clock is the height. */
-uint32_t TermDeadlineHeight(uint32_t nStart, uint32_t nTarget, uint64_t nAfter, int nNow);
+FB_NODISCARD Readout<uint32_t> TermDeadlineHeight(uint32_t nStart, uint32_t nTarget, uint64_t nAfter, int nNow);
 /** The clock block a term runs out at: its start's clock (ClockAtHeight) plus the term in blocks, as TermDeadlineHeight
  *  judges it (without an after-span). The match-funding weights are principal (or face) times this, so the durations
  *  count what is left on the clock, as the terms mature. Fixed from the start's own block on (ClockAtHeight reads its
  *  parent's clock record), so the weight an op adds is the weight its exit takes out. A record with no start (none on a
- *  chain started with this rule) counts at its nominal target. */
-uint64_t TermClockMaturity(uint32_t nStart, uint32_t nTarget);
-
-/** E for the token holders' claim and the failed-house windows: the height from which the chain counts the house
- * insolvent, or 0 if it is not insolvent at nHeight. Insolvency is absorbing - once insolvent, every op that could
- * move these inputs (ATTEST, TOPUP, REDEEM, DEFER) is refused - so E never moves. A materialized house (status stored
- * INSOLVENT) is derived from the same fields: materializing changes none of them. A house wound down is never
- * insolvent. */
-uint32_t HouseInsolventSince(const CHouse& house, int nHeight);
-
-/** D-2026-11-07-2/-3: a protest op starting a FRESH episode (nProtestOpen was 0) calls this before it writes the
- * protest heights. Within HOUSE_CURE_SPACING_BLOCKS of the last episode's END (nEpisodeEndHeight; 0 = none) there is no
- * cure: nNoCureHeight = nHeight + 1, insolvent from the NEXT block (D-2026-11-27-2 (3): a status change dated to its
- * own block takes effect from the next for every reader). Otherwise the episode is the house's cure (Stressed for
- * HouseCureWindow). */
-void HouseProtestEpisodeStart(CHouse& house, uint32_t nHeight);
-/** With no protest open, the last episode's cure would still run at nHeight were a protest to continue it
- *  (HouseRecordProtest): the house Stressed, not Insolvent, at nHeight with that episode's start as its origin. */
-bool HouseLastEpisodeCureRuns(const CHouse& house, uint32_t nHeight);
-/** Every protest op's effect on the house (note PROTEST, SWAP_PROTEST, deposit PROTEST): nMarks more open protests,
- *  the heights sticky-earliest within an episode. With no protest open the protest starts a fresh episode
- *  (HouseProtestEpisodeStart), unless fOwedInLastEpisode and that episode's cure still runs at nHeight
- *  (HouseLastEpisodeCureRuns): the claim's window ran out at or before the last episode's end (nEpisodeEndHeight), so
- *  it was owed in that episode and its protest continues it. The cure then runs on from that episode's start
- *  (nProtestHeight still holds it), as D-2026-11-07-3 gives it: 7 days from the first protest in all. Without this, a
- *  holder who paid its own protested coin (a plain REDEEM, its own pre-auth discharge, a SWAP_PAY: none needs the
- *  house) would end the episode and turn its next protest of a claim lapsed with the first into no-cure. Once the cure
- *  has run out the fresh-episode rule applies as before, so no insolvency is dated before the protest's own block. */
-void HouseRecordProtest(CHouse& house, uint32_t nHeight, uint32_t nMarks, uint32_t nDemandHeight, bool fOwedInLastEpisode);
-/** For a protest of a claim whose window ran out at nLapseHeight: was it owed in the last episode (its window ran out at
- *  or before nEpisodeEndHeight)? False when there was no earlier episode. */
-inline bool HouseClaimOwedInLastEpisode(const CHouse& house, uint32_t nLapseHeight)
-{
-    return house.nEpisodeEndHeight != 0 && nLapseHeight <= house.nEpisodeEndHeight;
-}
-/** The cure window from stress origin nStress: a re-armed protest's time left (CHouse::nCureLeft), else
- *  HOUSE_STRESSED_WINDOW. */
-uint64_t HouseCureWindow(const CHouse& house, uint32_t nStress);
-
-/** FAILED_HOUSE_DESIGN.md B ("collect, then pay"): at an insolvent house, payouts (note/deposit CLAIM, token COLLECT,
- * the partners' settle, CLOSE) wait until the loan book is empty, or (D-2026-11-27-1) at most
- * nCollectWindow + nCollectBackstop clock blocks past E. Monotonic:
- * the book only falls once the house has left Open, and the height only rises. False if not insolvent at nHeight. */
-bool HouseCollectionDone(const CHouse& house, int nHeight);
-
-/** The first height at which anyone may CLOSE the house (nInsolventClaimWindow clock blocks past E;
- *  FAILED_HOUSE_DESIGN.md E); 0 if not insolvent. */
-uint32_t HouseClaimWindowCloses(const CHouse& house, int nHeight);
-
-/** CLOSEd (or wound up by the partners' settle): stored Insolvent with every partner SETTLED. Every claim
- * and settle refuses from then on. No new record field: the settled partners are the marker. */
-bool HouseClosed(const CHouse& house);
+ *  chain started with this rule) counts at its nominal target. Unknown if the start's clock read is; a caller that
+ *  folds it takes the term alone (nTarget - nStart), the start's clock counted as 0 as before. */
+FB_NODISCARD Readout<uint64_t> TermClockMaturity(uint32_t nStart, uint32_t nTarget);
 
 /** The pre-gram attestation rule: the nStressSinceHeight value an attestation
  * of amountReserves (ECX, against rho) at nHeight would leave behind (T2
@@ -1653,8 +2121,10 @@ uint32_t HouseBrassageBps(const CHouse& house);
 /** The spread owed on redeeming nUnits at nBps. Floor division; 128-bit. No consensus rule calls it. */
 CAmount HouseBrassageAmount(uint64_t nUnits, uint32_t nBps);
 /** The spread nUnits owe at ratio nRatio against floor nRho, rounded UP once over the exact curve (0 at or above
- *  the floor; the full HOUSE_BRASSAGE_MAX_BPS at or below rho/4; the quadratic between). */
-CAmount BrassageAmountAt(uint64_t nUnits, uint32_t nRatio, uint32_t nRho);
+ *  the floor; the full HOUSE_BRASSAGE_MAX_BPS at or below rho/4; the quadratic between). Rounded down (fUp false) only
+ *  for the deduction from a holder's floor, from the family rules' switch, on a payment of at least 1 g or a deposit
+ *  receipt: the pot always takes the ceiling. */
+CAmount BrassageAmountAt(uint64_t nUnits, uint32_t nRatio, uint32_t nRho, bool fUp = true);
 
 /** The pre-gram par-eligibility - pure derivation, no state: effective-Open
  * AND attested ECX ratio at/above rho AND the attestation RECENT (within one

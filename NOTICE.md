@@ -45,8 +45,8 @@ needs eCash miners' approval and isn't guaranteed, and sECX can trade below ECX.
 
 **Gold tokens and pools.** FreeBank doesn't hold, count or check gold tokens. Each house names in its charter the
 gold tokens it pays in kind; FreeBank keeps no list of them and doesn't check the entries. A house may hold fewer
-gold tokens than its notes, or none. A gold token is only as good as its issuer, who holds the gold and can freeze
-the tokens. Pool shares can lose value against what you put in.
+gold tokens than its notes, or none. A gold token is only as good as its issuer, who is meant to hold the gold and can
+freeze the tokens. Pool shares can lose value against what you put in.
 
 **Roles that may need a licence.** In many countries:
 - issuing notes payable on demand and lending them out may be banking or deposit-taking;

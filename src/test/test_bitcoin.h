@@ -41,12 +41,26 @@ static inline bool InsecureRandBool() { return insecure_rand_ctx.randbool(); }
 /** test_bitcoin_main.cpp: clear a shutdown request (AbortNode's) that a test made on purpose and checked. */
 void ClearTestShutdownRequest();
 
+/** FR-1 DAMAGED step 3-pre: the typed units reads and writes since the last call that used a type other than the one
+ *  their key's prefix holds (sidedb_records.h); true if any. The fixture fails the test on any left at its end. */
+bool UnitsTypeMismatchesTake(std::vector<std::string>& vOut);
+
 struct BasicTestingSetup {
     ECCVerifyHandle globalVerifyHandle;
 
     // v0.2.19: BETA, the network "main" was until mainnet got its own (dormant) params
     explicit BasicTestingSetup(const std::string& chainName = CBaseChainParams::BETA);
     ~BasicTestingSetup();
+};
+
+extern CCriticalSection cs_main;   // validation.h
+
+/** BasicTestingSetup holding cs_main for each case's life, as ConnectBlock and the mempool hold it: for suites that
+ *  call the consensus checks directly, whose units reads assert the lock (ReadViewScope). Not for a case that waits on
+ *  another thread taking cs_main. */
+struct CsMainTestingSetup : public BasicTestingSetup {
+    CsMainTestingSetup() { ENTER_CRITICAL_SECTION(cs_main); }
+    ~CsMainTestingSetup() { LEAVE_CRITICAL_SECTION(cs_main); }
 };
 
 /** Testing setup that configures a complete environment.

@@ -33,6 +33,7 @@
 #include <coins.h>
 #include <consensus/validation.h>
 #include <crypto/sha256.h>
+#include <deposit.h>
 #include <house.h>
 #include <issued.h>
 #include <key.h>
@@ -45,15 +46,18 @@
 #include <random.h>
 #include <settle.h>
 #include <test/sidechain_test_util.h>
+#include <test/fa_stage_util.h>   // RULE-A S11: stage counters, the quiet-box timing gate
 #include <test/test_bitcoin.h>
 #include <test/sidedb_test_access.h>
 #include <token.h>
 #include <txdb.h>
 #include <txmempool.h>
+#include <univalue.h>
 #include <util.h>
 #include <utilstrencodings.h>
 #include <validation.h>
 
+#include <boost/signals2/connection.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
@@ -69,8 +73,7 @@
  *  and GitHub's runners only report it. Refusal reasons and DoS scores stay hard assertions everywhere. */
 static bool FamilyACostEnforced()
 {
-    const char* p = getenv("FAMILY_A_COST_ENFORCE");
-    return p && *p && std::string(p) != "0" && !getenv("FAMILY_A_COST_REPORT_ONLY");
+    return FaCostEnforced();   // test/fa_stage_util.h: also FAMILY_A_COST_ENFORCE=quiet (the nightly job)
 }
 
 
@@ -115,6 +118,7 @@ struct FaResult {
     bool fCounts;        // checked against the 1 ms line
     int nDoS = 0;        // the refusal\'s DoS score
     int64_t nBase = 0;   // the plain baseline of the same size subtracted before the check (0: none)
+    FaStages stages;     // RULE-A: the stage the last run was refused in, and its reads per stage (once its arm is staged)
 };
 
 struct FamilyACostSetup : public TestChain100Setup {
@@ -207,9 +211,11 @@ struct FamilyACostSetup : public TestChain100Setup {
             const CTransactionRef ptx = MakeTransactionRef(std::move(mtxProbe));
             r.nBytes = ::GetSerializeSize(*ptx, SER_NETWORK, PROTOCOL_VERSION);
             CValidationState state;
+            FaStages::Mark();
             const int64_t t0 = GetTimeMicros();
             const bool fOk = AcceptToMemoryPool(mempool, state, ptx, nullptr, nullptr, false, 0);
             v.push_back(GetTimeMicros() - t0);
+            r.stages = FaStages::Read();
             BOOST_REQUIRE_MESSAGE(!fOk, "family A cost: a probe was accepted (" + strName + ")");
             r.strReason = state.GetRejectReason();
             int nDoS = 0;
@@ -221,8 +227,9 @@ struct FamilyACostSetup : public TestChain100Setup {
         r.nMedian = v[v.size() / 2];
         if (fCounts)
             r.nBase = PlainMin(r.nBytes);
-        BOOST_TEST_MESSAGE(strprintf("family A cost: %-60s %7d us min, %7d us median, %6u bytes; over plain %6d us; refused %s",
-                                     strName, r.nMin, r.nMedian, (unsigned)r.nBytes, r.nMin - r.nBase, r.strReason));
+        BOOST_TEST_MESSAGE(strprintf("family A cost: %-60s %7d us min, %7d us median, %6u bytes; over plain %6d us; refused %s; %s",
+                                     strName, r.nMin, r.nMedian, (unsigned)r.nBytes, r.nMin - r.nBase, r.strReason,
+                                     r.stages.ToString()));
         vResult.push_back(r);
         return r;
     }
@@ -296,7 +303,7 @@ CHouse FaWriteOpenHouse(uint32_t nHouseID, const std::vector<unsigned char>& vch
     HousePartner partner;
     partner.vchPubKey = vchApprover;
     partner.amountPledge = COIN;
-    house.vPartner.push_back(partner);
+    house.vPartner.Add(partner);
     BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
     return house;
 }
@@ -686,7 +693,12 @@ BOOST_AUTO_TEST_CASE(family_a_cost_token_post_key_holder)
             return mtx;
         };
     };
-    Time("note TOKEN_POST, 2,000 issued Bs, bad posting signature", fnPost(MAX_TOKEN_POST_ENTRIES, false), 5);
+    const FaResult rSig = Time("note TOKEN_POST, 2,000 issued Bs, bad posting signature", fnPost(MAX_TOKEN_POST_ENTRIES, false), 5);
+    // RULE-A S3: refused in AUTH (the house and the keyset are its key reads), before any record or status read.
+    BOOST_CHECK_EQUAL(rSig.strReason, "bad-token-post-sig");
+    BOOST_CHECK(rSig.stages.fStaged && rSig.stages.counts.refusedAt == OpStage::AUTH);
+    BOOST_CHECK_EQUAL(rSig.stages.Before(OpStage::GUARD, OpReadKind::INDEX), 0u);
+    BOOST_CHECK_EQUAL(rSig.stages.Before(OpStage::WORK, OpReadKind::SCAN), 0u);
     // The posting key is standing (security 11-26): measured for the record, not counted.
     Time("note TOKEN_POST, 1 issued B, posting-key holder (standing: not counted)", fnPost(1, true), 5, false);
     const FaResult r = Time("note TOKEN_POST, 2,000 issued Bs, posting-key holder (standing: not counted)",
@@ -702,6 +714,8 @@ BOOST_AUTO_TEST_CASE(family_a_cost_token_post_key_holder)
         vIssued[0] = good;
         BOOST_CHECK_EQUAL(rBad.strReason, "bad-token-post-issued");
         ExpectDoS100(rBad);
+        BOOST_CHECK(rBad.stages.fStaged && rBad.stages.counts.refusedAt == OpStage::GUARD);   // after the status (S3)
+        BOOST_CHECK_EQUAL(rBad.stages.Before(OpStage::WORK, OpReadKind::SCAN), 0u);
     }
     Baseline(r.nBytes);
     Check();
@@ -924,8 +938,8 @@ BOOST_AUTO_TEST_CASE(family_a_cost_issued_freeze_prefetch)
 // block). Fix (security): record at admission that the points are valid and re-check only the house status and keyset
 // in the sweep, or re-check only ops whose house the block touched. The test: 20 valid max POSTs pooled; a block that
 // mines none of them (-blockmaxweight 4000) connects; the extra connect time per pooled POST, against the same block
-// with an empty pool. Hard limit 2 ms a POST (the 1 ms line with FAMILY_A_COST_ENFORCE=1); all 20 must still be pooled
-// after the connect (so each ran the full check, not an early eviction).
+// with an empty pool. Hard limit 2 ms a POST (the 1 ms line with FAMILY_A_COST_ENFORCE=1), the least of up to
+// FA_MAX_ROUNDS rounds; all 20 must still be pooled after the connect (so each ran the full check, not an early eviction).
 // ---------------------------------------------------------------------------
 BOOST_AUTO_TEST_CASE(mp2_5_tip_sweep_does_not_redo_pooled_post_point_work)
 {
@@ -986,31 +1000,134 @@ BOOST_AUTO_TEST_CASE(mp2_5_tip_sweep_does_not_redo_pooled_post_point_work)
         BOOST_REQUIRE_EQUAL([] { LOCK(cs_main); return chainActive.Height(); }(), nBefore + 1);
         return nTime;
     };
-    int64_t nEmpty = std::numeric_limits<int64_t>::max();
-    for (int i = 0; i < 3; i++)
-        nEmpty = std::min(nEmpty, fnConnect());
-    {
-        LOCK2(cs_main, mempool.cs);
-        TestMemPoolEntryHelper entry;
-        for (const CTransactionRef& ptx : vPost)
-            mempool.addUnchecked(ptx->GetHash(), entry.Fee(2000000).FromTx(*ptx));
-    }
-    int64_t nLoaded = std::numeric_limits<int64_t>::max();
-    for (int i = 0; i < 3; i++)
-        nLoaded = std::min(nLoaded, fnConnect());
+    // A round: three connects with an empty pool, then three with the POSTs pooled. Each round empties the pool first,
+    // so both minima are taken under the same load. Rounds repeat while the reading is over the line this run asserts.
+    const int64_t nLine = FamilyACostEnforced() ? 1000 : 2000;
+    int64_t nEmpty = std::numeric_limits<int64_t>::max(), nLoaded = std::numeric_limits<int64_t>::max();
+    const int nRounds = FaRounds([&] {
+        mempool.clear();
+        for (int i = 0; i < 3; i++)
+            nEmpty = std::min(nEmpty, fnConnect());
+        {
+            LOCK2(cs_main, mempool.cs);
+            TestMemPoolEntryHelper entry;
+            for (const CTransactionRef& ptx : vPost)
+                mempool.addUnchecked(ptx->GetHash(), entry.Fee(2000000).FromTx(*ptx));
+        }
+        for (int i = 0; i < 3; i++)
+            nLoaded = std::min(nLoaded, fnConnect());
+    }, [&] { return (nLoaded - nEmpty) / N_POST >= nLine; });
     gArgs.ForceSetArg("-blockmaxweight", strprintf("%d", DEFAULT_BLOCK_MAX_WEIGHT));
     size_t nStill = 0;
     for (const CTransactionRef& ptx : vPost)
         nStill += mempool.exists(ptx->GetHash()) ? 1 : 0;
     const int64_t nPerPost = (nLoaded - nEmpty) / N_POST;
     BOOST_TEST_MESSAGE("MP2-5: a block connect takes " << nEmpty << " us with an empty pool, " << nLoaded << " us with "
-                       << N_POST << " max POSTs pooled: " << nPerPost << " us a pooled POST (" << nStill << " still pooled)");
+                       << N_POST << " max POSTs pooled: " << nPerPost << " us a pooled POST (" << nStill << " still pooled; "
+                       << nRounds << " round(s))");
     BOOST_REQUIRE_MESSAGE(nStill == (size_t)N_POST, "MP2-5: the sweep evicted " << (N_POST - nStill) << " of the pooled POSTs "
                           "(the setup is wrong: they must stay valid)");
     BOOST_CHECK_MESSAGE(nPerPost < 2000, "MP2-5: each pooled max POST costs " << nPerPost << " us of cs_main at every block "
-                        "connect (the sweep re-runs its point parses and record reads)");
+                        "connect (the sweep re-runs its point parses and record reads; least of " << nRounds << " round(s))");
     if (FamilyACostEnforced())
-        BOOST_CHECK_MESSAGE(nPerPost < 1000, "MP2-5: " << nPerPost << " us a pooled POST, over the 1 ms line");
+        BOOST_CHECK_MESSAGE(nPerPost < 1000, "MP2-5: " << nPerPost << " us a pooled POST, over the 1 ms line (least of "
+                            << nRounds << " round(s))");
+    mempool.clear();
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 RULE-A S8b, SWEEP-COST (b) (rulea_ban.md, the SWEEP-COST row; A4): pooled 2,000-entry POSTs at an unchanged tip.
+// Before S8b the sweep hashed each pooled POST whole at every tip for its posting signature (a cache hit) and scanned its
+// amounts' keys; now it runs those checks only when the keyset record differs from the one they last passed against.
+// One POST is admitted through ATMP (its memo from admission); two go into the pool directly (no memo: the first sweep
+// runs their checks once). Then none at each unchanged tip; after two rotations of the memo, all three once (the
+// control, showing the counter sees the sweep's checks). All three stay pooled throughout.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(rulea_s8b_pooled_post_keyset_checks_run_once_per_record)
+{
+    static const int N_POST = 3;
+    CKey keyHouse, keyPost, keyMint;
+    std::vector<CTransactionRef> vPost;
+    {
+        LOCK(cs_main);
+        keyHouse.MakeNewKey(true);
+        keyPost.MakeNewKey(true);
+        keyMint.MakeNewKey(true);
+        const CHouse house = FaWriteOpenHouse(62, FaV(keyHouse.GetPubKey()));
+        CTokenKeyset ks;
+        ks.nHeight = 1;
+        ks.vchPostingPubKey = FaV(keyPost.GetPubKey());
+        ks.vKey.emplace_back(0, FaV(keyMint.GetPubKey()));   // amount 1
+        TokenEffects eff;
+        eff.mapKeyset[std::make_pair((uint32_t)62, (uint64_t)1)] = ks;
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+        for (int n = 0; n < N_POST; n++) {
+            std::vector<TokenIssued> vIssued;   // each POST its own Bs (its token slots)
+            for (size_t i = 0; i < MAX_TOKEN_POST_ENTRIES; i++) {
+                CKey k;
+                k.MakeNewKey(true);
+                vIssued.emplace_back(FaV(k.GetPubKey()), 1);
+            }
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_NOTE_VERSION;
+            mtx.nNoteOp = NOTE_OP_TOKEN_POST;
+            mtx.vin.push_back(CTxIn(Fund()));
+            mtx.vout.emplace_back(COIN - 2000000, FaP2PKH(8));
+            NoteTokenPost post;
+            post.nHouseID = 62;
+            post.nKeysetID = 1;
+            post.vIssued = vIssued;
+            BOOST_REQUIRE(keyPost.Sign(TokenPostSigHash(C1With(mtx, &CMutableTransaction::vchNotePayload, post)), post.vchSig));
+            mtx.vchNotePayload = FaSer(post);
+            SignOwned(mtx);
+            vPost.push_back(MakeTransactionRef(std::move(mtx)));
+        }
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(AcceptToMemoryPool(mempool, state, vPost[0], nullptr, nullptr, false, 0),
+                              "the POST to admit was refused: " + state.GetRejectReason());
+        BOOST_CHECK_MESSAGE(HasPooledKeysetsForTest(vPost[0]->GetHash()), "SWEEP-COST (b): admission kept no keyset memo");
+        LOCK(mempool.cs);
+        TestMemPoolEntryHelper entry;
+        for (int n = 1; n < N_POST; n++)
+            mempool.addUnchecked(vPost[n]->GetHash(), entry.Fee(2000000).FromTx(*vPost[n]));
+    }
+    gArgs.ForceSetArg("-blockmaxweight", "4000");   // no POST fits: each block mines none of them
+    auto fnConnect = [&]() {
+        CBlock block;
+        std::string strError;
+        BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript()), strError);
+        BOOST_REQUIRE_EQUAL(block.vtx.size(), 1U);   // coinbase only: no pooled POST mined
+        {
+            LOCK(cs_main);
+            block.nTime = chainActive.Tip()->GetMedianTimePast() + 1;
+        }
+        const uint64_t n0 = StaleSweepKeysetChecksForTest();
+        sidechain_test::ProcessBlockWithoutMainchain(std::make_shared<const CBlock>(block));
+        const uint64_t n = StaleSweepKeysetChecksForTest() - n0;
+        LOCK(cs_main);
+        for (const CTransactionRef& ptx : vPost)
+            BOOST_REQUIRE_MESSAGE(mempool.exists(ptx->GetHash()), "setup: the sweep evicted a POST (they must stay valid)");
+        return n;
+    };
+    const uint64_t nFirst = fnConnect();
+    const uint64_t nSecond = fnConnect();
+    const uint64_t nThird = fnConnect();
+    {
+        LOCK(cs_main);
+        RotatePooledKeysetsForTest();
+        RotatePooledKeysetsForTest();
+    }
+    const uint64_t nForgotten = fnConnect();
+    gArgs.ForceSetArg("-blockmaxweight", strprintf("%d", DEFAULT_BLOCK_MAX_WEIGHT));
+    BOOST_TEST_MESSAGE("SWEEP-COST (b): pooled " << N_POST << " POSTs of " << MAX_TOKEN_POST_ENTRIES << " entries (1 admitted, "
+                       << (N_POST - 1) << " put in the pool); the sweep ran keyset checks for " << nFirst << " at the first tip, "
+                       << nSecond << " and " << nThird << " at the next two, " << nForgotten << " once the memo forgot them");
+    BOOST_CHECK_EQUAL(nFirst, (uint64_t)(N_POST - 1));
+    BOOST_CHECK_MESSAGE(nSecond == 0 && nThird == 0, "SWEEP-COST (b): the sweep ran a pooled POST's keyset checks at an "
+                        "unchanged tip (" << nSecond << ", " << nThird << ")");
+    BOOST_CHECK_MESSAGE(nForgotten == (uint64_t)N_POST, "control: with the memo forgotten the sweep ran keyset checks for "
+                        << nForgotten << " POSTs, not " << N_POST);
     mempool.clear();
 }
 
@@ -1058,23 +1175,530 @@ BOOST_AUTO_TEST_CASE(mp3_18_identity_key_lookup_at_a_full_pool)
     CHashWriter hw(SER_GETHASH, 0);
     hw << std::string("fb-pool-bill-id") << (uint32_t)0x318;
     const std::vector<uint256> vProbe{hw.GetHash()};
-    std::vector<int64_t> vTime;
-    for (int i = 0; i < 7; i++) {
-        const int64_t t0 = GetTimeMicros();
-        const std::vector<uint256> vHolders = mempool.IdentityKeyHolders(vProbe);
-        vTime.push_back(GetTimeMicros() - t0);
-        BOOST_REQUIRE(vHolders.empty());
-    }
-    std::sort(vTime.begin(), vTime.end());
     const double nUsage = (double)mempool.DynamicMemoryUsage();
     const double nFullKeys = (double)nKeys * (double)MaxMempoolBytes() / nUsage;
-    const double nAtFull = (double)vTime.front() * nFullKeys / (double)nKeys;
-    BOOST_TEST_MESSAGE(strprintf("MP3-18: %u pooled keys (%.0f MB of pool usage): the lookup takes %d us min, %d us median; "
-                                 "a full pool (%.0f MB) holds ~%.0f keys: ~%.0f us",
-                                 (unsigned)nKeys, nUsage / 1e6, vTime.front(), vTime[vTime.size() / 2],
+    // A round: seven lookups. Rounds repeat while the least so far, scaled to a full pool, is over the line (the lookup
+    // reads the pool only: a repeat meets no cache of its own).
+    std::vector<int64_t> vTime;
+    auto fnAtFull = [&] { return (double)*std::min_element(vTime.begin(), vTime.end()) * nFullKeys / (double)nKeys; };
+    const int nRounds = FaRounds([&] {
+        for (int i = 0; i < 7; i++) {
+            const int64_t t0 = GetTimeMicros();
+            const std::vector<uint256> vHolders = mempool.IdentityKeyHolders(vProbe);
+            vTime.push_back(GetTimeMicros() - t0);
+            BOOST_REQUIRE(vHolders.empty());
+        }
+    }, [&] { return fnAtFull() >= 1000; });
+    std::sort(vTime.begin(), vTime.end());
+    const double nAtFull = fnAtFull();
+    BOOST_TEST_MESSAGE(strprintf("MP3-18: %u pooled keys (%.0f MB of pool usage): the lookup takes %d us min, %d us median "
+                                 "(%d round(s)); a full pool (%.0f MB) holds ~%.0f keys: ~%.0f us",
+                                 (unsigned)nKeys, nUsage / 1e6, vTime.front(), vTime[vTime.size() / 2], nRounds,
                                  MaxMempoolBytes() / 1e6, nFullKeys, nAtFull));
     BOOST_CHECK_MESSAGE(nAtFull < 1000, strprintf("MP3-18: the identity-key lookup at a full pool takes ~%.0f us (a walk "
-                                                  "of every pooled key) before the free refusal, over the 1 ms line", nAtFull));
+                                                  "of every pooled key) before the free refusal, over the 1 ms line (least "
+                                                  "of %d round(s))", nAtFull, nRounds));
+    mempool.clear();
+}
+
+// ---------------------------------------------------------------------------
+// D-2026-12-23-9, security's condition 3: from the gold and USD switch a demand confirms only at S <= h <= S + 11. The
+// stale sweep (EvictStaleHouseNoteOps, run at each tip change before the next template) re-runs its check at tip+1 and
+// evicts one whose window has passed; the template skips one pooled past its window whatever path put it there
+// (TestPackageTransactions), so it never fails a template (which would drop the tx at fault).
+// ---------------------------------------------------------------------------
+namespace {
+struct FaGuSwitch {
+    const int nBefore;
+    explicit FaGuSwitch(int nHeight) : nBefore(Params().GetConsensus().nNativeTokenHeight) { UpdateNativeTokenHeight(nHeight); }
+    ~FaGuSwitch() { UpdateNativeTokenHeight(nBefore); }
+};
+
+/** An Open house, freshly attested at the tip, with nMinted units out, written to the house DB. */
+void FaWriteDemandHouse(uint32_t nHouseID, uint64_t nMinted)
+{
+    CHouse house;
+    house.nHouseID = nHouseID;
+    house.houseID = ArithToUint256(arith_uint256(0xfa0000 + nHouseID));
+    house.nTier = HOUSE_TIER_MULTI_PARTNER;
+    house.nThresholdM = 1;
+    house.strClassID = strprintf("fa%u", nHouseID);
+    house.nDenomMgGold = 1000;
+    house.status = HOUSE_STATUS_OPEN;
+    house.nRegisteredHeight = 1;
+    house.nMintedUnits = nMinted;
+    house.nLastAttestHeight = chainActive.Height();
+    house.amountLastAttestReserves = (CAmount)nMinted;
+    BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+}
+
+/** A signed pre-auth note DEMAND of house nHouse carrying S = nBidHeight, re-issuing the note coin noteIn into custody. */
+CMutableTransaction FaWindowDemand(uint32_t nHouse, const CKey& key, uint64_t nUnits, uint32_t nBidHeight, const COutPoint& noteIn)
+{
+    const CPubKey pub = key.GetPubKey();
+    NoteDemand d;
+    d.nHouseID = nHouse;
+    d.vUnits = {nUnits};
+    d.vchHolderPubKey = FaV(pub);
+    d.fPreAuth = NOTE_DEMAND_MODE_PREAUTH;
+    const CScript payout = GetScriptForDestination(pub.GetID());
+    d.vchPayoutScript.assign(payout.begin(), payout.end());
+    d.nBidHeight = nBidHeight;
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_NOTE_VERSION;
+    mtx.nNoteOp = NOTE_OP_DEMAND;
+    mtx.vin.push_back(CTxIn(noteIn));
+    const uint256 id = NoteDemandId(CTransaction(mtx), d.vUnits, d.vchPayoutScript, DemandTokenChoice(), nBidHeight);
+    mtx.vout.push_back(CTxOut(NOTE_DUST_VALUE, NoteDemandCustodyScript(d.vchHolderPubKey, id)));
+    BOOST_REQUIRE(key.Sign(NotePreAuthSigHash(nHouse, d.vUnits, d.vchPayoutScript, id), d.vchPreAuthSig));
+    BOOST_REQUIRE(key.Sign(NoteDemandSigHash(C1With(mtx, &CMutableTransaction::vchNotePayload, d)), d.vchHolderSig));
+    mtx.vchNotePayload = FaSer(d);
+    return mtx;
+}
+
+/** A deposit DEMAND carrying S (shape only: the template's skip reads S before anything else). */
+CMutableTransaction FaWindowDepositDemand(uint32_t nBidHeight, const COutPoint& in)
+{
+    DepositDemand d;
+    d.nHouseID = 75;
+    d.nPrincipal = 100000;
+    d.nRateBps = 500;
+    d.nMaturityHeight = 50;
+    d.nOriginationHeight = 10;
+    d.vchHolderPubKey.assign(33, 0x02);
+    const CScript pay = FaP2PKH(0x0e);
+    d.vchPayoutScript.assign(pay.begin(), pay.end());
+    d.vchPreAuthSig.assign(70, 0x30);
+    d.nBidHeight = nBidHeight;
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_DEPOSIT_VERSION;
+    mtx.nDepositOp = DEPOSIT_OP_DEMAND;
+    mtx.vchDepositPayload = FaSer(d);
+    mtx.vin.push_back(CTxIn(in));
+    mtx.vout.push_back(CTxOut(DEPOSIT_DUST_VALUE, FaP2PKH(0x0f)));
+    return mtx;
+}
+
+/** The fixture's chain is COINBASE_MATURITY blocks tall; the window tests grow it to FA_GU_TIP, so S - 11 is a height. */
+const int FA_GU_TIP = 20;
+void FaMineTo(int nHeight, const CScript& scriptCoinbase)
+{
+    while ([] { LOCK(cs_main); return chainActive.Height(); }() < nHeight) {
+        CBlock block;
+        std::string strError;
+        BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), uint256(), scriptCoinbase), strError);
+        {
+            LOCK(cs_main);
+            block.nTime = chainActive.Tip()->GetMedianTimePast() + 1;
+        }
+        const int nBefore = [] { LOCK(cs_main); return chainActive.Height(); }();
+        sidechain_test::ProcessBlockWithoutMainchain(std::make_shared<const CBlock>(block));
+        BOOST_REQUIRE_EQUAL([] { LOCK(cs_main); return chainActive.Height(); }(), nBefore + 1);
+    }
+}
+
+bool FaInBlock(const CBlock& block, const CMutableTransaction& mtx)
+{
+    for (const CTransactionRef& ptx : block.vtx)
+        if (ptx->GetHash() == mtx.GetHash())
+            return true;
+    return false;
+}
+} // namespace
+
+// The sweep: a demand whose window ends at the next block stays pooled until a block connects, then the sweep at the new
+// tip+1 evicts it (EXPIRY, so the owning wallet hears); one whose window runs on stays.
+BOOST_AUTO_TEST_CASE(gu_stale_sweep_evicts_a_demand_past_its_window)
+{
+    FaGuSwitch sw(0);
+    FaMineTo(FA_GU_TIP, GetCoinbaseScript());
+    const uint32_t HOUSE = 74;
+    const uint64_t U = 1000000;
+    CKey key;
+    key.MakeNewKey(true);
+    CMutableTransaction mExpiring, mLive;
+    int T = 0;
+    {
+        LOCK2(cs_main, mempool.cs);
+        T = chainActive.Height();
+        BOOST_REQUIRE_GE(T, FA_GU_TIP);
+        // The expiring one's last block is T + 1; at T + 2 it is past its window (and nothing else)
+        BOOST_REQUIRE(DemandBidHeightRefusal((uint32_t)T - 10, T + 1, true) == nullptr);
+        BOOST_REQUIRE_EQUAL(DemandBidHeightRefusal((uint32_t)T - 10, T + 2, true), std::string("expired"));
+        BOOST_REQUIRE(DemandBidHeightRefusal((uint32_t)T + 1, T + 2, true) == nullptr);
+        FaWriteDemandHouse(HOUSE, 2 * U);
+        auto noteCoin = [&]() {
+            const COutPoint o(uint256S(strprintf("%x", 0xfb000000 + ++nNext)), 0);
+            Coin c(CTxOut(NOTE_DUST_VALUE, GetScriptForDestination(key.GetPubKey().GetID())), T, false, false, false, uint256());
+            c.SetNote(HOUSE, U, 0);
+            pcoinsTip->AddCoin(o, std::move(c), false);
+            return o;
+        };
+        mExpiring = FaWindowDemand(HOUSE, key, U, (uint32_t)T - 10, noteCoin());   // its last block is T + 1
+        mLive = FaWindowDemand(HOUSE, key, U, (uint32_t)T + 1, noteCoin());        // T + 1 .. T + 12
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(mExpiring.GetHash(), entry.Fee(100000).FromTx(mExpiring));
+        mempool.addUnchecked(mLive.GetHash(), entry.Fee(100000).FromTx(mLive));
+    }
+    std::map<uint256, MemPoolRemovalReason> mapRemoved;
+    boost::signals2::scoped_connection conn(mempool.NotifyEntryRemoved.connect(
+        [&mapRemoved](CTransactionRef ptx, MemPoolRemovalReason reason) { mapRemoved.emplace(ptx->GetHash(), reason); }));
+    gArgs.ForceSetArg("-blockmaxweight", "4000");   // the block mines neither
+    {
+        CBlock block;
+        std::string strError;
+        BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript()), strError);
+        BOOST_REQUIRE_EQUAL(block.vtx.size(), 1U);
+        {
+            LOCK(cs_main);
+            block.nTime = chainActive.Tip()->GetMedianTimePast() + 1;
+        }
+        sidechain_test::ProcessBlockWithoutMainchain(std::make_shared<const CBlock>(block));
+    }
+    gArgs.ForceSetArg("-blockmaxweight", strprintf("%d", DEFAULT_BLOCK_MAX_WEIGHT));
+    BOOST_REQUIRE_EQUAL([] { LOCK(cs_main); return chainActive.Height(); }(), T + 1);
+    BOOST_CHECK_MESSAGE(!mempool.exists(mExpiring.GetHash()), "a demand past its window at the next block is still pooled");
+    BOOST_CHECK(mapRemoved.count(mExpiring.GetHash()) && mapRemoved[mExpiring.GetHash()] == MemPoolRemovalReason::EXPIRY);
+    BOOST_CHECK_MESSAGE(mempool.exists(mLive.GetHash()), "a demand inside its window was evicted");
+    BOOST_CHECK(!mapRemoved.count(mLive.GetHash()));
+}
+
+// The template: demands pooled past their window (a note DEMAND and a deposit DEMAND, the sweep not yet run) are left out
+// and stay pooled: skipped, not dropped as the tx at fault of a failed template.
+BOOST_AUTO_TEST_CASE(gu_template_skips_a_demand_past_its_window)
+{
+    FaGuSwitch sw(0);
+    FaMineTo(FA_GU_TIP, GetCoinbaseScript());
+    CKey key;
+    key.MakeNewKey(true);
+    CMutableTransaction mNote, mDeposit;
+    {
+        LOCK2(cs_main, mempool.cs);
+        const int T = chainActive.Height();
+        BOOST_REQUIRE_GE(T, FA_GU_TIP);
+        BOOST_REQUIRE_EQUAL(DemandBidHeightRefusal((uint32_t)T - 11, T + 1, true), std::string("expired"));
+        FaWriteDemandHouse(76, 2000000);
+        const COutPoint o(uint256S("fb7e01"), 0);
+        Coin c(CTxOut(NOTE_DUST_VALUE, GetScriptForDestination(key.GetPubKey().GetID())), T, false, false, false, uint256());
+        c.SetNote(76, 1000000, 0);
+        pcoinsTip->AddCoin(o, std::move(c), false);
+        mNote = FaWindowDemand(76, key, 1000000, (uint32_t)T - 11, o);   // its last block was T
+        mDeposit = FaWindowDepositDemand((uint32_t)T - 11, Fund());
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(mNote.GetHash(), entry.Fee(100000).FromTx(mNote));
+        mempool.addUnchecked(mDeposit.GetHash(), entry.Fee(100000).FromTx(mDeposit));
+    }
+    CBlock block;
+    std::string strError;
+    BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+        std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript()), strError);
+    BOOST_CHECK(!FaInBlock(block, mNote));
+    BOOST_CHECK(!FaInBlock(block, mDeposit));
+    BOOST_CHECK_MESSAGE(mempool.exists(mNote.GetHash()), "the template dropped an expired note demand instead of skipping it");
+    BOOST_CHECK_MESSAGE(mempool.exists(mDeposit.GetHash()), "the template dropped an expired deposit demand instead of skipping it");
+    // The template read S from both payloads
+    uint32_t nBid = 0;
+    BOOST_CHECK(DemandTxBidHeight(CTransaction(mNote), nBid) && nBid == (uint32_t)FA_GU_TIP - 11);
+    BOOST_CHECK(DemandTxBidHeight(CTransaction(mDeposit), nBid) && nBid == (uint32_t)FA_GU_TIP - 11);
+    {
+        LOCK(mempool.cs);
+        mempool.removeRecursive(CTransaction(mNote), MemPoolRemovalReason::UNKNOWN);
+        mempool.removeRecursive(CTransaction(mDeposit), MemPoolRemovalReason::UNKNOWN);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 RULE-A S8 (rulea_ban.md 3.1.7, A4; rows MP1-23 and SEC-12-10-n5). The whole-pool walks that look for a few ops:
+// - MP1-23: the stale rate sweep (EvictStaleRatePosts) and the template's rate pass (ReserveRateWeight, addRateTxs)
+//   read an index of the pooled rate ops and CHARTER, VAULT and SWAP_DONE ops (CTxMemPool::RateAndStampedOps), not
+//   mapTx: a pool of 1,000 plain txs and one SETKEY costs one visit a sweep and one a pass.
+// - SEC-12-10-n5: a template the inclusion log already ends with (same height, same carried txids, same reason)
+//   doesn't walk the pool for its left-out set; the log keeps its entries as JSON lines, so its byte cap counts what
+//   it holds.
+// ---------------------------------------------------------------------------
+namespace {
+
+/** A tx of nVersion on a fresh owned fund, with fnSet's fields; unsigned (the index tests never validate it) */
+CMutableTransaction S8Tx(FamilyACostSetup& fx, int32_t nVersion, const std::function<void(CMutableTransaction&)>& fnSet)
+{
+    CMutableTransaction mtx;
+    mtx.nVersion = nVersion;
+    mtx.vin.push_back(CTxIn(fx.Fund()));
+    mtx.vout.emplace_back(COIN / 2, FaP2PKH(0x66));
+    fnSet(mtx);
+    return mtx;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(rulea_s8_rate_and_stamped_index_tracks_the_pool)
+{
+    LOCK2(cs_main, mempool.cs);
+    mempool.clear();
+    auto fnRate = [&](uint32_t nHouse, uint8_t nKind) {
+        return S8Tx(*this, TRANSACTION_HOUSE_VERSION, [&](CMutableTransaction& m) {
+            m.nHouseOp = HOUSE_OP_RATE;
+            HouseRate rate;
+            rate.nHouseID = nHouse;
+            rate.nKind = nKind;
+            m.vchHousePayload = FaSer(rate);
+        });
+    };
+    auto fnHouseOp = [&](uint8_t nOp) {
+        return S8Tx(*this, TRANSACTION_HOUSE_VERSION, [&](CMutableTransaction& m) {
+            m.nHouseOp = nOp;
+            m.vchHousePayload = std::vector<unsigned char>(40, 0x01);
+        });
+    };
+    auto fnNoteOp = [&](uint8_t nOp) {
+        return S8Tx(*this, TRANSACTION_NOTE_VERSION, [&](CMutableTransaction& m) {
+            m.nNoteOp = nOp;
+            m.vchNotePayload = std::vector<unsigned char>(32, 0x02);
+        });
+    };
+    const CTransaction txPost(fnRate(65, HOUSE_RATE_POST)), txSetKey(fnRate(66, HOUSE_RATE_SETKEY));
+    const CTransaction txCharter(fnHouseOp(HOUSE_OP_CHARTER)), txVault(fnHouseOp(HOUSE_OP_VAULT));
+    const CTransaction txDone(fnNoteOp(NOTE_OP_SWAP_DONE));
+    const CTransaction txPlain(S8Tx(*this, 2, [](CMutableTransaction&) {}));
+    const CTransaction txAttest(fnHouseOp(HOUSE_OP_ATTEST)), txSwap(fnNoteOp(NOTE_OP_SWAP));
+    TestMemPoolEntryHelper entry;
+    for (const CTransaction* p : {&txPost, &txSetKey, &txCharter, &txVault, &txDone, &txPlain, &txAttest, &txSwap})
+        mempool.addUnchecked(p->GetHash(), entry.Fee(10000).FromTx(*p));
+    auto fnIndexed = [&]() {
+        std::vector<uint256> v;
+        for (const CTxMemPool::txiter it : mempool.RateAndStampedOps())
+            v.push_back(it->GetTx().GetHash());
+        return v;
+    };
+    std::vector<uint256> vWant{txPost.GetHash(), txSetKey.GetHash(), txCharter.GetHash(), txVault.GetHash(), txDone.GetHash()};
+    std::sort(vWant.begin(), vWant.end());
+    BOOST_CHECK_MESSAGE(fnIndexed() == vWant, "MP1-23: the index holds " << fnIndexed().size() << " txs, not the pooled "
+                        "POST, SETKEY, CHARTER, VAULT and SWAP_DONE in txid order");
+    mempool.removeRecursive(txCharter);
+    mempool.removeRecursive(txPost);
+    vWant = {txSetKey.GetHash(), txVault.GetHash(), txDone.GetHash()};
+    std::sort(vWant.begin(), vWant.end());
+    BOOST_CHECK_MESSAGE(fnIndexed() == vWant, "MP1-23: removed ops stay in the index");
+    mempool.clear();
+    BOOST_CHECK(fnIndexed().empty());
+}
+
+// The index guard: CTxMemPool::check() (regtest, the unit suite) asserts UnindexedRateWalkOps() is empty, so an op the
+// rate walks' tests pass (IsRateWalkOp, IsLastPassOp, IsHouseRatePostTx, HouseRateOpStaleCountable) and AddSlotIndex
+// didn't index fails the gates instead of silently skipping eviction. Each such op dropped from the index is found;
+// an op no walk tests is not.
+BOOST_AUTO_TEST_CASE(rulea_s8_check_finds_an_unindexed_rate_walk_op)
+{
+    LOCK2(cs_main, mempool.cs);
+    mempool.clear();
+    auto fnRate = [&](uint32_t nHouse, uint8_t nKind) {
+        return S8Tx(*this, TRANSACTION_HOUSE_VERSION, [&](CMutableTransaction& m) {
+            m.nHouseOp = HOUSE_OP_RATE;
+            HouseRate rate;
+            rate.nHouseID = nHouse;
+            rate.nKind = nKind;
+            m.vchHousePayload = FaSer(rate);
+        });
+    };
+    auto fnHouseOp = [&](uint8_t nOp) {
+        return S8Tx(*this, TRANSACTION_HOUSE_VERSION, [&](CMutableTransaction& m) {
+            m.nHouseOp = nOp;
+            m.vchHousePayload = std::vector<unsigned char>(40, 0x01);
+        });
+    };
+    auto fnNoteOp = [&](uint8_t nOp) {
+        return S8Tx(*this, TRANSACTION_NOTE_VERSION, [&](CMutableTransaction& m) {
+            m.nNoteOp = nOp;
+            m.vchNotePayload = std::vector<unsigned char>(32, 0x02);
+        });
+    };
+    // A rate op with no house (HouseRateOpOf refuses it; ATMP never pools one) is still a rate-walk op: indexed beside
+    const CTransaction txPost(fnRate(65, HOUSE_RATE_POST)), txSetKey(fnRate(66, HOUSE_RATE_SETKEY));
+    const CTransaction txNoHouse(fnRate(0, HOUSE_RATE_POST));
+    const CTransaction txCharter(fnHouseOp(HOUSE_OP_CHARTER)), txVault(fnHouseOp(HOUSE_OP_VAULT));
+    const CTransaction txDone(fnNoteOp(NOTE_OP_SWAP_DONE));
+    const CTransaction txPlain(S8Tx(*this, 2, [](CMutableTransaction&) {}));
+    const CTransaction txAttest(fnHouseOp(HOUSE_OP_ATTEST)), txSwap(fnNoteOp(NOTE_OP_SWAP));
+    BOOST_CHECK(IsLastPassOp(txPost) && IsHouseRatePostTx(txPost) && HouseRateOpStaleCountable(txSetKey) &&
+                HouseRateOpStaleCountable(txCharter) && HouseRateOpStaleCountable(txVault) && IsLastPassOp(txDone));
+    TestMemPoolEntryHelper entry;
+    const std::vector<const CTransaction*> vAll{&txPost, &txSetKey, &txNoHouse, &txCharter, &txVault, &txDone,
+                                                &txPlain, &txAttest, &txSwap};
+    for (const CTransaction* p : vAll)
+        mempool.addUnchecked(p->GetHash(), entry.Fee(10000).FromTx(*p));
+    BOOST_CHECK_MESSAGE(mempool.UnindexedRateWalkOps().empty(), "every pooled rate-walk op is indexed at admission");
+    for (const CTransaction* p : vAll) {
+        const bool fWalked = IsRateWalkOp(*p);
+        BOOST_CHECK(fWalked == (p != &txPlain && p != &txAttest && p != &txSwap));
+        mempool.DropSlotIndexForTest(p->GetHash());
+        const std::vector<uint256> vMissing = mempool.UnindexedRateWalkOps();
+        if (fWalked)
+            BOOST_CHECK_MESSAGE(vMissing == std::vector<uint256>{p->GetHash()}, "an unindexed rate-walk op ("
+                                << (int)p->nVersion << "/" << (int)p->nHouseOp << "/" << (int)p->nNoteOp << ") trips the check");
+        else
+            BOOST_CHECK_MESSAGE(vMissing.empty(), "an op no rate walk tests is not the check's business");
+        mempool.removeRecursive(*p);
+        BOOST_CHECK(mempool.UnindexedRateWalkOps().empty());
+    }
+    mempool.clear();
+}
+
+BOOST_AUTO_TEST_CASE(rulea_s8_rate_walks_read_the_index)
+{
+    static const int N_PLAIN = 1000;
+    CTransactionRef ptxSetKey;
+    std::vector<CTransactionRef> vPlain;
+    {
+        LOCK(cs_main);
+        CKey keyHouse, keyRate;
+        keyHouse.MakeNewKey(true);
+        keyRate.MakeNewKey(true);
+        const CHouse house = FaWriteOpenHouse(64, FaV(keyHouse.GetPubKey()));
+        // A SETKEY the house's one approver signed, following key count 0 (the house has no key yet): both sweeps
+        // keep it, so each looks at it at every tip
+        CMutableTransaction mtx = S8Tx(*this, TRANSACTION_HOUSE_VERSION, [](CMutableTransaction& m) { m.nHouseOp = HOUSE_OP_RATE; });
+        HouseRate rate;
+        rate.nHouseID = 64;
+        rate.nKind = HOUSE_RATE_SETKEY;
+        rate.vchRatePubKey = FaV(keyRate.GetPubKey());
+        rate.houseID = house.houseID;
+        rate.nPrevSeq = 0;
+        rate.vApproverIndex = {0};
+        std::vector<unsigned char> vchSig;
+        BOOST_REQUIRE(keyHouse.Sign(HouseRateSigHash(C1With(mtx, &CMutableTransaction::vchHousePayload, rate)), vchSig));
+        rate.vApproverSig = {vchSig};
+        mtx.vchHousePayload = FaSer(rate);
+        SignOwned(mtx);
+        ptxSetKey = MakeTransactionRef(std::move(mtx));
+        for (int i = 0; i < N_PLAIN; i++) {
+            CMutableTransaction p = S8Tx(*this, 2, [](CMutableTransaction&) {});
+            SignOwned(p);
+            vPlain.push_back(MakeTransactionRef(std::move(p)));
+        }
+    }
+    gArgs.ForceSetArg("-blockmaxweight", "4000");   // the block mines none of them
+    {
+        LOCK2(cs_main, mempool.cs);
+        mempool.clear();
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(ptxSetKey->GetHash(), entry.Fee(COIN / 2).FromTx(*ptxSetKey));
+        for (const CTransactionRef& p : vPlain)
+            mempool.addUnchecked(p->GetHash(), entry.Fee(COIN / 2).FromTx(*p));
+    }
+    const uint64_t nSweep0 = RateSweepVisitsForTest(), nPass0 = RatePassVisitsForTest();
+    CBlock block;
+    std::string strError;
+    BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+        std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript()), strError);
+    BOOST_REQUIRE_EQUAL(block.vtx.size(), 1U);   // coinbase only
+    {
+        LOCK(cs_main);
+        block.nTime = chainActive.Tip()->GetMedianTimePast() + 1;
+    }
+    const int nBefore = [] { LOCK(cs_main); return chainActive.Height(); }();
+    sidechain_test::ProcessBlockWithoutMainchain(std::make_shared<const CBlock>(block));
+    BOOST_REQUIRE_EQUAL([] { LOCK(cs_main); return chainActive.Height(); }(), nBefore + 1);
+    gArgs.ForceSetArg("-blockmaxweight", strprintf("%d", DEFAULT_BLOCK_MAX_WEIGHT));
+    const uint64_t nSweep = RateSweepVisitsForTest() - nSweep0, nPass = RatePassVisitsForTest() - nPass0;
+    size_t nPlainPooled = 0;
+    for (const CTransactionRef& p : vPlain)
+        nPlainPooled += mempool.exists(p->GetHash()) ? 1 : 0;
+    BOOST_TEST_MESSAGE("MP1-23: with " << nPlainPooled << " plain txs and a SETKEY pooled, one template's rate pass looked at "
+                       << nPass << " pooled ops and the tip's stale rate sweep at " << nSweep);
+    BOOST_REQUIRE_MESSAGE(mempool.exists(ptxSetKey->GetHash()), "setup: the sweeps evicted the SETKEY (it must stay valid)");
+    BOOST_REQUIRE_EQUAL(nPlainPooled, (size_t)N_PLAIN);
+    BOOST_CHECK_MESSAGE(nSweep == 1, "MP1-23: the stale rate sweep looked at " << nSweep << " pooled ops, not the SETKEY alone");
+    BOOST_CHECK_MESSAGE(nPass == 2, "MP1-23: the template's rate pass looked at " << nPass << " pooled ops, not the SETKEY "
+                        "once in ReserveRateWeight and once in addRateTxs");
+    mempool.clear();
+}
+
+BOOST_AUTO_TEST_CASE(rulea_s8_inclusion_log_walks_only_for_a_new_template)
+{
+    static const int N_PLAIN = 50;
+    std::vector<CTransactionRef> vPlain;
+    {
+        LOCK(cs_main);
+        for (int i = 0; i < N_PLAIN + 1; i++) {
+            CMutableTransaction p = S8Tx(*this, 2, [](CMutableTransaction&) {});
+            SignOwned(p);
+            vPlain.push_back(MakeTransactionRef(std::move(p)));
+        }
+    }
+    gArgs.ForceSetArg("-blockmaxweight", "4000");   // every pooled tx is left out
+    {
+        LOCK2(cs_main, mempool.cs);
+        mempool.clear();
+        TestMemPoolEntryHelper entry;
+        for (int i = 0; i < N_PLAIN; i++)
+            mempool.addUnchecked(vPlain[i]->GetHash(), entry.Fee(COIN / 2).FromTx(*vPlain[i]));
+    }
+    auto fnTemplate = [&]() {
+        CBlock block;
+        std::string strError;
+        BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript()), strError);
+        BOOST_REQUIRE_EQUAL(block.vtx.size(), 1U);
+        return block;
+    };
+    InclusionLogTemplate(0, std::vector<uint256>(), std::vector<uint256>(), "rulea-s8");   // the log ends elsewhere
+    // The templates' entries are counted after a marker entry: the recent log keeps at most 1000, so in a full unit run,
+    // after the earlier suites' templates, its size alone stops growing
+    const uint256 hashMarker = GetRandHash();
+    InclusionLogDrop(hashMarker, "rulea-s8-marker");
+    auto fnEntriesAfterMarker = [&]() -> size_t {
+        const UniValue recent = InclusionLogRecent(1000000);
+        for (size_t i = recent.size(); i-- > 0;) {
+            if (recent[i]["kind"].get_str() == "template-drop" && recent[i]["txid"].get_str() == hashMarker.GetHex())
+                return recent.size() - 1 - i;
+        }
+        BOOST_ERROR("the marker entry left the recent log");
+        return 0;
+    };
+    const uint64_t nWalk0 = InclusionLogWalksForTest();
+    fnTemplate();
+    const uint64_t nFirst = InclusionLogWalksForTest() - nWalk0;
+    fnTemplate();   // the same tip and pool: the same template
+    const uint64_t nSecond = InclusionLogWalksForTest() - nWalk0;
+    {
+        LOCK2(cs_main, mempool.cs);   // one more tx left out, the template unchanged
+        TestMemPoolEntryHelper entry;
+        mempool.addUnchecked(vPlain[N_PLAIN]->GetHash(), entry.Fee(COIN / 2).FromTx(*vPlain[N_PLAIN]));
+    }
+    fnTemplate();
+    const uint64_t nThird = InclusionLogWalksForTest() - nWalk0;
+    const size_t nEntries = fnEntriesAfterMarker();
+    // A new height is a new template: connect an empty block, then build at the next height
+    CBlock block = fnTemplate();
+    {
+        LOCK(cs_main);
+        block.nTime = chainActive.Tip()->GetMedianTimePast() + 1;
+    }
+    sidechain_test::ProcessBlockWithoutMainchain(std::make_shared<const CBlock>(block));
+    fnTemplate();
+    const uint64_t nFourth = InclusionLogWalksForTest() - nWalk0;
+    gArgs.ForceSetArg("-blockmaxweight", strprintf("%d", DEFAULT_BLOCK_MAX_WEIGHT));
+    const UniValue recent = InclusionLogRecent(1000000);
+    const UniValue& last = recent[recent.size() - 1];
+    size_t nWritten = 0;
+    for (size_t i = 0; i < recent.size(); i++)
+        nWritten += recent[i].write().size();
+    const std::pair<size_t, size_t> bytes = InclusionLogRecentBytesForTest();
+    BOOST_TEST_MESSAGE("SEC-12-10-n5: pool walks after each template: " << nFirst << ", " << nSecond << ", " << nThird
+                       << " (one more left out), " << nFourth << " (next height); " << nEntries << " log entries for the "
+                       "first three; kept " << bytes.first << " B counted, " << bytes.second << " B held, " << nWritten
+                       << " B as written");
+    BOOST_CHECK_EQUAL(nFirst, 1U);
+    BOOST_CHECK_MESSAGE(nSecond == 1, "SEC-12-10-n5: an unchanged template walked the pool again");
+    BOOST_CHECK_MESSAGE(nThird == 1, "SEC-12-10-n5: a change in the left-out set alone walked the pool");
+    BOOST_CHECK_EQUAL(nEntries, 1U);
+    BOOST_CHECK_MESSAGE(nFourth == 2, "SEC-12-10-n5: the next height's template wasn't logged");
+    BOOST_CHECK_EQUAL(last["kind"].get_str(), "template");
+    BOOST_CHECK_EQUAL(last["left_out_count"].get_int64(), N_PLAIN + 1);
+    BOOST_CHECK_EQUAL(bytes.first, bytes.second);
+    BOOST_CHECK_EQUAL(bytes.second, nWritten);
     mempool.clear();
 }
 

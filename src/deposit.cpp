@@ -7,8 +7,10 @@
 #include <house.h>   // BLOCKS_PER_YEAR (accrued interest denominator)
 #include <issued.h>  // CreditTxSigHash
 #include <note.h>    // the demand custody script and demand tag bits, shared with deposits
+#include <token.h>   // FailedClaimRegister, the registration payload shared with notes
 
 #include <coins.h>
+#include <consensus/arith.h>   // DivUp (a receipt's interest rounded up)
 #include <consensus/validation.h>
 #include <consensus_ops.h>
 #include <hash.h>
@@ -70,9 +72,16 @@ uint256 DepositClaimSigHash(const CTransaction& tx)
     return CreditTxSigHash(tx, "FreeBankDeposit/claim");
 }
 
+uint256 DepositClaimRegisterSigHash(const CTransaction& tx)
+{
+    // The whole transaction except the signatures (issued.h CreditTxSigHash): the burned receipt, the payout script,
+    // the fee terms and every output.
+    return CreditTxSigHash(tx, "FreeBankDeposit/claim-register");
+}
+
 uint256 DepositPreAuthSigHash(uint32_t nHouseID, uint64_t nPrincipal, uint32_t nRateBps, uint32_t nMaturityHeight,
                               uint32_t nOriginationHeight, const std::vector<unsigned char>& vchPayoutScript,
-                              const uint256& demandId)
+                              const uint256& demandId, const DemandTokenChoice& choice)
 {
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankDeposit/preauth");
@@ -80,6 +89,8 @@ uint256 DepositPreAuthSigHash(uint32_t nHouseID, uint64_t nPrincipal, uint32_t n
     ss << nHouseID << nPrincipal << nRateBps << nMaturityHeight << nOriginationHeight;
     ss << vchPayoutScript;
     ss << demandId;   // this one demand, never another receipt's or a replaced DEMAND's
+    if (choice.IsSet())   // draft 4 A: the holder's token choice, signed; absent, the old digest
+        ss << choice;
     return ss.GetHash();
 }
 
@@ -90,6 +101,22 @@ uint256 DepositDemandId(const COutPoint& receipt, const DepositDemand& d)
     ss << receipt;   // the receipt this DEMAND spends: another receipt with the same terms is another id
     ss << d.nHouseID << d.nPrincipal << d.nRateBps << d.nMaturityHeight << d.nOriginationHeight;
     ss << d.vchPayoutScript;
+    if (d.choice.IsSet())   // draft 4 A: a choice demand's id commits to its kind and set; one without keeps its old id
+        ss << d.choice;
+    if (d.nBidHeight != 0)   // D-2026-12-23-9: S, so a relayer can't re-date it (the pre-auth signs the id)
+        ss << d.nBidHeight;
+    return ss.GetHash();
+}
+
+uint256 DepositProtestDemandId(const uint256& priorId, const std::vector<unsigned char>& vchPayoutScript,
+                               const DemandTokenChoice& choice)
+{
+    CHashWriter ss(SER_GETHASH, 0);
+    ss << std::string("FreeBankDeposit/protestid");
+    ss << priorId;
+    ss << vchPayoutScript;
+    if (choice.IsSet())
+        ss << choice;
     return ss.GetHash();
 }
 
@@ -99,7 +126,7 @@ uint256 DepositProtestSigHash(const CTransaction& tx)
     return CreditTxSigHash(tx, "FreeBankDeposit/protest");
 }
 
-CAmount DepositMaturityInterest(uint64_t nPrincipal, uint32_t nBlocks, uint32_t nRateBps)
+CAmount DepositMaturityInterest(uint64_t nPrincipal, uint32_t nBlocks, uint32_t nRateBps, bool fUp)
 {
     if (nPrincipal == 0 || nBlocks == 0 || nRateBps == 0)
         return 0;
@@ -110,7 +137,7 @@ CAmount DepositMaturityInterest(uint64_t nPrincipal, uint32_t nBlocks, uint32_t 
                                 * (unsigned __int128)nRateBps
                                 * (unsigned __int128)nBlocks;
     const unsigned __int128 den = (unsigned __int128)10000 * (unsigned __int128)BLOCKS_PER_YEAR;
-    unsigned __int128 interest = num / den;
+    unsigned __int128 interest = fUp ? DivUp(num, den) : num / den;
     if (interest > (unsigned __int128)MAX_MONEY)
         interest = (unsigned __int128)MAX_MONEY;
     return (CAmount)interest;
@@ -153,6 +180,7 @@ template bool DecodeDepositPayload<DepositClaim>(const std::vector<unsigned char
 template bool DecodeDepositPayload<DepositDemand>(const std::vector<unsigned char>&, DepositDemand&);
 template bool DecodeDepositPayload<DepositProtest>(const std::vector<unsigned char>&, DepositProtest&);
 template bool DecodeDepositPayload<DepositDischarge>(const std::vector<unsigned char>&, DepositDischarge&);
+template bool DecodeDepositPayload<FailedClaimRegister>(const std::vector<unsigned char>&, FailedClaimRegister&);
 
 namespace {
 
@@ -304,7 +332,7 @@ bool CheckDepositTransactionShape(const CTransaction& tx, CValidationState& stat
 {
     if (tx.IsCoinBase())
         return state.DoS(100, false, REJECT_INVALID, "bad-deposit-coinbase");
-    if (tx.nDepositOp < DEPOSIT_OP_ORIGINATE || tx.nDepositOp > DEPOSIT_OP_DISCHARGE)
+    if (tx.nDepositOp < DEPOSIT_OP_ORIGINATE || tx.nDepositOp > DEPOSIT_OP_CLAIM_REGISTER)
         return state.DoS(100, false, REJECT_INVALID, "bad-deposit-op");
 
     // Up to 100 receipts x (u64 + 2x u32) + M approver sigs; bounded above worst. A DISCHARGE pays up to
@@ -379,21 +407,37 @@ bool CheckDepositTransactionShape(const CTransaction& tx, CValidationState& stat
             if (d.nPrincipal == 0 || d.nPrincipal > (uint64_t)MAX_MONEY || d.vchPayoutScript.empty() ||
                     d.vchPayoutScript.size() > 128)
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-fields");
+            // Draft 4 A: a token choice is well formed, and on a receipt of at least the swap's 10 g of principal
+            // (design, minimum size; note.h NOTE_SWAP_MIN_MG).
+            if (d.choice.IsSet()) {
+                if (!DemandTokenChoiceShapeOK(d.choice))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-choice");
+                if (d.nPrincipal < NOTE_SWAP_MIN_MG)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-choice-small");
+            }
             vchKey = d.vchHolderPubKey;
             fSigOK = !d.vchPreAuthSig.empty() && d.vchPreAuthSig.size() <= 80;
         } else {
             DepositProtest pr;
             if (!DecodeDepositPayload(tx.vchDepositPayload, pr))
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-protest-payload");
+            // The payout script and pre-auth signature it restates take DEMAND's bounds here: past them no protest
+            // could pass its contextual checks (a payable script, a strict-DER signature), so they are refused before
+            // anything is read.
             if (pr.nPrincipal == 0 || pr.nPrincipal > (uint64_t)MAX_MONEY || !NoteDemandIsPreAuth(pr.nDemandTag) ||
-                    NoteDemandIsProtested(pr.nDemandTag))
+                    NoteDemandIsProtested(pr.nDemandTag) || pr.vchPayoutScript.empty() || pr.vchPayoutScript.size() > 128)
                 return state.DoS(100, false, REJECT_INVALID, "bad-deposit-protest-fields");
+            if (pr.choice.IsSet() && !DemandTokenChoiceShapeOK(pr.choice))
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-protest-choice");
             vchKey = pr.vchHolderPubKey;
-            fSigOK = !pr.vchHolderSig.empty() && pr.vchHolderSig.size() <= 80;
+            fSigOK = !pr.vchHolderSig.empty() && pr.vchHolderSig.size() <= 80 && !pr.vchPreAuthSig.empty() &&
+                     pr.vchPreAuthSig.size() <= 80;
         }
         if (!IsValidDepositPubKey(vchKey) || !fSigOK)
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-sig-shape");
-        if (tx.vout.empty() || tx.vout[0].nValue != DEPOSIT_DUST_VALUE || !IsNotePreAuthScript(tx.vout[0].scriptPubKey))
+        // The custody output carries the demand id (the 57-byte form, NoteDemandCustodyScript): the contextual check
+        // pins the exact script, and the 23-byte form without an id never passes it.
+        if (tx.vout.empty() || tx.vout[0].nValue != DEPOSIT_DUST_VALUE || !IsNoteDemandCustodyScript(tx.vout[0].scriptPubKey))
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-demand-vout");
     }
     else if (tx.nDepositOp == DEPOSIT_OP_DISCHARGE) {
@@ -419,6 +463,28 @@ bool CheckDepositTransactionShape(const CTransaction& tx, CValidationState& stat
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-brassage-flag");
         if (tx.vout.size() < dc.vEntries.size() + dc.fBrassage)
             return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-vout");
+        // Draft 4 A: the choices re-stated, when present, are one per entry, each none (kind 0, no ids) or well formed,
+        // and at least one set: without one the trailer would be the plain discharge's other encoding.
+        if (!dc.vChoice.empty()) {
+            if (dc.vChoice.size() != dc.vEntries.size())
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-choice");
+            bool fAnySet = false;
+            for (const DemandTokenChoice& c : dc.vChoice) {
+                if (c.IsSet() ? !DemandTokenChoiceShapeOK(c) : !c.vTokenID.empty())
+                    return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-choice");
+                fAnySet |= c.IsSet();
+            }
+            if (!fAnySet)
+                return state.DoS(100, false, REJECT_INVALID, "bad-deposit-discharge-choice");
+        }
+    }
+    else if (tx.nDepositOp == DEPOSIT_OP_CLAIM_REGISTER) {
+        // D-2026-12-24-4: no receipt output (it burns its receipt; the op tags none of its outputs).
+        FailedClaimRegister reg;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, reg))
+            return state.DoS(100, false, REJECT_INVALID, "bad-deposit-claim-register-payload");
+        if (!CheckFailedClaimRegisterShape(tx, reg, /*fNote=*/false, state))
+            return false;
     }
     else { // DEPOSIT_OP_CLAIM
         DepositClaim clm;

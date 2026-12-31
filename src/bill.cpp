@@ -18,7 +18,35 @@
 #include <streams.h>
 #include <version.h>
 
+#include <atomic>
 #include <set>
+
+void BlockNewBills::Add(const CBill& bill)
+{
+    m_mapID.emplace(bill.nBillID, m_v.size());   // the first bill with the id stays
+    m_setHash.insert(bill.billID);
+    m_v.push_back(bill);
+}
+
+const CBill* BlockNewBills::Find(uint32_t nID) const
+{
+    const std::map<uint32_t, size_t>::const_iterator it = m_mapID.find(nID);
+    return it == m_mapID.end() ? nullptr : &m_v[it->second];
+}
+
+bool BlockNewBills::Replace(const CBill& bill)
+{
+    const std::map<uint32_t, size_t>::const_iterator it = m_mapID.find(bill.nBillID);
+    if (it == m_mapID.end())
+        return false;
+    CBill& b = m_v[it->second];
+    if (b.billID != bill.billID) {   // the new bills' hashes are distinct: the old one leaves with its bill
+        m_setHash.erase(b.billID);
+        m_setHash.insert(bill.billID);
+    }
+    b = bill;
+    return true;
+}
 
 uint256 BillIDFromBody(const std::vector<unsigned char>& vchBody)
 {
@@ -44,6 +72,35 @@ uint256 BillIssueSigHash(const uint256& billID, const CAmount& amount, const CAm
     // D-2026-11-27-2 (1): and its permanent id, so a reorg that renumbers houses can't repoint the bill's price.
     ss << refHouseCanonical;
     return ss.GetHash();
+}
+
+uint256 BillIssueSigHashV2(const uint256& billID, const CAmount& amount, const CAmount& amountEscrow,
+                           uint32_t nMaturityHeight, uint32_t nGraceBlocks,
+                           const std::vector<unsigned char>& vchDrawerPubKey,
+                           const std::vector<unsigned char>& vchAcceptorPubKey,
+                           const std::vector<unsigned char>& vchHolderPubKey, uint32_t nRefHouseID,
+                           const uint256& refHouseCanonical, uint32_t nExpiryHeight)
+{
+    CHashWriter ss(SER_GETHASH, 0);
+    ss << std::string("FreeBankBill/issue/v2");
+    HashNetworkTag(ss);
+    ss << billID << amount << amountEscrow << nMaturityHeight << nGraceBlocks;
+    ss << vchDrawerPubKey << vchAcceptorPubKey << vchHolderPubKey;
+    ss << nRefHouseID << refHouseCanonical;
+    ss << nExpiryHeight;   // the acceptance's last valid height
+    return ss.GetHash();
+}
+
+uint256 BillIssueDigest(const BillIssue& issue, const uint256& billID, const CAmount& amountEscrow,
+                        const uint256& refHouseCanonical)
+{
+    if (issue.nExpiryHeight != 0)
+        return BillIssueSigHashV2(billID, issue.amount, amountEscrow, issue.nMaturityHeight, issue.nGraceBlocks,
+                                  issue.vchDrawerPubKey, issue.vchAcceptorPubKey, issue.vchHolderPubKey,
+                                  issue.nRefHouseID, refHouseCanonical, issue.nExpiryHeight);
+    return BillIssueSigHash(billID, issue.amount, amountEscrow, issue.nMaturityHeight, issue.nGraceBlocks,
+                            issue.vchDrawerPubKey, issue.vchAcceptorPubKey, issue.vchHolderPubKey, issue.nRefHouseID,
+                            refHouseCanonical);
 }
 
 uint256 BillEndorseSigHash(const uint256& billID, const std::vector<unsigned char>& vchFrom,
@@ -191,6 +248,10 @@ template bool DecodeBillPayload<BillHClaimEscrow>(const std::vector<unsigned cha
 template bool DecodeBillPayload<BillHClaim>(const std::vector<unsigned char>&, BillHClaim&);
 template bool DecodeBillPayload<BillTitleRelease>(const std::vector<unsigned char>&, BillTitleRelease&);
 
+static std::atomic<uint64_t> g_nBillTagDecodes{0};
+
+uint64_t BillTagDecodesForTest() { return g_nBillTagDecodes; }
+
 void ApplyBillCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, BillTagCache* pCache)
 {
     if (tx.nVersion != TRANSACTION_BILL_VERSION)
@@ -224,14 +285,17 @@ void ApplyBillCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, BillTagCa
         const BillDiscount* d = &dLocal;
         if (pCache) {
             if (!pCache->fTried) {
+                g_nBillTagDecodes++;
                 pCache->fOk = DecodeBillPayload(tx.vchBillPayload, pCache->d);
                 pCache->fTried = true;
             }
             if (!pCache->fOk)
                 return;
             d = &pCache->d;
-        } else if (!DecodeBillPayload(tx.vchBillPayload, dLocal)) {
-            return;
+        } else {
+            g_nBillTagDecodes++;
+            if (!DecodeBillPayload(tx.vchBillPayload, dLocal))
+                return;
         }
         if (n >= 1 && (size_t)(n - 1) < d->vUnits.size() && n <= (uint32_t)d->nNoteOutputs)
             coin.SetNote(d->nHouseID, d->vUnits[n - 1], 0);
@@ -340,7 +404,7 @@ bool CheckBillTransactionShape(const CTransaction& tx, CValidationState& state)
 
     if (tx.nBillOp == BILL_OP_ISSUE) {
         BillIssue issue;
-        if (!DecodeBillPayload(tx.vchBillPayload, issue))
+        if (!DecodeBillPayload(tx.vchBillPayload, issue) || !ApprovalExpiryShapeOK(issue.nExpiryHeight))
             return state.DoS(100, false, REJECT_INVALID, "bad-bill-issue-payload");
 
         if (issue.vchEncryptedBody.empty() || issue.vchEncryptedBody.size() > MAX_BILL_BODY_BYTES)

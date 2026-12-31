@@ -5,6 +5,8 @@
 
 #include <chain.h>
 
+ProofsHeaders* g_pProofsHeaders = nullptr;   // fbrules only (src/fbrules); null in freebankd
+
 /**
  * CChain implementation
  */
@@ -18,6 +20,13 @@ void CChain::SetTip(CBlockIndex *pindex) {
         vChain[pindex->nHeight] = pindex;
         pindex = pindex->pprev;
     }
+}
+
+void CChain::PlaceForRules(int nHeight, CBlockIndex* pindex)
+{
+    assert(g_pProofsHeaders);   // the node never places a block by hand
+    assert(nHeight >= 0 && nHeight < (int)vChain.size());
+    vChain[nHeight] = pindex;
 }
 
 CBlockLocator CChain::GetLocator(const CBlockIndex *pindex) const {
@@ -54,6 +63,7 @@ const CBlockIndex *CChain::FindFork(const CBlockIndex *pindex) const {
     }
     if (pindex->nHeight > Height())
         pindex = pindex->GetAncestor(Height());
+    if (g_pProofsHeaders && pindex && !Contains(pindex)) g_pProofsHeaders->Unsupported("FindFork");   // fbrules only (src/fbrules); null in freebankd
     while (pindex && !Contains(pindex))
         pindex = pindex->pprev;
     return pindex;
@@ -61,6 +71,7 @@ const CBlockIndex *CChain::FindFork(const CBlockIndex *pindex) const {
 
 CBlockIndex* CChain::FindEarliestAtLeast(int64_t nTime) const
 {
+    if (g_pProofsHeaders) g_pProofsHeaders->Unsupported("FindEarliestAtLeast");   // fbrules only (src/fbrules); null in freebankd
     std::vector<CBlockIndex*>::const_iterator lower = std::lower_bound(vChain.begin(), vChain.end(), nTime,
         [](CBlockIndex* pBlock, const int64_t& time) -> bool { return pBlock->GetBlockTimeMax() < time; });
     return (lower == vChain.end() ? nullptr : *lower);
@@ -85,6 +96,7 @@ const CBlockIndex* CBlockIndex::GetAncestor(int height) const
     if (height > nHeight || height < 0) {
         return nullptr;
     }
+    if (g_pProofsHeaders) return g_pProofsHeaders->At(this, height);   // fbrules only (src/fbrules); null in freebankd
 
     const CBlockIndex* pindexWalk = this;
     int heightWalk = nHeight;
@@ -114,6 +126,7 @@ CBlockIndex* CBlockIndex::GetAncestor(int height)
 
 void CBlockIndex::BuildSkip()
 {
+    if (g_pProofsHeaders) { pskip = nullptr; return; }   // fbrules: never asks; the program's GetAncestor reads no pskip (C5)
     if (pprev)
         pskip = pprev->GetAncestor(GetSkipHeight(nHeight));
 }
@@ -121,6 +134,7 @@ void CBlockIndex::BuildSkip()
 /** Find the last common ancestor two blocks have.
  *  Both pa and pb must be non-nullptr. */
 const CBlockIndex* LastCommonAncestor(const CBlockIndex* pa, const CBlockIndex* pb) {
+    if (g_pProofsHeaders) g_pProofsHeaders->Unsupported("LastCommonAncestor");   // fbrules only (src/fbrules); null in freebankd
     if (pa->nHeight > pb->nHeight) {
         pa = pa->GetAncestor(pb->nHeight);
     } else if (pb->nHeight > pa->nHeight) {

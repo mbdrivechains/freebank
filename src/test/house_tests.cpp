@@ -11,6 +11,7 @@
 #include <coins.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>     // OpStageLast (RULE-A S4)
 #include <deposit.h>         // MAX_DEPOSIT_TERM_BLOCKS (B1 max-magnitude vectors)
 #include <key.h>
 #include <note.h>
@@ -21,6 +22,7 @@
 #include <settle.h>          // SettleExchange, MAX_SETTLE_PAYLOAD (UR1-3: the EXCHANGE carries both approver sets)
 #include <streams.h>
 #include <test/sidechain_test_util.h>   // SideDBScope (the equity proof reads the bill DB)
+#include <test/damage_watch.h>
 #include <test/test_bitcoin.h>
 #include <test/sidedb_test_access.h>
 #include <txmempool.h>
@@ -47,9 +49,14 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const std::string&)>& fnHaveClassID,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                          const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                         CHouse& houseOut, bool fMempool = false, size_t* pnPinnedPayouts = nullptr);
+                         CHouse& houseOut, OpPath path, size_t* pnPinnedPayouts = nullptr);
+bool CheckHouseMemberOperation(const CTransaction& tx, CValidationState& state, int nHeight,
+                               const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                               const std::function<bool(uint32_t, const uint160&, CHouseMember&)>& fnGetMember,
+                               const std::function<uint32_t(uint32_t)>& fnGetCount,
+                               HouseMemberEffects& effOut, OpPath path);   // RULE-A S4's member test
 
-BOOST_FIXTURE_TEST_SUITE(house_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(house_tests, CsMainTestingSetup)
 
 // Stage 0 C1 shim for the digest tests: a house tx whose input is hp and whose output pays a script made from ho,
 // carrying the payload (C1 digests take the whole transaction).
@@ -454,8 +461,8 @@ BOOST_AUTO_TEST_CASE(house_record_serialization)
     p2.status = HOUSE_PARTNER_TAIL;
     p2.nTailUnlockHeight = 158000;
 
-    house.vPartner.push_back(p1);
-    house.vPartner.push_back(p2);
+    house.vPartner.Add(p1);
+    house.vPartner.Add(p2);
 
     // Active-escrow counts ACTIVE pledges only (CM-2)
     BOOST_CHECK_EQUAL(house.ActiveEscrow(), HOUSE_MIN_PLEDGE);
@@ -485,12 +492,12 @@ BOOST_AUTO_TEST_CASE(hr3_2_partner_record_par_trailer_and_par_tier)
         p.vchPubKey = std::vector<unsigned char>(33, (unsigned char)(0x02 + i));
         p.amountPledge = HOUSE_MIN_PLEDGE;
         p.amountInsolventPledge = 100;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     const std::string strNoPar = SerializeHousePartners(house);
     BOOST_CHECK_EQUAL((uint8_t)strNoPar[0], HOUSE_PARTNERS_SER_VERSION_NO_PAR);
     const size_t nV15NoPar = SerializeHouseMasterV15(house).size();
-    house.vPartner[0].amountInsolventPar = 50;
+    house.vPartner.Edit(0).amountInsolventPar = 50;
     const std::string strPar = SerializeHousePartners(house);
     BOOST_CHECK_EQUAL((uint8_t)strPar[0], HOUSE_PARTNERS_SER_VERSION);
     BOOST_CHECK(SerializeHouseMasterV15(house).size() > nV15NoPar);   // getsidedbhashes 4 sees the par amounts
@@ -510,7 +517,7 @@ BOOST_AUTO_TEST_CASE(hr3_2_partner_record_par_trailer_and_par_tier)
     // One encoding per state: a version-2 record whose amounts are all 0, or whose trailer is the wrong size, doesn't read
     {
         CHouse h0 = house;
-        h0.vPartner[0].amountInsolventPar = 0;
+        h0.vPartner.Edit(0).amountInsolventPar = 0;
         CDataStream ss(SER_DISK, CLIENT_VERSION);
         ss << HOUSE_PARTNERS_SER_VERSION << h0.vPartner << h0.vEscrowTranche << std::vector<CAmount>{0, 0};
         CHouse h4;
@@ -533,18 +540,18 @@ BOOST_AUTO_TEST_CASE(hr3_2_partner_record_par_trailer_and_par_tier)
     BOOST_CHECK_EQUAL(vShare[0].first, 0U);
     BOOST_CHECK_EQUAL(vShare[0].second, 40);
     // Security (c): no older money left - the rest by the late amounts
-    house.vPartner[0].amountInsolventPledge = 0;
-    house.vPartner[1].amountInsolventPledge = 0;
-    house.vPartner[1].amountInsolventPar = 30;
+    house.vPartner.Edit(0).amountInsolventPledge = 0;
+    house.vPartner.Edit(1).amountInsolventPledge = 0;
+    house.vPartner.Edit(1).amountInsolventPar = 30;
     HouseResidualShares(house, 160, vShare, nSum);
     BOOST_REQUIRE_EQUAL(vShare.size(), 2U);
     BOOST_CHECK_EQUAL(vShare[0].second, 100);
     BOOST_CHECK_EQUAL(vShare[1].second, 60);
     // No late money: the split as before
-    house.vPartner[0].amountInsolventPar = 0;
-    house.vPartner[1].amountInsolventPar = 0;
-    house.vPartner[0].amountInsolventPledge = 300;
-    house.vPartner[1].amountInsolventPledge = 100;
+    house.vPartner.Edit(0).amountInsolventPar = 0;
+    house.vPartner.Edit(1).amountInsolventPar = 0;
+    house.vPartner.Edit(0).amountInsolventPledge = 300;
+    house.vPartner.Edit(1).amountInsolventPledge = 100;
     HouseResidualShares(house, 200, vShare, nSum);
     BOOST_REQUIRE_EQUAL(vShare.size(), 2U);
     BOOST_CHECK_EQUAL(vShare[0].second, 150);
@@ -569,9 +576,9 @@ BOOST_AUTO_TEST_CASE(hr3_2_founding_pledges_are_never_late)
         HousePartner p;
         p.vchPubKey = std::vector<unsigned char>(33, (unsigned char)(0x02 + i));
         p.vOutPledge.push_back(add(COutPoint(house.txidRegister, i), 10 * COIN, 1));   // founding, height 1
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
-    house.vPartner[1].vOutPledge.push_back(add(COutPoint(uint256S("aa"), 0), 30 * COIN, 95));   // B's TOPUP at 95
+    house.vPartner.Edit(1).vOutPledge.push_back(add(COutPoint(uint256S("aa"), 0), 30 * COIN, 95));   // B's TOPUP at 95
     const auto fnGetCoin = [&mapCoin](const COutPoint& out, Coin& coin) {
         const auto it = mapCoin.find(out);
         if (it == mapCoin.end())
@@ -581,8 +588,10 @@ BOOST_AUTO_TEST_CASE(hr3_2_founding_pledges_are_never_late)
     };
     const uint32_t nStart = 100;
     BOOST_REQUIRE(HousePledgeCoinIsLate(1, nStart, HouseLateMoneyLookback(nStart)));   // height 1 is inside L
-    for (HousePartner& p : house.vPartner)
-        HousePartnerLiveSplit(house, p, nStart, fnGetCoin, p.amountInsolventPledge, p.amountInsolventPar);
+    for (size_t i = 0; i < house.vPartner.size(); i++) {
+        HousePartner& p = house.vPartner.Edit(i);
+        BOOST_REQUIRE(HousePartnerLiveSplit(house, p, nStart, fnGetCoin, p.amountInsolventPledge, p.amountInsolventPar));
+    }
     BOOST_CHECK_EQUAL(house.vPartner[0].amountInsolventPledge, 10 * COIN);
     BOOST_CHECK_EQUAL(house.vPartner[0].amountInsolventPar, 0);
     BOOST_CHECK_EQUAL(house.vPartner[1].amountInsolventPledge, 10 * COIN);
@@ -608,7 +617,7 @@ BOOST_AUTO_TEST_CASE(house_serialization_v2_attest_fields)
         p.vchPubKey = std::vector<unsigned char>(33, 0x02);
         p.amountPledge = HOUSE_MIN_PLEDGE;
         p.amountInsolventPledge = 12345;   // residual weight (review fix)
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     house.nLastAttestHeight = 5000;
     house.amountLastAttestReserves = 123456789;
@@ -1088,7 +1097,7 @@ BOOST_AUTO_TEST_CASE(house_mint_caps_rho_at_mint)
     p.vchPubKey = std::vector<unsigned char>(33, 0x02);
     p.amountPledge = 100000000;               // 1 BTX escrow
     p.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(p);
+    house.vPartner.Add(p);
 
     // Capital cap = 3 * 1e8 = 3e8 units, independent of reserves
     BOOST_CHECK_EQUAL(HouseCapitalCapUnits(house), 300000000);
@@ -1117,7 +1126,7 @@ BOOST_AUTO_TEST_CASE(house_mint_caps_rho_at_mint)
     // The pre-3.5 hole this closes: escrow alone no longer authorizes issuance.
     // Top up escrow 10x with an unchanged till - the capital cap explodes, the
     // BINDING cap does not move.
-    house.vPartner[0].amountPledge = 1000000000;       // 10 BTX
+    house.vPartner.Edit(0).amountPledge = 1000000000;       // 10 BTX
     BOOST_CHECK_EQUAL(HouseCapitalCapUnits(house), 3000000000);
     BOOST_CHECK_EQUAL(HouseMintCapUnits(house), 300000000);      // still the till
 
@@ -1228,16 +1237,17 @@ BOOST_AUTO_TEST_CASE(house_attest_shape)
         CValidationState s;
         BOOST_CHECK(!CheckHouseTransactionShape(CTransaction(MakeAttestTx(bad)), s));
     }
-    // Positive claim with no proofs / zero claim with proofs
+    // Positive claim with no proofs: refused. A zero claim with proofs is a token-only till's (its proofs sum to no
+    // sats): the shape admits it, and the contextual check refuses it before native tokens.
     {
         HouseAttest bad = att;
         bad.vProofs.clear();
         CValidationState s;
         BOOST_CHECK(!CheckHouseTransactionShape(CTransaction(MakeAttestTx(bad)), s));
-        HouseAttest bad2 = att;
-        bad2.amountReserves = 0;
+        HouseAttest zero = att;
+        zero.amountReserves = 0;
         CValidationState s2;
-        BOOST_CHECK(!CheckHouseTransactionShape(CTransaction(MakeAttestTx(bad2)), s2));
+        BOOST_CHECK(CheckHouseTransactionShape(CTransaction(MakeAttestTx(zero)), s2));
     }
     // Zero-reserve, zero-proof attestation is a VALID honest report
     {
@@ -1349,8 +1359,8 @@ static CHouse MakeGuardHouse()
     p1.status = HOUSE_PARTNER_TAIL;
     p1.nTailUnlockHeight = 900;
 
-    house.vPartner.push_back(p0);
-    house.vPartner.push_back(p1);
+    house.vPartner.Add(p0);
+    house.vPartner.Add(p1);
     return house;
 }
 
@@ -1425,7 +1435,7 @@ BOOST_AUTO_TEST_CASE(house_reclaim_cannot_steal_escrow)
     {
         CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, tillOut, &house.houseID);
         CValidationState state; CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin, GuardNoBlock, houseOut));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin, GuardNoBlock, houseOut, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-reclaim-not-own-pledge");
     }
     // Control: reclaiming its OWN pledge coin (a1) passes the ownership guard and
@@ -1433,7 +1443,7 @@ BOOST_AUTO_TEST_CASE(house_reclaim_cannot_steal_escrow)
     {
         CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0));
         CValidationState state; CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin, GuardNoBlock, houseOut));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin, GuardNoBlock, houseOut, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-reclaim-sig");
     }
 }
@@ -1454,9 +1464,9 @@ BOOST_AUTO_TEST_CASE(hr4_3_tail_reclaim_checks_its_signature_before_the_scans)
     const int nHeight = 1000;
     BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, nHeight), HOUSE_STATUS_OPEN);
     const size_t nOwn = 40;   // the tail partner's own pledges (the cap is 64)
-    house.vPartner[1].vOutPledge.clear();
+    house.vPartner.Edit(1).vOutPledge.clear();
     for (size_t i = 0; i < nOwn; i++)
-        house.vPartner[1].vOutPledge.push_back(COutPoint(uint256S(strprintf("b1%02x", i)), 0));
+        house.vPartner.Edit(1).vOutPledge.push_back(COutPoint(uint256S(strprintf("b1%02x", i)), 0));
     const COutPoint otherOut = house.vPartner[0].vOutPledge.at(0);   // partner 0's pledge (a0)
     const COutPoint tillOut(uint256S("dead"), 0);
     house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, tillOut);
@@ -1501,7 +1511,7 @@ BOOST_AUTO_TEST_CASE(hr4_3_tail_reclaim_checks_its_signature_before_the_scans)
     auto check = [&](const CTransaction& tx, int& nReads) {
         CValidationState state; CHouse houseOut;
         nCoinReads = 0;
-        const bool fOk = CheckHouseOperation(tx, state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin, GuardNoBlock, houseOut);
+        const bool fOk = CheckHouseOperation(tx, state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin, GuardNoBlock, houseOut, OpPath::BLOCK);
         nReads = nCoinReads;
         return fOk ? std::string() : state.GetRejectReason();
     };
@@ -1536,7 +1546,7 @@ BOOST_AUTO_TEST_CASE(s1x_17_exit_takes_exactly_one_authorisation_form)
 {
     CHouse house = MakeGuardHouse();   // multi-partner, effectively Open at 1000
     std::vector<CKey> keys(3);
-    house.vPartner.clear();
+    house.vPartner.Clear();
     for (int i = 0; i < 3; i++) {
         keys[i].MakeNewKey(true);
         const CPubKey pub = keys[i].GetPubKey();
@@ -1545,7 +1555,7 @@ BOOST_AUTO_TEST_CASE(s1x_17_exit_takes_exactly_one_authorisation_form)
         p.amountPledge = HOUSE_MIN_PLEDGE;
         p.vOutPledge.push_back(COutPoint(uint256S(strprintf("b%d", i)), 0));
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     house.nThresholdM = 2;   // three active, so one may leave
     const int nHeight = 1000;
@@ -1573,7 +1583,7 @@ BOOST_AUTO_TEST_CASE(s1x_17_exit_takes_exactly_one_authorisation_form)
     {   // control: the partner's own signature, no approver entries
         CValidationState state; CHouse houseOut;
         BOOST_CHECK_MESSAGE(CheckHouseOperation(CTransaction(build(false)), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass,
-                                                fnNoCoin, GuardNoBlock, houseOut),
+                                                fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK),
                             "control: a voluntary EXIT refused: " + state.GetRejectReason());
     }
     {
@@ -1581,26 +1591,31 @@ BOOST_AUTO_TEST_CASE(s1x_17_exit_takes_exactly_one_authorisation_form)
         BOOST_CHECK(CTransaction(a).GetHash() != CTransaction(b).GetHash());
         CValidationState state; CHouse houseOut;
         const bool fOk = CheckHouseOperation(CTransaction(b), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass,
-                                             fnNoCoin, GuardNoBlock, houseOut);
+                                             fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK);
         BOOST_CHECK_MESSAGE(!fOk, "S1X-17: a partner-signed EXIT with a junk approver entry added was accepted: same exit, "
                                   "new txid (anyone can re-wrap it)");
     }
 }
 
+namespace {
+CMutableTransaction URX12Defer(const CHouse& house, const CKey& key);   // below: a DEFER on the house's priors, approved
+} // namespace
+
 BOOST_AUTO_TEST_CASE(house_op_status_guards)
 {
     auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
 
-    // DEFER is a Stressed-only tool: an Open house is refused (expropriation bar).
+    // DEFER is a Stressed-only tool: an Open house is refused (expropriation bar). RULE-A S4: the status follows the
+    // till lock's script and the approvers, so the DEFER locks the till and its partner approves.
     {
+        CKey keyPartner; keyPartner.MakeNewKey(true);
+        const CPubKey pubPartner = keyPartner.GetPubKey();
         CHouse house = MakeGuardHouse();               // Open
-        HouseDefer def; def.nHouseID = house.nHouseID; def.nPrevLastActivation = 0;
-        def.vApproverIndex.push_back(0); def.vApproverSig.push_back(std::vector<unsigned char>(70, 0x30));
-        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << def;
-        CMutableTransaction mtx = MakeHouseOpTx(HOUSE_OP_DEFER, ss);
+        house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+        const CMutableTransaction mtx = URX12Defer(house, keyPartner);
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
         CValidationState state; CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 1000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 1000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-defer-not-stressed");
     }
     // v0.2.18 (Q4): a REPEAT suspension is allowed. A house that suspended
@@ -1610,7 +1625,7 @@ BOOST_AUTO_TEST_CASE(house_op_status_guards)
         CKey keyPartner; keyPartner.MakeNewKey(true);
         const CPubKey pubPartner = keyPartner.GetPubKey();
         CHouse house = MakeGuardHouse();
-        house.vPartner[0].vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+        house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
         house.nLastAttestHeight = 2000; house.nStressSinceHeight = 2000; // Stressed at 2000, fresh attest
         house.nDeferActivations = 3;
         house.nDeferLastActivation = 1990;                               // inside the old 36-month window
@@ -1633,30 +1648,41 @@ BOOST_AUTO_TEST_CASE(house_op_status_guards)
         mtx.vchHousePayload = std::vector<unsigned char>(ss.begin(), ss.end());
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
         CValidationState state; CHouse houseOut;
-        BOOST_CHECK_MESSAGE(CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut),
+        BOOST_CHECK_MESSAGE(CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK),
                             state.GetRejectReason());
         BOOST_CHECK_EQUAL(houseOut.nDeferActivations, 4u);
         BOOST_CHECK_EQUAL(houseOut.nDeferInvokedHeight, 2000u);
         BOOST_CHECK_EQUAL(houseOut.nDeferLastActivation, 2000u);
         BOOST_CHECK_EQUAL(houseOut.nDeferEndedHeight, 1995u);           // untouched by DEFER
         BOOST_CHECK_EQUAL(HouseEffectiveStatus(houseOut, 2001), HOUSE_STATUS_DEFERRED);
-        // ...and a DEFER while already suspended is still refused (nothing to extend).
+        // ...and a DEFER while already suspended is still refused (nothing to extend). RULE-A S4: a fresh one, on the
+        // suspended house's priors and approved, so the status is the first check it fails.
         auto fnGetHouse2 = [&](uint32_t id, CHouse& out) { if (id == houseOut.nHouseID) { out = houseOut; return true; } return false; };
         CValidationState state2; CHouse houseOut2;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state2, 2001, fnGetHouse2, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut2));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(URX12Defer(houseOut, keyPartner)), state2, 2001, fnGetHouse2, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut2, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state2.GetRejectReason(), "bad-house-defer-not-stressed");
     }
-    // RELEASE is refused while the house is not effectively Open (till stays put).
+    // RELEASE is refused while the house is not effectively Open (till stays put). RULE-A S4: the status follows the
+    // reserve lock's count and the approvers, so the house has a till locked and its partner approves.
     {
+        CKey keyPartner; keyPartner.MakeNewKey(true);
+        const CPubKey pubPartner = keyPartner.GetPubKey();
         CHouse house = MakeGuardHouse();
+        house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
         house.nLastAttestHeight = 2000; house.nStressSinceHeight = 2000; // Stressed
+        house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, COutPoint(uint256S("a9"), 0));
         HouseRelease rel; rel.nHouseID = house.nHouseID;
-        rel.vApproverIndex.push_back(0); rel.vApproverSig.push_back(std::vector<unsigned char>(70, 0x30));
+        rel.vApproverIndex.push_back(0);
+        CDataStream s0(SER_NETWORK, PROTOCOL_VERSION); s0 << rel;
+        CMutableTransaction mtx = MakeHouseOpTx(HOUSE_OP_RELEASE, s0);
+        std::vector<unsigned char> vchApproval;
+        BOOST_REQUIRE(keyPartner.Sign(HouseReleaseSigHash(CTransaction(mtx), house.houseID), vchApproval));
+        rel.vApproverSig.push_back(vchApproval);
         CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << rel;
-        CMutableTransaction mtx = MakeHouseOpTx(HOUSE_OP_RELEASE, ss);
+        mtx.vchHousePayload.assign(ss.begin(), ss.end());
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
         CValidationState state; CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-release-not-open");
     }
     // RECLAIM is refused while the house is Stressed/Deferred - no pledge walks
@@ -1668,9 +1694,10 @@ BOOST_AUTO_TEST_CASE(house_op_status_guards)
         house.nLastAttestHeight = 2000; house.nStressSinceHeight = 2000; // Stressed
         BOOST_CHECK_EQUAL(HouseEffectiveStatus(house, 2000), HOUSE_STATUS_STRESSED);
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
-        CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0));
+        // RULE-A S4: the partner's signature goes before the status read, so the tail partner signs.
+        CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0), &house.houseID);
         CValidationState state; CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-reclaim-stressed");
     }
 
@@ -1688,7 +1715,7 @@ BOOST_AUTO_TEST_CASE(house_op_status_guards)
         CMutableTransaction mtx = MakeHouseOpTx(HOUSE_OP_RENEW, ss);
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
         CValidationState state; CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 1001, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 1001, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-renew-retired");
         CValidationState stateShape;
         BOOST_CHECK(!CheckHouseTransactionShape(CTransaction(mtx), stateShape));
@@ -1727,7 +1754,7 @@ static CHouse LoanBookHouse(CAmount amountEscrow)
     p.vchPubKey = std::vector<unsigned char>(33, 0x02);
     p.amountPledge = amountEscrow;
     p.status = HOUSE_PARTNER_ACTIVE;
-    h.vPartner.push_back(p);
+    h.vPartner.Add(p);
     return h;
 }
 
@@ -1836,7 +1863,7 @@ BOOST_AUTO_TEST_CASE(house_match_funding_duration_rule)
     h.nDepositUnits = 50000000;
     h.SetDepositWtMaturity((unsigned __int128)50000000 * (h0 + 4320));
     BOOST_CHECK(!HouseMatchFundingOK(h, h0));
-    h.vPartner[0].amountPledge = 200000000;               // TOPUP
+    h.vPartner.Edit(0).amountPledge = 200000000;               // TOPUP
     BOOST_CHECK_EQUAL(HouseLoanBookExcess(h, 1000), 0);
     BOOST_CHECK(HouseMatchFundingOK(h, h0));
 }
@@ -1922,12 +1949,16 @@ BOOST_AUTO_TEST_CASE(house_ser_v8_loan_book_migration)
     // BOTH this pin and the addendum arithmetic together, or the synthesis
     // silently builds a malformed record and the migration it claims to prove
     // proves nothing.
-    BOOST_CHECK_EQUAL(HOUSE_SER_VERSION, 16);   // fired again at v9 -> v10 (members-only flags, 1 byte),
+    BOOST_CHECK_EQUAL(HOUSE_SER_VERSION, 20);   // fired again at v9 -> v10 (members-only flags, 1 byte),
                                                 // v10 -> v11 (token backing, 1 u64), v12 -> v13 (gram snapshot),
                                                 // v13 -> v14 (Gold B no-cure height u32 + tranche list),
                                                 // v14 -> v15 (UR-ext-12 episode counters: 2 u32 + 2 u8)
                                                 // and v15 -> v16 (RF-6: the lists' counts, partners in 'P';
-                                                // every older record refused)
+                                                // every older record refused), v16 -> v17 (GU-1: the attested
+                                                // token list, 1 byte when empty), v17 -> v18 (GU-1 demands:
+                                                // the token-choice counts, 2 u32), v18 -> v19 (R5-9: the
+                                                // failed house's claim counts, 2 u32) and v19 -> v20 (the
+                                                // protest's lapse, 1 u32)
 
     CHouse back;
     CDataStream ssIn(vch, SER_NETWORK, PROTOCOL_VERSION);
@@ -1968,8 +1999,12 @@ BOOST_AUTO_TEST_CASE(house_ser_v8_loan_book_migration)
         static const size_t V13_ADDENDUM = 2 * sizeof(uint64_t) + sizeof(uint32_t);       // the gram snapshot + equity
         static const size_t V14_ADDENDUM = sizeof(uint32_t) + 1 + sizeof(uint32_t);   // no-cure height, tranches, cure left
         static const size_t V15_ADDENDUM = 3 * sizeof(uint32_t) + 2 * sizeof(uint8_t);  // UR-ext-12 episode counters + end height
+        static const size_t V17_ADDENDUM = 1;   // GU-1: the attested token list, empty (its compact size)
+        static const size_t V18_ADDENDUM = 2 * sizeof(uint32_t);   // GU-1: the token-choice counts
+        static const size_t V19_ADDENDUM = 2 * sizeof(uint32_t);   // R5-9: the failed house's claim counts
+        static const size_t V20_ADDENDUM = sizeof(uint32_t);       // the protest's lapse
         b.resize(b.size() - (V8_ADDENDUM + V9_ADDENDUM + V10_ADDENDUM + V11_ADDENDUM + V12_ADDENDUM + V13_ADDENDUM +
-                             V14_ADDENDUM + V15_ADDENDUM));
+                             V14_ADDENDUM + V15_ADDENDUM + V17_ADDENDUM + V18_ADDENDUM + V19_ADDENDUM + V20_ADDENDUM));
         // RF-6: every record from before v16 is refused (-reindex). Disk format 6 already refuses every released datadir,
         // so only a 3+3b dev datadir holds one; no migration path remains.
         CDataStream ssV7(b, SER_NETWORK, PROTOCOL_VERSION);
@@ -2002,8 +2037,8 @@ static CHouse MakeFailedHouse(CAmount pot)
     house.nMintedUnits = 40;                     // 60 units already claimed or burned
     house.amountInsolventPot = pot;
     house.nInsolventSatsPerGram = 1000;   // gram-notes release: the snapshot price (1 mg = 1 sat)
-    house.vPartner[0].amountInsolventPledge = pot / 2;
-    house.vPartner[1].amountInsolventPledge = pot / 2;
+    house.vPartner.Edit(0).amountInsolventPledge = pot / 2;
+    house.vPartner.Edit(1).amountInsolventPledge = pot / 2;
     return house;
 }
 
@@ -2056,7 +2091,7 @@ BOOST_AUTO_TEST_CASE(house_close_after_the_claim_window)
         };
         CValidationState state;
         const bool f = CheckHouseOperation(CTransaction(mtx), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass,
-                                           fnGetCoin, GuardNoBlock, houseOut);
+                                           fnGetCoin, GuardNoBlock, houseOut, OpPath::BLOCK);
         return f ? std::string("OK") : state.GetRejectReason();
     };
     // Under par (pot 60 < 100 units): partners get nothing, the fund gets all 60.
@@ -2212,22 +2247,22 @@ BOOST_AUTO_TEST_CASE(house_one_cure_per_180_days)
 
 // Gold B clocks in time (GOLD_B.md §6): windows count clock blocks (600 s of chain active time), so a chain that makes a
 // block every 30 minutes (three clock blocks each) runs its windows in a third of the blocks.
-static int64_t SparseClock(int nHeight) { return nHeight <= 0 ? 0 : 3 * (int64_t)nHeight; }
+static Readout<int64_t> SparseClock(int nHeight) { return Readout<int64_t>::Known(nHeight <= 0 ? 0 : 3 * (int64_t)nHeight); }
 
 BOOST_AUTO_TEST_CASE(clock_windows_count_time)
 {
     const ClockAtFn fnPrev = g_fnClockAt;
     g_fnClockAt = &SparseClock;
 
-    BOOST_CHECK_EQUAL(ClockSince(100, 110), 30);
-    BOOST_CHECK_EQUAL(ClockSince(110, 100), 0);
+    BOOST_CHECK_EQUAL(ClockSince(100, 110).Value(), 30);
+    BOOST_CHECK_EQUAL(ClockSince(110, 100).Value(), 0);
     // 1008 clock blocks from block 1000 have run at the first h with 3h - 3000 >= 1008: 1336.
-    BOOST_CHECK_EQUAL(ClockDeadlineHeight(1000, 1008, 5000), 1336u);
+    BOOST_CHECK_EQUAL(ClockDeadlineHeight(1000, 1008, 5000).Value(), 1336u);
     // Not yet run by 1100 (300 of 1008): estimated 708 blocks on.
-    BOOST_CHECK_EQUAL(ClockDeadlineHeight(1000, 1008, 1100), 1808u);
+    BOOST_CHECK_EQUAL(ClockDeadlineHeight(1000, 1008, 1100).Value(), 1808u);
     // A bill issued at 1000 naming maturity 2000 (a 1000-clock-block term) matures at 1334 (3 x 334 = 1002 >= 1000).
-    BOOST_CHECK_EQUAL(TermDeadlineHeight(1000, 2000, 0, 5000), 1334u);
-    BOOST_CHECK_EQUAL(TermDeadlineHeight(0, 2000, 0, 5000), 2000u);   // no start: counts from the target
+    BOOST_CHECK_EQUAL(TermDeadlineHeight(1000, 2000, 0, 5000).Value(), 1334u);
+    BOOST_CHECK_EQUAL(TermDeadlineHeight(0, 2000, 0, 5000).Value(), 2000u);   // no start: counts from the target
 
     // The cure: a protest at 2000 runs out at 2000 + 1008/3 = 2336.
     CHouse house = MakeGuardHouse();
@@ -2281,8 +2316,8 @@ BOOST_AUTO_TEST_CASE(escrow_ramp)
     HousePartner p;
     p.amountPledge = 1000000;
     p.status = HOUSE_PARTNER_ACTIVE;
-    h.vPartner.push_back(p);
-    h.vEscrowTranche.emplace_back(0, 1000000, 100);
+    h.vPartner.Add(p);
+    h.vEscrowTranche.Edit().emplace_back(0, 1000000, 100);
     auto fnCap = [&](const CHouse& house, int nHeight) {
         CHouseCapital cap;
         BOOST_REQUIRE(HouseCapitalForChecks(house, nHeight, 0, cap));
@@ -2293,8 +2328,8 @@ BOOST_AUTO_TEST_CASE(escrow_ramp)
     BOOST_CHECK_EQUAL(fnCap(h, 100 + 3 * P), 8000000u);       // 8x
     BOOST_CHECK_EQUAL(fnCap(h, 100 + 4 * P), 10000000u);      // capped at the floor's 10x
     // A top-up arrives at 1x.
-    h.vPartner[0].amountPledge += 1000000;
-    h.vEscrowTranche.emplace_back(0, 1000000, 100 + 4 * P);
+    h.vPartner.Edit(0).amountPledge += 1000000;
+    h.vEscrowTranche.Edit().emplace_back(0, 1000000, 100 + 4 * P);
     BOOST_CHECK_EQUAL(fnCap(h, 100 + 4 * P), 11000000u);
     // A protest resets every tranche to 1x.
     h.nProtestHeight = 100 + 4 * P + 10;
@@ -2307,10 +2342,10 @@ BOOST_AUTO_TEST_CASE(escrow_ramp)
     BOOST_CHECK_EQUAL(fnCap(susp, 100 + 8 * P + 10), 4000000u);
     // An exited partner's escrow doesn't count; a record without tranches counts from registration.
     CHouse legacy = h;
-    legacy.vEscrowTranche.clear();
+    legacy.vEscrowTranche.Edit().clear();
     legacy.nProtestHeight = 0;
     BOOST_CHECK_EQUAL(fnCap(legacy, 100 + P), 4000000u);      // 2,000,000 at 2x
-    legacy.vPartner[0].status = HOUSE_PARTNER_TAIL;
+    legacy.vPartner.Edit(0).status = HOUSE_PARTNER_TAIL;
     BOOST_CHECK_EQUAL(fnCap(legacy, 100 + P), 0u);
     g_fnCapitalForChecksTestOverride = fnPrevCap;
 }
@@ -2379,7 +2414,7 @@ BOOST_AUTO_TEST_CASE(testing_ur3_3_stale_prior_does_not_ban_in_mempool)
     keyPartner.MakeNewKey(true);
     const CPubKey pubPartner = keyPartner.GetPubKey();
     CHouse house = MakeGuardHouse();
-    house.vPartner[0].vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+    house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
     house.nLastAttestHeight = 2000;
     house.nStressSinceHeight = 2000;
     house.nDeferActivations = 3;
@@ -2413,7 +2448,7 @@ BOOST_AUTO_TEST_CASE(testing_ur3_3_stale_prior_does_not_ban_in_mempool)
     {
         CValidationState state;
         CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, false));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-defer-priors");
         int nDoS = -1;
         BOOST_CHECK(state.IsInvalid(nDoS) && nDoS == 100);
@@ -2422,7 +2457,7 @@ BOOST_AUTO_TEST_CASE(testing_ur3_3_stale_prior_does_not_ban_in_mempool)
     {
         CValidationState state;
         CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, true));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, OpPath::ATMP));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-defer-priors");
         int nDoS = -1;
         BOOST_CHECK_MESSAGE(state.IsInvalid(nDoS) && nDoS == 0,
@@ -2443,13 +2478,87 @@ BOOST_AUTO_TEST_CASE(testing_ur3_3_stale_prior_does_not_ban_in_mempool)
     for (const bool fMempool : {false, true}) {
         CValidationState state;
         CHouse houseOut;
-        BOOST_CHECK(!CheckHouseOperation(CTransaction(MakeAttestTx(att)), state, 2000, fnGetH2, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, fMempool));
+        BOOST_CHECK(!CheckHouseOperation(CTransaction(MakeAttestTx(att)), state, 2000, fnGetH2, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, fMempool ? OpPath::ATMP : OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-attest-monotone");
         int nDoS = -1;
         BOOST_CHECK_MESSAGE(state.IsInvalid(nDoS) && nDoS == (fMempool ? 0 : 100),
                             "ATTEST monotone in " << (fMempool ? "the mempool" : "a block") << " scored DoS " << nDoS
                             << ", want " << (fMempool ? 0 : 100) << " (UR3-3, 7th site)");
     }
+}
+
+// GU-1 piece 5 (D-2026-12-23-3, draft 4 C), at the call site: a DEFER's till lock adds the attested tokens' part in sECX.
+// HouseDeferLockSats has its own tests (houserate_tests); this one proves CheckHouseOperation's DEFER branch reads it, so
+// a lock of the attested sECX alone is short once the house attested gold tokens (testing 12-23).
+BOOST_AUTO_TEST_CASE(gu5_defer_lock_call_site_counts_attested_tokens)
+{
+    const int nSwitchBefore = Params().GetConsensus().nNativeTokenHeight;
+    UpdateNativeTokenHeight(0);
+    CKey keyPartner;
+    keyPartner.MakeNewKey(true);
+    const CPubKey pubPartner = keyPartner.GetPubKey();
+    CHouse house = MakeGuardHouse();
+    house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+    house.nLastAttestHeight = 2000;
+    house.nStressSinceHeight = 2000;
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, 2000), HOUSE_STATUS_STRESSED);
+    // The house attested a gold token its charter names, live at the block's start.
+    const uint256 gold = uint256S("90");
+    house.vAttestTokens = {{gold, 400 * COIN}};
+    CUnitsView units(nullptr);
+    const ReadViewScope scope(&units, &units);
+    {
+        CIssuedToken t;
+        t.tokenID = gold;
+        t.nKind = ISSUED_KIND_GOLD_MG;
+        units.Put(IssuedTokenKey(gold), t);
+        CHouseCharter ch;
+        CCharterToken e;
+        e.nChainID = CHARTER_CHAIN_NATIVE;
+        e.vchContract.assign(gold.begin(), gold.end());
+        e.nAddedTime = 1000;
+        ch.vToken.push_back(e);
+        units.Put(HouseCharterKey(house.nHouseID), ch);
+        CChainClock clock;
+        clock.nHeight = 1999;
+        clock.nMonoTime = clock.nActiveTime = 5000;
+        units.Put(ChainClockKey(), clock);
+    }
+    const CAmount amountLock = HouseDeferLockSats(house, 2000);
+    BOOST_REQUIRE_MESSAGE(amountLock > house.amountLastAttestReserves, "the attested tokens must add to the lock");
+
+    auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
+    auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+    auto fnDefer = [&](CAmount amountOut) {
+        HouseDefer def;
+        def.nHouseID = house.nHouseID;
+        def.nPrevLastActivation = house.nDeferLastActivation;
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+        mtx.nHouseOp = HOUSE_OP_DEFER;
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("01"), 0)));
+        mtx.vout.push_back(CTxOut(amountOut, HouseEscrowScript(house.houseID)));   // the till lock
+        mtx.vout.push_back(CTxOut(1 * COIN, GetScriptForDestination(CKeyID())));
+        def.vApproverIndex.push_back(0);
+        { CDataStream s0(SER_NETWORK, PROTOCOL_VERSION); s0 << def; mtx.vchHousePayload.assign(s0.begin(), s0.end()); }
+        std::vector<unsigned char> vchSig;
+        BOOST_REQUIRE(keyPartner.Sign(HouseDeferSigHash(CTransaction(mtx), house.houseID), vchSig));
+        def.vApproverSig.push_back(vchSig);
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << def;
+        mtx.vchHousePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+        CValidationState state;
+        CHouse houseOut;
+        CheckHouseOperation(CTransaction(mtx), state, 2000, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock,
+                            houseOut, OpPath::BLOCK);
+        return state.GetRejectReason();
+    };
+    BOOST_CHECK_EQUAL(fnDefer(house.amountLastAttestReserves), "bad-house-defer-lock-short");   // the sECX alone
+    BOOST_CHECK_EQUAL(fnDefer(amountLock - 1), "bad-house-defer-lock-short");
+    BOOST_CHECK_NE(fnDefer(amountLock), "bad-house-defer-lock-short");
+    // Before the switch the tokens count for nothing: the attested sECX locks.
+    UpdateNativeTokenHeight(nSwitchBefore);
+    BOOST_CHECK_NE(fnDefer(house.amountLastAttestReserves), "bad-house-defer-lock-short");
 }
 
 // The same declaration as a REGISTER_MO (members-only): the house id, and so the escrow outputs, bind the flags. The
@@ -2647,7 +2756,7 @@ std::string URX12Run(CHouse& house, const CMutableTransaction& mtx, uint32_t nHe
     CValidationState state;
     CHouse houseOut;
     if (!CheckHouseOperation(CTransaction(mtx), state, (int)nHeight, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin,
-                             fnBlock, houseOut))
+                             fnBlock, houseOut, OpPath::BLOCK))
         return state.GetRejectReason().empty() ? std::string("(refused, no reason)") : state.GetRejectReason();
     house = houseOut;
     return std::string();
@@ -2677,7 +2786,7 @@ BOOST_AUTO_TEST_CASE(ur_ext_12_defer_recover_cycles_cannot_outrun_the_bound)
     keyPartner.MakeNewKey(true);
     const CPubKey pubPartner = keyPartner.GetPubKey();
     CHouse house = MakeGuardHouse();
-    house.vPartner[0].vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+    house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
     house.nMintedUnits = 0;               // a zero-reserve ATTEST
     house.amountLastAttestReserves = 0;
 
@@ -3003,15 +3112,20 @@ BOOST_AUTO_TEST_CASE(ur_ext_12_precision2_spacing_from_the_end)
         BOOST_CHECK_EQUAL(c.nNoCureHeight, 0u);
     }
 
-    // The field round-trips, last in the v15 tail.
+    // The field round-trips, last in the v15 tail (then v17's token list, 1 byte when empty, the v18 and v19 counts and
+    // the v20 lapse).
     {
         CHouse h = house;
         h.nEpisodeEndHeight = 0x01020304;
         CDataStream ss(SER_DISK, CLIENT_VERSION);
         ss << h;
-        BOOST_REQUIRE(ss.size() >= 4);
-        BOOST_CHECK_EQUAL((uint8_t)ss[ss.size() - 4], 0x04);   // little-endian, the record's last four bytes
-        BOOST_CHECK_EQUAL((uint8_t)ss[ss.size() - 1], 0x01);
+        // Little-endian, the v15 tail's last four bytes; then the v17 empty token list (1 byte), the v18
+        // token-choice counts (2 x u32, GU-1), the v19 claim counts (2 x u32, R5-9) and the v20 lapse (u32).
+        static const size_t V17_V18_TAIL = 1 + 2 * sizeof(uint32_t) + 2 * sizeof(uint32_t) + sizeof(uint32_t);
+        BOOST_REQUIRE(ss.size() >= 4 + V17_V18_TAIL);
+        BOOST_CHECK_EQUAL((uint8_t)ss[ss.size() - V17_V18_TAIL], 0x00);   // v17: the empty token list
+        BOOST_CHECK_EQUAL((uint8_t)ss[ss.size() - V17_V18_TAIL - 4], 0x04);
+        BOOST_CHECK_EQUAL((uint8_t)ss[ss.size() - V17_V18_TAIL - 1], 0x01);
         CHouse back;
         ss >> back;
         BOOST_CHECK_EQUAL(back.nEpisodeEndHeight, 0x01020304u);
@@ -3162,11 +3276,11 @@ BOOST_AUTO_TEST_CASE(s2x_6_winddown_refused_while_a_swap_shortfall_is_live)
 {
     const int H = 20000;
     const int64_t nLapse = (int64_t)Params().GetConsensus().GramAt(H).nShortfallLapseSecs / 600;   // as the settle reads it
-    BOOST_REQUIRE(nLapse > 0 && ClockAtHeight(H) - nLapse - 1 > 0);
+    BOOST_REQUIRE(nLapse > 0 && ClockAtHeight(H).Value() - nLapse - 1 > 0);
     struct Case { const char* name; int64_t nPaidClock; bool fRefuse; };
     const Case cases[] = {{"control, no shortfall", -1, false},
-                          {"a shortfall paid the block before", ClockAtHeight(H - 1), true},
-                          {"a shortfall paid just past the 90-day lapse", ClockAtHeight(H) - nLapse - 1, false}};
+                          {"a shortfall paid the block before", ClockAtHeight(H - 1).Value(), true},
+                          {"a shortfall paid just past the 90-day lapse", ClockAtHeight(H).Value() - nLapse - 1, false}};
     for (const uint8_t nTier : {(uint8_t)HOUSE_TIER_MULTI_PARTNER, (uint8_t)HOUSE_TIER_BONDED_SOLO}) {
         const std::string strTier = nTier == HOUSE_TIER_MULTI_PARTNER ? "multi-partner" : "solo";
         for (const Case& c : cases) {
@@ -3175,8 +3289,8 @@ BOOST_AUTO_TEST_CASE(s2x_6_winddown_refused_while_a_swap_shortfall_is_live)
             CHouse house = MakeGuardHouse();
             house.nTier = nTier;
             if (nTier != HOUSE_TIER_MULTI_PARTNER)
-                house.vPartner.resize(1);                                    // one issuer
-            house.vPartner[0].vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+                house.vPartner.Truncate(1);                                    // one issuer
+            house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
             house.nLastAttestHeight = H;                                     // fresh: effectively Open at H
             BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
             BOOST_REQUIRE_EQUAL(house.nMintedUnits, 0u);
@@ -3188,9 +3302,9 @@ BOOST_AUTO_TEST_CASE(s2x_6_winddown_refused_while_a_swap_shortfall_is_live)
                 led.vEntry.push_back(std::make_pair(c.nPaidClock, (uint64_t)2000));
                 units.Put(ShortfallLedgerKey(house.nHouseID), led);
             }
-            UnitsCheckScope scope(&units);
-            BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(house.nHouseID), 0u);
-            const bool fLive = HouseLiveShortfallMgForChecks(house.nHouseID, ClockAtHeight(H), nLapse) != 0;
+            ReadViewScope scope(&units);
+            BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID), 0u);
+            const bool fLive = HouseLiveShortfallMgForChecks(ReadView::BlockStart, house.nHouseID, ClockAtHeight(H).Value(), nLapse) != 0;
             BOOST_REQUIRE_EQUAL(fLive, c.fRefuse);                          // the case is what it says
 
             HouseWinddown wd;
@@ -3212,7 +3326,7 @@ BOOST_AUTO_TEST_CASE(s2x_6_winddown_refused_while_a_swap_shortfall_is_live)
             auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
             CValidationState state; CHouse houseOut;
             const bool fOk = CheckHouseOperation(CTransaction(mtx), state, H, fnGetHouse, GuardNoHash, GuardNoClass,
-                                                 fnNoCoin, GuardNoBlock, houseOut);
+                                                 fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK);
             if (c.fRefuse) {
                 BOOST_CHECK_MESSAGE(!fOk, "S2X-6 (" + strTier + ", " + c.name + "): WINDDOWN was accepted while the house "
                                           "owes a live swap shortfall claim (status after: " +
@@ -3259,8 +3373,8 @@ BOOST_AUTO_TEST_CASE(s1x_68_winddown_refused_while_the_loan_book_is_open)
             CHouse house = MakeGuardHouse();
             house.nTier = nTier;
             if (nTier != HOUSE_TIER_MULTI_PARTNER)
-                house.vPartner.resize(1);                                    // one issuer
-            house.vPartner[0].vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+                house.vPartner.Truncate(1);                                    // one issuer
+            house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
             house.nLastAttestHeight = H;                                     // fresh: effectively Open at H
             house.nLoanBookFace = c.nBookMg;                                 // the house holds discounted bills of this face
             BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
@@ -3268,8 +3382,8 @@ BOOST_AUTO_TEST_CASE(s1x_68_winddown_refused_while_the_loan_book_is_open)
             BOOST_REQUIRE_EQUAL(house.nDepositUnits, 0u);                    // pending swaps below): only the book differs
 
             CUnitsView units(nullptr);                                       // no swap shortfall, nothing pending
-            UnitsCheckScope scope(&units);
-            BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(house.nHouseID), 0u);
+            ReadViewScope scope(&units);
+            BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID), 0u);
 
             HouseWinddown wd;
             wd.nHouseID = house.nHouseID;
@@ -3290,7 +3404,7 @@ BOOST_AUTO_TEST_CASE(s1x_68_winddown_refused_while_the_loan_book_is_open)
             auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
             CValidationState state; CHouse houseOut;
             const bool fOk = CheckHouseOperation(CTransaction(mtx), state, H, fnGetHouse, GuardNoHash, GuardNoClass,
-                                                 fnNoCoin, GuardNoBlock, houseOut);
+                                                 fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK);
             if (c.fRefuse) {
                 BOOST_CHECK_MESSAGE(!fOk, "S1X-68 (" + strTier + ", " + c.name + "): WINDDOWN was accepted while the house "
                                           "holds bills (status after: " + std::to_string((int)houseOut.status) + ")");
@@ -3322,12 +3436,12 @@ BOOST_AUTO_TEST_CASE(s1x_6_reclaim_counts_a_live_shortfall_against_the_capital)
 {
     const int H = 20000;
     const int64_t nLapse = (int64_t)Params().GetConsensus().GramAt(H).nShortfallLapseSecs / 600;
-    BOOST_REQUIRE(nLapse > 0 && ClockAtHeight(H) - nLapse - 1 > 0);
+    BOOST_REQUIRE(nLapse > 0 && ClockAtHeight(H).Value() - nLapse - 1 > 0);
     struct Case { const char* name; uint64_t nPending; int64_t nPaidClock; bool fRefuse; };
     const Case cases[] = {{"control, nothing owed", 0, -1, false},
                           {"10,001 pending in swaps (reference)", 10001, -1, true},
-                          {"a live shortfall paid the block before", 0, ClockAtHeight(H - 1), true},
-                          {"the shortfall paid just past the lapse", 0, ClockAtHeight(H) - nLapse - 1, false}};
+                          {"a live shortfall paid the block before", 0, ClockAtHeight(H - 1).Value(), true},
+                          {"the shortfall paid just past the lapse", 0, ClockAtHeight(H).Value() - nLapse - 1, false}};
     const auto fnPrev = g_fnCapitalForChecksTestOverride;
     g_fnCapitalForChecksTestOverride = [](const CHouse&, int, CHouseCapital& cap) {
         cap.nEscrowMg = cap.nCapacityMg = 100000;
@@ -3346,7 +3460,7 @@ BOOST_AUTO_TEST_CASE(s1x_6_reclaim_counts_a_live_shortfall_against_the_capital)
             led.vEntry.push_back(std::make_pair(c.nPaidClock, (uint64_t)20000));
             units.Put(ShortfallLedgerKey(house.nHouseID), led);
         }
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
 
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
         auto fnGetCoin = [&](const COutPoint& o, Coin& coin) {
@@ -3356,7 +3470,7 @@ BOOST_AUTO_TEST_CASE(s1x_6_reclaim_counts_a_live_shortfall_against_the_capital)
         CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0), &house.houseID);
         CValidationState state; CHouse houseOut;
         CheckHouseOperation(CTransaction(mtx), state, H, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin, GuardNoBlock,
-                            houseOut);
+                            houseOut, OpPath::BLOCK);
         const std::string strReason = state.GetRejectReason();
         if (c.fRefuse)
             BOOST_CHECK_MESSAGE(strReason == "bad-house-reclaim-cap", std::string("S1X-6 RECLAIM (") + c.name + "): the "
@@ -3389,23 +3503,36 @@ BOOST_AUTO_TEST_CASE(uf4_1_deferred_house_attest_at_its_silence_deadline_bans_no
     house.nDeferActivations = 1;
     house.nDeferLastActivation = 1200;
     house.nLastAttestHeight = 1195;
+    // RULE-A S4: the status follows the priors and the approvers, so the ATTEST carries the house's priors and its
+    // partner's approval, and the status is the first check it fails.
+    CKey key; key.MakeNewKey(true);
+    const CPubKey pub = key.GetPubKey();
     HousePartner pt;
-    pt.vchPubKey = std::vector<unsigned char>(33, 0x02);
+    pt.vchPubKey = std::vector<unsigned char>(pub.begin(), pub.end());
     pt.amountPledge = HOUSE_MIN_PLEDGE;
     pt.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(pt);
+    house.vPartner.Add(pt);
 
     const uint32_t nInsolvent = HouseDeferSilenceInsolventHeight(house);
     BOOST_REQUIRE(nInsolvent > 1200);
     BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, (int)nInsolvent - 1), HOUSE_STATUS_DEFERRED);
     BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, (int)nInsolvent), HOUSE_STATUS_INSOLVENT);
 
-    CKey key; key.MakeNewKey(true);
-    const CPubKey pub = key.GetPubKey();
     HouseAttest att;
     att.nHouseID = 1;
     att.nSchemaVersion = 1;
     att.nAsOfHeight = nInsolvent - 2;
+    att.nPrevLastAttestHeight = house.nLastAttestHeight;
+    att.nPrevStressSince = house.nStressSinceHeight;
+    att.amountPrevReserves = house.amountLastAttestReserves;
+    att.nPrevDeferInvokedHeight = house.nDeferInvokedHeight;
+    att.nPrevDeferRenewals = house.nDeferRenewals;
+    att.nPrevDeferCumBlocks = house.nDeferCumBlocks;
+    att.nPrevDeferEndedHeight = house.nDeferEndedHeight;
+    att.nPrevCureLeft = house.nCureLeft;
+    att.nPrevEpisodeDeferBlocks = house.nEpisodeDeferBlocks;
+    att.nPrevEpisodeFloorUsed = house.fEpisodeFloorUsed;
+    att.nPrevDeferInEpisode = house.fDeferInEpisode;
     att.amountReserves = 50000;
     AttestProof proof;
     proof.outpoint = COutPoint(uint256S("d1"), 0);
@@ -3413,15 +3540,22 @@ BOOST_AUTO_TEST_CASE(uf4_1_deferred_house_attest_at_its_silence_deadline_bans_no
     proof.vchSig = std::vector<unsigned char>(70, 0x30);
     att.vProofs.push_back(proof);
     att.vApproverIndex.push_back(0);
-    att.vApproverSig.push_back(std::vector<unsigned char>(70, 0x30));
-    const CMutableTransaction mtx = MakeAttestTx(att);
+    CMutableTransaction mtx = MakeAttestTx(att);
+    std::vector<unsigned char> vchApproval;
+    BOOST_REQUIRE(key.Sign(HouseAttestSigHash(CTransaction(mtx), house.houseID), vchApproval));
+    att.vApproverSig.push_back(vchApproval);
+    {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << att;
+        mtx.vchHousePayload.assign(ss.begin(), ss.end());
+    }
 
     auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == 1) { out = house; return true; } return false; };
     auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
     auto verdict = [&](int nHeight, bool fMempool, int& nDoS) {
         CValidationState state; CHouse houseOut;
         BOOST_CHECK(!CheckHouseOperation(CTransaction(mtx), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass,
-                                         fnNoCoin, GuardNoBlock, houseOut, fMempool));
+                                         fnNoCoin, GuardNoBlock, houseOut, fMempool ? OpPath::ATMP : OpPath::BLOCK));
         nDoS = 0;
         state.IsInvalid(nDoS);
         return state.GetRejectReason();
@@ -3454,7 +3588,7 @@ namespace {
 struct S1X3Scope {
     std::function<void(const CHouse&, int, CHouseCapital&)> fnPrev;
     CUnitsView units;
-    std::unique_ptr<UnitsCheckScope> pScope;
+    std::unique_ptr<ReadViewScope> pScope;
     S1X3Scope(uint32_t nHouseID, uint64_t nTillMg, uint64_t nPending, uint64_t nShortfallMg, int64_t nPaidClock)
         : fnPrev(g_fnCapitalForChecksTestOverride), units(nullptr)
     {
@@ -3469,7 +3603,7 @@ struct S1X3Scope {
             led.vEntry.push_back(std::make_pair(nPaidClock, nShortfallMg));
             units.Put(ShortfallLedgerKey(nHouseID), led);
         }
-        pScope.reset(new UnitsCheckScope(&units));
+        pScope.reset(new ReadViewScope(&units));
     }
     ~S1X3Scope()
     {
@@ -3505,7 +3639,7 @@ BOOST_AUTO_TEST_CASE(s1x_3_recovery_par_and_brassage_count_what_the_house_still_
     const int H = (int)B + 1300;
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(H);
     const int64_t nLapse = (int64_t)gp.nShortfallLapseSecs / 600;   // as MaterializeInsolvency reads it
-    BOOST_REQUIRE(nLapse > 0 && ClockAtHeight(H) - nLapse - 1 > 0);
+    BOOST_REQUIRE(nLapse > 0 && ClockAtHeight(H).Value() - nLapse - 1 > 0);
     const uint64_t N = 100000, P = 50000, S = 50000;
     const uint64_t nTill = (uint64_t)(((unsigned __int128)N * gp.nTillMinBps + 9999) / 10000);   // the floor for N
     BOOST_REQUIRE(nTill > 0);
@@ -3515,7 +3649,7 @@ BOOST_AUTO_TEST_CASE(s1x_3_recovery_par_and_brassage_count_what_the_house_still_
     const CPubKey pubPartner = keyPartner.GetPubKey();
     // A suspended house: stressed at B+1100, deferred at B+1200 with its till locked, last attested at B+1195.
     CHouse house = MakeGuardHouse();
-    house.vPartner[0].vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+    house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
     house.nMintedUnits = N;
     house.amountLastAttestReserves = 0;
     house.nStressSinceHeight = B + 1100;
@@ -3527,8 +3661,8 @@ BOOST_AUTO_TEST_CASE(s1x_3_recovery_par_and_brassage_count_what_the_house_still_
     BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_DEFERRED);
 
     struct Case { const char* name; uint64_t nPending; uint64_t nShortfall; int64_t nPaidClock; bool fRecovers; };
-    const int64_t nPaidRecent = ClockAtHeight(H - 1);
-    const int64_t nPaidLapsed = ClockAtHeight(H) - nLapse - 1;
+    const int64_t nPaidRecent = ClockAtHeight(H - 1).Value();
+    const int64_t nPaidLapsed = ClockAtHeight(H).Value() - nLapse - 1;
     const Case cases[] = {{"(a) nothing owed", 0, 0, 0, true},
                           {"(b) 50,000 pending in swaps", P, 0, 0, false},
                           {"(c) a live 50,000 mg shortfall paid the block before", 0, S, nPaidRecent, false},
@@ -3643,12 +3777,12 @@ std::string S1X5HouseVerdict(const CHouse& house, const CMutableTransaction& mtx
 {
     CUnitsView units(nullptr);
     S1X5HouseUnits(units, house.nHouseID, E, h, nSwap);
-    UnitsCheckScope scope(&units);
+    ReadViewScope scope(&units);
     auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
     auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
     CValidationState state; CHouse houseOut;
     const bool f = CheckHouseOperation(CTransaction(mtx), state, h, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin,
-                                       GuardNoBlock, houseOut);
+                                       GuardNoBlock, houseOut, OpPath::BLOCK);
     return f ? std::string("OK") : state.GetRejectReason();
 }
 } // namespace
@@ -3665,7 +3799,8 @@ BOOST_AUTO_TEST_CASE(s1x_5_residual_settle_waits_for_every_pending_swap)
     const uint32_t h1 = (uint32_t)((nDeadline - 1) / 600);
     const uint32_t h2 = E + (D + 599) / 600 + 1;
     BOOST_REQUIRE(h1 >= E);
-    const CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0));
+    // RULE-A S4: the tail partner's signature goes before the status and the swap reads, so it signs.
+    const CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0), &house.houseID);
     const std::string strControl = S1X5HouseVerdict(house, mtx, (int)h1, E, 0);
     BOOST_REQUIRE_MESSAGE(strControl != "bad-house-reclaim-stressed" && strControl != "bad-house-settle-notes-outstanding",
                           "S1X-5 setup: the residual settle stopped before the snapshot site: " + strControl);
@@ -3703,6 +3838,179 @@ BOOST_AUTO_TEST_CASE(s1x_5_close_is_never_held_by_a_swap_past_the_deadline)
     BOOST_CHECK_MESSAGE(!S1X5HouseEnds(s, "-swaps-pending"), "S1X-5 CLOSE: a swap still pending two years after the "
                         "failure held CLOSE (" + s + "); the gate must open once E + the deadline has passed");
     BOOST_CHECK_EQUAL(s, strControl);
+}
+
+// R5-9 step R1 (D-2026-12-24-4) and CLOSE-TC: with the family rules' switch on, CLOSE and the whole-house settle wait for
+// every registered note and deposit claim to be paid, and every token claim to be collected. With it off (every public
+// network until the refactor is complete), the verdicts are today's whatever the counts hold.
+namespace {
+struct R59SwitchAt {
+    const int nBefore;
+    explicit R59SwitchAt(int n) : nBefore(Params().GetConsensus().nFamilyRuleHeight) { UpdateFamilyRuleHeight(n); }
+    ~R59SwitchAt() { UpdateFamilyRuleHeight(nBefore); }
+};
+// The house with the counts: registered claims (regs, paid) and token claims (claims, collected).
+CHouse R59Counts(CHouse house, uint32_t nRegs, uint32_t nPaid, uint32_t nClaims, uint32_t nCollected)
+{
+    house.nFailedClaimRegs = nRegs;
+    house.nFailedClaimPaid = nPaid;
+    house.nTokenClaims = nClaims;
+    house.nTokenCollected = nCollected;
+    return house;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(r59_close_waits_for_every_claim)
+{
+    const COutPoint a0(uint256S("a0"), 0), a1(uint256S("a1"), 0);
+    auto check = [&](const CHouse& house, int nHeight, const CMutableTransaction& mtx, CHouse& houseOut) {
+        auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
+        auto fnGetCoin = [&](const COutPoint& o, Coin& c) {
+            if (o == a0 || o == a1) { c = GuardEscrowCoin(house.nHouseID, house.amountInsolventPot / 2); return true; }
+            return false;
+        };
+        CValidationState state;
+        const bool f = CheckHouseOperation(CTransaction(mtx), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass,
+                                           fnGetCoin, GuardNoBlock, houseOut, OpPath::BLOCK);
+        return f ? std::string("OK") : state.GetRejectReason();
+    };
+    auto run = [&](const CHouse& house, int nHeight, const CMutableTransaction& mtx) {
+        CHouse out;
+        return check(house, nHeight, mtx, out);
+    };
+    const CHouse house = MakeFailedHouse(60);   // under par: the fund gets all 60
+    const int nOpen = (int)HouseClaimWindowCloses(house, 1000000);
+    BOOST_REQUIRE(nOpen > 0);
+    const CMutableTransaction good = MakeCloseTx(house.nHouseID, {a0, a1}, {CTxOut(60, MutualFundScript())});
+    const CHouse hRegs = R59Counts(house, 3, 2, 0, 0);   // a registered claim unpaid
+    const CHouse hTok = R59Counts(house, 0, 0, 2, 1);    // a token claim uncollected
+    const CHouse hBoth = R59Counts(house, 3, 2, 2, 1);
+    const CHouse hPaid = R59Counts(house, 3, 3, 2, 2);   // every claim paid
+    BOOST_REQUIRE(Params().GetConsensus().nFamilyRuleHeight == Consensus::FAMILY_RULE_HEIGHT_NEVER);
+    for (const CHouse& h : {house, hRegs, hTok, hBoth, hPaid})
+        BOOST_CHECK_EQUAL(run(h, nOpen, good), "OK");   // off: today's verdict
+    {
+        R59SwitchAt on(0);
+        BOOST_CHECK_EQUAL(run(house, nOpen, good), "OK");
+        BOOST_CHECK_EQUAL(run(hRegs, nOpen, good), "bad-house-close-claims-unpaid");
+        BOOST_CHECK_EQUAL(run(hTok, nOpen, good), "bad-house-close-token-claims-unpaid");
+        BOOST_CHECK_EQUAL(run(hBoth, nOpen, good), "bad-house-close-claims-unpaid");
+        // The window and the book still come first.
+        BOOST_CHECK_EQUAL(run(hRegs, nOpen - 1, good), "bad-house-close-window-open");
+        CHouse hBook = hRegs;
+        hBook.nLoanBookFace = 5000;
+        BOOST_CHECK_EQUAL(run(hBook, nOpen, good), "bad-house-close-book-open");
+        // Every claim paid: CLOSE goes through, and leaves the counts as they were.
+        CHouse out;
+        BOOST_CHECK_EQUAL(check(hPaid, nOpen, good, out), "OK");
+        BOOST_CHECK(HouseClosed(out));
+        BOOST_CHECK_EQUAL(out.nFailedClaimRegs, 3U);
+        BOOST_CHECK_EQUAL(out.nFailedClaimPaid, 3U);
+    }
+    {
+        R59SwitchAt later(nOpen + 1);   // a gate's switch: off below its height, on from it
+        BOOST_CHECK_EQUAL(run(hRegs, nOpen, good), "OK");
+        BOOST_CHECK_EQUAL(run(hRegs, nOpen + 1, good), "bad-house-close-claims-unpaid");
+        BOOST_CHECK_EQUAL(run(hTok, nOpen + 1, good), "bad-house-close-token-claims-unpaid");
+    }
+    // No token claim can share a block with CLOSE: the token window ends first, on every network.
+    for (const std::string& net : {CBaseChainParams::MAIN, CBaseChainParams::BETA, CBaseChainParams::EASYNET,
+                                   CBaseChainParams::REGTEST}) {
+        const Consensus::Params& c = CreateChainParams(net)->GetConsensus();
+        BOOST_CHECK_MESSAGE(c.nTokenClaimWindow < c.nInsolventClaimWindow, net + ": the token window outlasts CLOSE's");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(r59_settle_waits_for_every_claim)
+{
+    BOOST_REQUIRE(g_fClockIsHeightForTests);
+    const CHouse house = S1X5LazyFailedGuardHouse(0);   // zero liability: the partners' settle is the first waterfall op
+    const uint32_t E = HouseInsolventSince(house, 1000000);
+    BOOST_REQUIRE(E > 20);
+    const int h = (int)E + 1;
+    // Signed by the trigger partner (RULE-A S4: the partner's signature is checked before the status picks the path).
+    const CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0), &house.houseID);
+    const std::string strControl = S1X5HouseVerdict(house, mtx, h, E, 0);
+    BOOST_REQUIRE_MESSAGE(strControl != "bad-house-reclaim-stressed" && strControl != "bad-house-settle-notes-outstanding",
+                          "R5-9 setup: the residual settle stopped before the claim counts: " + strControl);
+    const CHouse hRegs = R59Counts(house, 1, 0, 0, 0);
+    const CHouse hTok = R59Counts(house, 0, 0, 1, 0);
+    const CHouse hPaid = R59Counts(house, 4, 4, 1, 1);
+    BOOST_REQUIRE(Params().GetConsensus().nFamilyRuleHeight == Consensus::FAMILY_RULE_HEIGHT_NEVER);
+    for (const CHouse& hc : {hRegs, hTok, hPaid})
+        BOOST_CHECK_EQUAL(S1X5HouseVerdict(hc, mtx, h, E, 0), strControl);   // off: today's verdict
+    {
+        R59SwitchAt on(0);
+        BOOST_CHECK_EQUAL(S1X5HouseVerdict(house, mtx, h, E, 0), strControl);
+        BOOST_CHECK_EQUAL(S1X5HouseVerdict(hPaid, mtx, h, E, 0), strControl);
+        BOOST_CHECK_EQUAL(S1X5HouseVerdict(hRegs, mtx, h, E, 0), "bad-house-settle-claims-unpaid");
+        BOOST_CHECK_EQUAL(S1X5HouseVerdict(hTok, mtx, h, E, 0), "bad-house-settle-token-claims-unpaid");
+        // Units still counted (a registered claim keeps its units until paid) stop the settle first, as today.
+        CHouse hUnits = hRegs;
+        hUnits.nMintedUnits = 40;
+        BOOST_CHECK_EQUAL(S1X5HouseVerdict(hUnits, mtx, h, E, 0), "bad-house-settle-notes-outstanding");
+    }
+}
+
+// R5-9 step R1: the house record's v19 carries the two claim counts last. A v18 record reads at its own layout with
+// both 0, into a CHouse that held other values. The hash by meaning (SerializeHouseMasterV15) is unchanged while both
+// are 0 (rf7_house_v15_golden_vector pins those bytes) and marks the counts when either is not.
+BOOST_AUTO_TEST_CASE(r59_house_record_v19)
+{
+    CHouse h = MakeFailedHouse(60);
+    h.nFailedClaimRegs = 0x01020304;
+    h.nFailedClaimPaid = 0x0a0b0c0d;
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << h;
+    BOOST_CHECK_EQUAL((uint8_t)ss[0], (uint8_t)HOUSE_SER_VERSION);
+    BOOST_CHECK_EQUAL(HOUSE_SER_VERSION, 20);
+    const size_t V19_TAIL = 2 * sizeof(uint32_t);
+    const size_t V20_TAIL = sizeof(uint32_t);   // the protest's lapse, after the counts
+    BOOST_REQUIRE(ss.size() > V19_TAIL + V20_TAIL);
+    BOOST_CHECK_EQUAL((uint8_t)ss[ss.size() - V20_TAIL - V19_TAIL], 0x04);   // little-endian
+    BOOST_CHECK_EQUAL((uint8_t)ss[ss.size() - V20_TAIL - 1], 0x0a);
+    const std::vector<char> v(ss.begin(), ss.end());
+    {
+        CHouse back;
+        CDataStream sIn(v, SER_DISK, CLIENT_VERSION);
+        sIn >> back;
+        BOOST_CHECK_EQUAL(back.nFailedClaimRegs, h.nFailedClaimRegs);
+        BOOST_CHECK_EQUAL(back.nFailedClaimPaid, h.nFailedClaimPaid);
+        CDataStream sOut(SER_DISK, CLIENT_VERSION);
+        sOut << back;
+        BOOST_CHECK(std::vector<char>(sOut.begin(), sOut.end()) == v);   // byte-exact
+    }
+    {
+        std::vector<char> v18 = v;
+        v18[0] = 18;
+        v18.resize(v18.size() - V20_TAIL - V19_TAIL);
+        CDataStream s18(v18, SER_DISK, CLIENT_VERSION);
+        CHouse r18;
+        r18.nFailedClaimRegs = 7;
+        r18.nFailedClaimPaid = 8;
+        s18 >> r18;
+        BOOST_CHECK(s18.empty());
+        BOOST_CHECK_EQUAL(r18.nFailedClaimRegs, 0U);
+        BOOST_CHECK_EQUAL(r18.nFailedClaimPaid, 0U);
+        BOOST_CHECK_EQUAL(r18.nMintedUnits, h.nMintedUnits);
+        BOOST_CHECK_EQUAL(r18.amountInsolventPot, h.amountInsolventPot);
+    }
+    // The hash by meaning: no mark at zero counts, and each count, when set, changes the bytes.
+    CHouse z = h;
+    z.nFailedClaimRegs = z.nFailedClaimPaid = 0;
+    const std::string strZ = SerializeHouseMasterV15(z);
+    BOOST_CHECK(strZ.find("failed-claims") == std::string::npos);
+    CHouse r1 = z;
+    r1.nFailedClaimRegs = 1;
+    CHouse p1 = r1;
+    p1.nFailedClaimPaid = 1;
+    BOOST_CHECK(SerializeHouseMasterV15(r1) != strZ);
+    BOOST_CHECK(SerializeHouseMasterV15(r1).find("failed-claims") != std::string::npos);
+    BOOST_CHECK(SerializeHouseMasterV15(p1) != SerializeHouseMasterV15(r1));
+    // The flush limit: one block's registrations can't take the confirmed bound past UINT32_MAX (token.h pins this at
+    // compile time against the smallest transaction; step R2 pins it against the smallest registration).
+    BOOST_CHECK((uint64_t)std::numeric_limits<uint32_t>::max() - FAILED_CLAIM_REGS_CONFIRMED_MAX >
+                (uint64_t)(MAX_BLOCK_WEIGHT / MIN_TRANSACTION_WEIGHT));
 }
 
 
@@ -3820,7 +4128,7 @@ BOOST_AUTO_TEST_CASE(s1x_18_escrow_merge)
     auto run = [&](const CMutableTransaction& mtx, CHouse& houseOut) {
         CValidationState state;
         const bool fOk = CheckHouseOperation(CTransaction(mtx), state, 1000, fnGetHouse, GuardNoHash, GuardNoClass,
-                                             fnGetCoin, GuardNoBlock, houseOut);
+                                             fnGetCoin, GuardNoBlock, houseOut, OpPath::BLOCK);
         return fOk ? std::string() : state.GetRejectReason();
     };
     {
@@ -3910,7 +4218,7 @@ BOOST_AUTO_TEST_CASE(s1x_18_merges_bring_a_close_back_under_the_weight_limit)
     auto run = [&](const CMutableTransaction& mtx, CHouse& houseOut) {
         CValidationState state;
         const bool fOk = CheckHouseOperation(CTransaction(mtx), state, 1000, fnGetHouse, GuardNoHash, GuardNoClass,
-                                             fnGetCoin, GuardNoBlock, houseOut);
+                                             fnGetCoin, GuardNoBlock, houseOut, OpPath::BLOCK);
         return fOk ? std::string() : state.GetRejectReason();
     };
 
@@ -3964,7 +4272,7 @@ BOOST_AUTO_TEST_CASE(s1x_16a_admit_approval_expires)
 {
     CHouse house = MakeGuardHouse();   // multi-partner, effectively Open from 1000
     std::vector<CKey> keys(3);
-    house.vPartner.clear();
+    house.vPartner.Clear();
     for (int i = 0; i < 3; i++) {
         keys[i].MakeNewKey(true);
         const CPubKey pub = keys[i].GetPubKey();
@@ -3973,7 +4281,7 @@ BOOST_AUTO_TEST_CASE(s1x_16a_admit_approval_expires)
         p.amountPledge = HOUSE_MIN_PLEDGE;
         p.vOutPledge.push_back(COutPoint(uint256S(strprintf("c%d", i)), 0));
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     house.nThresholdM = 2;
     const int H = 1000;
@@ -4008,7 +4316,7 @@ BOOST_AUTO_TEST_CASE(s1x_16a_admit_approval_expires)
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, nHeight), HOUSE_STATUS_OPEN);
         CValidationState state; CHouse houseOut;
         const bool fOk = CheckHouseOperation(CTransaction(mtx), state, nHeight, fnGetHouse, GuardNoHash, GuardNoClass,
-                                             fnNoCoin, GuardNoBlock, houseOut, fMempool);
+                                             fnNoCoin, GuardNoBlock, houseOut, fMempool ? OpPath::ATMP : OpPath::BLOCK);
         Verdict v{fOk ? std::string() : state.GetRejectReason(), 0};
         state.IsInvalid(v.nDoS);
         return v;
@@ -4138,7 +4446,7 @@ BOOST_AUTO_TEST_CASE(s1x_35_a_displaced_attest_or_defer_cannot_be_refunded_by_an
     keyPartner.MakeNewKey(true);
     const CPubKey pubPartner = keyPartner.GetPubKey();
     CHouse house = MakeGuardHouse();
-    house.vPartner[0].vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+    house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
     house.nMintedUnits = 0;
     house.amountLastAttestReserves = 0;
     const uint32_t P0 = 2000;   // a demand protested at P0, unpaid; the house attested at P0
@@ -4188,7 +4496,7 @@ BOOST_AUTO_TEST_CASE(s1x_35_a_displaced_attest_or_defer_cannot_be_refunded_by_an
     // A DEFER the partners signed over one funding input, re-funded by someone else before any other activation.
     {
         CHouse houseStressed = MakeGuardHouse();
-        houseStressed.vPartner[0].vchPubKey = house.vPartner[0].vchPubKey;
+        houseStressed.vPartner.Edit(0).vchPubKey = house.vPartner[0].vchPubKey;
         houseStressed.nMintedUnits = 0;
         houseStressed.amountLastAttestReserves = 0;
         houseStressed.nProtestOpen = 1;
@@ -4280,8 +4588,8 @@ BOOST_AUTO_TEST_CASE(s1x_50_a_failed_house_can_always_close_through_standard_rel
     };
     for (const Run4CloseCase& c : vCase) {
         CHouse house = MakeFailedHouse(c.pot);
-        house.vPartner[0].amountInsolventPledge = c.pledge0;
-        house.vPartner[1].amountInsolventPledge = c.pledge1;
+        house.vPartner.Edit(0).amountInsolventPledge = c.pledge0;
+        house.vPartner.Edit(1).amountInsolventPledge = c.pledge1;
         const int nOpen = (int)HouseClaimWindowCloses(house, 1000000);
         BOOST_REQUIRE(nOpen > 0);
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
@@ -4301,7 +4609,7 @@ BOOST_AUTO_TEST_CASE(s1x_50_a_failed_house_can_always_close_through_standard_rel
             CHouse houseOut;
             size_t nPinned = 0;   // MP1-13: the policy waives dust on the outputs consensus pins, as ATMP passes them
             const bool fConsensus = CheckHouseOperation(CTransaction(mtx), state, nOpen, fnGetHouse, GuardNoHash,
-                                                        GuardNoClass, fnGetCoin, GuardNoBlock, houseOut, false, &nPinned);
+                                                        GuardNoClass, fnGetCoin, GuardNoBlock, houseOut, OpPath::BLOCK, &nPinned);
             std::string strPolicy;
             const bool fStandard = AreFreeBankOutputsStandard(CTransaction(mtx), strPolicy, nPinned);
             fAny = fAny || (fConsensus && fStandard);
@@ -4450,6 +4758,252 @@ BOOST_AUTO_TEST_CASE(hr1_1_house_block_stage_refuses_a_record_built_on_an_older_
     BOOST_CHECK(st.Stage(other, uint256S("04"), s3));
 }
 
+// The stage keeps a block's list changes out of its records: Get's copy holds none of its own and reads them through
+// the stage, and Records() hands back each record with the block's changes relative to its source, as one record
+// carrying every change would hold them. A run of writers, each on Get's copy (adds, removes, a re-add of a database
+// entry, removing an entry added in the block), against one reference record that makes every change itself.
+BOOST_AUTO_TEST_CASE(house_block_stage_keeps_list_changes_out_of_its_records)
+{
+    HouseDB db(1 << 20, true /* fMemory */);
+    CHouse base = MakeFailedHouse(170);
+    const COutPoint a(uint256S("a1"), 0), b(uint256S("b1"), 0), c(uint256S("c1"), 1), d(uint256S("d1"), 0),
+        e(uint256S("e1"), 2), r1(uint256S("f1"), 0), r2(uint256S("f2"), 0);
+    for (const COutPoint& o : {a, b, c})
+        base.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, o);
+    base.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, r1);
+    BOOST_REQUIRE(SideDBTestAccess::WriteHouse(db, base));
+    CHouse read;
+    BOOST_REQUIRE(db.GetHouse(base.nHouseID, read));
+
+    const uint8_t CH = HOUSE_ESCROW_LIST_CHANGE, RS = HOUSE_ESCROW_LIST_RESERVE;
+    typedef std::function<void(CHouse&)> Writer;
+    const std::vector<Writer> vWriter = {
+        [&](CHouse& h) { BOOST_REQUIRE(h.EscrowListRemove(CH, a)); h.EscrowListAdd(CH, d); },
+        [&](CHouse& h) { BOOST_REQUIRE(h.EscrowListRemove(CH, d)); h.EscrowListAdd(CH, e); },   // added in the block
+        [&](CHouse& h) { BOOST_REQUIRE(h.EscrowListRemove(RS, r1)); h.EscrowListAdd(RS, r2); },
+        [&](CHouse& h) { h.EscrowListAdd(CH, a); BOOST_REQUIRE(h.EscrowListRemove(CH, b)); },   // a, again
+        [&](CHouse& h) { BOOST_REQUIRE(!h.EscrowListRemove(CH, b)); h.nMintedUnits += 1; },
+    };
+    CHouse ref = read;
+    HouseBlockStage st;
+    {
+        CHouse first = read;   // the first writer on the database read
+        vWriter[0](first);
+        vWriter[0](ref);
+        CValidationState state;
+        BOOST_REQUIRE(st.Stage(first, uint256S("01"), state));
+    }
+    for (size_t i = 1; i < vWriter.size(); i++) {
+        CHouse h;
+        BOOST_REQUIRE(st.Get(read.nHouseID, h));
+        for (const HouseEscrowList& l : h.escrowList)
+            BOOST_CHECK(l.setAdded.empty() && l.setRemoved.empty());
+        vWriter[i](h);
+        vWriter[i](ref);
+        CValidationState state;
+        BOOST_REQUIRE(st.Stage(h, uint256S(strprintf("%02x", i + 1)), state));
+    }
+    CHouse got;
+    BOOST_REQUIRE(st.Get(read.nHouseID, got));
+    for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++) {
+        BOOST_CHECK(got.escrowList[nList].setAdded.empty() && got.escrowList[nList].setRemoved.empty());
+        BOOST_CHECK_EQUAL(got.EscrowListCount(nList), ref.EscrowListCount(nList));
+        BOOST_CHECK(got.EscrowListLoad(nList) == ref.EscrowListLoad(nList));
+        for (const COutPoint& o : {a, b, c, d, e, r1, r2})
+            BOOST_CHECK_EQUAL(got.EscrowListed(nList, o), ref.EscrowListed(nList, o));
+        std::set<COutPoint> setGot, setRef;
+        got.EscrowListForEach(nList, [&](const COutPoint& o) { BOOST_CHECK(setGot.insert(o).second); return true; });
+        ref.EscrowListForEach(nList, [&](const COutPoint& o) { setRef.insert(o); return true; });
+        BOOST_CHECK(setGot == setRef);
+    }
+    BOOST_CHECK_EQUAL(got.nMintedUnits, ref.nMintedUnits);
+    const std::vector<CHouse> vRecord = st.Records();
+    BOOST_REQUIRE_EQUAL(vRecord.size(), 1U);
+    BOOST_CHECK(vRecord[0].pEscrowSource == ref.pEscrowSource);
+    for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++) {
+        BOOST_CHECK(vRecord[0].escrowList[nList].setAdded == ref.escrowList[nList].setAdded);
+        BOOST_CHECK(vRecord[0].escrowList[nList].setRemoved == ref.escrowList[nList].setRemoved);
+        BOOST_CHECK_EQUAL(vRecord[0].escrowList[nList].nCount, ref.escrowList[nList].nCount);
+    }
+    // Written, the records read back as the reference's lists (taken before the write: the reference reads its lists
+    // through the database it was read from, which the write moves on)
+    std::vector<COutPoint> vRefList[2];
+    for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++)
+        vRefList[nList] = ref.EscrowListLoad(nList);
+    BOOST_REQUIRE(SideDBTestAccess::WriteHouse(db, vRecord[0]));
+    CHouse back;
+    BOOST_REQUIRE(db.GetHouse(read.nHouseID, back));
+    for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++) {
+        BOOST_CHECK(back.EscrowListLoad(nList) == vRefList[nList]);
+        BOOST_CHECK_EQUAL(back.EscrowListCount(nList), vRefList[nList].size());
+    }
+    // The class guard still holds: the database read is stale once the house is staged
+    CHouse stale = read;
+    stale.nMintedUnits += 10;
+    CValidationState state;
+    BOOST_CHECK(!st.Stage(stale, uint256S("10"), state));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-house-stale-base");
+}
+
+// A house record's partners (HousePartnerList) and tranches (HouseSharedList): copies share each partner and the
+// tranche list until one edits them; an edit of a shared partner gives the editor a record of its own for that partner
+// alone, and of an unshared one changes it in place; a copy made after an edit gets its own record of each partner
+// handed out (the editor may still write through its reference); Adopt swaps in a new list; the bytes are the vector's.
+// The block stage's Get copies share the staged record's partners, and a copy's edit reaches the stage only when
+// staged.
+BOOST_AUTO_TEST_CASE(house_shared_lists_copies_share_until_edited)
+{
+    // The partners
+    std::vector<HousePartner> vP(3);
+    for (size_t i = 0; i < vP.size(); i++) {
+        vP[i].amountPledge = (CAmount)(100 + i);
+        vP[i].vOutPledge.push_back(COutPoint(uint256S(strprintf("7a%02x", i)), (uint32_t)i));
+    }
+    HousePartnerList pa;
+    BOOST_CHECK(pa.empty() && pa.begin() == pa.end());
+    pa.Adopt(std::vector<HousePartner>(vP));
+    BOOST_CHECK_EQUAL(pa.size(), vP.size());
+    CAmount nSum = 0;
+    for (const HousePartner& p : pa)
+        nSum += p.amountPledge;
+    BOOST_CHECK_EQUAL(nSum, 303);
+    HousePartnerList pb = pa;
+    for (size_t i = 0; i < vP.size(); i++)
+        BOOST_CHECK(pb.SharesWith(pa, i) && &pb[i] == &pa[i]);   // one record each
+    // An edit of a shared partner: a record of its own for that partner alone
+    pb.Edit(1).amountPledge = 7;
+    BOOST_CHECK(!pb.SharesWith(pa, 1) && pb.SharesWith(pa, 0) && pb.SharesWith(pa, 2));
+    BOOST_CHECK(pa[1].amountPledge == 101 && pb[1].amountPledge == 7);
+    // Of an unshared one: in place
+    const HousePartner* pB1 = &pb[1];
+    pb.Edit(1).status = HOUSE_PARTNER_TAIL;
+    BOOST_CHECK(&pb[1] == pB1 && pb[1].status == HOUSE_PARTNER_TAIL && pa[1].status == HOUSE_PARTNER_ACTIVE);
+    // A copy made after an edit gets its own record of the partner handed out, so a write through the editor's
+    // reference doesn't reach it; the partners never handed out stay shared
+    HousePartnerList pc = pa;
+    HousePartner& rC0 = pc.Edit(0);
+    BOOST_CHECK(!pc.SharesWith(pa, 0) && pc.SharesWith(pa, 1));   // partner 0 was shared with pa: cloned alone
+    HousePartnerList pd = pc;
+    BOOST_CHECK(!pd.SharesWith(pc, 0) && pd.SharesWith(pc, 1) && pd.SharesWith(pc, 2));
+    rC0.amountPledge = 5;
+    BOOST_CHECK(pc[0].amountPledge == 5 && pd[0].amountPledge == 100 && pa[0].amountPledge == 100);
+    HousePartnerList pe = pd;   // pd was never edited: pe shares every partner
+    for (size_t i = 0; i < vP.size(); i++)
+        BOOST_CHECK(pe.SharesWith(pd, i));
+    // A move keeps what was handed out: a copy of the moved-to list still gets its own record of partner 0
+    HousePartnerList pm = std::move(pc);
+    BOOST_CHECK(pc.empty() && &pm[0] == &rC0);
+    HousePartnerList pn = pm;
+    BOOST_CHECK(!pn.SharesWith(pm, 0) && pn.SharesWith(pm, 1));
+    // The list itself
+    pn.Add(vP[0]);
+    BOOST_CHECK(pn.size() == 4 && pm.size() == 3 && pn[3].amountPledge == 100);
+    pn.Truncate(2);
+    BOOST_CHECK(pn.size() == 2 && pn.SharesWith(pm, 1));
+    pn.Truncate(5);
+    BOOST_CHECK_EQUAL(pn.size(), 2U);
+    pn.Clear();
+    BOOST_CHECK(pn.empty() && pm.size() == 3);
+    // The bytes: the vector's
+    {
+        CDataStream ssList(SER_DISK, PROTOCOL_VERSION), ssVector(SER_DISK, PROTOCOL_VERSION);
+        ssList << pa;
+        ssVector << vP;
+        BOOST_CHECK(std::string(ssList.begin(), ssList.end()) == std::string(ssVector.begin(), ssVector.end()));
+        CDataStream ssEmpty(SER_DISK, PROTOCOL_VERSION), ssNone(SER_DISK, PROTOCOL_VERSION);
+        ssEmpty << HousePartnerList();
+        ssNone << std::vector<HousePartner>();
+        BOOST_CHECK(std::string(ssEmpty.begin(), ssEmpty.end()) == std::string(ssNone.begin(), ssNone.end()));
+    }
+
+    // The tranches
+    std::vector<CEscrowTranche> v;
+    for (uint32_t i = 0; i < 5; i++)
+        v.emplace_back(i, (CAmount)(1000 + i), 10 + i);
+    HouseSharedList<CEscrowTranche> a;
+    BOOST_CHECK(a.empty() && a.begin() == a.end());
+    a.Adopt(std::vector<CEscrowTranche>(v));
+    BOOST_CHECK_EQUAL(a.size(), v.size());
+    HouseSharedList<CEscrowTranche> b = a;
+    BOOST_CHECK(a.SharesWith(b) && &a.Get() == &b.Get());   // one list
+    // An edit on a shared list: a list of its own first
+    b.Edit().emplace_back(9u, (CAmount)9, 99u);
+    BOOST_CHECK(!a.SharesWith(b));
+    BOOST_CHECK_EQUAL(a.size(), v.size());
+    BOOST_CHECK_EQUAL(b.size(), v.size() + 1);
+    // On an unshared one: in place
+    const std::vector<CEscrowTranche>* pB = &b.Get();
+    b.Edit()[0].amount = 7;
+    BOOST_CHECK(&b.Get() == pB && b[0].amount == 7 && a[0].amount == 1000);
+    // A copy made after an edit gets its own list, so a write through the editor's reference doesn't reach it
+    HouseSharedList<CEscrowTranche> c = a;
+    std::vector<CEscrowTranche>& vC = c.Edit();
+    HouseSharedList<CEscrowTranche> d = c;
+    BOOST_CHECK(!d.SharesWith(c));
+    vC[1].amount = 5;
+    BOOST_CHECK(c[1].amount == 5 && d[1].amount == 1001 && a[1].amount == 1001);
+    HouseSharedList<CEscrowTranche> e = d;   // d was never edited: e shares it
+    BOOST_CHECK(e.SharesWith(d));
+    // The bytes: the vector's
+    CDataStream ssList(SER_DISK, PROTOCOL_VERSION), ssVector(SER_DISK, PROTOCOL_VERSION);
+    ssList << a;
+    ssVector << v;
+    BOOST_CHECK(std::string(ssList.begin(), ssList.end()) == std::string(ssVector.begin(), ssVector.end()));
+    CDataStream ssEmpty(SER_DISK, PROTOCOL_VERSION), ssNone(SER_DISK, PROTOCOL_VERSION);
+    ssEmpty << HouseSharedList<CEscrowTranche>();
+    ssNone << std::vector<CEscrowTranche>();
+    BOOST_CHECK(std::string(ssEmpty.begin(), ssEmpty.end()) == std::string(ssNone.begin(), ssNone.end()));
+
+    // Records: a copy of an unedited record shares every partner and the tranche list; a partner write on the copy
+    // leaves the original and the other partners shared
+    CHouse hMade = MakeFailedHouse(171);
+    hMade.vEscrowTranche.Edit().emplace_back(0u, (CAmount)171, 1u);
+    CHouse h = hMade;
+    BOOST_CHECK(!h.vEscrowTranche.SharesWith(hMade.vEscrowTranche));   // MakeFailedHouse's edit: h has its own
+    BOOST_REQUIRE(h.vPartner.size() >= 2);
+    CHouse h2 = h;
+    for (size_t i = 0; i < h.vPartner.size(); i++)
+        BOOST_CHECK(h2.vPartner.SharesWith(h.vPartner, i));
+    BOOST_CHECK(h2.vEscrowTranche.SharesWith(h.vEscrowTranche));
+    h2.vPartner.Edit(0).status = HOUSE_PARTNER_SETTLED;
+    BOOST_CHECK(h.vPartner[0].status != HOUSE_PARTNER_SETTLED);
+    BOOST_CHECK(!h2.vPartner.SharesWith(h.vPartner, 0) && h2.vPartner.SharesWith(h.vPartner, 1));
+    BOOST_CHECK(h2.vEscrowTranche.SharesWith(h.vEscrowTranche));   // the tranches still shared
+    // The round trip of the partner record keeps both lists
+    CHouse hRead;
+    BOOST_REQUIRE(DeserializeHousePartners(SerializeHousePartners(h2), hRead));
+    BOOST_CHECK(SerializeHousePartners(hRead) == SerializeHousePartners(h2));
+
+    // The block stage: Get's copies share the staged record's lists; a copy's edit stays its own until staged
+    HouseBlockStage st;
+    {
+        CValidationState state;
+        BOOST_REQUIRE(st.Stage(h, uint256S("01"), state));
+    }
+    CHouse g1, g2;
+    BOOST_REQUIRE(st.Get(h.nHouseID, g1));
+    BOOST_REQUIRE(st.Get(h.nHouseID, g2));
+    for (size_t i = 0; i < g1.vPartner.size(); i++)
+        BOOST_CHECK(g1.vPartner.SharesWith(g2.vPartner, i));
+    BOOST_CHECK(g1.vEscrowTranche.SharesWith(g2.vEscrowTranche));
+    const COutPoint extra(uint256S("91ff"), 9);
+    g1.vPartner.Edit(0).vOutPledge.push_back(extra);
+    BOOST_CHECK(!g1.vPartner.SharesWith(g2.vPartner, 0) && g1.vPartner.SharesWith(g2.vPartner, 1));
+    const size_t nPledges = h.vPartner[0].vOutPledge.size();
+    BOOST_CHECK_EQUAL(g2.vPartner[0].vOutPledge.size(), nPledges);
+    CHouse g3;
+    BOOST_REQUIRE(st.Get(h.nHouseID, g3));
+    BOOST_CHECK_EQUAL(g3.vPartner[0].vOutPledge.size(), nPledges);   // the staged record, unchanged
+    {
+        CValidationState state;
+        BOOST_REQUIRE(st.Stage(g1, uint256S("02"), state));
+    }
+    CHouse g4;
+    BOOST_REQUIRE(st.Get(h.nHouseID, g4));
+    BOOST_CHECK_EQUAL(g4.vPartner[0].vOutPledge.size(), nPledges + 1);
+    BOOST_CHECK_EQUAL(g3.vPartner[0].vOutPledge.size(), nPledges);   // an earlier copy keeps what it read
+}
+
 // HR1-2 (houses max run 1 #2; testing 2026-12-03). CLOSE refuses an escrow coin the house doesn't
 // list (fRefuseUnlisted: bad-house-close-unlisted-escrow); the residual settle passes false, so such a coin rides along,
 // and since the trigger partner signs the whole tx and outputs past the pinned ones are free, its value leaves as that
@@ -4492,11 +5046,11 @@ BOOST_AUTO_TEST_CASE(hr1_2_the_residual_settle_refuses_an_unlisted_escrow_coin)
     auto run = [&](const CMutableTransaction& mtx) {
         CUnitsView units(nullptr);
         S1X5HouseUnits(units, house.nHouseID, house.nInsolventHeight, h, 0);   // the chain clock; no swaps
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         CValidationState state;
         CHouse out;
         const bool f = CheckHouseOperation(CTransaction(mtx), state, h, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin,
-                                           GuardNoBlock, out);
+                                           GuardNoBlock, out, OpPath::BLOCK);
         return f ? std::string("OK") : state.GetRejectReason();
     };
     const CScript p0 = NoteScriptForPubKey(house.vPartner[0].vchPubKey);
@@ -4618,17 +5172,17 @@ BOOST_AUTO_TEST_CASE(r5_13_house_cache_matches_the_database_after_every_write)
 static CHouse R513CappedHouse(uint32_t nID)
 {
     CHouse h = R513House(nID, 0);
-    h.vPartner.clear();
-    h.vEscrowTranche.clear();
+    h.vPartner.Clear();
+    h.vEscrowTranche.Edit().clear();
     for (size_t p = 0; p < MAX_HOUSE_PARTNERS; p++) {
         HousePartner partner;
         partner.vchPubKey.assign(33, 0x02);
         partner.amountPledge = HOUSE_MIN_PLEDGE;
         for (size_t k = 0; k < MAX_HOUSE_PLEDGE_OUTPOINTS; k++) {
             partner.vOutPledge.push_back(COutPoint(ArithToUint256(arith_uint256(((uint64_t)nID << 32) + p * 64 + k + 1)), 0));
-            h.vEscrowTranche.emplace_back((uint32_t)p, HOUSE_MIN_PLEDGE, (uint32_t)(100 + k));
+            h.vEscrowTranche.Edit().emplace_back((uint32_t)p, HOUSE_MIN_PLEDGE, (uint32_t)(100 + k));
         }
-        h.vPartner.push_back(partner);
+        h.vPartner.Add(partner);
     }
     return h;
 }
@@ -4697,7 +5251,7 @@ BOOST_AUTO_TEST_CASE(s1x_64_reclaim_and_exit_count_what_is_owed_with_no_notes_ou
             units.Put(SwapPendingKey(nHouseID), c.nPending);
         if (c.nShortfall) {
             CShortfallLedger led;
-            led.vEntry.push_back(std::make_pair(ClockAtHeight(H - 1), c.nShortfall));
+            led.vEntry.push_back(std::make_pair(ClockAtHeight(H - 1).Value(), c.nShortfall));
             units.Put(ShortfallLedgerKey(nHouseID), led);
         }
     };
@@ -4715,7 +5269,7 @@ BOOST_AUTO_TEST_CASE(s1x_64_reclaim_and_exit_count_what_is_owed_with_no_notes_ou
         BOOST_REQUIRE_EQUAL(house.ActivePartnerCount(), 1);
         CUnitsView units(nullptr);
         fnUnits(units, house.nHouseID, c);
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         BOOST_REQUIRE_EQUAL((uint64_t)HouseOwedOutsideNotesMg(house, H), c.nPending + c.nShortfall);   // the case is what it says
 
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == house.nHouseID) { out = house; return true; } return false; };
@@ -4726,7 +5280,7 @@ BOOST_AUTO_TEST_CASE(s1x_64_reclaim_and_exit_count_what_is_owed_with_no_notes_ou
         CMutableTransaction mtx = MakeReclaimTx(house.nHouseID, 1, COutPoint(uint256S("a1"), 0), &house.houseID);
         CValidationState state; CHouse houseOut;
         const bool fOk = CheckHouseOperation(CTransaction(mtx), state, H, fnGetHouse, GuardNoHash, GuardNoClass, fnGetCoin,
-                                             GuardNoBlock, houseOut);
+                                             GuardNoBlock, houseOut, OpPath::BLOCK);
         const std::string strReason = state.GetRejectReason();
         if (c.fRefuse)
             BOOST_CHECK_MESSAGE(!fOk && strReason == "bad-house-reclaim-cap",
@@ -4745,7 +5299,7 @@ BOOST_AUTO_TEST_CASE(s1x_64_reclaim_and_exit_count_what_is_owed_with_no_notes_ou
     for (const Case& c : exitCases) {
         CHouse house = MakeGuardHouse();
         house.nLastAttestHeight = H;
-        house.vPartner.clear();
+        house.vPartner.Clear();
         std::vector<CKey> keys(c.nActive);
         for (int i = 0; i < c.nActive; i++) {
             keys[i].MakeNewKey(true);
@@ -4755,13 +5309,13 @@ BOOST_AUTO_TEST_CASE(s1x_64_reclaim_and_exit_count_what_is_owed_with_no_notes_ou
             p.amountPledge = HOUSE_MIN_PLEDGE;
             p.vOutPledge.push_back(COutPoint(uint256S(strprintf("c%d", i)), 0));
             p.status = HOUSE_PARTNER_ACTIVE;
-            house.vPartner.push_back(p);
+            house.vPartner.Add(p);
         }
         house.nThresholdM = 1;
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
         CUnitsView units(nullptr);
         fnUnits(units, house.nHouseID, c);
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         BOOST_REQUIRE_EQUAL((uint64_t)HouseOwedOutsideNotesMg(house, H), c.nPending + c.nShortfall);
 
         CMutableTransaction mtx = MakeHouseOpTx(HOUSE_OP_EXIT, CDataStream(SER_NETWORK, PROTOCOL_VERSION));
@@ -4775,7 +5329,7 @@ BOOST_AUTO_TEST_CASE(s1x_64_reclaim_and_exit_count_what_is_owed_with_no_notes_ou
         auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
         CValidationState state; CHouse houseOut;
         const bool fOk = CheckHouseOperation(CTransaction(mtx), state, H, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin,
-                                             GuardNoBlock, houseOut);
+                                             GuardNoBlock, houseOut, OpPath::BLOCK);
         const std::string strReason = state.GetRejectReason();
         if (c.fRefuse)
             BOOST_CHECK_MESSAGE(!fOk && strReason == "bad-house-exit-cap",
@@ -4802,7 +5356,7 @@ BOOST_AUTO_TEST_CASE(s1x_65_topup_needs_the_minimum_pledge)
     const CPubKey pub = key.GetPubKey();
     CHouse house = MakeGuardHouse();
     house.nLastAttestHeight = H;
-    house.vPartner[0].vchPubKey.assign(pub.begin(), pub.end());
+    house.vPartner.Edit(0).vchPubKey.assign(pub.begin(), pub.end());
     BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
     BOOST_REQUIRE(house.vPartner[0].status == HOUSE_PARTNER_ACTIVE);
     auto fnBuild = [&](CAmount nValue) {
@@ -4827,7 +5381,7 @@ BOOST_AUTO_TEST_CASE(s1x_65_topup_needs_the_minimum_pledge)
         if (!CheckTransaction(tx, s1))
             return "CheckTransaction: " + s1.GetRejectReason();
         CValidationState s2; CHouse houseOut;
-        if (!CheckHouseOperation(tx, s2, H, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut))
+        if (!CheckHouseOperation(tx, s2, H, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin, GuardNoBlock, houseOut, OpPath::BLOCK))
             return "contextual: " + s2.GetRejectReason();
         return std::string();
     };
@@ -4892,7 +5446,7 @@ BOOST_AUTO_TEST_CASE(s1x_65_capital_check_matches_an_independent_ramp_model)
     clock.nHeight = (uint32_t)nTop;
     clock.nMonoTime = clock.nActiveTime = vActive[nTop];
     units.Put(ChainClockKey(), clock);
-    UnitsCheckScope scope(&units);
+    ReadViewScope scope(&units);
 
     auto fnClock = [&](int64_t h) -> int64_t { return h <= 1 ? 0 : vActive[h - 1] / 600; };   // the model's own reading
     int nChecked = 0, nMultiples[5] = {0, 0, 0, 0, 0};
@@ -4922,17 +5476,17 @@ BOOST_AUTO_TEST_CASE(s1x_65_capital_check_matches_an_independent_ramp_model)
             CAmount sum = 0;
             for (int t = 0; t < nTr; t++) {
                 const CAmount a = rng.randrange(8) == 0 ? (CAmount)(1 + rng.randrange(100000)) : HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(5 * COIN);
-                h.vEscrowTranche.emplace_back((uint32_t)i, a, fnRandHeight());
+                h.vEscrowTranche.Edit().emplace_back((uint32_t)i, a, fnRandHeight());
                 sum += a;
             }
             // The pledge: the tranches' sum, more (an old record's part from registration) or less (the skip rule).
             const uint32_t r3 = rng.randrange(3);
             p.amountPledge = r3 == 0 ? sum : r3 == 1 ? sum + (CAmount)rng.randrange(3 * COIN) : (CAmount)rng.randrange(sum + 1);
-            h.vPartner.push_back(p);
+            h.vPartner.Add(p);
         }
         // Tranches arrive in any order across partners (as TOPUPs interleave).
         for (size_t t = h.vEscrowTranche.size(); t > 1; t--)
-            std::swap(h.vEscrowTranche[t - 1], h.vEscrowTranche[rng.randrange(t)]);
+            std::swap(h.vEscrowTranche.Edit()[t - 1], h.vEscrowTranche.Edit()[rng.randrange(t)]);
         const CAmount nTill = rng.randrange(2) ? 0 : (CAmount)rng.randrange(500 * COIN);
 
         // The model.
@@ -4976,9 +5530,9 @@ BOOST_AUTO_TEST_CASE(s1x_65_capital_check_matches_an_independent_ramp_model)
         const uint64_t nModelCapacity = (uint64_t)std::min<unsigned __int128>(nModelCap, std::numeric_limits<uint64_t>::max());
 
         CHouseCapital cap;
-        g_fClockRecordMissing = false;
+        TestDamageWatch watch;
         BOOST_REQUIRE(HouseCapitalForChecks(h, nHeight, nTill, cap));
-        BOOST_REQUIRE(!g_fClockRecordMissing);
+        BOOST_REQUIRE(!watch.Seen());
         BOOST_CHECK_MESSAGE(cap.nCapacityMg == nModelCapacity,
                             strprintf("S1X-65 same results, house %d at height %d: HouseCapitalForChecks capacity %u mg, the "
                                       "model %u mg (%u partners, %u tranches, protest %u, suspension end %u, A30 %u)",
@@ -5049,7 +5603,7 @@ BOOST_AUTO_TEST_CASE(s1x65_topup_merge_replay_matches_an_independent_model)
     clock.nHeight = (uint32_t)nTop;
     clock.nMonoTime = clock.nActiveTime = vActive[nTop];
     units.Put(ChainClockKey(), clock);
-    UnitsCheckScope scope(&units);
+    ReadViewScope scope(&units);
 
     // The model's clock: block h is read at the active time recorded for h - 1, in 600 s clock blocks (0 at heights 0, 1).
     auto clk = [&](int64_t h) -> int64_t { return h <= 1 ? 0 : vActive[h - 1] / 600; };
@@ -5097,8 +5651,8 @@ BOOST_AUTO_TEST_CASE(s1x65_topup_merge_replay_matches_an_independent_model)
             p.status = HOUSE_PARTNER_ACTIVE;
             p.amountPledge = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(3 * COIN);
             p.vOutPledge.push_back(COutPoint(GetRandHash(), 0));
-            house.vPartner.push_back(p);
-            house.vEscrowTranche.emplace_back((uint32_t)i, p.amountPledge, (uint32_t)h);
+            house.vPartner.Add(p);
+            house.vEscrowTranche.Edit().emplace_back((uint32_t)i, p.amountPledge, (uint32_t)h);
             vModel.push_back({(uint32_t)i, p.amountPledge, (uint32_t)h});
         }
         const int nOps = 10 + (int)rng.randrange(30);
@@ -5148,10 +5702,10 @@ BOOST_AUTO_TEST_CASE(s1x65_topup_merge_replay_matches_an_independent_model)
             auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
             auto fnCheck = [&](const CTransaction& tx, CHouse& houseOut) {
                 CValidationState state;
-                g_fClockRecordMissing = false;
+                TestDamageWatch watch;
                 const bool fOk = CheckHouseOperation(tx, state, h, fnGetHouse, GuardNoHash, GuardNoClass, fnNoCoin,
-                                                     GuardNoBlock, houseOut);
-                BOOST_REQUIRE(!g_fClockRecordMissing);
+                                                     GuardNoBlock, houseOut, OpPath::BLOCK);
+                BOOST_REQUIRE(!watch.Seen());
                 return fOk ? std::string() : state.GetRejectReason();
             };
 
@@ -5204,9 +5758,9 @@ BOOST_AUTO_TEST_CASE(s1x65_topup_merge_replay_matches_an_independent_model)
                 nModelCap += mg * multiple(t.nStart, std::max<int64_t>(house.nProtestHeight, house.nDeferEndedHeight), H);
             }
             CHouseCapital cap;
-            g_fClockRecordMissing = false;
+            TestDamageWatch watch;
             BOOST_REQUIRE(HouseCapitalForChecks(house, H, 0, cap));
-            BOOST_REQUIRE(!g_fClockRecordMissing);
+            BOOST_REQUIRE(!watch.Seen());
             BOOST_CHECK_MESSAGE((unsigned __int128)cap.nCapacityMg == nModelCap,
                                 strprintf("S1X-65 merge replay, house %d at height %d: node capacity %u mg, model %u mg",
                                           k, H, cap.nCapacityMg, (uint64_t)nModelCap));
@@ -5302,7 +5856,7 @@ BOOST_AUTO_TEST_CASE(s1x65_till_ratio_and_par_match_an_independent_model)
     clock.nHeight = (uint32_t)(H - 1);
     clock.nMonoTime = clock.nActiveTime = vActive[H - 1];
     units.Put(ChainClockKey(), clock);
-    UnitsCheckScope scope(&units);
+    ReadViewScope scope(&units);
     int nCases[6] = {0, 0, 0, 0, 0, 0};   // nothing owed, no verdict, stale till, ratio < 10000, par true, par false
     for (int k = 0; k < 300; k++) {
         const bool fNoRate = rng.randrange(6) == 0;
@@ -5320,8 +5874,8 @@ BOOST_AUTO_TEST_CASE(s1x65_till_ratio_and_par_match_an_independent_model)
         p.vchPubKey = std::vector<unsigned char>(33, 0x02);
         p.status = HOUSE_PARTNER_ACTIVE;
         p.amountPledge = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(50 * COIN);
-        h.vPartner.push_back(p);
-        h.vEscrowTranche.emplace_back(0u, p.amountPledge, h.nRegisteredHeight);
+        h.vPartner.Add(p);
+        h.vEscrowTranche.Edit().emplace_back(0u, p.amountPledge, h.nRegisteredHeight);
         h.nMintedUnits = rng.randrange(4) == 0 ? 0 : rng.randrange(200000000);
         const bool fStale = rng.randrange(5) == 0;
         h.nLastAttestHeight = fStale ? (uint32_t)(H - 2000 - (int)rng.randrange(5000)) : (uint32_t)(H - 1 - (int)rng.randrange(5));
@@ -5379,6 +5933,938 @@ BOOST_AUTO_TEST_CASE(s1x65_till_ratio_and_par_match_an_independent_model)
     g_nHouseRateTestOverride = nRatePrev;
     g_fClockIsHeightForTests = fClockPrev;
     UpdateClockIsHeight(fParamsClockPrev);
+}
+
+// GU-1 (D-2026-12-23-3, draft 4 B): v18 adds the two token-choice counts. A v16 record reads at its own layout with both
+// 0; a v18 record round-trips them; the count saturates.
+BOOST_AUTO_TEST_CASE(gu_house_v18_choice_counts)
+{
+    CHouse h;
+    h.nHouseID = 7;
+    h.strClassID = "gu1";
+    h.nMintedUnits = 4242;
+    h.nEpisodeEndHeight = 77;   // the last v15 field, which a v16 record ends with
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << h;
+    std::vector<char> b(ss.begin(), ss.end());
+    BOOST_REQUIRE_EQUAL((uint8_t)b[0], (uint8_t)20);
+    // A v16 record: stamp 16 and drop the zero counts (v18's two, R5-9's v19 two, then v20's lapse) and, before them,
+    // v17's empty token list.
+    const size_t nCounts = 5 * sizeof(uint32_t);
+    BOOST_REQUIRE_EQUAL(b[b.size() - nCounts - 1], 0);
+    b[0] = (char)16;
+    b.resize(b.size() - nCounts - 1);
+    {
+        CDataStream s16(b, SER_DISK, CLIENT_VERSION);
+        CHouse r;
+        s16 >> r;
+        BOOST_CHECK(s16.empty());
+        BOOST_CHECK_EQUAL(r.nEpisodeEndHeight, 77U);
+        BOOST_CHECK_EQUAL(r.nMintedUnits, 4242U);
+        BOOST_CHECK_EQUAL(r.nGoldChoicePaidShort, 0U);
+        BOOST_CHECK_EQUAL(r.nUsdChoicePaidShort, 0U);
+    }
+    h.CountChoicePaidShort(false);
+    h.CountChoicePaidShort(true);
+    h.CountChoicePaidShort(true);
+    BOOST_CHECK_EQUAL(h.nGoldChoicePaidShort, 1U);
+    BOOST_CHECK_EQUAL(h.nUsdChoicePaidShort, 2U);
+    CDataStream s18(SER_DISK, CLIENT_VERSION);
+    s18 << h;
+    CHouse r18;
+    s18 >> r18;
+    BOOST_CHECK_EQUAL(r18.nGoldChoicePaidShort, 1U);
+    BOOST_CHECK_EQUAL(r18.nUsdChoicePaidShort, 2U);
+    h.nGoldChoicePaidShort = std::numeric_limits<uint32_t>::max();
+    h.CountChoicePaidShort(false);
+    BOOST_CHECK_EQUAL(h.nGoldChoicePaidShort, std::numeric_limits<uint32_t>::max());
+    // getsidedbhashes' house bytes: unchanged while both are 0, and moved by either.
+    CHouse z = h;
+    z.nGoldChoicePaidShort = z.nUsdChoicePaidShort = 0;
+    CHouse g = z;
+    g.nGoldChoicePaidShort = 1;
+    CHouse u = z;
+    u.nUsdChoicePaidShort = 1;
+    BOOST_CHECK(SerializeHouseMasterV15(g) != SerializeHouseMasterV15(z));
+    BOOST_CHECK(SerializeHouseMasterV15(u) != SerializeHouseMasterV15(g));
+}
+
+namespace {
+/** The family rules' switch at nHeight for one scope; never again after it. */
+struct FamilyRuleHeight {
+    explicit FamilyRuleHeight(int nHeight) { UpdateFamilyRuleHeight(nHeight); }
+    ~FamilyRuleHeight() { UpdateFamilyRuleHeight(Consensus::FAMILY_RULE_HEIGHT_NEVER); }
+};
+} // namespace
+
+// FR-1 package 1, ARITH step A2, HR1-10: the till floor a suspended house's ATTEST must reach to lift its deferral
+// rounds up from the family rules' switch. A house owing N mg with N x the floor's bps under 10,000 has a floor of 0
+// below the switch, so an empty till lifts the deferral; from the switch the floor is 1 mg, and the house stays
+// suspended.
+BOOST_AUTO_TEST_CASE(hr1_10_the_recovery_floor_rounds_up)
+{
+    const uint32_t B = 20000;
+    const int H = (int)B + 1300;
+    const Consensus::GramParams& gp = Params().GetConsensus().GramAt(H);
+    BOOST_REQUIRE(gp.nTillMinBps > 1 && gp.nTillMinBps < 10000);
+    const uint64_t N = (10000 - 1) / gp.nTillMinBps;   // N x bps < 10,000: a floor under a mg
+    BOOST_REQUIRE(N > 0 && N * gp.nTillMinBps % 10000 != 0);
+
+    CKey keyPartner;
+    keyPartner.MakeNewKey(true);
+    const CPubKey pubPartner = keyPartner.GetPubKey();
+    // The S1X-3 house: stressed at B+1100, deferred at B+1200 with its till locked, last attested at B+1195.
+    CHouse house = MakeGuardHouse();
+    house.vPartner.Edit(0).vchPubKey = std::vector<unsigned char>(pubPartner.begin(), pubPartner.end());
+    house.nMintedUnits = N;
+    house.amountLastAttestReserves = 0;
+    house.nStressSinceHeight = B + 1100;
+    house.nDeferInvokedHeight = B + 1200;
+    house.nDeferActivations = 1;
+    house.nDeferLastActivation = B + 1200;
+    house.nLastAttestHeight = B + 1195;
+    house.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, COutPoint(uint256S("10c4"), 0));
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_DEFERRED);
+
+    auto fnAfter = [&]() {
+        S1X3Scope scope(house.nHouseID, /*nTillMg=*/0, 0, 0, 0);
+        CHouse h = house;
+        const std::string strAttest = URX12Run(h, URX12Attest(house, H, keyPartner), H);
+        BOOST_REQUIRE_MESSAGE(strAttest.empty(), "HR1-10 setup: the ATTEST was refused: " + strAttest);
+        return HouseEffectiveStatus(h, H + 1);
+    };
+    BOOST_CHECK_MESSAGE(fnAfter() == HOUSE_STATUS_OPEN, "HR1-10 below the switch: an empty till at a floor under a mg "
+                        "lifts the deferral (today's)");
+    FamilyRuleHeight sw(H);
+    BOOST_CHECK_MESSAGE(fnAfter() == HOUSE_STATUS_DEFERRED, "HR1-10 from the switch: an empty till short of the 1 mg "
+                        "floor still lifted the deferral");
+}
+
+// ===========================================================================
+// FR-1 RULE-A S4 (gateway docs/freebank/fr1/rulea_ban.md 3.1.5, 3.1.6): the house and member arms' stages. Each arm
+// decodes in BYTES, reads the house and verifies its authorizer in AUTH, reads status, clock and records in GUARD, and
+// walks state in WORK, so a check that read the house's status, the clock, the pending swaps or the member count before
+// the authorizer now comes after it. Verdicts don't change; a tx failing two checks now reports the first in the new
+// order. One double-failure tx per moved reason, on the block and the mempool path: the reason, the stage it is refused
+// in, its score (the reason's own in a block, 0 on the mempool's path), and no index or scan read before AUTH ends; both
+// reasons' wallet classes are named here and asserted in wallet_tests' rulea_s4_moved_pairs_wallet_classes. The stage
+// gate asserts every read's stage in the unit tests, so each call also proves its arm reads nothing out of stage.
+// ===========================================================================
+namespace {
+struct S4Verdict {
+    std::string strReason;
+    int nDoS = 0;
+    OpStageCounts counts = {};
+};
+bool S4NoCoin(const COutPoint&, Coin&) { return false; }
+bool S4Block(uint32_t, uint256& hash)
+{
+    hash = uint256S("b4");
+    return true;
+}
+const std::vector<unsigned char> S4_JUNK(70, 0x30);
+const int S4_H = 2000;
+
+S4Verdict S4Run(const CMutableTransaction& mtx, const CHouse& house, OpPath path)
+{
+    auto fnGetHouse = [&house](uint32_t id, CHouse& out) {
+        if (id != house.nHouseID) return false;
+        out = house;
+        return true;
+    };
+    CValidationState state;
+    CHouse houseOut;
+    S4Verdict v;
+    const bool fOk = CheckHouseOperation(CTransaction(mtx), state, S4_H, fnGetHouse, GuardNoHash, GuardNoClass, S4NoCoin,
+                                         S4Block, houseOut, path);
+    v.strReason = fOk ? "" : state.GetRejectReason();
+    state.IsInvalid(v.nDoS);
+    v.counts = OpStageLast();
+    return v;
+}
+
+const char* S4StageName(OpStage s)
+{
+    static const char* const NAME[] = {"OUTSIDE", "BYTES", "AUTH", "GUARD", "WORK"};
+    return NAME[(int)s];
+}
+
+/** The verdict's checks: refused with strReason in stage, scoring nBlockDoS in a block and 0 on the mempool's path,
+ *  with no index or scan read before AUTH ended. */
+void S4Expect(const std::string& strWhere, const S4Verdict& v, OpPath path, const std::string& strReason, OpStage stage,
+              int nBlockDoS, const std::string& strNote)
+{
+    BOOST_CHECK_MESSAGE(v.strReason == strReason, strWhere + ": refused " + v.strReason + ", want " + strReason + strNote);
+    BOOST_CHECK_MESSAGE(v.counts.refusedAt == stage, strWhere + ": refused in " + S4StageName(v.counts.refusedAt) +
+                        ", want " + S4StageName(stage));
+    const int nWant = path == OpPath::BLOCK ? nBlockDoS : 0;
+    BOOST_CHECK_MESSAGE(v.nDoS == nWant, strWhere + strprintf(": score %d, want %d", v.nDoS, nWant));
+    for (const OpStage s : {OpStage::BYTES, OpStage::AUTH})
+        for (const OpReadKind k : {OpReadKind::INDEX, OpReadKind::SCAN})
+            BOOST_CHECK_MESSAGE(v.counts.n[(int)s][(int)k] == 0, strWhere + ": an index or scan read in " + S4StageName(s));
+}
+
+/** One moved pair: mtxBoth fails both checks and mtxSecond only the displaced one. Before S4 mtxBoth was refused with
+ *  strDisplaced; now with strFirst, on both paths. pszClasses names both reasons' wallet classes. */
+void S4Pair(const std::string& strCase, const char* pszClasses, const CMutableTransaction& mtxBoth,
+            const CMutableTransaction& mtxSecond, const CHouse& house, const std::string& strFirst, OpStage stageFirst,
+            int nBlockDoS, const std::string& strDisplaced)
+{
+    for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP}) {
+        const std::string strWhere = "S4 " + strCase + (path == OpPath::BLOCK ? " (block)" : " (mempool)");
+        S4Expect(strWhere, S4Run(mtxBoth, house, path), path, strFirst, stageFirst, nBlockDoS,
+                 " (before S4: " + strDisplaced + "; " + pszClasses + ")");
+    }
+    BOOST_CHECK_MESSAGE(S4Run(mtxSecond, house, OpPath::BLOCK).strReason == strDisplaced,
+                        "S4 " + strCase + ": the displaced check alone must refuse " + strDisplaced);
+}
+
+CKey S4NewKey()
+{
+    CKey key;
+    key.MakeNewKey(true);
+    return key;
+}
+std::vector<unsigned char> S4Pub(const CKey& key)
+{
+    const CPubKey pub = key.GetPubKey();
+    return std::vector<unsigned char>(pub.begin(), pub.end());
+}
+std::vector<unsigned char> S4Sign(const CKey& key, const uint256& hash)
+{
+    std::vector<unsigned char> vchSig;
+    BOOST_REQUIRE(key.Sign(hash, vchSig));
+    return vchSig;
+}
+
+/** The guard house (house_op_status_guards') with real keys: partner 0 active (keyActive, the approver at threshold 1),
+ *  partner 1 tail (GuardTailKey) and past its unlock, partner 2 active (keySecond, so an exit keeps M active). Open at
+ *  S4_H (fresh attestation, no stress), or chStatus. */
+CHouse S4House(const CKey& keyActive, const CKey& keySecond, char chStatus)
+{
+    CHouse house = MakeGuardHouse();
+    house.vPartner.Edit(0).vchPubKey = S4Pub(keyActive);
+    HousePartner p2 = house.vPartner[0];
+    p2.vchPubKey = S4Pub(keySecond);
+    p2.vOutPledge = {COutPoint(uint256S("a2"), 0)};
+    house.vPartner.Add(p2);
+    house.nLastAttestHeight = (uint32_t)S4_H - 10;
+    if (chStatus == HOUSE_STATUS_STRESSED)
+        house.nStressSinceHeight = (uint32_t)S4_H - 10;
+    else if (chStatus == HOUSE_STATUS_DEFERRED)
+        house.nDeferInvokedHeight = (uint32_t)S4_H - 10;
+    else if (chStatus != HOUSE_STATUS_OPEN)
+        house.status = chStatus;
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, S4_H), chStatus);
+    return house;
+}
+
+template <typename P>
+CMutableTransaction S4Tx(uint8_t nOp, const P& p, const std::vector<CTxOut>& vout)
+{
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+    mtx.nHouseOp = nOp;
+    mtx.vin.push_back(CTxIn(COutPoint(uint256S("54"), nOp)));
+    mtx.vout = vout;
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << p;
+    mtx.vchHousePayload.assign(ss.begin(), ss.end());
+    return mtx;
+}
+
+/** p's approvers (index 0) over fnHash of the finished tx (the digests leave the signatures out), by pKey, or a junk
+ *  signature with no key. */
+template <typename P>
+CMutableTransaction S4Approved(uint8_t nOp, P p, const std::vector<CTxOut>& vout, const CKey* pKey,
+                               const std::function<uint256(const CTransaction&)>& fnHash)
+{
+    p.vApproverIndex = {0};
+    p.vApproverSig = {S4_JUNK};
+    if (pKey)
+        p.vApproverSig = {S4Sign(*pKey, fnHash(CTransaction(S4Tx(nOp, p, vout))))};
+    return S4Tx(nOp, p, vout);
+}
+
+std::vector<CTxOut> S4PlainOut() { return {CTxOut(1 * COIN, GetScriptForDestination(CKeyID()))}; }
+} // namespace
+
+BOOST_AUTO_TEST_CASE(rulea_s4_moved_reasons_follow_the_authorizer)
+{
+    const CKey keyA = S4NewKey(), keyB = S4NewKey();
+    const CHouse open = S4House(keyA, keyB, HOUSE_STATUS_OPEN);
+    const CHouse stressed = S4House(keyA, keyB, HOUSE_STATUS_STRESSED);
+    const CHouse insolvent = S4House(keyA, keyB, HOUSE_STATUS_INSOLVENT);
+    const uint256 id = open.houseID;
+
+    // TOPUP: the partner signature (LASTING) before the status (-closed, LASTING) and the tranche merge (a clock read);
+    // the partner index (CURABLE) still before both, so a closed house's TOPUP can sit behind it (the wallet re-reads).
+    {
+        auto topup = [&](uint32_t nPartner, bool fSign) {
+            HouseTopup t;
+            t.nHouseID = open.nHouseID;
+            t.nPartnerIndex = nPartner;
+            t.amountMergePrior = 0;
+            t.nMergePriorStart = 0;
+            t.vchSig = S4_JUNK;
+            const std::vector<CTxOut> vout = {CTxOut(HOUSE_MIN_PLEDGE, HouseEscrowScript(id))};
+            if (fSign)
+                t.vchSig = S4Sign(keyA, HouseTopupSigHash(CTransaction(S4Tx(HOUSE_OP_TOPUP, t, vout)), id));
+            return S4Tx(HOUSE_OP_TOPUP, t, vout);
+        };
+        S4Pair("TOPUP at a failed house", "LASTING before LASTING", topup(0, false), topup(0, true), insolvent,
+               "bad-house-topup-sig", OpStage::AUTH, 100, "bad-house-topup-closed");
+        S4Pair("TOPUP, partner index, at a failed house", "CURABLE before LASTING (the wallet re-reads the status)",
+               topup(9, false), topup(0, true), insolvent, "bad-house-topup-partner", OpStage::AUTH, 100,
+               "bad-house-topup-closed");
+        CHouse young = open;   // partner 0's newest tranche is in its first ramp period: a TOPUP must merge into it
+        young.vEscrowTranche.Edit().emplace_back(0, HOUSE_MIN_PLEDGE, (uint32_t)S4_H - 1);
+        size_t nNewest = 0;
+        BOOST_REQUIRE(HouseTopupMergeRequired(young, 0, S4_H, nNewest));
+        S4Pair("TOPUP, merge required", "LASTING before CURABLE", topup(0, false), topup(0, true), young,
+               "bad-house-topup-sig", OpStage::AUTH, 100, "bad-house-topup-merge-required");
+    }
+
+    // EXIT: the partner's signature (LASTING) or the approvers (CURABLE) before the status (-closed, CURABLE).
+    {
+        auto exitTx = [&](bool fVoluntary, bool fSign) {
+            HouseExit e;
+            e.nHouseID = open.nHouseID;
+            e.nPartnerIndex = 2;
+            if (fVoluntary) {
+                e.vchPartnerSig = S4_JUNK;
+                if (fSign)
+                    e.vchPartnerSig = S4Sign(keyB, HouseExitSigHash(CTransaction(S4Tx(HOUSE_OP_EXIT, e, S4PlainOut())), id));
+                return S4Tx(HOUSE_OP_EXIT, e, S4PlainOut());
+            }
+            return S4Approved(HOUSE_OP_EXIT, e, S4PlainOut(), fSign ? &keyA : nullptr,
+                              [&](const CTransaction& tx) { return HouseExitSigHash(tx, id); });
+        };
+        S4Pair("EXIT, voluntary", "LASTING before CURABLE", exitTx(true, false), exitTx(true, true), stressed,
+               "bad-house-exit-sig", OpStage::AUTH, 100, "bad-house-exit-closed");
+        S4Pair("EXIT, expulsion", "CURABLE before CURABLE", exitTx(false, false), exitTx(false, true), stressed,
+               "bad-house-exit-approver", OpStage::AUTH, 100, "bad-house-exit-closed");
+    }
+
+    // WINDDOWN: the approvers (CURABLE) before the status and the liabilities (the pending swaps: an index read), both
+    // CURABLE. The loan book (a field) stays before the approvers.
+    {
+        auto wd = [&](bool fSign) {
+            HouseWinddown w;
+            w.nHouseID = open.nHouseID;
+            return S4Approved(HOUSE_OP_WINDDOWN, w, S4PlainOut(), fSign ? &keyA : nullptr,
+                              [&](const CTransaction& tx) { return HouseWinddownSigHash(tx, id); });
+        };
+        S4Pair("WINDDOWN at a stressed house", "CURABLE before CURABLE", wd(false), wd(true), stressed,
+               "bad-house-winddown-approver", OpStage::AUTH, 100, "bad-house-winddown-closed");
+        CHouse owing = open;
+        owing.nMintedUnits = 5;
+        S4Pair("WINDDOWN with notes out", "CURABLE before CURABLE", wd(false), wd(true), owing,
+               "bad-house-winddown-approver", OpStage::AUTH, 100, "bad-house-winddown-liabilities");
+        CHouse booked = stressed;
+        booked.nLoanBookFace = 5000;
+        S4Pair("WINDDOWN, book open, at a stressed house: nothing moves past the book", "CURABLE before CURABLE",
+               wd(true), wd(true), booked, "bad-house-winddown-book-open", OpStage::AUTH, 10,
+               "bad-house-winddown-book-open");
+    }
+
+    // RECLAIM: the partner's one signature (LASTING; both paths sign the same digest with the same key) before the
+    // status read that picks the path: before -stressed, the tail path's -early and the settle's collection gate.
+    {
+        const COutPoint pledge(uint256S("a1"), 0);
+        const CMutableTransaction bad = MakeReclaimTx(open.nHouseID, 1, pledge);
+        const CMutableTransaction good = MakeReclaimTx(open.nHouseID, 1, pledge, &id);
+        S4Pair("RECLAIM at a stressed house", "LASTING before CURABLE", bad, good, stressed, "bad-house-reclaim-sig",
+               OpStage::AUTH, 100, "bad-house-reclaim-stressed");
+        CHouse locked = open;
+        locked.vPartner.Edit(1).nTailUnlockHeight = (uint32_t)S4_H + 10;
+        S4Pair("RECLAIM, tail still locked", "LASTING before CURABLE", bad, good, locked, "bad-house-reclaim-sig",
+               OpStage::AUTH, 100, "bad-house-reclaim-early");
+        CHouse collecting = insolvent;
+        collecting.nInsolventHeight = (uint32_t)S4_H - 100;
+        collecting.nLoanBookFace = 5000;   // a bill still in the book, inside the window
+        S4Pair("RECLAIM, residual settle while collecting", "LASTING before CURABLE", bad, good, collecting,
+               "bad-house-reclaim-sig", OpStage::AUTH, 100, "bad-house-settle-collecting");
+    }
+
+    // ATTEST: the approvers (CURABLE) and the as-of height (-future, CURABLE) before the status (-closed, LASTING): the
+    // wallet re-reads the status on both.
+    {
+        auto attest = [&](const CHouse& house, bool fSign, uint32_t nAsOf) {
+            HouseAttest a;
+            a.nHouseID = house.nHouseID;
+            a.nSchemaVersion = 1;
+            a.nAsOfHeight = nAsOf;
+            a.nPrevLastAttestHeight = house.nLastAttestHeight;
+            a.nPrevStressSince = house.nStressSinceHeight;
+            a.amountPrevReserves = house.amountLastAttestReserves;
+            a.nPrevDeferInvokedHeight = house.nDeferInvokedHeight;
+            a.nPrevDeferRenewals = house.nDeferRenewals;
+            a.nPrevDeferCumBlocks = house.nDeferCumBlocks;
+            a.nPrevDeferEndedHeight = house.nDeferEndedHeight;
+            a.nPrevCureLeft = house.nCureLeft;
+            a.nPrevEpisodeDeferBlocks = house.nEpisodeDeferBlocks;
+            a.nPrevEpisodeFloorUsed = house.fEpisodeFloorUsed;
+            a.nPrevDeferInEpisode = house.fDeferInEpisode;
+            a.amountReserves = 0;
+            return S4Approved(HOUSE_OP_ATTEST, a, {CTxOut(1000, CScript() << OP_TRUE)}, fSign ? &keyA : nullptr,
+                              [&](const CTransaction& tx) { return HouseAttestSigHash(tx, id); });
+        };
+        S4Pair("ATTEST at a failed house", "CURABLE before LASTING (the wallet re-reads the status)",
+               attest(insolvent, false, S4_H - 1), attest(insolvent, true, S4_H - 1), insolvent,
+               "bad-house-attest-approver", OpStage::AUTH, 100, "bad-house-attest-closed");
+        S4Pair("ATTEST ahead, at a failed house", "CURABLE before LASTING (the wallet re-reads the status)",
+               attest(insolvent, true, S4_H), attest(insolvent, true, S4_H - 1), insolvent, "bad-house-attest-future",
+               OpStage::AUTH, 100, "bad-house-attest-closed");
+    }
+
+    // CHARTER, VAULT and a rate SETKEY: the approvers (CURABLE) before the status (-closed, LASTING): the wallet re-reads.
+    {
+        {
+            // The op table holds a native CHARTER (these name chain 0) and every VAULT until the gold and USD switch
+            // (CheckOpSwitch, in BYTES, before the stages): these two pairs run with it on.
+            struct NativeTokensOnScope {
+                const int nBefore = Params().GetConsensus().nNativeTokenHeight;
+                NativeTokensOnScope() { UpdateNativeTokenHeight(0); }
+                ~NativeTokensOnScope() { UpdateNativeTokenHeight(nBefore); }
+            } native;
+            auto charter = [&](bool fSign) {
+                HouseCharter c;
+                c.nHouseID = open.nHouseID;
+                c.houseID = id;
+                return S4Approved(HOUSE_OP_CHARTER, c, S4PlainOut(), fSign ? &keyA : nullptr,
+                                  [](const CTransaction& tx) { return HouseCharterSigHash(tx); });
+            };
+            S4Pair("CHARTER at a failed house", "CURABLE before LASTING (the wallet re-reads the status)", charter(false),
+                   charter(true), insolvent, "bad-house-charter-approver", OpStage::AUTH, 100, "bad-house-charter-closed");
+            auto vault = [&](bool fSign) {
+                HouseVault v;
+                v.nHouseID = open.nHouseID;
+                v.houseID = id;
+                return S4Approved(HOUSE_OP_VAULT, v, S4PlainOut(), fSign ? &keyA : nullptr,
+                                  [](const CTransaction& tx) { return HouseVaultSigHash(tx); });
+            };
+            S4Pair("VAULT at a failed house", "CURABLE before LASTING (the wallet re-reads the status)", vault(false),
+                   vault(true), insolvent, "bad-house-vault-approver", OpStage::AUTH, 100, "bad-house-vault-closed");
+        }
+        auto rate = [&](uint8_t nKind, bool fSign) {
+            HouseRate r;
+            r.nHouseID = open.nHouseID;
+            r.nKind = nKind;
+            r.houseID = id;
+            if (nKind == HOUSE_RATE_SETKEY)
+                r.vchRatePubKey = S4Pub(keyB);
+            return S4Approved(HOUSE_OP_RATE, r, S4PlainOut(), fSign ? &keyA : nullptr,
+                              [](const CTransaction& tx) { return HouseRateSigHash(tx); });
+        };
+        S4Pair("SETKEY at a failed house", "CURABLE before LASTING (the wallet re-reads the status)",
+               rate(HOUSE_RATE_SETKEY, false), rate(HOUSE_RATE_SETKEY, true), insolvent, "bad-house-rate-approver",
+               OpStage::AUTH, 100, "bad-house-rate-closed");
+        // A POST is a NONE form here (its rate-key signature is ConnectIssuedTx's): its status in GUARD, nothing moved.
+        for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP})
+            S4Expect("S4 POST at a failed house", S4Run(rate(HOUSE_RATE_POST, false), insolvent, path), path,
+                     "bad-house-rate-closed", OpStage::GUARD, 100, "");
+    }
+
+    // RELEASE: the approvers (CURABLE) before the status (-not-open, CURABLE).
+    {
+        CHouse locked = stressed;
+        locked.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, COutPoint(uint256S("a9"), 0));
+        auto release = [&](bool fSign) {
+            HouseRelease r;
+            r.nHouseID = open.nHouseID;
+            return S4Approved(HOUSE_OP_RELEASE, r, S4PlainOut(), fSign ? &keyA : nullptr,
+                              [&](const CTransaction& tx) { return HouseReleaseSigHash(tx, id); });
+        };
+        S4Pair("RELEASE at a stressed house", "CURABLE before CURABLE", release(false), release(true), locked,
+               "bad-house-release-approver", OpStage::AUTH, 100, "bad-house-release-not-open");
+    }
+
+    // ADMIT (a NONE row: both signatures standing): nothing moves; its status is GUARD's, before either verify.
+    {
+        HouseAdmit a;
+        a.nHouseID = open.nHouseID;
+        a.vchNewPubKey = S4Pub(S4NewKey());
+        a.nExpiryHeight = S4_H + 10;
+        a.vchNewSig = S4_JUNK;
+        const CMutableTransaction mtx = S4Approved(HOUSE_OP_ADMIT, a, {CTxOut(HOUSE_MIN_PLEDGE, HouseEscrowScript(id))},
+                                                   nullptr, [&](const CTransaction&) { return uint256(); });
+        for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP})
+            S4Expect("S4 ADMIT at a stressed house", S4Run(mtx, stressed, path), path, "bad-house-admit-closed",
+                     OpStage::GUARD, 100, "");
+    }
+}
+
+// The member ops: the approvers (CURABLE) before the count prior (an index read, CURABLE).
+BOOST_AUTO_TEST_CASE(rulea_s4_member_count_follows_the_approvers)
+{
+    const CKey keyA = S4NewKey(), keyB = S4NewKey();
+    CHouse house = S4House(keyA, keyB, HOUSE_STATUS_OPEN);
+    house.nFlags = HOUSE_FLAG_MEMBERS_ONLY;
+    auto fnGetHouse = [&house](uint32_t id, CHouse& out) {
+        if (id != house.nHouseID) return false;
+        out = house;
+        return true;
+    };
+    auto fnGetMember = [](uint32_t, const uint160&, CHouseMember&) { return false; };
+    auto fnGetCount = [](uint32_t) { return (uint32_t)3; };
+    auto member = [&](bool fSign) {
+        HouseMemberOp op;
+        op.nHouseID = house.nHouseID;
+        op.vKeyID = {uint160(std::vector<unsigned char>(20, 0x54))};
+        op.vPrior = {HouseMemberPrior()};
+        op.nPrevCount = 2;   // stale: the count is 3
+        return S4Approved(HOUSE_OP_MEMBER_ADD, op, S4PlainOut(), fSign ? &keyA : nullptr,
+                          [&](const CTransaction& tx) { return HouseMemberSigHash(tx, house.houseID); });
+    };
+    auto run = [&](const CMutableTransaction& mtx, OpPath path) {
+        CValidationState state;
+        HouseMemberEffects eff;
+        S4Verdict v;
+        v.strReason = CheckHouseMemberOperation(CTransaction(mtx), state, S4_H, fnGetHouse, fnGetMember, fnGetCount, eff,
+                                                path) ? "" : state.GetRejectReason();
+        state.IsInvalid(v.nDoS);
+        v.counts = OpStageLast();
+        return v;
+    };
+    for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP})
+        S4Expect(std::string("S4 MEMBER_ADD, stale count") + (path == OpPath::BLOCK ? " (block)" : " (mempool)"),
+                 run(member(false), path), path, "bad-house-member-approver", OpStage::AUTH, 100,
+                 " (before S4: bad-house-member-prior-count; CURABLE before CURABLE)");
+    const S4Verdict v = run(member(true), OpPath::BLOCK);
+    BOOST_CHECK_EQUAL(v.strReason, "bad-house-member-prior-count");
+    BOOST_CHECK(v.counts.refusedAt == OpStage::GUARD);
+    BOOST_CHECK_EQUAL(v.nDoS, 10);
+}
+
+// DEFER's new order (3.1.5): payload, unknown, priors, lock-script, stray-escrow, approver (AUTH), then not-stressed,
+// episode-cap, attest-stale (GUARD), then lock-short (WORK). Before S4 it was payload, unknown, not-stressed, priors,
+// episode-cap, attest-stale, lock-script, lock-short, stray-escrow, approver. Each check alone refuses with its own reason,
+// in its stage; for every pair of them the earlier in the new order is reported. Every reason here is CURABLE except
+// priors, lock-script and stray-escrow (LASTING, all before the approver), so no LASTING reason sits behind a CURABLE
+// one.
+BOOST_AUTO_TEST_CASE(rulea_s4_defer_new_order)
+{
+    const CKey keyA = S4NewKey(), keyB = S4NewKey();
+    const uint256 id = S4House(keyA, keyB, HOUSE_STATUS_OPEN).houseID;
+    struct Check {
+        const char* pszReason;
+        OpStage stage;
+    };
+    const Check ORDER[] = {
+        {"bad-house-defer-priors", OpStage::AUTH},       {"bad-house-defer-lock-script", OpStage::AUTH},
+        {"bad-house-defer-stray-escrow", OpStage::AUTH}, {"bad-house-defer-approver", OpStage::AUTH},
+        {"bad-house-defer-not-stressed", OpStage::GUARD}, {"bad-house-defer-episode-cap", OpStage::GUARD},
+        {"bad-house-defer-attest-stale", OpStage::GUARD}, {"bad-house-defer-lock-short", OpStage::WORK},
+    };
+    const size_t N = sizeof(ORDER) / sizeof(ORDER[0]);
+    // The DEFER and its house with the checks in vBreak failing (indexes into ORDER), the rest passing.
+    auto build = [&](const std::set<size_t>& vBreak, CHouse& houseOut) {
+        CHouse house = S4House(keyA, keyB, HOUSE_STATUS_STRESSED);
+        if (vBreak.count(4))   // suspended: not Stressed (the deferral reads before the stress origin)
+            house.nDeferInvokedHeight = (uint32_t)S4_H - 5;
+        if (vBreak.count(5)) {   // a live protest's episode that used its 12 months
+            house.nProtestOpen = 1;
+            house.nProtestHeight = (uint32_t)S4_H - 20;
+            house.nEpisodeAnchor = house.nProtestHeight;
+            house.nEpisodeDeferBlocks = Params().GetConsensus().nSuspensionCap;
+        }
+        if (vBreak.count(6))
+            house.nLastAttestHeight = (uint32_t)S4_H - HOUSE_ATTEST_CADENCE - 20;
+        HouseDefer d;
+        d.nHouseID = house.nHouseID;
+        d.nPrevLastActivation = house.nDeferLastActivation + (vBreak.count(0) ? 1 : 0);
+        d.nPrevEpisodeAnchor = house.nEpisodeAnchor;
+        d.nPrevEpisodeDeferBlocks = house.nEpisodeDeferBlocks;
+        d.nPrevEpisodeFloorUsed = house.fEpisodeFloorUsed;
+        d.nPrevDeferInEpisode = house.fDeferInEpisode;
+        std::vector<CTxOut> vout = {CTxOut(house.amountLastAttestReserves, HouseEscrowScript(id)),
+                                    CTxOut(1 * COIN, GetScriptForDestination(CKeyID()))};
+        if (vBreak.count(1))
+            vout[0].scriptPubKey = GetScriptForDestination(CKeyID(uint160(std::vector<unsigned char>(20, 0x41))));
+        if (vBreak.count(2))
+            vout.push_back(CTxOut(1000, HouseEscrowScript(id)));
+        if (vBreak.count(7))
+            vout[0].nValue = house.amountLastAttestReserves - 1;
+        houseOut = house;
+        return S4Approved(HOUSE_OP_DEFER, d, vout, vBreak.count(3) ? nullptr : &keyA,
+                          [&](const CTransaction& tx) { return HouseDeferSigHash(tx, id); });
+    };
+    {
+        CHouse house;
+        const CMutableTransaction mtx = build({}, house);
+        BOOST_CHECK_EQUAL(S4Run(mtx, house, OpPath::BLOCK).strReason, "");
+    }
+    for (size_t i = 0; i < N; i++) {
+        for (size_t j = i; j < N; j++) {
+            CHouse house;
+            const CMutableTransaction mtx = build({i, j}, house);
+            const std::string strCase = i == j ? std::string("DEFER failing ") + ORDER[i].pszReason
+                                               : std::string("DEFER failing ") + ORDER[i].pszReason + " and " + ORDER[j].pszReason;
+            for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP})
+                S4Expect("S4 " + strCase + (path == OpPath::BLOCK ? " (block)" : " (mempool)"), S4Run(mtx, house, path), path,
+                         ORDER[i].pszReason, ORDER[i].stage, 100, "");
+        }
+    }
+}
+
+// S4's merge with EC-1 (from the family rules' switch a WINDDOWN spends the lists): EC-1 checks a WINDDOWN's escrow
+// inputs before the approvers (the tx's own input coins and the record's pledge lists), and S4 reads the status, the
+// liabilities and the shortfall after the approvers, so the escrow check now comes before all three. At a stressed house
+// a WINDDOWN spending an escrow coin below the switch reports -escrow-input, and one spending a partner's pledge from the
+// switch reports -pledge, where both reported -closed before S4. Both refuse in AUTH, 100 in a block and 0 in the pool.
+BOOST_AUTO_TEST_CASE(rulea_s4_winddown_escrow_checks_come_before_the_status)
+{
+    const CKey keyA = S4NewKey(), keyB = S4NewKey();
+    const CHouse stressed = S4House(keyA, keyB, HOUSE_STATUS_STRESSED);
+    const uint256 id = stressed.houseID;
+    const COutPoint pledge(uint256S("a2"), 0);   // partner 2's pledge (S4House)
+    BOOST_REQUIRE(stressed.vPartner[2].vOutPledge == std::vector<COutPoint>{pledge});
+    auto fnGetHouse = [&stressed](uint32_t nID, CHouse& out) -> bool {
+        if (nID != stressed.nHouseID)
+            return false;
+        out = stressed;
+        return true;
+    };
+    auto fnGetCoin = [&](const COutPoint& out, Coin& coin) -> bool {
+        if (out != pledge)
+            return false;
+        coin = GuardEscrowCoin(stressed.nHouseID, HOUSE_MIN_PLEDGE);
+        return true;
+    };
+    auto run = [&](const CMutableTransaction& mtx, OpPath path) -> S4Verdict {
+        CValidationState state;
+        CHouse houseOut;
+        S4Verdict v;
+        const bool fOk = CheckHouseOperation(CTransaction(mtx), state, S4_H, fnGetHouse, GuardNoHash, GuardNoClass,
+                                             fnGetCoin, S4Block, houseOut, path);
+        v.strReason = fOk ? "" : state.GetRejectReason();
+        state.IsInvalid(v.nDoS);
+        v.counts = OpStageLast();
+        return v;
+    };
+    // A WINDDOWN the approver signs (its digest covers the inputs), spending the pledge or not.
+    auto wd = [&](bool fSpendPledge, uint32_t nExpiry) -> CMutableTransaction {
+        HouseWinddown w;
+        w.nHouseID = stressed.nHouseID;
+        w.nExpiryHeight = nExpiry;
+        w.vApproverIndex = {0};
+        w.vApproverSig = {S4_JUNK};
+        auto build = [&](const HouseWinddown& p) -> CMutableTransaction {
+            CMutableTransaction mtx = S4Tx(HOUSE_OP_WINDDOWN, p, S4PlainOut());
+            if (fSpendPledge)
+                mtx.vin.push_back(CTxIn(pledge));
+            return mtx;
+        };
+        w.vApproverSig = {S4Sign(keyA, HouseWinddownSigHash(CTransaction(build(w)), id))};
+        return build(w);
+    };
+    auto fnPair = [&](const std::string& strCase, const CMutableTransaction& mtxBoth,
+                      const CMutableTransaction& mtxSecond, const std::string& strFirst) {
+        for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP})
+            S4Expect("S4 " + strCase + (path == OpPath::BLOCK ? " (block)" : " (mempool)"), run(mtxBoth, path), path,
+                     strFirst, OpStage::AUTH, 100, " (before S4: bad-house-winddown-closed)");
+        BOOST_CHECK_MESSAGE(run(mtxSecond, OpPath::BLOCK).strReason == "bad-house-winddown-closed",
+                            "S4 " + strCase + ": the status alone must refuse bad-house-winddown-closed");
+    };
+    // Below the switch a WINDDOWN may spend no escrow.
+    fnPair("WINDDOWN spending an escrow coin below the switch, at a stressed house", wd(true, 0), wd(false, 0),
+           "bad-house-winddown-escrow-input");
+    // From the switch it spends the lists and never a pledge.
+    FamilyRuleHeight sw(S4_H);
+    fnPair("WINDDOWN spending a partner's pledge from the switch, at a stressed house", wd(true, S4_H + 10),
+           wd(false, S4_H + 10), "bad-house-winddown-pledge");
+}
+
+// FR-1 RULE-A S4: the moved pairs the cases above leave out, each with a tx or a house that fails both checks (the new
+// reason, its stage and score on the block and mempool paths) and the displaced check alone (the old reason):
+// - on the tx: RECLAIM's signature before the tail path's partner status (-not-tail); ATTEST's priors before the
+//   status (-closed);
+// - on the house: RELEASE's reserve list (-nothing-locked) before the status; WINDDOWN's approvers before the shortfall
+//   ledger, and EC-1's escrow inputs (-escrow-input below the switch, -pledge from it) before the liabilities and the
+//   shortfall ledger; the residual settle's loan book (-book-open, GUARD) before the pending swaps (WORK).
+// The block scores are the checkers' own (the house checker's raw DoS); ConnectBlock scores each reason by its class,
+// 100 for both reasons of every pair here.
+BOOST_AUTO_TEST_CASE(rulea_s4_the_remaining_moved_pairs)
+{
+    LOCK(cs_main);   // ReadViewScope asserts it
+    const CKey keyA = S4NewKey(), keyB = S4NewKey();
+    const CHouse open = S4House(keyA, keyB, HOUSE_STATUS_OPEN);
+    const CHouse stressed = S4House(keyA, keyB, HOUSE_STATUS_STRESSED);
+    const CHouse insolvent = S4House(keyA, keyB, HOUSE_STATUS_INSOLVENT);
+    const uint256 id = open.houseID;
+    auto fnBoth = [](const std::string& strCase, const std::function<S4Verdict(OpPath)>& fnRun,
+                     const std::string& strFirst, OpStage stage, int nBlockDoS, const std::string& strDisplaced) {
+        for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP})
+            S4Expect("S4 " + strCase + (path == OpPath::BLOCK ? " (block)" : " (mempool)"), fnRun(path), path, strFirst,
+                     stage, nBlockDoS, " (before S4: " + strDisplaced + ")");
+    };
+
+    // RECLAIM by partner 0 (active, not a tail) at an Open house: the tail path's -not-tail came first; now the
+    // signature does.
+    {
+        auto reclaim = [&](bool fSign) {
+            HouseReclaim rec;
+            rec.nHouseID = open.nHouseID;
+            rec.nPartnerIndex = 0;
+            rec.vchSig = S4_JUNK;
+            CMutableTransaction mtx;
+            mtx.nVersion = TRANSACTION_HOUSE_VERSION;
+            mtx.nHouseOp = HOUSE_OP_RECLAIM;
+            mtx.vin.push_back(CTxIn(COutPoint(uint256S("a0"), 0)));
+            mtx.vout.push_back(CTxOut(1 * COIN, GetScriptForDestination(CKeyID())));
+            if (fSign) {   // the whole tx, the payload with the signature empty (as MakeReclaimTx)
+                rec.vchSig.clear();
+                CDataStream ss0(SER_NETWORK, PROTOCOL_VERSION);
+                ss0 << rec;
+                mtx.vchHousePayload.assign(ss0.begin(), ss0.end());
+                rec.vchSig = S4Sign(keyA, HouseReclaimSigHash(CTransaction(mtx), id));
+            }
+            CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+            ss << rec;
+            mtx.vchHousePayload.assign(ss.begin(), ss.end());
+            return mtx;
+        };
+        BOOST_REQUIRE(open.vPartner[0].status != HOUSE_PARTNER_TAIL);
+        S4Pair("RECLAIM by an active partner", "LASTING before CURABLE", reclaim(false), reclaim(true), open,
+               "bad-house-reclaim-sig", OpStage::AUTH, 100, "bad-house-reclaim-not-tail");
+    }
+
+    // ATTEST with a stale prior at a failed house: the status came first; now the priors (AUTH, before the approvers).
+    {
+        auto attest = [&](uint32_t nPrevLastOffset) {
+            HouseAttest a;
+            a.nHouseID = insolvent.nHouseID;
+            a.nSchemaVersion = 1;
+            a.nAsOfHeight = S4_H - 1;
+            a.nPrevLastAttestHeight = insolvent.nLastAttestHeight + nPrevLastOffset;
+            a.nPrevStressSince = insolvent.nStressSinceHeight;
+            a.amountPrevReserves = insolvent.amountLastAttestReserves;
+            a.nPrevDeferInvokedHeight = insolvent.nDeferInvokedHeight;
+            a.nPrevDeferRenewals = insolvent.nDeferRenewals;
+            a.nPrevDeferCumBlocks = insolvent.nDeferCumBlocks;
+            a.nPrevDeferEndedHeight = insolvent.nDeferEndedHeight;
+            a.nPrevCureLeft = insolvent.nCureLeft;
+            a.nPrevEpisodeDeferBlocks = insolvent.nEpisodeDeferBlocks;
+            a.nPrevEpisodeFloorUsed = insolvent.fEpisodeFloorUsed;
+            a.nPrevDeferInEpisode = insolvent.fDeferInEpisode;
+            a.amountReserves = 0;
+            return S4Approved(HOUSE_OP_ATTEST, a, {CTxOut(1000, CScript() << OP_TRUE)}, &keyA,
+                              [&](const CTransaction& tx) { return HouseAttestSigHash(tx, id); });
+        };
+        S4Pair("ATTEST with a stale prior, at a failed house", "LASTING before LASTING", attest(1), attest(0), insolvent,
+               "bad-house-attest-priors", OpStage::AUTH, 100, "bad-house-attest-closed");
+    }
+
+    // RELEASE at a stressed house with nothing on the reserve list: the status came first; now the list (AUTH).
+    {
+        HouseRelease r;
+        r.nHouseID = stressed.nHouseID;
+        const CMutableTransaction release = S4Approved(HOUSE_OP_RELEASE, r, S4PlainOut(), &keyA,
+            [&](const CTransaction& tx) { return HouseReleaseSigHash(tx, id); });
+        BOOST_REQUIRE_EQUAL(stressed.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE), 0u);
+        CHouse locked = stressed;
+        locked.EscrowListAdd(HOUSE_ESCROW_LIST_RESERVE, COutPoint(uint256S("a9"), 0));
+        fnBoth("RELEASE at a stressed house, nothing locked", [&](OpPath path) { return S4Run(release, stressed, path); },
+               "bad-house-release-nothing-locked", OpStage::AUTH, 100, "bad-house-release-not-open");
+        BOOST_CHECK_EQUAL(S4Run(release, locked, OpPath::BLOCK).strReason, "bad-house-release-not-open");
+    }
+
+    // WINDDOWN at an Open house that owes notes, or owes a live swap shortfall (paid the block before S4_H): the
+    // approvers before the shortfall ledger (WORK), and the escrow inputs (AUTH) before the liabilities and the ledger.
+    {
+        CHouse owing = open;
+        owing.nMintedUnits = 5;
+        CUnitsView units(nullptr);
+        {
+            CShortfallLedger led;
+            led.vEntry.push_back(std::make_pair(ClockAtHeight(S4_H - 1).Value(), (uint64_t)2000));
+            units.Put(ShortfallLedgerKey(open.nHouseID), led);
+        }
+        ReadViewScope scope(&units);   // owing shares open's id: it owes it too, but its notes (GUARD) come first
+        const int64_t nLapse = (int64_t)Params().GetConsensus().GramAt(S4_H).nShortfallLapseSecs / 600;
+        BOOST_REQUIRE(HouseLiveShortfallMgForChecks(ReadView::BlockStart, open.nHouseID, ClockAtHeight(S4_H).Value(),
+                                                    nLapse) != 0);
+        // open is refused by the ledger, owing by its notes
+        BOOST_REQUIRE(open.nMintedUnits == 0 && owing.nMintedUnits != 0);
+        const COutPoint pledge(uint256S("a2"), 0);   // partner 2's pledge (S4House)
+        BOOST_REQUIRE(open.vPartner[2].vOutPledge == std::vector<COutPoint>{pledge});
+        auto wd = [&](bool fSign, bool fSpendPledge, uint32_t nExpiry) -> CMutableTransaction {
+            HouseWinddown w;
+            w.nHouseID = open.nHouseID;
+            w.nExpiryHeight = nExpiry;
+            w.vApproverIndex = {0};
+            w.vApproverSig = {S4_JUNK};
+            auto build = [&](const HouseWinddown& p) -> CMutableTransaction {
+                CMutableTransaction mtx = S4Tx(HOUSE_OP_WINDDOWN, p, S4PlainOut());
+                if (fSpendPledge)
+                    mtx.vin.push_back(CTxIn(pledge));
+                return mtx;
+            };
+            if (fSign)
+                w.vApproverSig = {S4Sign(keyA, HouseWinddownSigHash(CTransaction(build(w)), id))};
+            return build(w);
+        };
+        auto run = [&](const CMutableTransaction& mtx, const CHouse& house, OpPath path) -> S4Verdict {
+            auto fnGetHouse = [&house](uint32_t nID, CHouse& out) -> bool {
+                if (nID != house.nHouseID)
+                    return false;
+                out = house;
+                return true;
+            };
+            auto fnGetCoin = [&](const COutPoint& out, Coin& coin) -> bool {
+                if (out != pledge)
+                    return false;
+                coin = GuardEscrowCoin(house.nHouseID, HOUSE_MIN_PLEDGE);
+                return true;
+            };
+            CValidationState state;
+            CHouse houseOut;
+            S4Verdict v;
+            const bool fOk = CheckHouseOperation(CTransaction(mtx), state, S4_H, fnGetHouse, GuardNoHash, GuardNoClass,
+                                                 fnGetCoin, S4Block, houseOut, path);
+            v.strReason = fOk ? "" : state.GetRejectReason();
+            state.IsInvalid(v.nDoS);
+            v.counts = OpStageLast();
+            return v;
+        };
+        // The approvers before the ledger (the switch never).
+        fnBoth("WINDDOWN unsigned, a live shortfall", [&](OpPath path) { return run(wd(false, false, 0), open, path); },
+               "bad-house-winddown-approver", OpStage::AUTH, 100, "bad-house-winddown-shortfall");
+        BOOST_CHECK_EQUAL(run(wd(true, false, 0), open, OpPath::BLOCK).strReason, "bad-house-winddown-shortfall");
+        // Below the switch a WINDDOWN may spend no escrow.
+        fnBoth("WINDDOWN spending an escrow coin below the switch, notes out",
+               [&](OpPath path) { return run(wd(true, true, 0), owing, path); }, "bad-house-winddown-escrow-input",
+               OpStage::AUTH, 100, "bad-house-winddown-liabilities");
+        BOOST_CHECK_EQUAL(run(wd(true, false, 0), owing, OpPath::BLOCK).strReason, "bad-house-winddown-liabilities");
+        fnBoth("WINDDOWN spending an escrow coin below the switch, a live shortfall",
+               [&](OpPath path) { return run(wd(true, true, 0), open, path); }, "bad-house-winddown-escrow-input",
+               OpStage::AUTH, 100, "bad-house-winddown-shortfall");
+        // From the switch it spends the lists and never a pledge.
+        FamilyRuleHeight sw(S4_H);
+        fnBoth("WINDDOWN spending a partner's pledge from the switch, notes out",
+               [&](OpPath path) { return run(wd(true, true, S4_H + 10), owing, path); }, "bad-house-winddown-pledge",
+               OpStage::AUTH, 100, "bad-house-winddown-liabilities");
+        BOOST_CHECK_EQUAL(run(wd(true, false, S4_H + 10), owing, OpPath::BLOCK).strReason,
+                          "bad-house-winddown-liabilities");
+        fnBoth("WINDDOWN spending a partner's pledge from the switch, a live shortfall",
+               [&](OpPath path) { return run(wd(true, true, S4_H + 10), open, path); }, "bad-house-winddown-pledge",
+               OpStage::AUTH, 100, "bad-house-winddown-shortfall");
+        BOOST_CHECK_EQUAL(run(wd(true, false, S4_H + 10), open, OpPath::BLOCK).strReason, "bad-house-winddown-shortfall");
+    }
+
+    // The residual settle of a failed house past its collection backstop, a bill still in the book and another
+    // holder's swap still pending: the swaps (WORK) came first; now the book (GUARD).
+    {
+        CHouse booked = S1X5LazyFailedGuardHouse(0);   // failed by the stress path, never materialized, no notes
+        const uint32_t E = HouseInsolventSince(booked, 1000000);
+        const Consensus::Params& c = Params().GetConsensus();
+        const int h = (int)E + c.nCollectWindow + c.nCollectBackstop + 10;
+        CHouse empty = booked;
+        booked.nLoanBookFace = 5000;
+        const CMutableTransaction settle = MakeReclaimTx(booked.nHouseID, 1, COutPoint(uint256S("a1"), 0),
+                                                         &booked.houseID);   // the tail partner, signed
+        auto run = [&](const CHouse& house, OpPath path) -> S4Verdict {
+            CUnitsView units(nullptr);
+            S1X5HouseUnits(units, house.nHouseID, E, h, 1);   // the chain clock, and a swap opened at E - 10, pending
+            ReadViewScope scope(&units);
+            auto fnGetHouse = [&house](uint32_t nID, CHouse& out) -> bool {
+                if (nID != house.nHouseID)
+                    return false;
+                out = house;
+                return true;
+            };
+            CValidationState state;
+            CHouse houseOut;
+            S4Verdict v;
+            const bool fOk = CheckHouseOperation(CTransaction(settle), state, h, fnGetHouse, GuardNoHash, GuardNoClass,
+                                                 S4NoCoin, S4Block, houseOut, path);
+            v.strReason = fOk ? "" : state.GetRejectReason();
+            state.IsInvalid(v.nDoS);
+            v.counts = OpStageLast();
+            return v;
+        };
+        // -book-open is read only once the collection is done (else -collecting): past the backstop, as h is.
+        fnBoth("residual settle, book open and a swap pending", [&](OpPath path) { return run(booked, path); },
+               "bad-house-settle-book-open", OpStage::GUARD, 10, "bad-house-settle-swaps-outstanding");
+        BOOST_CHECK_EQUAL(run(empty, OpPath::BLOCK).strReason, "bad-house-settle-swaps-outstanding");
+    }
+}
+
+// The block's new houses: each lookup (id, hash, class id) finds what a scan of the houses in order finds, for keys
+// present and absent, as the houses are added.
+BOOST_AUTO_TEST_CASE(block_new_houses_lookups_match_a_scan)
+{
+    FastRandomContext rng(uint256S("b1e5"));
+    BlockNewHouses houseNew;
+    std::vector<CHouse> vScan;
+    auto fnScanID = [&](uint32_t nID) -> const CHouse* {
+        for (const CHouse& h : vScan)
+            if (h.nHouseID == nID)
+                return &h;
+        return nullptr;
+    };
+    auto fnScanHash = [&](const uint256& hash) {
+        for (const CHouse& h : vScan)
+            if (h.houseID == hash)
+                return true;
+        return false;
+    };
+    auto fnScanClass = [&](const std::string& str) {
+        for (const CHouse& h : vScan)
+            if (h.strClassID == str)
+                return true;
+        return false;
+    };
+    auto fnCheck = [&](uint32_t nID, const uint256& hash, const std::string& strClass) {
+        const CHouse* pScan = fnScanID(nID);
+        const CHouse* pFound = houseNew.Find(nID);
+        BOOST_REQUIRE_EQUAL(pScan != nullptr, pFound != nullptr);
+        if (pFound) {
+            BOOST_CHECK_EQUAL(pFound->nHouseID, pScan->nHouseID);
+            BOOST_CHECK(pFound->houseID == pScan->houseID);
+            BOOST_CHECK_EQUAL(pFound->strClassID, pScan->strClassID);
+            BOOST_CHECK_EQUAL(pFound->nMintedUnits, pScan->nMintedUnits);
+        }
+        BOOST_CHECK_EQUAL(houseNew.HaveHash(hash), fnScanHash(hash));
+        BOOST_CHECK_EQUAL(houseNew.HaveClass(strClass), fnScanClass(strClass));
+    };
+    BOOST_CHECK(houseNew.empty());
+    fnCheck(1, uint256S("01"), "c1");
+    const uint32_t nFirst = 1000;
+    for (uint32_t i = 0; i < 300; i++) {
+        CHouse h;
+        h.nHouseID = nFirst + i;   // dense, as a block assigns them
+        h.houseID = rng.rand256();
+        h.strClassID = strprintf("class-%u", (unsigned)rng.randrange(1u << 20));
+        if (fnScanClass(h.strClassID))
+            continue;   // REGISTER refuses a taken class id
+        h.nMintedUnits = rng.randrange(1000000);
+        houseNew.Add(h);
+        vScan.push_back(h);
+        BOOST_CHECK_EQUAL(houseNew.size(), vScan.size());
+        // present keys: this house and an earlier one
+        fnCheck(h.nHouseID, h.houseID, h.strClassID);
+        const CHouse& e = vScan[rng.randrange(vScan.size())];
+        fnCheck(e.nHouseID, e.houseID, e.strClassID);
+        // absent keys: the next id, below the first, a fresh hash and class
+        fnCheck(nFirst + i + 1, rng.rand256(), strprintf("absent-%u", i));
+        fnCheck(nFirst - 1 - (uint32_t)rng.randrange(nFirst), uint256(), "");
+    }
+    // Records() is the houses in the order added
+    BOOST_REQUIRE_EQUAL(houseNew.Records().size(), vScan.size());
+    for (size_t i = 0; i < vScan.size(); i++) {
+        BOOST_CHECK_EQUAL(houseNew.Records()[i].nHouseID, vScan[i].nHouseID);
+        BOOST_CHECK(houseNew.Records()[i].houseID == vScan[i].houseID);
+    }
+    // A second house with an id already added (never in a block): the first stays, as a scan finds it
+    CHouse dup = vScan[0];
+    dup.nMintedUnits = vScan[0].nMintedUnits + 1;
+    dup.houseID = rng.rand256();
+    dup.strClassID = "dup";
+    houseNew.Add(dup);
+    vScan.push_back(dup);
+    fnCheck(dup.nHouseID, dup.houseID, dup.strClassID);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

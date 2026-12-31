@@ -76,6 +76,8 @@ struct PooledParentSetup : public TestChain100Setup {
         const CPubKey pub = keyHolder.GetPubKey();
         pubHolder.assign(pub.begin(), pub.end());
     }
+    /** The holder's custody lock in the form a pre-auth DEMAND or PROTEST leaves (it carries a demand id). */
+    CScript Custody() const { return NoteDemandCustodyScript(pubHolder, uint256S("c057")); }
 
     /** A confirmed coin at the tip, with the tags its block gave it. */
     COutPoint TipCoinWith(const CTxOut& out, const std::function<void(Coin&)>& fnTag = nullptr)
@@ -237,9 +239,9 @@ struct PooledParentSetup : public TestChain100Setup {
         m.nVersion = TRANSACTION_NOTE_VERSION;
         m.nNoteOp = NOTE_OP_PROTEST;
         m.vchNotePayload = Enc(p);
-        m.vin.push_back(CTxIn(OwnNote(500000, 60 | NOTE_DEMAND_PREAUTH_BIT, NotePreAuthScript(pubHolder))));
+        m.vin.push_back(CTxIn(OwnNote(500000, 60 | NOTE_DEMAND_PREAUTH_BIT, Custody())));
         m.vin.push_back(CTxIn(Fee()));
-        m.vout.push_back(CTxOut(NOTE_DUST_VALUE, NotePreAuthScript(pubHolder)));
+        m.vout.push_back(CTxOut(NOTE_DUST_VALUE, Custody()));
         return m;
     }
     /** A pre-auth upgrade DEMAND (prior height 60): its tag is known unconfirmed, so unconfirmed-stamp-parent lets it by. */
@@ -261,7 +263,7 @@ struct PooledParentSetup : public TestChain100Setup {
         m.vchNotePayload = Enc(d);
         m.vin.push_back(CTxIn(OwnNote(500000, 60, NoteScriptForPubKey(pubHolder))));
         m.vin.push_back(CTxIn(Fee()));
-        m.vout.push_back(CTxOut(NOTE_DUST_VALUE, NotePreAuthScript(pubHolder)));
+        m.vout.push_back(CTxOut(NOTE_DUST_VALUE, Custody()));
         return m;
     }
 
@@ -339,7 +341,7 @@ struct PooledParentSetup : public TestChain100Setup {
         m.vchNotePayload = Enc(p);
         for (const COutPoint& o : vIn) m.vin.push_back(CTxIn(o));
         m.vin.push_back(CTxIn(Fee()));
-        m.vout.push_back(CTxOut(NOTE_DUST_VALUE, NotePreAuthScript(pubHolder)));
+        m.vout.push_back(CTxOut(NOTE_DUST_VALUE, Custody()));
         return m;
     }
     CMutableTransaction Transfer(const std::vector<COutPoint>& vIn, uint64_t nUnits, uint32_t nDemandHeight)
@@ -432,7 +434,7 @@ BOOST_AUTO_TEST_CASE(s1x_24_protest_after_a_pooled_parent)
 
     CheckRefused(Protest({COutPoint(P1.GetHash(), 0)}, 500000, nTag), "PROTEST of a pooled PROTEST's note");
     CheckRefused(Protest({COutPoint(P2.GetHash(), 0)}, 500000, nTag), "PROTEST of a pooled upgrade DEMAND's note");
-    CheckNotThisRule(Protest({OwnNote(500000, nTag, NotePreAuthScript(pubHolder))}, 500000, nTag),
+    CheckNotThisRule(Protest({OwnNote(500000, nTag, Custody())}, 500000, nTag),
                      "PROTEST of a confirmed note");
 }
 
@@ -527,7 +529,7 @@ BOOST_AUTO_TEST_CASE(s1x_18_a_release_replaces_a_pooled_opt_out_merge_of_its_coi
         p.vchPubKey.assign(pub.begin(), pub.end());
         p.amountPledge = HOUSE_MIN_PLEDGE;
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     const CScript scriptEscrow = HouseEscrowScript(house.houseID);
     auto escrowCoin = [&](CAmount n) { return TipCoinWith(CTxOut(n, scriptEscrow), [](Coin& c) { c.SetHouseEscrow(OWN); }); };
@@ -655,7 +657,7 @@ BOOST_AUTO_TEST_CASE(mg1_1_an_incoming_merge_never_replaces_a_pooled_op)
         p.vchPubKey.assign(pub.begin(), pub.end());
         p.amountPledge = HOUSE_MIN_PLEDGE;
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     const CScript scriptEscrow = HouseEscrowScript(house.houseID);
     auto escrowCoin = [&](CAmount n) { return TipCoinWith(CTxOut(n, scriptEscrow), [](Coin& c) { c.SetHouseEscrow(OWN); }); };

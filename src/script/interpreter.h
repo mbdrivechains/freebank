@@ -189,6 +189,26 @@ public:
     virtual ~BaseSignatureChecker() {}
 };
 
+/** TransactionSignatureChecker::CheckSig's calls so far, each at most one signature verification (block cost: the
+ *  signature-check count's unit tests). */
+uint64_t ScriptCheckSigCalls();
+
+/** The bytes a legacy signature digest of txTo hashes with an empty script code under SIGHASH_ALL, the 4-byte hash type
+ *  and a credit binding (for a bound version, whatever the flags) included: through the digest's own serializer, so the
+ *  most any of its legacy checks hashes besides the script code (the block cost's count). */
+size_t LegacySignatureDigestSize(const CTransaction& txTo);
+
+/** Script work counters for the block cost's unit tests, off by default (SetScriptWorkCounting): the hash ops EvalScript
+ *  has run, the bytes legacy signature digests have hashed (a cached midstate counts its 4-byte hash type), and the
+ *  script-code bytes witness v0 digests have hashed. Totals since start; tests read the difference. */
+struct ScriptWorkCounts {
+    uint64_t nHashOps = 0;
+    uint64_t nLegacyDigestBytes = 0;
+    uint64_t nWitnessScriptCodeBytes = 0;
+};
+void SetScriptWorkCounting(bool fOn);
+ScriptWorkCounts GetScriptWorkCounts();
+
 class TransactionSignatureChecker : public BaseSignatureChecker
 {
 private:
@@ -223,5 +243,11 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
 bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror = nullptr);
 
 size_t CountWitnessSigOps(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags);
+
+/** The witness script a v0 32-byte program runs (its witness's last item), direct or wrapped in P2SH, as
+ *  CountWitnessSigOps finds it; false if the input runs none (no such program, an empty witness, or flags without
+ *  SCRIPT_VERIFY_WITNESS). */
+bool GetWitnessV0Script(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness,
+                        unsigned int flags, CScript& scriptOut);
 
 #endif // BITCOIN_SCRIPT_INTERPRETER_H

@@ -19,6 +19,10 @@
 #include <test/consensus_ops3c_frozen.h>
 
 #include <consensus_ops.h>
+#include <consensus/family_outputs.h>
+#include <house.h>
+#include <issued.h>
+#include <note.h>
 
 #include <arith_uint256.h>
 #include <clientversion.h>
@@ -259,7 +263,13 @@ BOOST_AUTO_TEST_CASE(replay_tag_id_matches_both_frozen_lists)
                         fFind ? std::function<bool(const uint256&, uint32_t&)>(FoundID) : MissID;
                     const uint32_t nNew = OpReplayTagID(tx, fn, fn);
                     const std::string where = strprintf("v%d op %d payload %s %s", v, op, HexStr(p), fFind ? "found" : "missed");
-                    if (v == TRANSACTION_BILL_VERSION) {
+                    if (v == TRANSACTION_BILL_VERSION && op >= BILL_OP_RECOURSE && op <= BILL_OP_TITLE_RELEASE) {
+                        // RF-3c-n1 (OP-2), a deliberate change from the frozen lists (MG-1's precedent): bill ops 6-12
+                        // stamp no bill id on any output, so their tagId is NONE and the replay passes 0 where both
+                        // lists read the leading u32. op_switch_tests' bill_ops_6_to_12_stamp_no_bill_id shows the coins
+                        // AddCoins writes are the same either way.
+                        BOOST_CHECK_MESSAGE(nNew == 0, "RF-3c-n1: " + where);
+                    } else if (v == TRANSACTION_BILL_VERSION) {
                         BOOST_CHECK_MESSAGE(nNew == F_ReplayBillTagID_Connect(tx, fn), "connect arm: " + where);
                         BOOST_CHECK_MESSAGE(nNew == F_ReplayBillTagID_Roll(tx, fn), "rollforward: " + where);
                     } else if (v == TRANSACTION_HOUSE_VERSION) {
@@ -281,6 +291,15 @@ BOOST_AUTO_TEST_CASE(replay_tag_id_matches_both_frozen_lists)
 // (b): the connect path's per-op choices, as the table now gives them, against the frozen lists: which ops pass
 // AddCoins their own id (fTagLive), which bill op creates its bill (APPLY_BILL_NEW), which ops the regtest caps log
 // covers (APPLY_CAPS_LOG), and which ops reach a units-writing branch of ConnectIssuedTx (APPLY_RATE or APPLY_UNITS).
+// GU-1 (D-2026-12-23-3/-4), a deliberate change from the frozen lists (MG-1's precedent): token ops 13-16 (CREATE_V2,
+// BURN_V2, ROTATE_ISSUER, ROTATE_FREEZE) and house op 22 (VAULT, the vault display) reach ConnectIssuedTx's
+// units-writing branch.
+static bool GU1NewTokenUnitsOp(int nVersion, int nOp)
+{
+    return (nVersion == TRANSACTION_TOKEN_VERSION && nOp >= ISSUED_OP_CREATE_V2 && nOp <= ISSUED_OP_ROTATE_FREEZE) ||
+           (nVersion == TRANSACTION_HOUSE_VERSION && nOp == HOUSE_OP_VAULT);
+}
+
 BOOST_AUTO_TEST_CASE(connect_path_op_sets_match_frozen_lists)
 {
     for (int v = 0; v <= 20; v++) {
@@ -294,7 +313,8 @@ BOOST_AUTO_TEST_CASE(connect_path_op_sets_match_frozen_lists)
             BOOST_CHECK_MESSAGE(((r.apply & APPLY_BILL_NEW) != 0) == F_BillApplyNewOp(tx), "APPLY_BILL_NEW: " + where);
             BOOST_CHECK_MESSAGE(((r.apply & APPLY_CAPS_LOG) != 0) == F_CapsLogOp(tx), "APPLY_CAPS_LOG: " + where);
             const bool fUnitsOld = F_UnitsBranchRate(tx) || F_UnitsBranchNoteDemand(tx) || F_UnitsBranchDepositDemand(tx) ||
-                                   F_UnitsBranchSwap(tx) || F_UnitsBranchCharter(tx) || F_UnitsTokenCase(tx);
+                                   F_UnitsBranchSwap(tx) || F_UnitsBranchCharter(tx) || F_UnitsTokenCase(tx) ||
+                                   GU1NewTokenUnitsOp(v, op);
             BOOST_CHECK_MESSAGE(((r.apply & (APPLY_RATE | APPLY_UNITS)) != 0) == fUnitsOld, "units apply: " + where);
             BOOST_CHECK_MESSAGE(((r.apply & APPLY_RATE) != 0) == F_UnitsBranchRate(tx), "APPLY_RATE: " + where);
         }
@@ -342,6 +362,62 @@ BOOST_AUTO_TEST_CASE(coin_taggers_match_frozen_functions)
     BOOST_CHECK(nHouseEscrow > 100 && nDeposit > 100);   // the valid encodings reach both taggers
 }
 
+// OP-1c (S11-FO-1): ConnectBlock runs the stray-output rule's tag half (CheckFamilyOutputCoins) on the coins AddCoins
+// writes there, where the mempool runs a scratch pass of its own (CheckFamilyOutputs: height 1, placeholder ids 1). The
+// two give one verdict if each family script's match (FamilyTagMatches) on each output is the same for every height and
+// id ConnectBlock may pass AddCoins. Its ids: a house op whose row has fTagLive (the only ops that tag house escrow) gets
+// its live id, nonzero, on the connect and the replay paths alike (a replay whose id lookup misses records damage); any
+// other op gets the spent coin's id or 0. Bill ids move no tag bit, so each bill op takes both. Asset colour is empty
+// for every family version (coloured inputs are refused in each).
+BOOST_AUTO_TEST_CASE(family_tags_connect_match_scratch)
+{
+    CCoinsView viewDummy;
+    std::vector<unsigned char> vchKey(33, 0x1c);
+    vchKey[0] = 0x02;
+    const std::vector<CScript> vScript = {
+        HouseEscrowScript(uint256S("0c1c")),   // the bill and pool escrow shape too
+        NotePreAuthScript(vchKey),
+        TokenPoolScript(uint256S("0c1d")),
+    };
+    for (const CScript& script : vScript)
+        BOOST_REQUIRE(IsFreeBankFamilyScript(script));
+    unsigned nTxs = 0, nMatch[3] = {0, 0, 0};
+    for (int v = 0; v <= 20; v++) {
+        for (int op = 0; op < 256; op++) {
+            for (const std::vector<unsigned char>& p : Payloads(v, op)) {
+                const CTransaction tx = OpTx(v, (uint8_t)op, p);
+                if (UnshapedOriginate(tx))
+                    continue;
+                nTxs++;
+                const std::string where = strprintf("v%d op %d payload %s", v, op, HexStr(p));
+                CCoinsViewCache scratch(&viewDummy);
+                AddCoins(scratch, tx, 1, AssetTags(), 1, 1, false);
+                const bool fLiveHouse = v == TRANSACTION_HOUSE_VERSION && GetOpRule(tx).fTagLive;
+                const std::vector<uint32_t> vHouseID = fLiveHouse ? std::vector<uint32_t>{88} : std::vector<uint32_t>{0, 88};
+                for (uint32_t nBillID : {0u, 77u}) {
+                    for (uint32_t nHouseID : vHouseID) {
+                        CCoinsViewCache connect(&viewDummy);
+                        AddCoins(connect, tx, TAG_HEIGHT, AssetTags(), nBillID, nHouseID, false);
+                        for (uint32_t n = 0; n < TAG_OUTS; n++) {
+                            const COutPoint out(tx.GetHash(), n);
+                            for (size_t k = 0; k < vScript.size(); k++) {
+                                const bool fConnect = FamilyTagMatches(vScript[k], connect.AccessCoin(out));
+                                BOOST_CHECK_MESSAGE(fConnect == FamilyTagMatches(vScript[k], scratch.AccessCoin(out)),
+                                                    strprintf("family %u, bill %u, house %u, vout %u: ", (unsigned)k,
+                                                              nBillID, nHouseID, n) + where);
+                                nMatch[k] += fConnect;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    BOOST_TEST_MESSAGE(strprintf("family tags: %u txs; connect coins matching escrow %u, pre-auth %u, token pool %u", nTxs,
+                                 nMatch[0], nMatch[1], nMatch[2]));
+    BOOST_CHECK(nMatch[0] > 100 && nMatch[1] > 100 && nMatch[2] > 0);   // the valid encodings reach every family's tag
+}
+
 // (c): the table is complete for 3c's fields.
 BOOST_AUTO_TEST_CASE(op_table_3c_fields_complete)
 {
@@ -377,7 +453,7 @@ BOOST_AUTO_TEST_CASE(op_table_3c_fields_complete)
                 BOOST_CHECK_MESSAGE(r.tagId == OpTagId::NEW || r.tagId == OpTagId::DECODED, "fTagLive without a tag id: " + where);
         }
     }
-    BOOST_CHECK_EQUAL(nLive, 71);
+    BOOST_CHECK_EQUAL(nLive, 79);   // GU-1: token ops 13-16, house op 22 (VAULT); R5-9: note ops 19-20, deposit op 8
 
     // Each NEW and DECODED row's decoder exists: one of the family's valid encodings gives a nonzero replay id.
     for (int v : {TRANSACTION_BILL_VERSION, TRANSACTION_HOUSE_VERSION}) {

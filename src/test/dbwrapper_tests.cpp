@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <dbwrapper.h>
+#include <crypto/sha256.h>
 #include <uint256.h>
 #include <random.h>
 #include <test/test_bitcoin.h>
@@ -650,6 +651,197 @@ BOOST_AUTO_TEST_CASE(rf2_a_staged_marker_key_is_refused)
     uint256 hashShared;
     BOOST_CHECK(GetSharedSideDBMarker(root, hashShared) && hashShared == hashA);
     BOOST_CHECK(!bill.Exists(std::make_pair('b', 2u)));
+}
+
+// SideDBIdleSwitchDue: due once the commits' memtable growth bound since the last reaches nMinBytes and no block commit
+// has ended for nIdleMicros (nApartMicros once the bound reaches the write buffer), nApartMicros after the last; then
+// the count starts again. A commit outside a block counts too. SwitchAndCompactSideDBLevelZero writes the memtable out
+// though it never filled (LevelDB's memory falls back) and leaves no level-0 table. Each block commit's batch bytes and
+// entries and the memtable's growth are recorded, the growth within the batch's bound.
+BOOST_AUTO_TEST_CASE(side_db_memtable_switch_when_idle)
+{
+    const SideDBBatchCheckFn fnCheck = g_fnSideDBBatchCheck;
+    g_fnSideDBBatchCheck = nullptr;   // these keys are no side DB record kind
+    const size_t nBuffer = 1 << 20, nMin = 256 << 10;
+    const int64_t nIdle = 200 * 1000, nApart = 2000 * 1000;
+    const fs::path ph = fs::temp_directory_path() / fs::unique_path();
+    std::unique_ptr<CDBWrapper> pdb(new CDBWrapper(ph, 1 << 20, false, true, false, nBuffer));
+    CDBWrapper& db = *pdb;
+    uint32_t nKey = 0;
+    auto fnCommit = [&](size_t nEntries) {
+        CDBBatch batch(db);
+        for (size_t i = 0; i < nEntries; i++)
+            batch.Write(std::make_pair('s', nKey++), std::string(1000, 'x'));
+        BOOST_REQUIRE(CommitSideDBBlockWrites(db, batch, true));
+        return g_sideDBLastBlockWrites;
+    };
+    int64_t nMicros = 0;
+    // Below nMinBytes: no switch, however idle
+    SideDBBlockWritesStats w = fnCommit(150);
+    BOOST_CHECK(w.nBatchBytes >= 150 * 1000 && w.nEntries == 150);
+    BOOST_CHECK(SideDBMemtableGrowthBound(w.nBatchBytes, w.nEntries) < nMin);
+    BOOST_CHECK(w.nMemAfter >= w.nMemBefore + 150 * 1000);
+    BOOST_CHECK(w.nMemAfter - w.nMemBefore <= SideDBMemtableGrowthBound(w.nBatchBytes, w.nEntries));
+    MilliSleep(300);
+    BOOST_CHECK(!SideDBIdleSwitchDue(db, nMin, nIdle, nApart));
+    // Past nMinBytes: not right after a commit, but once idle for nIdleMicros
+    w = fnCommit(200);
+    BOOST_CHECK(!SideDBIdleSwitchDue(db, nMin, nIdle, nApart));
+    MilliSleep(300);
+    const size_t nBefore = db.DynamicMemoryUsage();
+    BOOST_CHECK(nBefore >= 350 * 1000);
+    BOOST_CHECK(SideDBIdleSwitchDue(db, nMin, nIdle, nApart));
+    const std::string strKey(1, 's');   // within every table's key range
+    nMicros = SwitchAndCompactSideDBLevelZero(db, strKey);
+    BOOST_CHECK(nMicros >= 0);
+    // ... and the memtable is written out, with no level-0 table left: LevelDB's memory falls to the empty memtable's
+    const size_t nMem = db.DynamicMemoryUsage();
+    BOOST_CHECK_MESSAGE(nMem < nBuffer / 4, "LevelDB's memory " << nMem << " bytes after the switch, " << nBefore
+                        << " before it");
+    std::string strFiles;
+    BOOST_CHECK(db.GetProperty("leveldb.num-files-at-level0", strFiles) && strFiles == "0");
+    // The count starts again, and the next switch waits nApartMicros after this one
+    fnCommit(300);
+    MilliSleep(300);
+    BOOST_CHECK(!SideDBIdleSwitchDue(db, nMin, nIdle, nApart));
+    MilliSleep(1800);
+    BOOST_CHECK(SideDBIdleSwitchDue(db, nMin, nIdle, nApart));
+    // Once the commits reach the write buffer (LevelDB may have switched itself), it waits nApartMicros idle
+    fnCommit(600);
+    fnCommit(600);
+    MilliSleep(300);
+    BOOST_CHECK(!SideDBIdleSwitchDue(db, nMin, nIdle, nApart));
+    MilliSleep(1800);
+    BOOST_CHECK(SideDBIdleSwitchDue(db, nMin, nIdle, nApart));
+    // A commit outside a block (a start-up rebuild's batch) counts as a block's does
+    {
+        CDBBatch batch(db);
+        for (size_t i = 0; i < 300; i++)
+            batch.Write(std::make_pair('s', nKey++), std::string(1000, 'x'));
+        BOOST_REQUIRE(CommitSideDBOutsideBlock(db, batch, "a rebuild (start-up)", true));
+    }
+    MilliSleep(2100);
+    BOOST_CHECK(SideDBIdleSwitchDue(db, nMin, nIdle, nApart));
+    // Every key reads back
+    for (uint32_t k = 0; k < nKey; k++) {
+        std::string str;
+        BOOST_CHECK(db.Read(std::make_pair('s', k), str) && str.size() == 1000);
+    }
+    pdb.reset();
+    fs::remove_all(ph);
+    g_fnSideDBBatchCheck = fnCheck;
+}
+
+// HandSideDBIdleSwitch hands a due switch to the idle switch's thread, which runs it off the caller's thread and leaves
+// no level-0 table; none is handed over while the thread is stopped (the switch stays due) or one is under way, and
+// StopSideDBIdleThread leaves none under way.
+BOOST_AUTO_TEST_CASE(side_db_idle_switch_thread)
+{
+    const SideDBBatchCheckFn fnCheck = g_fnSideDBBatchCheck;
+    g_fnSideDBBatchCheck = nullptr;   // these keys are no side DB record kind
+    const size_t nBuffer = 1 << 20, nMin = 256 << 10;
+    const int64_t nIdle = 100 * 1000, nApart = 200 * 1000;
+    const fs::path ph = fs::temp_directory_path() / fs::unique_path();
+    std::unique_ptr<CDBWrapper> pdb(new CDBWrapper(ph, 1 << 20, false, true, false, nBuffer));
+    CDBWrapper& db = *pdb;
+    uint32_t nKey = 0;
+    auto fnCommit = [&](size_t nEntries) {
+        CDBBatch batch(db);
+        for (size_t i = 0; i < nEntries; i++)
+            batch.Write(std::make_pair('s', nKey++), std::string(1000, 'x'));
+        batch.WriteSerialized(SideDBMarkerKey(), std::string(32, 'm'));   // as each block's commit does
+        BOOST_REQUIRE(CommitSideDBBlockWrites(db, batch, true));
+    };
+    fnCommit(400);
+    MilliSleep(300);
+    BOOST_CHECK(!HandSideDBIdleSwitch(db, nMin, nIdle, nApart));
+    StartSideDBIdleThread();
+    const uint64_t nEnded = SideDBIdleSwitchLast().nEnded;
+    BOOST_CHECK(HandSideDBIdleSwitch(db, nMin, nIdle, nApart));
+    BOOST_CHECK(!HandSideDBIdleSwitch(db, 0, 0, 0));   // one under way (or just ended, so not due)
+    for (int i = 0; i < 1000 && SideDBIdleSwitchLast().fBusy; i++)
+        MilliSleep(10);
+    const SideDBIdleSwitchTimes t = SideDBIdleSwitchLast();
+    BOOST_CHECK(!t.fBusy && t.nEnded == nEnded + 1 && t.nBegin > 0 && t.nEnd >= t.nBegin);
+    std::string strFiles;
+    BOOST_CHECK(db.GetProperty("leveldb.num-files-at-level0", strFiles) && strFiles == "0");
+    // Due again only once as much more is written
+    MilliSleep(300);
+    BOOST_CHECK(!HandSideDBIdleSwitch(db, nMin, nIdle, nApart));
+    fnCommit(400);
+    MilliSleep(300);
+    BOOST_CHECK(HandSideDBIdleSwitch(db, nMin, nIdle, nApart));
+    StopSideDBIdleThread();
+    BOOST_CHECK(!SideDBIdleSwitchLast().fBusy);
+    fnCommit(400);
+    MilliSleep(300);
+    BOOST_CHECK(!HandSideDBIdleSwitch(db, nMin, nIdle, nApart));
+    for (uint32_t k = 0; k < nKey; k++) {
+        std::string str;
+        BOOST_CHECK(db.Read(std::make_pair('s', k), str) && str.size() == 1000);
+    }
+    pdb.reset();
+    fs::remove_all(ph);
+    g_fnSideDBBatchCheck = fnCheck;
+}
+
+// The record hashes (HashAllRecords, getsidedbhashes) feed each record as its key's length, the key, its value's length
+// and the value, each length as 8 bytes little-endian whatever the host.
+BOOST_AUTO_TEST_CASE(record_hash_lengths_little_endian)
+{
+    const std::string strKey("k1"), strValue(300, 'v');
+    CSHA256 a;
+    HashRecordBytes(a, strKey, strValue);
+    uint256 hashA;
+    a.Finalize(hashA.begin());
+
+    std::string strExpect;
+    strExpect += std::string("\x02\x00\x00\x00\x00\x00\x00\x00", 8) + strKey;
+    strExpect += std::string("\x2c\x01\x00\x00\x00\x00\x00\x00", 8) + strValue;   // 300 = 0x012c
+    CSHA256 b;
+    b.Write((const unsigned char*)strExpect.data(), strExpect.size());
+    uint256 hashB;
+    b.Finalize(hashB.begin());
+    BOOST_CHECK(hashA == hashB);
+
+    // A DB of one record hashes as that record.
+    fs::path ph = fs::temp_directory_path() / fs::unique_path();
+    CDBWrapper dbw(ph, (1 << 20), true, false, false);
+    BOOST_REQUIRE(dbw.Write(strKey, strValue));
+    CDataStream ssKey(SER_DISK, CLIENT_VERSION), ssValue(SER_DISK, CLIENT_VERSION);
+    ssKey << strKey;
+    ssValue << strValue;
+    CSHA256 c;
+    HashRecordBytes(c, std::string(ssKey.begin(), ssKey.end()), std::string(ssValue.begin(), ssValue.end()));
+    uint256 hashC;
+    c.Finalize(hashC.begin());
+    size_t nCount = 0;
+    BOOST_CHECK(dbw.HashAllRecords(nCount) == hashC);
+    BOOST_CHECK_EQUAL(nCount, 1U);
+}
+
+// On this host the helper feeds the bytes the record hashes fed before it: each length's own 8 in-memory bytes, then
+// the key or value. So no getsidedbhashes digest moves here.
+BOOST_AUTO_TEST_CASE(record_hash_lengths_as_before_on_this_host)
+{
+    for (const size_t nKey : {0, 1, 33, 300}) {
+        for (const size_t nValue : {0, 2, 255, 256, 70000}) {
+            const std::string strKey(nKey, 'k'), strValue(nValue, 'v');
+            CSHA256 a;
+            HashRecordBytes(a, strKey, strValue);
+            uint256 hashA;
+            a.Finalize(hashA.begin());
+            const uint64_t nKeyLen = strKey.size(), nValueLen = strValue.size();
+            CSHA256 b;
+            b.Write((const unsigned char*)&nKeyLen, sizeof(nKeyLen));
+            b.Write((const unsigned char*)strKey.data(), strKey.size());
+            b.Write((const unsigned char*)&nValueLen, sizeof(nValueLen));
+            b.Write((const unsigned char*)strValue.data(), strValue.size());
+            uint256 hashB;
+            b.Finalize(hashB.begin());
+            BOOST_CHECK_MESSAGE(hashA == hashB, strprintf("key %u bytes, value %u bytes", nKey, nValue));
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

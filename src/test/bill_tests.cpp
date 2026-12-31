@@ -3,16 +3,18 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <bill.h>
+#include <chainparams.h>
 
 #include <coins.h>
 #include <consensus/params.h>   // GramParams (SA-N2)
 #include <houserate.h>        // per-house rates in a test view (SA-N2)
-#include <issued.h>           // UnitsCheckScope (SA-N2)
+#include <issued.h>           // ReadViewScope (SA-N2)
 #include <units.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <key.h>
 #include <note.h>             // NOTE_DUST_VALUE / MAX_NOTE_OUTPUTS
+#include <random.h>
 #include <script/interpreter.h>   // SIGHASH_ALL
 #include <script/standard.h>
 #include <streams.h>
@@ -34,9 +36,9 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
                         const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                         const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                         const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, bool fMempool);
+                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, OpPath path);
 
-BOOST_FIXTURE_TEST_SUITE(bill_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(bill_tests, CsMainTestingSetup)
 
 // Stage 0 C1 shim for the digest tests: the payload goes into a bill tx whose input is hp and whose output pays a script
 // made from ho, and the digest is taken over that tx (C1 digests take the whole transaction).
@@ -1630,7 +1632,7 @@ std::string UR16Run(const CMutableTransaction& mtx, const CBill& bill, const CHo
     CHouse houseOut;
     bool fHouseChanged = false;
     if (CheckBillOperation(CTransaction(mtx), state, UR16_HEIGHT, 100000, getBill, haveHash, getHouse, noCoin, noBlock,
-                           billOut, houseOut, fHouseChanged, false))
+                           billOut, houseOut, fHouseChanged, OpPath::BLOCK))
         return std::string();
     return state.GetRejectReason().empty() ? std::string("(refused, no reason)") : state.GetRejectReason();
 }
@@ -1870,9 +1872,9 @@ BOOST_AUTO_TEST_CASE(sa_n2_rigged_reference_house_gains_nothing)
     const uint64_t nOverridePrev = g_nHouseRateTestOverride;
     g_nHouseRateTestOverride = 0;              // the reference's real (rigged) rate
     {
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         uint64_t nMaxBid = 0, nMaxAsk = 0;
-        BOOST_REQUIRE(HouseRateMaxForChecks(5, UR16_HEIGHT, 30, nMaxBid, nMaxAsk));
+        BOOST_REQUIRE(HouseRateMaxForChecks(ReadView::SoFar, 5, UR16_HEIGHT, 30, nMaxBid, nMaxAsk));
         BOOST_REQUIRE_EQUAL(nMaxAsk, 1u);      // the 30-day high ask is the rigged 1 sat per gram
         std::string r = SAN2Retire(50000, 1, 10);
         BOOST_CHECK_MESSAGE(r == "bad-bill-retire-payment",
@@ -1962,9 +1964,9 @@ BOOST_AUTO_TEST_CASE(s1x_1_puppet_owner_house_cannot_set_the_drawee_price)
     const uint64_t nOverridePrev = g_nHouseRateTestOverride;
     g_nHouseRateTestOverride = 0;   // the houses' real rates
     {
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         uint64_t nBid = 0, nAsk = 0;
-        BOOST_REQUIRE(HouseRateMaxForChecks(S1X1_PUPPET, UR16_HEIGHT, 30, nBid, nAsk));
+        BOOST_REQUIRE(HouseRateMaxForChecks(ReadView::SoFar, S1X1_PUPPET, UR16_HEIGHT, 30, nBid, nAsk));
         BOOST_REQUIRE_EQUAL(nAsk, 1000000u);   // the puppet's first post is in effect, unbounded
         // Bond below the face's value at the reference: the face at the reference ask is what the drawee pays.
         std::string r = S1X1HRetire(5000, 1000, 10000);
@@ -1993,7 +1995,7 @@ BOOST_AUTO_TEST_CASE(s1x_1_rigged_reference_still_pays_the_bond_on_hretire)
     const uint64_t nOverridePrev = g_nHouseRateTestOverride;
     g_nHouseRateTestOverride = 0;
     {
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         std::string r = S1X1HRetire(50000, 1, 10);
         BOOST_CHECK_MESSAGE(!r.empty(), "S1X-1: with the reference rigged at 1 sat per gram, an HRETIRE paying 10 sats on "
                                         "a bill bonded 50,000 was " + SAN2Said(r));
@@ -2130,7 +2132,7 @@ BOOST_AUTO_TEST_CASE(s1x_29_title_release)
         bool fHouseChanged = false;
         CValidationState state;
         const bool fOk = CheckBillOperation(CTransaction(fnTx(scriptPlain)), state, 1000, 1000, fnGetBill, fnHaveBillHash,
-                                            fnGetHouse, fnGetCoin, fnGetBlockHash, billOut, houseOut, fHouseChanged, false);
+                                            fnGetHouse, fnGetCoin, fnGetBlockHash, billOut, houseOut, fHouseChanged, OpPath::BLOCK);
         BOOST_CHECK(!fHouseChanged);
         return fOk ? std::string() : state.GetRejectReason();
     };
@@ -2142,6 +2144,120 @@ BOOST_AUTO_TEST_CASE(s1x_29_title_release)
     BOOST_CHECK_EQUAL(fnRun(bill), "");
     bill.nEscrowHouseID = 3;   // op 11 at a failed house: its title stays put
     BOOST_CHECK_EQUAL(fnRun(bill), "bad-bill-titlerelease-escrowed");
+}
+
+// Step L2 (BL1-8 with R6-G part 1, lifecycle.md 3.6): one TITLE_RELEASE rule with the family rules on. The title house
+// is the escrow house after ops 10/11, else the house hclaimHouseID names; the payload must name it (DoS 100), the release
+// waits while it is closed, Deferred or Insolvent at block start (DoS 10) and is valid once it recovers. With the switch
+// off, today's rule: an escrowed bill's title is never released. Not retroactive: a bill ops 7/9 retired before the
+// switch has no title house, so its release stays valid.
+BOOST_AUTO_TEST_CASE(l2_title_release_one_rule_under_the_family_switch)
+{
+    const int nHeight = 1000;
+    CHouse houseOpen;
+    houseOpen.nHouseID = 3;
+    houseOpen.houseID = uint256S("3a");
+    houseOpen.nLastAttestHeight = nHeight - 10;
+    CHouse houseRecovered = houseOpen;
+    houseRecovered.nDeferEndedHeight = nHeight - 50;
+    CHouse houseDeferred = houseOpen;
+    houseDeferred.nDeferInvokedHeight = nHeight - 100;
+    houseDeferred.nLastAttestHeight = nHeight - 100;
+    CHouse houseInsolvent = houseOpen;
+    houseInsolvent.nNoCureHeight = nHeight - 5;
+    CHouse houseClosed = houseOpen;
+    houseClosed.status = HOUSE_STATUS_INSOLVENT;
+    HousePartner p;
+    p.status = HOUSE_PARTNER_SETTLED;
+    houseClosed.vPartner.Add(p);
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(houseRecovered, nHeight), HOUSE_STATUS_OPEN);
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(houseDeferred, nHeight), HOUSE_STATUS_DEFERRED);
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(houseInsolvent, nHeight), HOUSE_STATUS_INSOLVENT);
+    BOOST_REQUIRE(HouseClosed(houseClosed));
+
+    CKey key;
+    key.MakeNewKey(true);
+    const CScript scriptPlain = GetScriptForDestination(key.GetPubKey().GetID());
+    // "" on accept, else "reason/score".
+    auto fnRun = [&](const CBill& b, uint32_t nNamed, const CHouse& house) {
+        BillTitleRelease rel;
+        rel.nBillID = b.nBillID;
+        rel.nHClaimHouseID = nNamed;
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_BILL_VERSION;
+        mtx.nBillOp = BILL_OP_TITLE_RELEASE;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << rel;
+        mtx.vchBillPayload = std::vector<unsigned char>(ss.begin(), ss.end());
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("0c"), 0)));
+        mtx.vout.push_back(CTxOut(BILL_TITLE_VALUE - 1000, scriptPlain));
+        auto fnGetBill = [&](uint32_t nID, CBill& out) { if (nID != b.nBillID) return false; out = b; return true; };
+        auto fnHaveBillHash = [](const uint256&) { return false; };
+        auto fnGetHouse = [&](uint32_t nID, CHouse& out) { if (nID != house.nHouseID) return false; out = house; return true; };
+        auto fnGetCoin = [](const COutPoint&, Coin&) { return false; };
+        auto fnGetBlockHash = [](uint32_t, uint256&) { return false; };
+        CBill billOut;
+        CHouse houseOut;
+        bool fHouseChanged = false;
+        CValidationState state;
+        const bool fOk = CheckBillOperation(CTransaction(mtx), state, nHeight, 1000, fnGetBill, fnHaveBillHash, fnGetHouse,
+                                            fnGetCoin, fnGetBlockHash, billOut, houseOut, fHouseChanged, OpPath::BLOCK);
+        BOOST_CHECK(!fHouseChanged);
+        int nDoS = 0;
+        state.IsInvalid(nDoS);
+        return fOk ? std::string() : state.GetRejectReason() + "/" + std::to_string(nDoS);
+    };
+    struct Family {
+        const int nBefore;
+        explicit Family(int h) : nBefore(Params().GetConsensus().nFamilyRuleHeight) { UpdateFamilyRuleHeight(h); }
+        ~Family() { UpdateFamilyRuleHeight(nBefore); }
+    };
+
+    // Op 10/11: the escrow house holds the title.
+    CBill escrowed;
+    escrowed.nBillID = 7;
+    escrowed.billID = uint256S("0f");
+    escrowed.status = BILL_STATUS_RETIRED;
+    escrowed.nEscrowHouseID = 3;
+    {
+        Family off(Consensus::FAMILY_RULE_HEIGHT_NEVER);
+        for (const CHouse* ph : {&houseDeferred, &houseRecovered})
+            for (uint32_t nNamed : {0U, 3U})
+                BOOST_CHECK_EQUAL(fnRun(escrowed, nNamed, *ph), "bad-bill-titlerelease-escrowed/100");
+    }
+    {
+        Family on(0);
+        BOOST_CHECK_EQUAL(fnRun(escrowed, 3, houseDeferred), "bad-bill-titlerelease-house-failed/10");
+        BOOST_CHECK_EQUAL(fnRun(escrowed, 3, houseInsolvent), "bad-bill-titlerelease-house-failed/10");
+        BOOST_CHECK_EQUAL(fnRun(escrowed, 3, houseClosed), "bad-bill-titlerelease-house-failed/10");
+        BOOST_CHECK_EQUAL(fnRun(escrowed, 3, houseRecovered), "");   // the house recovered: released
+        BOOST_CHECK_EQUAL(fnRun(escrowed, 0, houseRecovered), "bad-bill-titlerelease-house/100");
+        BOOST_CHECK_EQUAL(fnRun(escrowed, 4, houseRecovered), "bad-bill-titlerelease-house/100");
+        // The switch at the release's height: on from the next block, this block's release takes today's rule.
+        UpdateFamilyRuleHeight(nHeight + 1);
+        BOOST_CHECK_EQUAL(fnRun(escrowed, 3, houseRecovered), "bad-bill-titlerelease-escrowed/100");
+    }
+
+    // Op 7/9 with the switch on: the bill names the title house, so a failed house holds it.
+    CBill retired = escrowed;
+    retired.nEscrowHouseID = 0;
+    retired.hclaimHouseID = houseOpen.houseID;
+    for (const bool fFamily : {false, true}) {
+        // The op-8 rule already reads hclaimHouseID, so a record naming a house is held either way; only the switch
+        // makes ops 7 and 9 write one.
+        Family sw(fFamily ? 0 : Consensus::FAMILY_RULE_HEIGHT_NEVER);
+        BOOST_CHECK_EQUAL(fnRun(retired, 3, houseDeferred), "bad-bill-titlerelease-house-failed/10");
+        BOOST_CHECK_EQUAL(fnRun(retired, 3, houseOpen), "");
+        BOOST_CHECK_EQUAL(fnRun(retired, 0, houseOpen), "bad-bill-titlerelease-house/100");
+    }
+    // Not retroactive: retired before the switch, no title house; valid at a failed house on both sides.
+    CBill legacy = escrowed;
+    legacy.nEscrowHouseID = 0;
+    for (const bool fFamily : {false, true}) {
+        Family sw(fFamily ? 0 : Consensus::FAMILY_RULE_HEIGHT_NEVER);
+        BOOST_CHECK_EQUAL(fnRun(legacy, 0, houseDeferred), "");
+        BOOST_CHECK_EQUAL(fnRun(legacy, 3, houseDeferred), "bad-bill-titlerelease-house/100");
+    }
 }
 
 // ===========================================================================
@@ -2192,7 +2308,7 @@ std::string Run4BillOp(const CMutableTransaction& mtx, const CBill& bill, int nH
     bool fHouseChanged = false;
     billOut = CBill();
     if (CheckBillOperation(CTransaction(mtx), state, nHeight, 10 * COIN, getBill, haveHash, getHouse, noCoin, noBlock,
-                           billOut, houseOut, fHouseChanged, false))
+                           billOut, houseOut, fHouseChanged, OpPath::BLOCK))
         return std::string();
     return state.GetRejectReason().empty() ? std::string("(refused, no reason)") : state.GetRejectReason();
 }
@@ -2692,7 +2808,7 @@ std::string Bl21Run(const CMutableTransaction& mtx, const CBill& bill, int nHeig
     bool fHouseChanged = false;
     billOut = CBill();
     if (CheckBillOperation(CTransaction(mtx), state, nHeight, 10 * COIN, getBill, haveHash, getHouse, noCoin, noBlock,
-                           billOut, houseOut, fHouseChanged, fMempool))
+                           billOut, houseOut, fHouseChanged, fMempool ? OpPath::ATMP : OpPath::BLOCK))
         return std::string();
     return state.GetRejectReason().empty() ? std::string("(refused, no reason)") : state.GetRejectReason();
 }
@@ -2771,6 +2887,72 @@ BOOST_AUTO_TEST_CASE(bl2_1_a_recourse_built_for_an_active_bill_is_refused_after_
     r = Bl21Run(mtxFresh, billClaimed, hPast + 1, false, billOut);
     BOOST_CHECK_MESSAGE(r.empty(), "BL2-1 control: D's RECOURSE built for the DEFAULTED bill (6,000 sats) was refused: " +
                                        r);
+}
+
+// The block's new bills: each lookup (id, hash) finds what a scan of the bills in order finds, as bills are added and
+// replaced (a later op on a bill the block issued), for keys present and absent.
+BOOST_AUTO_TEST_CASE(block_new_bills_lookups_match_a_scan)
+{
+    FastRandomContext rng(uint256S("b111"));
+    BlockNewBills billNew;
+    std::vector<CBill> vScan;
+    auto fnScanID = [&](uint32_t nID) -> CBill* {
+        for (CBill& b : vScan)
+            if (b.nBillID == nID)
+                return &b;
+        return nullptr;
+    };
+    auto fnScanHash = [&](const uint256& hash) {
+        for (const CBill& b : vScan)
+            if (b.billID == hash)
+                return true;
+        return false;
+    };
+    auto fnCheck = [&](uint32_t nID, const uint256& hash) {
+        const CBill* pScan = fnScanID(nID);
+        const CBill* pFound = billNew.Find(nID);
+        BOOST_REQUIRE_EQUAL(pScan != nullptr, pFound != nullptr);
+        if (pFound) {
+            BOOST_CHECK_EQUAL(pFound->nBillID, pScan->nBillID);
+            BOOST_CHECK(pFound->billID == pScan->billID);
+            BOOST_CHECK_EQUAL(pFound->amount, pScan->amount);
+        }
+        BOOST_CHECK_EQUAL(billNew.HaveHash(hash), fnScanHash(hash));
+    };
+    const uint32_t nFirst = 500;
+    for (uint32_t i = 0; i < 300; i++) {
+        CBill b;
+        b.nBillID = nFirst + i;   // dense, as a block assigns them
+        b.billID = rng.rand256();
+        b.amount = (CAmount)rng.randrange(1000000);
+        billNew.Add(b);
+        vScan.push_back(b);
+        BOOST_CHECK_EQUAL(billNew.size(), vScan.size());
+        fnCheck(b.nBillID, b.billID);
+        // a later op on an earlier bill: its amount changes (and, as a scan would see it, a hash change too)
+        CBill& e = vScan[rng.randrange(vScan.size())];
+        const uint256 hashOld = e.billID;
+        CBill r = e;
+        r.amount += 1;
+        if (rng.randrange(8) == 0)
+            r.billID = rng.rand256();
+        BOOST_CHECK(billNew.Replace(r));
+        e = r;
+        fnCheck(r.nBillID, r.billID);
+        fnCheck(r.nBillID, hashOld);
+        // absent: the next id, an id below the first, a fresh hash; a replace of a bill the block didn't issue
+        fnCheck(nFirst + i + 1, rng.rand256());
+        fnCheck(nFirst - 1 - (uint32_t)rng.randrange(nFirst), uint256());
+        CBill absent;
+        absent.nBillID = nFirst + i + 1;
+        BOOST_CHECK(!billNew.Replace(absent));
+    }
+    BOOST_REQUIRE_EQUAL(billNew.Records().size(), vScan.size());
+    for (size_t i = 0; i < vScan.size(); i++) {
+        BOOST_CHECK_EQUAL(billNew.Records()[i].nBillID, vScan[i].nBillID);
+        BOOST_CHECK(billNew.Records()[i].billID == vScan[i].billID);
+        BOOST_CHECK_EQUAL(billNew.Records()[i].amount, vScan[i].amount);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

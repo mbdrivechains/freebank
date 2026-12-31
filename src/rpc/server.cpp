@@ -6,6 +6,7 @@
 #include <rpc/server.h>
 
 #include <base58.h>
+#include <damage.h>
 #include <fs.h>
 #include <init.h>
 #include <random.h>
@@ -13,6 +14,8 @@
 #include <ui_interface.h>
 #include <util.h>
 #include <utilstrencodings.h>
+#include <validation.h>   // DamageAdvice
+#include <warnings.h>
 
 #include <boost/bind.hpp>
 #include <boost/signals2/signal.hpp>
@@ -498,19 +501,44 @@ UniValue CRPCTable::execute(const JSONRPCRequest &request) const
 
     g_rpcSignals.PreCommand(*pcmd);
 
+    // The RPC's owner of damaged reads (damage.h). A handler that threw keeps its error. One that returned after reading
+    // a damaged record returns an error instead, unless its wallet commit went through (CommitTransaction refuses on a
+    // damaged read before it): then its result, with the node's warning set, so a send that happened is never retried.
+    DamageScope scope(DamagePath::Rpc);
+    UniValue result;
     try
     {
         // Execute, convert arguments to array if necessary
         if (request.params.isObject()) {
-            return pcmd->actor(transformNamedArguments(request, pcmd->argNames));
+            result = pcmd->actor(transformNamedArguments(request, pcmd->argNames));
         } else {
-            return pcmd->actor(request);
+            result = pcmd->actor(request);
         }
     }
     catch (const std::exception& e)
     {
+        if (scope.Damaged())
+            LogPrintf("RPC %s read a damaged record (%s) and failed: %s\n", request.strMethod, scope.What(), e.what());
         throw JSONRPCError(RPC_MISC_ERROR, e.what());
     }
+    catch (...)
+    {
+        if (scope.Damaged())
+            LogPrintf("RPC %s read a damaged record (%s) and failed\n", request.strMethod, scope.What());
+        throw;
+    }
+    if (scope.Damaged()) {
+        const std::string strAdvice = DamageAdvice();
+        if (scope.Committed()) {
+            LogPrintf("RPC %s committed a wallet transaction, then read a damaged record: %s\n", request.strMethod,
+                      strAdvice);
+            SetMiscWarning(strAdvice);
+            return result;
+        }
+        LogPrintf("RPC %s: %s\n", request.strMethod, strAdvice);
+        throw JSONRPCError(RPC_DATABASE_ERROR, strAdvice);
+    }
+    return result;
 }
 
 std::vector<std::string> CRPCTable::listCommands() const

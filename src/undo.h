@@ -78,6 +78,9 @@ public:
             ::Serialize(s, txout->nIssuedUnits);
             ::Serialize(s, txout->nIssuedFrozen);
         }
+        // v8: the coin form (coins.h nCoinForm), always and last, as Coin::Serialize. Left out, a disconnect would
+        // restore every coin at form 0 whatever its form, and a reorged node would part from a freshly synced one.
+        ::Serialize(s, txout->nCoinForm);
     }
 
     explicit TxInUndoSerializer(const Coin* coin) : txout(coin) {}
@@ -133,6 +136,7 @@ public:
             ::Unserialize(s, txout->nIssuedUnits);
             ::Unserialize(s, txout->nIssuedFrozen);
         }
+        ::Unserialize(s, txout->nCoinForm);
     }
 
     explicit TxInUndoDeserializer(Coin* coin) : txout(coin) {}

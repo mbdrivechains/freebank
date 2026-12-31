@@ -426,13 +426,17 @@ static bool InterpretBool(const std::string& strValue)
 }
 
 /** Turn -noX into -X=0 */
-static void InterpretNegativeSetting(std::string& strKey, std::string& strValue)
+/** -nofoo becomes -foo=0 (and -nofoo=0 -foo=1). True if the key was negated, so IsArgNegated can tell -nofoo from
+ *  -foo=0. */
+static bool InterpretNegativeSetting(std::string& strKey, std::string& strValue)
 {
     if (strKey.length()>3 && strKey[0]=='-' && strKey[1]=='n' && strKey[2]=='o')
     {
         strKey = "-" + strKey.substr(3);
         strValue = InterpretBool(strValue) ? "0" : "1";
+        return true;
     }
+    return false;
 }
 
 void ArgsManager::ParseParameters(int argc, const char* const argv[])
@@ -440,6 +444,7 @@ void ArgsManager::ParseParameters(int argc, const char* const argv[])
     LOCK(cs_args);
     mapArgs.clear();
     mapMultiArgs.clear();
+    setNegated.clear();
 
     for (int i = 1; i < argc; i++)
     {
@@ -464,7 +469,10 @@ void ArgsManager::ParseParameters(int argc, const char* const argv[])
         // If both --foo and -foo are set, the last takes effect.
         if (str.length() > 1 && str[1] == '-')
             str = str.substr(1);
-        InterpretNegativeSetting(str, strValue);
+        if (InterpretNegativeSetting(str, strValue))   // the last setting of a key takes effect
+            setNegated.insert(str);
+        else
+            setNegated.erase(str);
 
         mapArgs[str] = strValue;
         mapMultiArgs[str].push_back(strValue);
@@ -477,6 +485,12 @@ std::vector<std::string> ArgsManager::GetArgs(const std::string& strArg) const
     auto it = mapMultiArgs.find(strArg);
     if (it != mapMultiArgs.end()) return it->second;
     return {};
+}
+
+bool ArgsManager::IsArgNegated(const std::string& strArg) const
+{
+    LOCK(cs_args);
+    return setNegated.count(strArg) > 0;
 }
 
 bool ArgsManager::IsArgSet(const std::string& strArg) const
@@ -689,9 +703,12 @@ void ArgsManager::ReadConfigFile(const std::string& confPath)
             // Don't overwrite existing settings so command line settings override bitcoin.conf
             std::string strKey = std::string("-") + it->string_key;
             std::string strValue = it->value[0];
-            InterpretNegativeSetting(strKey, strValue);
-            if (mapArgs.count(strKey) == 0)
+            const bool fNegated = InterpretNegativeSetting(strKey, strValue);
+            if (mapArgs.count(strKey) == 0) {
                 mapArgs[strKey] = strValue;
+                if (fNegated)
+                    setNegated.insert(strKey);
+            }
             mapMultiArgs[strKey].push_back(strValue);
         }
     }

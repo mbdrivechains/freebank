@@ -20,6 +20,7 @@
 
 #include "arith_uint256.h"
 #include "base58.h"
+#include "blockencodings.h"
 #include "bmmcache.h"
 #include "chainparams.h"
 #include "clientversion.h"
@@ -39,6 +40,8 @@
 #include "netbase.h"
 #include "protocol.h"
 #include "random.h"
+#include "refusal_ban.h"
+#include "rpc/server.h"
 #include "script/sign.h"
 #include "script/standard.h"
 #include "sidechain.h"
@@ -50,11 +53,14 @@
 #include "utilstrencodings.h"
 #include "utiltime.h"
 #include "validation.h"
+#include "warnings.h"
 
 #include "test/test_bitcoin.h"
 #include "test/sidechain_test_util.h"
 
 #include <boost/test/unit_test.hpp>
+
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -104,6 +110,7 @@ struct TestL1Oracle : public L1Oracle {
     // (by L1 list position), as the enforcer answers; off by default (most tests name no L1 block)
     bool fWindowed = false;
     int nWindowCalls = 0;
+    std::map<std::pair<uint256, uint256>, int> mapWindowCalls;   // calls per window asked
     std::map<std::pair<uint256, uint256>, L1Answer> mapBmm;
     // v0.2.19 (7c): L1 block header times; a block not in it: UNKNOWN
     std::map<uint256, uint32_t> mapTime;
@@ -131,6 +138,7 @@ struct TestL1Oracle : public L1Oracle {
     L1Answer EventsInWindow(const uint256& hashStart, const uint256& hashEnd, L1PegEvents& events) override
     {
         nWindowCalls++;
+        mapWindowCalls[std::make_pair(hashStart, hashEnd)]++;
         const auto it = mapWindowEvents.find(std::make_pair(hashStart, hashEnd));
         if (it == mapWindowEvents.end()) {
             if (!fAnyWindow)
@@ -343,6 +351,10 @@ struct PegChain {
             << "', expected '" << strReason << "'");
         BOOST_CHECK_MESSAGE(TipForTest() == pindexTip, LayoutName(layout) << " " << strLabel << ": tip moved");
         BOOST_CHECK_MESSAGE(BlockFailedForTest(pblock->GetHash()), LayoutName(layout) << " " << strLabel << ": not marked failed");
+        // FR-1 BAN S2b: the relaying peer's score is the block rule's for the reason (ScoreRefusal at the block exits)
+        BOOST_CHECK_MESSAGE(checked.DoS(pblock->GetHash()) == BlockRuleScoreForTest(strGot), LayoutName(layout) << " "
+            << strLabel << ": '" << strGot << "' scored " << checked.DoS(pblock->GetHash()) << ", the block rule says "
+            << BlockRuleScoreForTest(strGot));
     }
 
     COutPoint Coin(CAmount nValue) { return FundCoinForTest(0x5000 + nNextCoin++, nValue); }
@@ -596,6 +608,49 @@ TwoBundles BuildTwoBundles(PegChain& chain)
     return r;
 }
 
+/** The shortfall total so far (it must read). */
+void ShortfallTotal(CAmount& nTotal, int64_t& nEvents)
+{
+    const Readout<std::pair<CAmount, int64_t>> r = psidechaintree->GetShortfallTotal();
+    BOOST_REQUIRE(r.IsKnown());
+    nTotal = r.Value().first;
+    nEvents = r.Value().second;
+}
+
+/** FR-1 DAMAGED step 3: a sidechain DB record's raw key (relative to the view). */
+template <typename K>
+std::string SidechainRawKey(const K& key)
+{
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << key;
+    return std::string(ss.begin(), ss.end());
+}
+
+/** Writes a sidechain DB record's raw value, or erases it (null). */
+void SetSidechainRecord(const std::string& strKey, const std::string* pstrValue)
+{
+    CDBBatch batch(*psidechaintree);
+    if (pstrValue)
+        batch.WriteSerialized(strKey, *pstrValue);
+    else
+        batch.EraseSerialized(strKey);
+    BOOST_REQUIRE(SideDBTestAccess::WriteBatch(*psidechaintree, batch));
+}
+
+/** The node aborted on a damaged record: the block not connected and never marked failed, the shared side marker on the
+ *  parent, the node's warning set. Clears the abort for what follows. */
+void CheckDamageAbortOn(const std::shared_ptr<const CBlock>& pblock, const uint256& hashParent, const std::string& strCase)
+{
+    BOOST_CHECK_MESSAGE(TipForTest()->GetBlockHash() == hashParent, strCase + ": the block connected");
+    BOOST_CHECK_MESSAGE(!BlockFailedForTest(pblock->GetHash()), strCase + ": the block was marked failed");
+    uint256 hashMarker;
+    BOOST_CHECK_MESSAGE(GetSharedSideDBMarker(*psidedbroot, hashMarker) && hashMarker == hashParent,
+                        strCase + ": the side DBs' marker moved off the parent");
+    BOOST_CHECK_MESSAGE(GetWarnings("statusbar").find("Damaged database record") != std::string::npos,
+                        strCase + ": no damage abort");
+    ClearTestShutdownRequest();
+    SetMiscWarning("");
+}
 } // namespace
 
 // Runs one scenario in each layout, as its own test case (own fixture chain).
@@ -721,6 +776,7 @@ PEGBIND_BOTH_LAYOUTS(honest_bundle_block)
     BOOST_CHECK_MESSAGE(!chain.Process(pblockFail).empty(), "fail commit connected without an L1 answer");
     BOOST_CHECK(TipForTest() == pindexTip);
     BOOST_CHECK(!BlockFailedForTest(pblockFail->GetHash()));
+    BOOST_CHECK_EQUAL(chain.checked.DoS(pblockFail->GetHash()), -1);   // FR-1 BAN S2b: state.Error, no score (R4)
     BOOST_CHECK(chain.oracle.nWindowCalls > 0);
     chain.L1BundleEvent(hashB, 'F');
     chain.Connect(pblockFail, "fail commit");
@@ -2716,6 +2772,87 @@ BOOST_AUTO_TEST_CASE(v101_aggregated_deposits)
     BOOST_CHECK(Recorded(d5) && Recorded(d4) && Recorded(d6));
 }
 
+// One block's deposit records are checked against the L1 with one read per L1 block: five records of L1 block b and
+// three of L1 block c ask the window (b, b) once and (c, c) once. The memo keeps every answer, UNKNOWN included,
+// and answers as the oracle does.
+BOOST_AUTO_TEST_CASE(l1_events_asked_once_per_l1_block)
+{
+    const Layout layout = Layout::CUSF;
+    PegChain chain(layout, GetCoinbaseScript());
+    const auto H = [](uint64_t n) { return ArithToUint256(arith_uint256(n)); };
+    const uint256 hashL1b = H(0xb2), hashL1c = H(0xb3), hashE1 = H(0xe1);
+    MainCacheScope cache({H(0xb0), hashL1b, hashL1c, hashE1});
+
+    std::vector<SidechainDeposit> vDeposit;
+    for (int i = 0; i < 8; i++) {
+        const TestKey key;
+        const bool fB = i < 5;
+        uint32_t nBurn = 0;
+        const CMutableTransaction dtx = MakeDepositTx(layout, {COutPoint(H(0xd00 + i), 0)}, (i + 1) * COIN, key.strAddress, nBurn);
+        const SidechainDeposit d = MakeDepositRecord(dtx, nBurn, key.strAddress, (i + 1) * COIN, fB ? hashL1b : hashL1c, i + 1);
+        L1ListsDeposit(chain.oracle, d, (i + 1) * COIN, fB ? 0 : 1);
+        vDeposit.push_back(d);
+    }
+    // The builder: one call per L1 block for the eight, and all eight in its coinbase
+    {
+        FakeL1Client l1;
+        l1.vDepositsToReport = vDeposit;
+        chain.oracle.mapWindowCalls.clear();
+        CBlock block;
+        std::string strError;
+        BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript()), "no block template: " << strError);
+        size_t nRecords = 0;
+        for (const CTxOut& out : block.vtx[0]->vout) {
+            std::vector<unsigned char> vch;
+            if (!out.scriptPubKey.IsSidechainObj(vch))
+                continue;
+            std::unique_ptr<SidechainObj> obj(ParseSidechainObj(vch));
+            if (obj && obj->sidechainop == DB_SIDECHAIN_DEPOSIT_OP)
+                nRecords++;
+        }
+        BOOST_CHECK_EQUAL(nRecords, 8U);
+        BOOST_CHECK_EQUAL(chain.oracle.mapWindowCalls[std::make_pair(hashL1b, hashL1b)], 1);
+        BOOST_CHECK_EQUAL(chain.oracle.mapWindowCalls[std::make_pair(hashL1c, hashL1c)], 1);
+    }
+
+    // ConnectBlock: the same
+    const auto pblock = OnL1(chain.Block({}, [&](CMutableTransaction& cb) {
+        for (const SidechainDeposit& d : vDeposit)
+            AddDepositToCoinbase(cb, d);
+    }), hashE1);
+    chain.oracle.mapWindowCalls.clear();
+    chain.Connect(pblock, "eight deposits of two L1 blocks");
+    BOOST_CHECK_EQUAL(psidechaintree->GetDeposits(THIS_SIDECHAIN).size(), 8U);
+    BOOST_CHECK_EQUAL(chain.oracle.mapWindowCalls[std::make_pair(hashL1b, hashL1b)], 1);
+    BOOST_CHECK_EQUAL(chain.oracle.mapWindowCalls[std::make_pair(hashL1c, hashL1c)], 1);
+
+    // The memo on its own: one call per L1 block, the oracle's answer and events, UNKNOWN kept
+    L1BlockEventsMemo memo;
+    chain.oracle.mapWindowCalls.clear();
+    for (int i = 0; i < 3; i++) {
+        const L1BlockEventsMemo::Answer& a = memo.Get(hashL1b);
+        BOOST_CHECK(a.answer == L1Answer::YES);
+        BOOST_CHECK_EQUAL(a.events.vDeposit.size(), 5U);
+        BOOST_CHECK_EQUAL(a.mapDepositByOutpoint.size(), 5U);
+    }
+    for (const SidechainDeposit& d : vDeposit) {
+        const L1BlockEventsMemo::Answer& a = memo.Get(d.hashMainchainBlock);
+        const auto it = a.mapDepositByOutpoint.find(COutPoint(d.dtx.GetHash(), d.nBurnIndex));
+        BOOST_REQUIRE(it != a.mapDepositByOutpoint.end());
+        BOOST_CHECK(a.events.vDeposit[it->second].outpoint == COutPoint(d.dtx.GetHash(), d.nBurnIndex));
+    }
+    BOOST_CHECK(memo.Get(hashL1c).answer == L1Answer::YES);
+    BOOST_CHECK_EQUAL(memo.Get(hashL1c).events.vDeposit.size(), 3U);
+    const uint256 hashUnlisted = H(0xbf);
+    BOOST_CHECK(memo.Get(hashUnlisted).answer == L1Answer::UNKNOWN);
+    BOOST_CHECK(memo.Get(hashUnlisted).answer == L1Answer::UNKNOWN);
+    BOOST_CHECK_EQUAL(memo.Size(), 3U);
+    BOOST_CHECK_EQUAL(chain.oracle.mapWindowCalls[std::make_pair(hashL1b, hashL1b)], 1);
+    BOOST_CHECK_EQUAL(chain.oracle.mapWindowCalls[std::make_pair(hashL1c, hashL1c)], 1);
+    BOOST_CHECK_EQUAL(chain.oracle.mapWindowCalls[std::make_pair(hashUnlisted, hashUnlisted)], 1);
+}
+
 // v1.0.1: the outpoint index is rebuilt from the deposit rows at every
 // startup: a DB written before it (rows, no index), and one an older build ran
 // on since (a row written without its entry, a row erased leaving its entry)
@@ -2746,6 +2883,113 @@ BOOST_AUTO_TEST_CASE(v101_outpoint_index_rebuilt_from_the_rows)
     BOOST_REQUIRE(db.BuildDepositOutpointIndex());
     BOOST_CHECK(db.HaveDepositOutpoint(Out(d2)));
     BOOST_CHECK(!db.HaveDepositOutpoint(Out(d1)));
+}
+
+// The rebuild in batches: cut short after any batch and run again at the next start, it leaves the index the rows give
+// (every row's entry, the later ID's for two rows of one outpoint, no other), as one run does: missing and stale
+// entries (a gone row's, another row's ID, a value no ID) put right; a run on a right index writes nothing.
+BOOST_AUTO_TEST_CASE(outpoint_index_rebuilt_in_batches)
+{
+    static const char OUTPOINT_ENTRY = 'o';   // txdb.cpp's DB_SIDECHAIN_DEPOSIT_OUTPOINT
+    const TestKey alice;
+    const auto Out = [](const SidechainDeposit& d) { return COutPoint(d.dtx.GetHash(), d.nBurnIndex); };
+    std::vector<SidechainDeposit> vRow;
+    for (uint32_t i = 0; i < 60; i++) {
+        uint32_t nBurn = 0;
+        const CMutableTransaction dtx = MakeDepositTx(Layout::CUSF, {COutPoint(ArithToUint256(arith_uint256(0xe00 + i)),
+                                                      0)}, (1 + i) * COIN, alice.strAddress, nBurn);
+        vRow.push_back(MakeDepositRecord(dtx, nBurn, alice.strAddress, (1 + i) * COIN,
+                                         ArithToUint256(arith_uint256(0xa1))));
+    }
+    // A second row of row 0's outpoint, another L1 block's
+    vRow.push_back(MakeDepositRecord(vRow[0].dtx, vRow[0].nBurnIndex, alice.strAddress, COIN,
+                                     ArithToUint256(arith_uint256(0xa2))));
+    BOOST_REQUIRE(vRow.back().GetID() != vRow[0].GetID());
+    std::vector<SidechainDeposit> vGone;   // rows gone, their entries left
+    for (uint32_t i = 0; i < 12; i++)
+        vGone.push_back(MakeDepositRecord(vRow[1].dtx, vRow[1].nBurnIndex + 1 + i, alice.strAddress, COIN,
+                                          ArithToUint256(arith_uint256(0xa3))));
+    // The index the rows give: rows in ID order, the later ID's entry for a shared outpoint
+    std::map<COutPoint, uint256> mapWant;
+    {
+        std::map<uint256, COutPoint> mapByID;
+        for (const SidechainDeposit& d : vRow)
+            mapByID[d.GetID()] = Out(d);
+        for (const auto& p : mapByID)
+            mapWant[p.second] = p.first;
+    }
+    const auto fnSeed = [&](CSidechainTreeDB& db) {
+        for (size_t i = 0; i < vRow.size(); i++)
+            BOOST_REQUIRE(SideDBTestAccess::Write(db, std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, vRow[i].GetID()), vRow[i]));
+        // Half the entries present; a gone row's; an entry naming another row; a value no row ID
+        for (size_t i = 0; i < vRow.size(); i += 2)
+            BOOST_REQUIRE(SideDBTestAccess::Write(db, std::make_pair(OUTPOINT_ENTRY, Out(vRow[i])),
+                                                  vRow[i].GetID()));
+        for (const SidechainDeposit& gone : vGone)
+            BOOST_REQUIRE(SideDBTestAccess::Write(db, std::make_pair(OUTPOINT_ENTRY, Out(gone)), gone.GetID()));
+        BOOST_REQUIRE(SideDBTestAccess::Write(db, std::make_pair(OUTPOINT_ENTRY, Out(vRow[3])),
+                                              vRow[4].GetID()));
+        BOOST_REQUIRE(SideDBTestAccess::Write(db, std::make_pair(OUTPOINT_ENTRY, Out(vRow[5])),
+                                              std::string("not an ID")));
+    };
+    const auto fnIndex = [](CSidechainTreeDB& db) {
+        std::map<COutPoint, uint256> map;
+        std::unique_ptr<CDBIterator> it(db.NewIterator());
+        for (it->Seek(std::make_pair(OUTPOINT_ENTRY, COutPoint(uint256(), 0))); it->Valid(); it->Next()) {
+            std::pair<char, COutPoint> key;
+            uint256 id;
+            if (!it->GetKey(key) || key.first != OUTPOINT_ENTRY)
+                break;
+            if (it->GetValueSize() != 32 || !it->GetValue(id))
+                id.SetHex(std::string(64, 'e'));   // a value no ID (left by a run cut short)
+            map[key.second] = id;
+        }
+        return map;
+    };
+    // One run, in one batch
+    CSidechainTreeDB::DepositIndexRebuild one;
+    {
+        CSidechainTreeDB db(1 << 20, true /* fMemory */, true /* fWipe */);
+        fnSeed(db);
+        BOOST_REQUIRE(db.BuildDepositOutpointIndex(SIDEDB_STARTUP_BATCH_BYTES, 0, &one));
+        BOOST_CHECK(fnIndex(db) == mapWant);
+        BOOST_CHECK_EQUAL(one.nRows, vRow.size());
+        BOOST_CHECK_EQUAL(one.nErased, vGone.size() + 2);   // the gone rows', the other row's ID, the value no ID
+        BOOST_CHECK_EQUAL(one.nChunks, 2U);   // the erasures, then the writes
+        CSidechainTreeDB::DepositIndexRebuild again;
+        BOOST_REQUIRE(db.BuildDepositOutpointIndex(SIDEDB_STARTUP_BATCH_BYTES, 0, &again));
+        BOOST_CHECK_EQUAL(again.nErased + again.nWritten + again.nChunks, 0U);
+    }
+    // In batches of about 256 bytes (a few entries each), cut short after each batch in turn
+    size_t nChunks = 0;
+    {
+        CSidechainTreeDB db(1 << 20, true, true);
+        fnSeed(db);
+        CSidechainTreeDB::DepositIndexRebuild all;
+        BOOST_REQUIRE(db.BuildDepositOutpointIndex(256, 0, &all));
+        BOOST_CHECK(fnIndex(db) == mapWant);
+        BOOST_CHECK_EQUAL(all.nWritten, one.nWritten);
+        nChunks = all.nChunks;
+        BOOST_CHECK(nChunks >= 6);
+    }
+    // Cut inside the erasures, between them and the writes, and inside the writes
+    std::set<std::string> setWhere;
+    for (size_t k = 1; k < nChunks; k++) {
+        CSidechainTreeDB db(1 << 20, true, true);
+        fnSeed(db);
+        CSidechainTreeDB::DepositIndexRebuild cut, next;
+        BOOST_REQUIRE(db.BuildDepositOutpointIndex(256, k, &cut));
+        BOOST_CHECK_EQUAL(cut.nChunks, k);
+        setWhere.insert(cut.nWritten > 0 ? "writes" : cut.nErased == one.nErased ? "between" : "erasures");
+        BOOST_CHECK(fnIndex(db) != mapWant);
+        BOOST_REQUIRE(db.BuildDepositOutpointIndex(256, 0, &next));
+        BOOST_CHECK_MESSAGE(fnIndex(db) == mapWant, "cut short after batch " << k);
+        BOOST_TEST_MESSAGE("cut short after batch " << k << " of " << nChunks << " (" << cut.nErased << " erased, "
+                           << cut.nWritten << " written): then " << next.nErased << " erased and " << next.nWritten
+                           << " written in " << next.nChunks << " batches of " << next.nBytes << " bytes, "
+                           << next.nMicros << " us");
+    }
+    BOOST_CHECK(setWhere == std::set<std::string>({"erasures", "between", "writes"}));
 }
 
 // ---------------------------------------------------------------------------
@@ -2804,10 +3048,20 @@ PEGBIND_BOTH_LAYOUTS(pg1_shortfall_counted_once)
             fBuilderCommitted = m6 == ev.m6id && hashL1 == hashA && amount == nAmt;
     }
     BOOST_CHECK_MESSAGE(fBuilderCommitted, LayoutName(layout) << ": the builder did not commit the foreign payout");
+    // FR-1 DAMAGED step 3 (CR2-28): a shortfall total that doesn't decode stops the node with the side marker on the
+    // parent (before: the total restarted at 0, and this count was written as the first)
+    {
+        const uint256 hashParent = TipForTest()->GetBlockHash();
+        const std::string strKey = SidechainRawKey('y'), strJunk("\x01", 1);
+        SetSidechainRecord(strKey, &strJunk);
+        chain.Process(pblockCount);
+        CheckDamageAbortOn(pblockCount, hashParent, std::string(LayoutName(layout)) + ": a shortfall total that doesn't decode");
+        SetSidechainRecord(strKey, nullptr);
+    }
     chain.Connect(pblockCount, "the foreign payout, counted");
     CAmount nTotal = 0;
     int64_t nEvents = 0;
-    psidechaintree->GetShortfallTotal(nTotal, nEvents);
+    ShortfallTotal(nTotal, nEvents);
     BOOST_CHECK_EQUAL(nTotal, nAmt);
     BOOST_CHECK_EQUAL(nEvents, 1);
     BOOST_CHECK(psidechaintree->HaveShortfall(ev.m6id, hashA));
@@ -2815,7 +3069,7 @@ PEGBIND_BOTH_LAYOUTS(pg1_shortfall_counted_once)
     chain.Reject(WithCommit(ev.m6id, nAmt, hashE2), "bad-shortfall-duplicate", "counted twice");
 
     InvalidateForTest(TipForTest());
-    psidechaintree->GetShortfallTotal(nTotal, nEvents);
+    ShortfallTotal(nTotal, nEvents);
     BOOST_CHECK_EQUAL(nTotal, 0);
     BOOST_CHECK_EQUAL(nEvents, 0);
     BOOST_CHECK(!psidechaintree->HaveShortfall(ev.m6id, hashA));
@@ -2990,12 +3244,12 @@ PEGBIND_BOTH_LAYOUTS(pg1_shortfall_commit_is_checked_with_the_l1)
     chain.Reject(WithCommit(ev.m6id, hashE2, nAmt, hashE1), "bad-shortfall-l1-order", "an L1 block above the block's own");
     CAmount nTotal = 0;
     int64_t nEvents = 0;
-    psidechaintree->GetShortfallTotal(nTotal, nEvents);
+    ShortfallTotal(nTotal, nEvents);
     BOOST_CHECK_EQUAL(nTotal, 0);
     BOOST_CHECK_EQUAL(nEvents, 0);
 
     chain.Connect(WithCommit(ev.m6id, hashA, nAmt, hashE1), "the payout as the L1 made it");
-    psidechaintree->GetShortfallTotal(nTotal, nEvents);
+    ShortfallTotal(nTotal, nEvents);
     BOOST_CHECK_EQUAL(nTotal, nAmt);
     BOOST_CHECK_EQUAL(nEvents, 1);
 }
@@ -3475,7 +3729,7 @@ BOOST_AUTO_TEST_CASE(cr2_1_shortfall_naming_an_unlisted_l1_block_does_not_hold_t
     chain.Connect(Next(Commit(ev.m6id, hashFirst, 4 * COIN / 10)), "an honest payout in the L1 list's first placed block");
     CAmount nTotal = 0;
     int64_t nEvents = 0;
-    psidechaintree->GetShortfallTotal(nTotal, nEvents);
+    ShortfallTotal(nTotal, nEvents);
     BOOST_REQUIRE_EQUAL(nEvents, 1);
 
     // 2. X: a producer's commit of a random m6id in a random L1 block, at height h
@@ -3726,7 +3980,7 @@ BOOST_AUTO_TEST_CASE(cr2_1_builder_skips_payouts_below_the_floor)
     chain.Connect(pAnchored, "the builder's block, within 144 L1 blocks of the floor");
     CAmount nTotal = 0;
     int64_t nEvents = 0;
-    psidechaintree->GetShortfallTotal(nTotal, nEvents);
+    ShortfallTotal(nTotal, nEvents);
     BOOST_CHECK_EQUAL(nEvents, 1);
     BOOST_CHECK_EQUAL(nTotal, 4 * COIN / 10);
     BOOST_CHECK(psidechaintree->HaveShortfall(evAt.m6id, evAt.hashMainBlock));
@@ -4392,6 +4646,131 @@ BOOST_AUTO_TEST_CASE(cr1_12_one_peers_honest_headers_on_new_l1_blocks_each_refre
 }
 
 // ---------------------------------------------------------------------------
+// FR-1 DAMAGED step 3 (CR2-28, fr1-rulea 12-24; D2RV-2): a block carrying a valid fail mark for the pending bundle, over
+// a damaged record the mark reads. The pending bundle's row or the last-bundle pointer damaged: before, the mark was
+// refused (bad-bundle-mark-not-pending, bad-header-withdrawal-bundle-nonnull). A withdrawal row the bundle lists,
+// unreadable or absent: before, the node stalled at the parent. Now each stops the node at check (1b) or before the
+// commit, with the side marker on the parent and the block unmarked, and the mark connects once the record is back.
+// ---------------------------------------------------------------------------
+PEGBIND_BOTH_LAYOUTS(cr2_28_damaged_records_under_a_bundle_mark_abort)
+{
+    PegChain chain(layout, scriptCoinbase);
+    const CTransactionRef txW = chain.Withdrawal(COIN / 10);
+    chain.Connect(chain.Block({txW}), "W");
+    const SidechainWithdrawalBundle bundle = ConnectBundleBlock(chain, "B (pending)");
+    const uint256 hashB = bundle.tx.GetHash();
+    chain.L1BundleEvent(hashB, 'F');
+    const auto pblockMark = chain.Block({}, [&](CMutableTransaction& cb) { AddMark(cb, hashB, true); });
+    const uint256 hashParent = TipForTest()->GetBlockHash();
+    const std::string strJunk("\x01", 1);
+    const std::string strRow = SidechainRawKey(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, WithdrawalOf(txW).GetID()));
+    struct Case {
+        const char* pszName;
+        std::string strKey;
+        bool fErase;
+    };
+    const std::vector<Case> vCase = {
+        {"a withdrawal row the bundle lists, unreadable", strRow, false},
+        {"a withdrawal row the bundle lists, absent", strRow, true},
+        {"the pending bundle's row", SidechainRawKey(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP, hashB)), false},
+        {"the last-bundle pointer", SidechainRawKey('w'), false},
+    };
+    for (const Case& c : vCase) {
+        std::string strValue;
+        BOOST_REQUIRE_MESSAGE(psidechaintree->ReadSerialized(c.strKey, strValue), c.pszName);
+        SetSidechainRecord(c.strKey, c.fErase ? nullptr : &strJunk);
+        chain.Process(pblockMark);
+        CheckDamageAbortOn(pblockMark, hashParent, std::string(LayoutName(layout)) + ": " + c.pszName);
+        SetSidechainRecord(c.strKey, &strValue);
+    }
+    chain.Connect(pblockMark, "the fail mark, every record back");
+    BOOST_CHECK_EQUAL(WithdrawalStatus(WithdrawalOf(txW)), WITHDRAWAL_UNSPENT);
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 DAMAGED step 3, two AcceptBlock cases outside IBD (they latch IBD off: disabled here, each run in a process of
+// its own by ibd_latching_cases_each_in_a_process_of_its_own below).
+//
+// D2RV-1: an honest bundle block over a withdrawal row that doesn't decode. Before, the replicant skipped the row, its
+// bundle differed and the honest block was marked BLOCK_FAILED_VALID for good. Now AcceptBlock's scope stops the node
+// before the mark: the block unmarked, its BlockChecked an error (no peer scored), and it connects once the row is back.
+//
+// FR1-D3-N1: CR1-6's crash state (the side DBs one block ahead on a branch the chain left, after an unclean stop) and a
+// sibling that carries the same bundle. Before, AcceptBlock replicated the bundle against the side DBs on the other
+// branch (its withdrawal already in a bundle there) and marked the sibling failed. Now the check runs only with the
+// side DBs at the block's parent; ConnectTip rolls them back and connects the sibling. (A bad bundle with the side DBs
+// at the parent is still refused bad-bundle-invalid in AcceptBlock: CR1-15 below.)
+// ---------------------------------------------------------------------------
+struct MockTimeScope {
+    ~MockTimeScope() { SetMockTime(0); }
+};
+
+BOOST_AUTO_TEST_CASE(d2rv_1_damaged_row_under_an_honest_bundle_aborts_accept_block, *boost::unit_test::disabled())
+{
+    BOOST_REQUIRE_MESSAGE(IsInitialBlockDownload(), "D2RV-1 latches IBD off: run it in a process of its own");
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    const CTransactionRef txW = chain.Withdrawal(COIN / 10);
+    chain.Connect(chain.Block({txW}), "W");
+    const auto pblockHonest = chain.Block();
+    SidechainWithdrawalBundle bundle;
+    BOOST_REQUIRE(BundleOf(*pblockHonest, bundle));
+    MockTimeScope mockTime;
+    SetMockTime(TipForTest()->GetBlockTime() + 60);
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    const uint256 hashParent = TipForTest()->GetBlockHash();
+    const std::string strRow = SidechainRawKey(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, WithdrawalOf(txW).GetID()));
+    std::string strValue;
+    BOOST_REQUIRE(psidechaintree->ReadSerialized(strRow, strValue));
+    const std::string strJunk("\x01", 1);
+    SetSidechainRecord(strRow, &strJunk);
+    const std::string strGot = chain.Process(pblockHonest);
+    BOOST_CHECK_MESSAGE(strGot.find("Damaged database record") != std::string::npos,
+                        "the block's check said '" << strGot << "', not the damage error");
+    CheckDamageAbortOn(pblockHonest, hashParent, "D2RV-1");
+    SetSidechainRecord(strRow, &strValue);
+    chain.Connect(pblockHonest, "the honest bundle, the row back");
+    BOOST_CHECK_EQUAL(WithdrawalStatus(WithdrawalOf(txW)), WITHDRAWAL_IN_BUNDLE);
+}
+
+BOOST_AUTO_TEST_CASE(fr1_d3_n1_sibling_over_side_dbs_left_ahead_is_not_marked, *boost::unit_test::disabled())
+{
+    BOOST_REQUIRE_MESSAGE(IsInitialBlockDownload(), "FR1-D3-N1 latches IBD off: run it in a process of its own");
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    const CTransactionRef txW = chain.Withdrawal(COIN / 10);
+    chain.Connect(chain.Block({txW}), "W");   // P
+    const CBlockIndex* const pP = TipForTest();
+    const auto pblockSibling = chain.Block({}, nullptr, true);   // P' on P: W's bundle
+    SidechainWithdrawalBundle bundle;
+    BOOST_REQUIRE(BundleOf(*pblockSibling, bundle));
+    chain.Connect(chain.Block(), "b1, the same bundle");
+    const CBlockIndex* const pB1 = TipForTest();
+    chain.Connect(chain.Block(), "b2");
+    const uint256 hashS = TipForTest()->GetBlockHash();
+    // The crash state, made by hand as CR1-6 makes it: a dummy shared marker makes each DisconnectBlock skip the side
+    // undo, so invalidateblock moves the coins alone; then the side DBs' marker back on S
+    {
+        uint256 hashSide;
+        BOOST_REQUIRE(GetSharedSideDBMarker(*psidedbroot, hashSide) && hashSide == hashS);
+        BOOST_REQUIRE(WriteSharedSideDBMarker(*psidedbroot, uint256S("0101010101010101010101010101010101010101010101010101010101010101")));
+        CValidationState state;
+        LOCK(cs_main);
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), const_cast<CBlockIndex*>(pB1)));
+        BOOST_REQUIRE(WriteSharedSideDBMarker(*psidedbroot, hashS));
+        BOOST_REQUIRE(chainActive.Tip() == pP);
+    }
+    MockTimeScope mockTime;
+    SetMockTime(pP->GetBlockTime() + 60);
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    const std::string strGot = chain.Process(pblockSibling);
+    BOOST_CHECK_MESSAGE(strGot.empty(), "the sibling was refused '" << strGot << "'");
+    BOOST_CHECK_MESSAGE(!BlockFailedForTest(pblockSibling->GetHash()), "the sibling was marked failed");
+    BOOST_CHECK_MESSAGE(TipForTest()->GetBlockHash() == pblockSibling->GetHash(), "the sibling did not connect");
+    uint256 hashMarker;
+    BOOST_CHECK(GetSharedSideDBMarker(*psidedbroot, hashMarker) && hashMarker == pblockSibling->GetHash());
+    BOOST_CHECK_EQUAL(WithdrawalStatus(WithdrawalOf(txW)), WITHDRAWAL_IN_BUNDLE);
+}
+
+// ---------------------------------------------------------------------------
 // Chain max run 1, CR1-15 (security 12-03: Medium). A block whose withdrawal
 // bundle does not match the bundle this node replicates is the same answer in
 // AcceptBlock (outside IBD, a new tip) and in ConnectBlock (inside IBD): a
@@ -4461,7 +4840,7 @@ static void CR1_15(Layout layout, const CScript& scriptCoinbase)
     chain.Reject(pblockBadIBD, "bad-bundle-invalid", "swapped bundle, inside IBD");
 
     // Outside IBD (a current tip), the same block on the same tip
-    struct MockTimeScope { ~MockTimeScope() { SetMockTime(0); } } mockTime;
+    MockTimeScope mockTime;
     SetMockTime(TipForTest()->GetBlockTime() + 60);
     BOOST_REQUIRE(!IsInitialBlockDownload());
     const CBlockIndex* const pindexTip = TipForTest();
@@ -4489,16 +4868,18 @@ BOOST_AUTO_TEST_CASE(cr1_15_bundle_replication_failure_marks_the_block_invalid_c
     CR1_15(Layout::CUSF, GetCoinbaseScript());
 }
 
-// The two cases above leave IBD, which latches for the whole process, so they are disabled in this process. This case
-// runs each by name in a process of its own (this binary again), so the default suite still fails while either does
-// (security 12-03). Its name does not start with cr1_15, so --run_test=pegbind_tests/cr1_15* never runs it alongside
+// The two cases above, and D2RV-1 and FR1-D3-N1 further up, leave IBD, which latches for the whole process, so they are
+// disabled in this process. This case runs each by name in a process of its own (this binary again), so the default
+// suite still fails while any does (security 12-03). Its name does not start with cr1_15, so --run_test=pegbind_tests/cr1_15* never runs it alongside
 // the cases themselves.
 BOOST_AUTO_TEST_CASE(ibd_latching_cases_each_in_a_process_of_its_own)
 {
     const std::string strSelf = boost::unit_test::framework::master_test_suite().argv[0];
     BOOST_REQUIRE(strSelf.find('\'') == std::string::npos);
     for (const char* pszCase : {"cr1_15_bundle_replication_failure_marks_the_block_invalid_legacy",
-                                "cr1_15_bundle_replication_failure_marks_the_block_invalid_cusf"}) {
+                                "cr1_15_bundle_replication_failure_marks_the_block_invalid_cusf",
+                                "d2rv_1_damaged_row_under_an_honest_bundle_aborts_accept_block",
+                                "fr1_d3_n1_sibling_over_side_dbs_left_ahead_is_not_marked"}) {
         const std::string strCmd = "'" + strSelf + "' --run_test=pegbind_tests/" + pszCase + " --report_level=short";
         const int rc = std::system(strCmd.c_str());
         BOOST_CHECK_MESSAGE(rc == 0, std::string(pszCase) + " failed in its own process (exit status " +
@@ -4580,6 +4961,30 @@ L1WithdrawalEvent ForeignPayoutEvent(const uint256& m6id, const uint256& hashMai
     return ev;
 }
 } // namespace
+
+// The unexpected-payout check asks about each payout's L1 block once per block (L1BlockEventsMemo): three foreign
+// payouts in one L1 block, one call for it
+BOOST_AUTO_TEST_CASE(l1_events_asked_once_per_l1_block_payouts)
+{
+    std::deque<uint256> deqL1;
+    for (int i = 0; i < 8; i++)
+        deqL1.push_back(ArithToUint256(arith_uint256(0x7300 + i)));
+    MainCacheScope cache(deqL1);
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    chain.Connect(OnL1(chain.Block(), deqL1[1]), "first block");
+    const uint256 hashPay = deqL1[2];
+    for (int i = 0; i < 3; i++)
+        chain.oracle.eventsAnyWindow.vWithdrawal.push_back(
+            ForeignPayoutEvent(ArithToUint256(arith_uint256(0x73f0 + i)), hashPay, 0x73e0 + i));
+    chain.oracle.fAnyWindow = true;
+    const auto pblock = OnL1(chain.Block({}, nullptr, true), deqL1[3]);
+    chain.oracle.mapWindowCalls.clear();
+    chain.Connect(pblock, "three foreign payouts in one L1 block");
+    for (int i = 0; i < 3; i++)
+        BOOST_CHECK_MESSAGE(psidechaintree->HaveShortfall(ArithToUint256(arith_uint256(0x73f0 + i)), hashPay),
+                            "payout " << i << " not committed (the case lost its point)");
+    BOOST_CHECK_EQUAL(chain.oracle.mapWindowCalls[std::make_pair(hashPay, hashPay)], 1);
+}
 
 PEGBIND_BOTH_LAYOUTS(r1_every_sidechain_record_undoes_to_the_same_bytes)
 {
@@ -4930,6 +5335,891 @@ BOOST_AUTO_TEST_CASE(mp1_1_inclusion_log_is_bounded_in_bytes)
         BOOST_CHECK_MESSAGE(nRam <= 32 * 1024 * 1024, "MP1-1: the kept entries hold " << nRam << " B in RAM (capped by count only)");
         BOOST_CHECK_MESSAGE(nFile <= 32 * 1024 * 1024, "MP1-1: inclusion.log grew " << nFile << " B");
     }
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 RULE-A S8, SEC-12-10-n4 (rulea_ban.md 3.1.7, A4/A5). The template builder reads a pooled refund's withdrawal id
+// and tests the block's own limits (one payout per withdrawal, at most MAX_BLOCK_REFUNDS) before it verifies the
+// request (a key recovery and a withdrawal DB read). Two pooled refunds of one withdrawal: the template pays one, and
+// the builder verifies one request, not two.
+// ---------------------------------------------------------------------------
+PEGBIND_BOTH_LAYOUTS(rulea_s8_template_verifies_each_refund_id_once)
+{
+    PegChain chain(layout, scriptCoinbase);
+    const TestKey refunder;
+    const CTransactionRef txW1 = chain.Withdrawal(COIN / 10, refunder.strAddress);
+    const SidechainWithdrawal wt1 = WithdrawalOf(txW1);
+    chain.Connect(chain.Block({txW1}), "W1");
+    const SidechainWithdrawalBundle b1 = ConnectBundleBlock(chain, "B1");
+    chain.L1BundleEvent(b1.tx.GetHash(), 'F');
+    chain.Connect(chain.Block({}, [&](CMutableTransaction& cb) {
+        AddMark(cb, b1.tx.GetHash(), true);
+    }), "B1 fail commit");
+    BOOST_REQUIRE_EQUAL(WithdrawalStatus(wt1), WITHDRAWAL_UNSPENT);
+
+    // Two refund requests of W1, each on its own coin, both pooled (the next block is inside the fail wait: no bundle)
+    CTxOut payout;
+    const CTransactionRef txRefundA = RefundRequestTx(chain, wt1, refunder.key, payout);
+    const CTransactionRef txRefundB = RefundRequestTx(chain, wt1, refunder.key, payout);
+    struct Scope {
+        ~Scope() { LOCK(cs_main); mempool.clear(); }
+    } scope;
+    {
+        LOCK2(cs_main, mempool.cs);
+        TestMemPoolEntryHelper entry;
+        entry.fWithdrawalRefund = true;
+        entry.wtID = wt1.GetID();
+        mempool.addUnchecked(txRefundA->GetHash(), entry.Fee(20000).FromTx(*txRefundA));
+        mempool.addUnchecked(txRefundB->GetHash(), entry.Fee(20000).FromTx(*txRefundB));
+    }
+    const uint64_t n0 = RefundVerifiesForTest();
+    CBlock block;
+    std::string strError;
+    const bool fBuilt = BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+        std::vector<CMutableTransaction>(), uint256(), scriptCoinbase);
+    const uint64_t nVerifies = RefundVerifiesForTest() - n0;
+    BOOST_REQUIRE_MESSAGE(fBuilt, LayoutName(layout) << ": no block template: " << strError);
+    int nRefunds = 0;
+    for (const CTransactionRef& tx : block.vtx)
+        nRefunds += (tx->GetHash() == txRefundA->GetHash() || tx->GetHash() == txRefundB->GetHash()) ? 1 : 0;
+    int nPaid = 0;
+    for (const CTxOut& o : block.vtx[0]->vout)
+        nPaid += (o == payout) ? 1 : 0;
+    BOOST_TEST_MESSAGE("SEC-12-10-n4 (" << LayoutName(layout) << "): two pooled refunds of one withdrawal: the template "
+                       "carries " << nRefunds << ", pays " << nPaid << ", and verified " << nVerifies << " request(s)");
+    BOOST_CHECK_EQUAL(nRefunds, 1);
+    BOOST_CHECK_EQUAL(nPaid, 1);
+    BOOST_CHECK_MESSAGE(nVerifies == 1, LayoutName(layout) << ": SEC-12-10-n4: the builder verified " << nVerifies
+                        << " refund requests for one withdrawal id");
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 BAN S2b (rulea_ban.md 3.2.4; RAB-28, RAB-29, FR1-D3-N2): the SELF entries. A self-check that fires is our own
+// bug, not the block's: the block is refused at 0 through RefuseSelfCheck (the FB-SELFCHECK-FAILED tag) and marked
+// FAILED_VALID with BLOCK_FAILED_SELF (InvalidBlockFound, the bit's one writer). A header on it scores 0
+// ("bad-prevblk-selfcheck"), by the parent's bits (8696) or by the g_failed_blocks walk (8801); an outbound peer
+// re-announcing it stays connected; no unconnecting announcement counts while our best header sits on it; and
+// reconsiderblock revives it once the check passes, after a restart too. The test-only hook (SetSelfCheckFaultForTest)
+// makes the named check fire on a valid block.
+// ---------------------------------------------------------------------------
+namespace {
+struct SelfCheckFaultScope {
+    explicit SelfCheckFaultScope(const char* psz) { SetSelfCheckFaultForTest(psz); }
+    ~SelfCheckFaultScope() { SetSelfCheckFaultForTest(nullptr); }
+};
+
+uint32_t StatusForTest(const uint256& hash)
+{
+    LOCK(cs_main);
+    const auto it = mapBlockIndex.find(hash);
+    BOOST_REQUIRE(it != mapBlockIndex.end());
+    return it->second->nStatus;
+}
+
+bool KnownForTest(const uint256& hash)
+{
+    LOCK(cs_main);
+    return mapBlockIndex.count(hash) != 0;
+}
+
+/** reconsiderblock or invalidateblock through the RPC table, as an operator calls them. */
+void BlockRPCForTest(const std::string& strMethod, const uint256& hash)
+{
+    JSONRPCRequest request;
+    request.strMethod = strMethod;
+    request.params = UniValue(UniValue::VARR);
+    request.params.push_back(hash.GetHex());
+    request.fHelp = false;
+    BOOST_REQUIRE(tableRPC[strMethod]);
+    try {
+        tableRPC[strMethod]->actor(request);
+    } catch (const UniValue& e) {
+        BOOST_ERROR(strMethod << " failed: " << find_value(e, "message").write());
+    }
+}
+
+/** A node restart as far as the block index goes: flush, unload, then init's LoadBlockIndex and LoadChainTip. The coins
+ *  and side DBs stay (they are the "disk"); g_failed_blocks isn't saved, so it comes back empty. No test peer may be
+ *  alive (their states point into the index). */
+void RestartBlockIndexForTest()
+{
+    SyncWithValidationInterfaceQueue();   // no queued callback may hold an index entry freed below
+    FlushStateToDisk();
+    UnloadBlockIndex();
+    LOCK(cs_main);
+    BOOST_REQUIRE(LoadBlockIndex(Params()));
+    BOOST_REQUIRE(LoadChainTip(Params()));
+}
+
+/** A test peer (inbound or outbound, handshake done) whose sent messages are counted and dropped, so the send buffer
+ *  never pauses its message processing. */
+struct S2bPeer {
+    PeerLogicValidation& logic;
+    CNode node;
+    std::atomic<bool> interrupt{false};
+    std::map<std::string, int> mapSent;   // messages we sent it, by command
+    S2bPeer(PeerLogicValidation& logicIn, NodeId id, const std::string& strIP, bool fInbound)
+        : logic(logicIn), node(id, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET,
+               CAddress(LookupNumeric(strIP.c_str(), Params().GetDefaultPort()), NODE_NONE), 0, 0, CAddress(), "", fInbound)
+    {
+        node.SetSendVersion(PROTOCOL_VERSION);
+        logic.InitializeNode(&node);   // an outbound peer gets our version message here
+        node.nVersion = PROTOCOL_VERSION;
+        node.fSuccessfullyConnected = true;
+        Drain();
+    }
+    ~S2bPeer()
+    {
+        bool fUpdateConnectionTime = false;
+        logic.FinalizeNode(node.GetId(), fUpdateConnectionTime);
+    }
+    void Send(const std::string& strCommand, const CDataStream& payload)
+    {
+        CMessageHeader hdr(Params().MessageStart(), strCommand.c_str(), (unsigned int)payload.size());
+        const unsigned char* pPayload = (const unsigned char*)payload.data();
+        const uint256 hash = Hash(pPayload, pPayload + payload.size());
+        memcpy(hdr.pchChecksum, hash.begin(), CMessageHeader::CHECKSUM_SIZE);
+        CDataStream wire(SER_NETWORK, PROTOCOL_VERSION);
+        wire << hdr;
+        wire.write(payload.data(), payload.size());
+        CNetMessage msg(Params().MessageStart(), SER_NETWORK, PROTOCOL_VERSION);
+        const int nHdr = msg.readHeader(wire.data(), wire.size());
+        BOOST_REQUIRE(nHdr > 0);
+        BOOST_REQUIRE(msg.readData(wire.data() + nHdr, wire.size() - nHdr) > 0);
+        BOOST_REQUIRE(msg.complete());
+        msg.nTime = GetTimeMicros();
+        {
+            LOCK(node.cs_vProcessMsg);
+            node.nProcessQueueSize += msg.vRecv.size() + CMessageHeader::HEADER_SIZE;
+            node.vProcessMsg.push_back(std::move(msg));
+        }
+        logic.ProcessMessages(&node, interrupt);
+        {
+            LOCK(node.cs_vProcessMsg);
+            BOOST_REQUIRE_MESSAGE(node.vProcessMsg.empty(), strCommand << " was not processed");
+        }
+        Drain();
+    }
+    /** Counts the messages queued to the peer and drops them (a test peer's socket is none). */
+    void Drain()
+    {
+        LOCK(node.cs_vSend);
+        for (const std::vector<unsigned char>& v : node.vSendMsg) {
+            // each message is queued as its header, then its payload (if any)
+            if (v.size() == CMessageHeader::HEADER_SIZE &&
+                    memcmp(v.data(), Params().MessageStart(), CMessageHeader::MESSAGE_START_SIZE) == 0) {
+                const char* const pszCommand = (const char*)v.data() + CMessageHeader::MESSAGE_START_SIZE;
+                mapSent[std::string(pszCommand, strnlen(pszCommand, CMessageHeader::COMMAND_SIZE))]++;
+            }
+        }
+        node.vSendMsg.clear();
+        node.nSendSize = 0;
+        node.fPauseSend = false;
+    }
+    void Headers(const std::vector<CBlockHeader>& vHeader)
+    {
+        std::vector<CBlock> v;
+        for (const CBlockHeader& h : vHeader)
+            v.push_back(CBlock(h));
+        CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
+        payload << v;
+        Send(NetMsgType::HEADERS, payload);
+    }
+    void CompactBlock(const CBlock& block)
+    {
+        CDataStream payload(SER_NETWORK, PROTOCOL_VERSION);
+        payload << CBlockHeaderAndShortTxIDs(block, true);
+        Send(NetMsgType::CMPCTBLOCK, payload);
+    }
+    CNodeStateStats Stats() const
+    {
+        CNodeStateStats stats;
+        BOOST_REQUIRE(GetNodeStateStats(node.GetId(), stats));
+        return stats;
+    }
+    int Sent(const std::string& strCommand) const
+    {
+        const auto it = mapSent.find(strCommand);
+        return it == mapSent.end() ? 0 : it->second;
+    }
+};
+
+/** nCount single-header announcements, each on the one before, the first on `prev` (a header we don't have): every one
+ *  is unconnecting and gets a getheaders. */
+void AnnounceUnconnecting(S2bPeer& peer, CBlockHeader prev, int nCount, const std::string& strWhat)
+{
+    for (int i = 1; i <= nCount; i++) {
+        CBlockHeader g = prev;
+        g.hashPrevBlock = prev.GetHash();
+        g.nTime = prev.nTime + 1;
+        g.hashMainchainBlock = GetRandHash();
+        BOOST_REQUIRE(!KnownForTest(g.hashPrevBlock));
+        const int nGetHeaders = peer.Sent(NetMsgType::GETHEADERS);
+        peer.Headers({g});
+        BOOST_CHECK_MESSAGE(peer.Sent(NetMsgType::GETHEADERS) > nGetHeaders, strWhat << ": announcement " << i
+                            << " got no getheaders");
+        BOOST_REQUIRE_MESSAGE(!peer.node.fDisconnect, strWhat << ": the peer was disconnected at announcement " << i);
+        prev = g;
+    }
+}
+
+/** A plain transaction's block (ConnectIssuedTx runs the op table's apply check on every non-coinbase transaction). */
+std::shared_ptr<const CBlock> PlainTxBlock(PegChain& chain)
+{
+    CMutableTransaction mtx;
+    mtx.nVersion = 2;
+    mtx.vin.push_back(CTxIn(chain.Coin(COIN)));
+    mtx.vout.push_back(CTxOut(COIN - 20000, CScript() << OP_TRUE));
+    return chain.Block({MakeTransactionRef(std::move(mtx))});
+}
+
+/** A block that creates a withdrawal bundle (its withdrawal is connected first). */
+std::shared_ptr<const CBlock> BundleBlock(PegChain& chain)
+{
+    chain.Connect(chain.Block({chain.Withdrawal(COIN / 10)}), "the withdrawal");
+    const auto pblock = chain.Block();
+    SidechainWithdrawalBundle bundle;
+    BOOST_REQUIRE_MESSAGE(BundleOf(*pblock, bundle), "the template carries no bundle");
+    return pblock;
+}
+
+/** P, the tip and a valid block, is taken back off (invalidateblock, then the marks cleared) and checked again with
+ *  the fault hook on pszReason: refused with it at 0, marked FAILED_VALID with BLOCK_FAILED_SELF, the tag logged. */
+void FailBySelfCheck(PegChain& chain, const std::shared_ptr<const CBlock>& pP, const char* pszReason)
+{
+    BOOST_REQUIRE(TipForTest()->GetBlockHash() == pP->GetHash());
+    InvalidateForTest(TipForTest());
+    {
+        LOCK(cs_main);
+        ResetBlockFailureFlags(mapBlockIndex[pP->GetHash()]);
+    }
+    const CBlockIndex* const pindexParent = TipForTest();
+    const uint64_t nLines = SelfCheckLinesForTest();
+    {
+        SelfCheckFaultScope fault(pszReason);
+        BOOST_CHECK_EQUAL(chain.Process(pP), pszReason);
+    }
+    BOOST_CHECK(TipForTest() == pindexParent);
+    const uint32_t nStatus = StatusForTest(pP->GetHash());
+    BOOST_CHECK_MESSAGE((nStatus & BLOCK_FAILED_VALID) && (nStatus & BLOCK_FAILED_SELF) && !(nStatus & BLOCK_FAILED_ORPHAN_L1),
+                        pszReason << ": the block's status is " << nStatus << " (want FAILED_VALID with FAILED_SELF)");
+    BOOST_CHECK_MESSAGE(chain.checked.DoS(pP->GetHash()) == 0, pszReason << ": the relaying peer's score is "
+                        << chain.checked.DoS(pP->GetHash()));
+    BOOST_CHECK_MESSAGE(SelfCheckLinesForTest() > nLines, pszReason << ": no " << SELF_CHECK_TAG << " line was logged");
+}
+
+/** The L1 for the S2b cases: blocks nBase .. nBase+5 on the fake L1 and in our list; Next() mines one more. */
+struct S2bL1 {
+    FakeL1Client& l1;
+    std::deque<uint256> deq;
+    uint32_t nNext;
+    S2bL1(FakeL1Client& l1In, uint32_t nBase) : l1(l1In), nNext(nBase + 6)
+    {
+        for (int h = 0; h <= 5; h++) {
+            l1.vChain.push_back(ArithToUint256(arith_uint256(nBase + h)));
+            deq.push_back(l1.vChain.back());
+        }
+        bmmCache.ReplaceMainBlockCache(deq);
+    }
+    ~S2bL1() { bmmCache.ResetMainBlockCache(); }
+    uint256 Next()
+    {
+        const uint256 hash = ArithToUint256(arith_uint256(nNext++));
+        deq.push_back(hash);
+        l1.vChain.push_back(hash);
+        bmmCache.ReplaceMainBlockCache(deq);
+        return hash;
+    }
+    /** pblock (made on the L1 tip) anchored in the next L1 block, with that block's time and its bid known, so it
+     *  connects from disk too, as reconsiderblock reads it (cr1_4's Next). */
+    std::shared_ptr<const CBlock> Anchor(const std::shared_ptr<const CBlock>& pblock)
+    {
+        const uint256 hashE = Next();
+        const auto p = OnL1(pblock, hashE);
+        bmmCache.CacheMainBlockTime(hashE, p->nTime);
+        bmmCache.CacheVerifiedBMM(p->GetHash());
+        return p;
+    }
+    /** The L1 answers just now (a block from disk is checked against a fresh list). */
+    void Refresh()
+    {
+        bool fReorg = false;
+        std::vector<uint256> vOrphan;
+        BOOST_REQUIRE(UpdateMainBlockHashCache(fReorg, vOrphan));
+        BOOST_REQUIRE(!fReorg);
+    }
+};
+
+/** A header on `parent` the L1 confirmed (its bid pair and its L1 block's time known), anchored in hashMain. */
+CBlockHeader ConfirmedChild(const CBlockHeader& parent, const uint256& hashMain)
+{
+    const CBlockHeader h = CR1_11Child(parent, hashMain);
+    bmmCache.CacheBmmPair(hashMain, BMMCommitment(h));
+    bmmCache.CacheMainBlockTime(hashMain, h.nTime);
+    return h;
+}
+
+/** The recovery test (3.2.4) for one self-check, on P = fnBlock(chain): refused and marked SELF; its child refused at
+ *  0 by a header, a headers message and cmpctblock, a header on a stored child of it refused at 0 by the walk, an
+ *  outbound peer re-announcing it kept; reconsiderblock with the check passing brings P back and its child connects. */
+void SelfCheckRecovery(const char* pszReason, const std::function<std::shared_ptr<const CBlock>(PegChain&)>& fnBlock,
+                       uint32_t nBase, NodeId nPeer, const CScript& scriptCoinbase, PeerLogicValidation& logic)
+{
+    PegChain chain(Layout::CUSF, scriptCoinbase);
+    FakeL1Client l1;
+    S2bL1 l1s(l1, nBase);
+    LastBmmUnknownScope lastUnknown;
+
+    const auto pP = l1s.Anchor(fnBlock(chain));
+    chain.Connect(pP, std::string(pszReason) + ": P");
+    const auto pC = l1s.Anchor(chain.Block());   // P's child, made while P is the tip; first sent after P fails
+    const CBlockHeader h1 = ConfirmedChild(HeaderOf(pP->GetHash()), l1s.Next());   // stored on P before P fails
+    {
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(ProcessNewBlockHeaders({h1}, state, Params(), nullptr) && state.IsValid(),
+                              pszReason << ": the header on P was not accepted: " << FormatStateMessage(state));
+    }
+    FailBySelfCheck(chain, pP, pszReason);
+
+    // The child, by a header: refused on the parent's bits (8696) at 0, and not stored
+    std::string strReason;
+    int nDoS = CR1_11Score(pC->GetBlockHeader(), strReason);
+    BOOST_CHECK_MESSAGE(nDoS == 0 && strReason == "bad-prevblk-selfcheck", pszReason << ": the child's header got '"
+                        << strReason << "' at " << nDoS);
+    BOOST_CHECK(!KnownForTest(pC->GetHash()));
+    {
+        // ... by a headers message and by cmpctblock: both inbound peers kept at 0
+        S2bPeer peerH(logic, nPeer, "192.0.2.61", true), peerK(logic, nPeer + 1, "192.0.2.62", true);
+        peerH.Headers({pC->GetBlockHeader()});
+        peerK.CompactBlock(*pC);
+        for (S2bPeer* p : {&peerH, &peerK}) {
+            BOOST_CHECK_MESSAGE(p->Stats().nMisbehavior == 0 && !p->node.fDisconnect, pszReason << ": peer "
+                                << p->node.GetId() << " scored " << p->Stats().nMisbehavior << " for the child");
+        }
+        BOOST_CHECK(!KnownForTest(pC->GetHash()));
+        // An outbound peer re-announcing P itself: refused (known invalid) without the disconnect
+        S2bPeer peerO(logic, nPeer + 2, "198.51.100.63", false);
+        peerO.Headers({pP->GetBlockHeader()});
+        BOOST_CHECK_MESSAGE(!peerO.node.fDisconnect, pszReason << ": an outbound peer re-announcing P was disconnected");
+        BOOST_CHECK_EQUAL(peerO.Stats().nMisbehavior, 0);
+    }
+
+    // A header on h1 (stored on P before P failed, unmarked): the g_failed_blocks walk reaches P (8801): 0
+    nDoS = CR1_11Score(ConfirmedChild(h1, l1s.Next()), strReason);
+    BOOST_CHECK_MESSAGE(nDoS == 0 && strReason == "bad-prevblk-selfcheck", pszReason << ": the header on h1 got '"
+                        << strReason << "' at " << nDoS);
+    BOOST_CHECK(StatusForTest(h1.GetHash()) & BLOCK_FAILED_CHILD);
+
+    // The check passes again: reconsiderblock clears both bits and P becomes the tip; the child, sent again, connects
+    l1s.Refresh();
+    BlockRPCForTest("reconsiderblock", pP->GetHash());
+    BOOST_CHECK_MESSAGE(!(StatusForTest(pP->GetHash()) & (BLOCK_FAILED_MASK | BLOCK_FAILED_SELF)), pszReason
+                        << ": P still carries a failure bit after reconsiderblock");
+    BOOST_CHECK(!(StatusForTest(h1.GetHash()) & BLOCK_FAILED_MASK));
+    BOOST_REQUIRE_MESSAGE(TipForTest()->GetBlockHash() == pP->GetHash(), pszReason << ": P did not come back as the tip");
+    chain.Connect(pC, std::string(pszReason) + ": the child, sent again");
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(rulea_s2b_self_check_op_table_apply_recovers)
+{
+    SelfCheckRecovery("bad-op-table-apply", PlainTxBlock, 0x52b100, 7740, GetCoinbaseScript(), *peerLogic);
+}
+
+BOOST_AUTO_TEST_CASE(rulea_s2b_self_check_bundle_hash_null_recovers)
+{
+    SelfCheckRecovery("bad-bundle-hash-null", BundleBlock, 0x52b200, 7750, GetCoinbaseScript(), *peerLogic);
+}
+
+// 3.2.4 (testing's term): the bit is on disk. With P SELF-failed and its child refused at 0, restart: P still carries
+// FAILED_VALID and BLOCK_FAILED_SELF, and the child's header still scores 0 by the 8696 path (the parent's own status;
+// g_failed_blocks isn't saved). Then reconsiderblock brings P back, and the child connects on it.
+BOOST_AUTO_TEST_CASE(rulea_s2b_self_mark_survives_a_restart)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52b300);
+    LastBmmUnknownScope lastUnknown;
+    const auto pP = l1s.Anchor(PlainTxBlock(chain));
+    chain.Connect(pP, "P");
+    const auto pC = l1s.Anchor(chain.Block());
+    FailBySelfCheck(chain, pP, "bad-op-table-apply");
+    std::string strReason;
+    BOOST_CHECK_EQUAL(CR1_11Score(pC->GetBlockHeader(), strReason), 0);
+    BOOST_CHECK_EQUAL(strReason, "bad-prevblk-selfcheck");
+    const uint256 hashParent = TipForTest()->GetBlockHash();
+
+    RestartBlockIndexForTest();
+    BOOST_CHECK(TipForTest()->GetBlockHash() == hashParent);
+    const uint32_t nStatus = StatusForTest(pP->GetHash());
+    BOOST_CHECK_MESSAGE((nStatus & BLOCK_FAILED_VALID) && (nStatus & BLOCK_FAILED_SELF), "after the restart P's status is "
+                        << nStatus << " (want FAILED_VALID with FAILED_SELF)");
+    BOOST_CHECK_EQUAL(CR1_11Score(pC->GetBlockHeader(), strReason), 0);
+    BOOST_CHECK_EQUAL(strReason, "bad-prevblk-selfcheck");
+    BOOST_CHECK(!KnownForTest(pC->GetHash()));
+
+    l1s.Refresh();
+    BlockRPCForTest("reconsiderblock", pP->GetHash());
+    BOOST_REQUIRE(TipForTest()->GetBlockHash() == pP->GetHash());
+    chain.Connect(pC, "the child, after the restart and the recovery");
+}
+
+// 3.2.4: a real refusal clears the bit. invalidateblock on a SELF-marked block makes a header on it score 100.
+BOOST_AUTO_TEST_CASE(rulea_s2b_invalidateblock_clears_the_self_bit)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52b400);
+    const auto pP = PlainTxBlock(chain);
+    chain.Connect(pP, "P");
+    FailBySelfCheck(chain, pP, "bad-op-table-apply");
+    BlockRPCForTest("invalidateblock", pP->GetHash());
+    const uint32_t nStatus = StatusForTest(pP->GetHash());
+    BOOST_CHECK((nStatus & BLOCK_FAILED_VALID) && !(nStatus & BLOCK_FAILED_SELF));
+    std::string strReason;
+    BOOST_CHECK_EQUAL(CR1_11Score(CR1_11Child(HeaderOf(pP->GetHash()), l1s.deq.back()), strReason), 100);
+    BOOST_CHECK_EQUAL(strReason, "bad-prevblk");
+}
+
+// FR1-D3-N2: P's child C is refused before it is stored, so a sendheaders peer's every later announcement doesn't
+// connect. None counts while our best header (P) is SELF-failed: 12 announcements past C, each answered by getheaders,
+// leave the peer connected at 0 with nUnconnectingHeaders 0. The getheaders reply starts at C: refused at 0 again.
+BOOST_AUTO_TEST_CASE(rulea_s2b_announcements_past_a_self_failed_block_count_nothing)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52b500);
+    LastBmmUnknownScope lastUnknown;
+    const auto pP = PlainTxBlock(chain);
+    chain.Connect(pP, "P");
+    const auto pC = chain.Block();
+    FailBySelfCheck(chain, pP, "bad-op-table-apply");
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(pindexBestHeader && pindexBestHeader->GetBlockHash() == pP->GetHash());
+    }
+    S2bPeer peer(*peerLogic, 7760, "192.0.2.70", true);
+    AnnounceUnconnecting(peer, pC->GetBlockHeader(), 12, "past a self-failed block");
+    BOOST_CHECK_EQUAL(peer.Stats().nUnconnectingHeaders, 0);
+    BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 0);
+    peer.Headers({pC->GetBlockHeader()});
+    BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 0);
+    BOOST_CHECK(!peer.node.fDisconnect);
+    BOOST_CHECK(!KnownForTest(pC->GetHash()));
+}
+
+// FR1-D3-N2, the ORPHAN_L1 half: the same past a block failed only for its orphaned L1 anchor (its child's header:
+// "bad-prevblk-l1-orphaned" at 0).
+BOOST_AUTO_TEST_CASE(rulea_s2b_announcements_past_an_orphan_failed_block_count_nothing)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52b600);
+    LastBmmUnknownScope lastUnknown;
+    chain.Connect(chain.Block(), "A");
+    const uint256 hashOrphan = ArithToUint256(arith_uint256(0x52b6f0));
+    const auto pX = OnL1(chain.Block(), hashOrphan);
+    chain.Connect(pX, "X");
+    const auto pX1 = chain.Block();
+    HandleMainchainReorg({hashOrphan});
+    BOOST_REQUIRE(StatusForTest(pX->GetHash()) & BLOCK_FAILED_ORPHAN_L1);
+    std::string strReason;
+    BOOST_CHECK_EQUAL(CR1_11Score(pX1->GetBlockHeader(), strReason), 0);
+    BOOST_CHECK_EQUAL(strReason, "bad-prevblk-l1-orphaned");
+    BOOST_REQUIRE(!KnownForTest(pX1->GetHash()));
+    S2bPeer peer(*peerLogic, 7761, "192.0.2.71", true);
+    AnnounceUnconnecting(peer, pX1->GetBlockHeader(), 12, "past an orphan-failed block");
+    BOOST_CHECK_EQUAL(peer.Stats().nUnconnectingHeaders, 0);
+    BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 0);
+}
+
+// FR1-D3-N2's control (Core's rule, kept): with no such failure, 10 unconnecting announcements give Misbehaving(20).
+BOOST_AUTO_TEST_CASE(rulea_s2b_control_unconnecting_announcements_still_count)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52b700);
+    LastBmmUnknownScope lastUnknown;
+    chain.Connect(chain.Block(), "A");
+    CBlockHeader unknown = HeaderOf(TipForTest()->GetBlockHash());
+    unknown.hashMerkleRoot = GetRandHash();   // a header we never saw
+    S2bPeer peer(*peerLogic, 7762, "192.0.2.72", true);
+    AnnounceUnconnecting(peer, unknown, 9, "control");
+    BOOST_CHECK_EQUAL(peer.Stats().nUnconnectingHeaders, 9);
+    BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 0);
+    AnnounceUnconnecting(peer, unknown, 1, "control, the 10th");
+    BOOST_CHECK_EQUAL(peer.Stats().nUnconnectingHeaders, 10);
+    BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 20);
+}
+
+// S2B-1 (security's S2b review): our first getheaders to a new outbound peer starts at our best header's parent, so with P
+// SELF-failed an honest reply begins [P, C, ...]. P is refused "duplicate" at 0 (C is never reached) and the peer stays,
+// its redial not backed off. Control: once invalidateblock makes P a real refusal, the same reply disconnects the peer
+// (Core's rule for a peer on an incompatible chain).
+BOOST_AUTO_TEST_CASE(rulea_s2b_outbound_reply_starting_at_a_self_failed_block_keeps_the_peer)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52b900);
+    LastBmmUnknownScope lastUnknown;
+    const auto pP = PlainTxBlock(chain);
+    chain.Connect(pP, "P");
+    const auto pC = chain.Block();
+    FailBySelfCheck(chain, pP, "bad-op-table-apply");
+    {
+        S2bPeer peer(*peerLogic, 7770, "198.51.100.70", false);
+        peer.Headers({pP->GetBlockHeader(), pC->GetBlockHeader()});
+        BOOST_CHECK_MESSAGE(!peer.node.fDisconnect, "an outbound peer's [P, C] on a self-failed P disconnected it");
+        BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 0);
+        BOOST_CHECK(!KnownForTest(pC->GetHash()));
+    }
+    BlockRPCForTest("invalidateblock", pP->GetHash());
+    {
+        S2bPeer peer(*peerLogic, 7771, "198.51.100.71", false);
+        peer.Headers({pP->GetBlockHeader(), pC->GetBlockHeader()});
+        BOOST_CHECK_MESSAGE(peer.node.fDisconnect, "control: an outbound peer's [P, C] on an invalidated P was kept");
+    }
+}
+
+// S2B-1, the ORPHAN_L1 half (it predates S2b): the same reply on a block failed only for its orphaned L1 anchor.
+BOOST_AUTO_TEST_CASE(rulea_s2b_outbound_reply_starting_at_an_orphan_failed_block_keeps_the_peer)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52ba00);
+    LastBmmUnknownScope lastUnknown;
+    chain.Connect(chain.Block(), "A");
+    const uint256 hashOrphan = ArithToUint256(arith_uint256(0x52baf0));
+    const auto pX = OnL1(chain.Block(), hashOrphan);
+    chain.Connect(pX, "X");
+    const auto pX1 = chain.Block();
+    HandleMainchainReorg({hashOrphan});
+    BOOST_REQUIRE(StatusForTest(pX->GetHash()) & BLOCK_FAILED_ORPHAN_L1);
+    S2bPeer peer(*peerLogic, 7772, "198.51.100.72", false);
+    peer.Headers({pX->GetBlockHeader(), pX1->GetBlockHeader()});
+    BOOST_CHECK_MESSAGE(!peer.node.fDisconnect, "an outbound peer's [X, X1] on an orphan-failed X disconnected it");
+    BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 0);
+}
+
+// S2B-2 (security's S2b review): after a restart our best header is P's parent (LoadBlockIndex never picks a failed
+// header), so the best-header exemption lapses. The peer's own flag carries it instead: the reply to our getheaders,
+// [P, C], stops on P (SELF) and sets it, and the announcements past C then count nothing. A headers message that
+// connects clears it: after one, ten announcements past C count again (Misbehaving 20, as the control's).
+BOOST_AUTO_TEST_CASE(rulea_s2b_announcements_past_a_self_failed_block_count_nothing_after_a_restart)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52bb00);
+    LastBmmUnknownScope lastUnknown;
+    const auto pP = PlainTxBlock(chain);
+    chain.Connect(pP, "P");
+    const auto pC = chain.Block();
+    FailBySelfCheck(chain, pP, "bad-op-table-apply");
+    RestartBlockIndexForTest();
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE_MESSAGE(pindexBestHeader && pindexBestHeader->GetBlockHash() == pP->hashPrevBlock,
+                              "after the restart the best header is not P's parent");
+    }
+    S2bPeer peer(*peerLogic, 7773, "192.0.2.73", true);
+    // The first announcement counts (nothing tells us yet) and gets our getheaders; the reply starts at P.
+    AnnounceUnconnecting(peer, pC->GetBlockHeader(), 1, "after the restart, the first");
+    BOOST_CHECK_EQUAL(peer.Stats().nUnconnectingHeaders, 1);
+    peer.Headers({pP->GetBlockHeader(), pC->GetBlockHeader()});
+    BOOST_CHECK(!peer.node.fDisconnect);
+    AnnounceUnconnecting(peer, pC->GetBlockHeader(), 12, "after the restart");
+    BOOST_CHECK_EQUAL(peer.Stats().nUnconnectingHeaders, 1);
+    BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 0);
+    // A headers message that connects (a block on our tip) clears the flag and the count.
+    const auto pD = l1s.Anchor(chain.Block());
+    peer.Headers({pD->GetBlockHeader()});
+    BOOST_REQUIRE(KnownForTest(pD->GetHash()));
+    BOOST_CHECK_EQUAL(peer.Stats().nUnconnectingHeaders, 0);
+    AnnounceUnconnecting(peer, pC->GetBlockHeader(), 10, "after a connecting message");
+    BOOST_CHECK_EQUAL(peer.Stats().nUnconnectingHeaders, 10);
+    BOOST_CHECK_EQUAL(peer.Stats().nMisbehavior, 20);
+}
+
+// CORE10 (3.2.4): a header on a parent we don't have scores 10, as Core's.
+BOOST_AUTO_TEST_CASE(rulea_s2b_core10_prev_block_not_found_scores_10)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client l1;
+    S2bL1 l1s(l1, 0x52b800);
+    CBlockHeader unknown = HeaderOf(TipForTest()->GetBlockHash());
+    unknown.hashMerkleRoot = GetRandHash();
+    std::string strReason;
+    BOOST_CHECK_EQUAL(CR1_11Score(CR1_11Child(unknown, l1s.deq.back()), strReason), 10);
+    BOOST_CHECK_EQUAL(strReason, "prev-blk-not-found");
+}
+
+// UpdateDeposits across a call that finds the FreeBank tip moved while it asked the L1: that call gives no deposits and
+// leaves the window as it found it, so the next call reads the window again, not every deposit row. Counted by
+// UpdateDepositsHistoryRowsRead: every row once on the first call (no window yet), then none.
+BOOST_AUTO_TEST_CASE(update_deposits_window_kept_when_the_tip_moved)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    FakeL1Client fake;   // the builder's L1 calls; the enforcer client below is called directly
+    std::vector<uint256> vMain;
+    for (int i = 0; i < 20; i++)
+        vMain.push_back(uint256S(strprintf("%064x", 0xb100 + i)));
+    MainCacheScope cache(std::deque<uint256>(vMain.begin(), vMain.end()));
+
+    // A fake grpcurl: the L1 tip is the list's last block, and the L1 has no peg events
+    const fs::path dir = fs::temp_directory_path() / fs::unique_path("fb_fake_grpcurl_%%%%%%%%");
+    BOOST_REQUIRE(fs::create_directories(dir));
+    const fs::path script = dir / "grpcurl";
+    {
+        fs::ofstream f(script);
+        f << "#!/bin/sh\n"
+             "for last; do :; done\n"
+             "case \"$last\" in\n"
+             "  */GetChainTip) echo '{\"blockHeaderInfo\": {\"blockHash\": {\"hex\": \"" << vMain.back().GetHex()
+          << "\"}, \"height\": 19}}' ;;\n"
+             "  */GetTwoWayPegData) [ -f \"" << (dir / "fail").string() << "\" ] && exit 1; echo '{\"blocks\": []}' ;;\n"
+             "  *) exit 1 ;;\n"
+             "esac\n";
+    }
+    BOOST_REQUIRE_EQUAL(chmod(script.string().c_str(), 0700), 0);
+    gArgs.ForceSetArg("-grpcurlbin", script.string());
+    gArgs.ForceSetArg("-enforcertransport", "grpcurl");
+
+    // The chain stands at a block, so the side DB has a marker as a node's does once it has a block: the highest
+    // recorded deposit's marks are kept by FreeBank block
+    chain.Connect(chain.Block(), "a first block");
+
+    // 40 recorded deposits; the 4 in the highest L1 block (vMain[14]) kept apart
+    const TestKey alice;
+    std::vector<uint256> vTop;
+    for (uint32_t i = 0; i < 40; i++) {
+        uint32_t nBurn = 0;
+        const CMutableTransaction dtx = MakeDepositTx(Layout::CUSF, {COutPoint(ArithToUint256(arith_uint256(0xf00 + i)),
+                                                      0)}, (1 + i) * COIN, alice.strAddress, nBurn);
+        const SidechainDeposit d = MakeDepositRecord(dtx, nBurn, alice.strAddress, (1 + i) * COIN, vMain[5 + i % 10]);
+        BOOST_REQUIRE(SideDBTestAccess::Write(*psidechaintree, std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, d.GetID()), d));
+        if (i % 10 == 9)
+            vTop.push_back(d.GetID());
+    }
+
+    L1Client& client = GetEnforcerL1Client();
+    // The rows one call reads, with fnDuring run as it asks the L1 for the peg events
+    const auto rows = [&](const std::string& strCall, const std::function<void()>& fnDuring) {
+        const uint64_t nBefore = UpdateDepositsHistoryRowsRead();
+        g_fnEnforcerCallSpyForTest = [&](const std::string& strMethod, int) {
+            if (strMethod == "GetTwoWayPegData" && fnDuring)
+                fnDuring();
+        };
+        const std::vector<SidechainDeposit> vNew = client.UpdateDeposits(uint256(), 0);
+        g_fnEnforcerCallSpyForTest = nullptr;
+        BOOST_CHECK_MESSAGE(vNew.empty(), strCall << ": " << vNew.size() << " new deposits");
+        return UpdateDepositsHistoryRowsRead() - nBefore;
+    };
+    BOOST_CHECK_EQUAL(rows("the first call", nullptr), 40U);
+    BOOST_CHECK_EQUAL(rows("a call in the window", nullptr), 0U);
+    BOOST_CHECK_EQUAL(rows("a call that finds the tip moved", [&] { chain.Connect(chain.Block(), "the tip moves"); }), 0U);
+    BOOST_CHECK_EQUAL(rows("the call after it", nullptr), 0U);
+    BOOST_CHECK_EQUAL(rows("the next", nullptr), 0U);
+
+    // A call the L1 doesn't answer drops the window: the next reads the whole history, from the highest recorded
+    // deposit's mark (the first call's, kept by the block since), no rows. With the highest L1 block's rows gone, the
+    // rows once, then none.
+    const auto fnFailOnce = [&](const std::string& strCall) {
+        fs::ofstream(dir / "fail") << "1";
+        BOOST_CHECK_EQUAL(rows(strCall + ", unanswered", nullptr), 0U);
+        fs::remove(dir / "fail");
+    };
+    fnFailOnce("a call");
+    BOOST_CHECK_EQUAL(rows("the whole history, the mark holding", nullptr), 0U);
+    for (const uint256& id : vTop)
+        BOOST_REQUIRE(SideDBTestAccess::Erase(*psidechaintree, std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, id)));
+    fnFailOnce("a call after the rows went");
+    BOOST_CHECK_EQUAL(rows("the whole history, the highest rows gone", nullptr), 36U);
+    fnFailOnce("a call after that");
+    BOOST_CHECK_EQUAL(rows("the whole history, the mark made again", nullptr), 0U);
+
+    gArgs.ForceSetArg("-grpcurlbin", "grpcurl");
+    gArgs.ForceSetArg("-enforcertransport", DEFAULT_ENFORCER_TRANSPORT);
+    fs::remove_all(dir);
+}
+
+/** An L1 deposit FreeBank doesn't credit (its destination isn't an address) of nAmount in L1 block hashL1, refundable
+ *  to its one other output scriptChange, listed by the L1 as treasury change nSeq. Records don't chain, so each spends
+ *  its own outpoint n. */
+SidechainDeposit UncreditedDeposit(PegChain& chain, uint32_t n, CAmount nAmount, const CScript& scriptChange,
+                                   const uint256& hashL1, uint64_t nSeq)
+{
+    uint32_t nBurn = 0;
+    CMutableTransaction dtx = MakeDepositTx(Layout::CUSF, {COutPoint(ArithToUint256(arith_uint256(0x7e0000 + n)), 0)},
+                                            nAmount, "not an address", nBurn);
+    dtx.vout.push_back(CTxOut(1000, scriptChange));
+    const SidechainDeposit d = MakeDepositRecord(dtx, nBurn, "not an address", nAmount, hashL1);
+    L1ListsDeposit(chain.oracle, d, nAmount, nSeq);
+    return d;
+}
+
+CScript RefundTestScript(unsigned char c)
+{
+    return GetScriptForDestination(CKeyID(uint160(std::vector<unsigned char>(20, c))));
+}
+
+/** The smallest amount a deposit refund row is made for on an empty queue. */
+CAmount SmallestRefundable(const CScript& scriptChange)
+{
+    for (CAmount n = DEPOSIT_REFUND_MAINCHAIN_FEE + 1; n < DEPOSIT_REFUND_MAINCHAIN_FEE + 100000; n++) {
+        CMutableTransaction dtx;
+        dtx.vout.push_back(CTxOut(n, TreasuryScript(Layout::CUSF)));
+        dtx.vout.push_back(CTxOut(0, AddressScript("not an address")));
+        dtx.vout.push_back(CTxOut(1000, scriptChange));
+        SidechainWithdrawal refund;
+        if (MakeDepositRefund(MakeDepositRecord(dtx, 0, "not an address", n, uint256()), 1, 0, 0, refund))
+            return n;
+    }
+    BOOST_FAIL("no refundable amount");
+    return 0;
+}
+
+/** The refund rows waiting, in the order a bundle takes them. */
+std::vector<SidechainWithdrawal> WaitingRefunds()
+{
+    std::vector<SidechainWithdrawal> v;
+    for (const SidechainWithdrawal& w : psidechaintree->GetUnspentWithdrawals())
+        if (IsDepositRefund(w))
+            v.push_back(w);
+    std::sort(v.begin(), v.end(), [](const SidechainWithdrawal& a, const SidechainWithdrawal& b) {
+        return a.strRefundDestination < b.strRefundDestination;
+    });
+    return v;
+}
+
+// 200 deposits of the smallest refundable amount, then in the same block a deposit of a coin refundable to its own
+// output: the coin's refund is in the next bundle. Rows made of the smallest deposits must not keep a refund waiting
+// bundle after bundle.
+BOOST_AUTO_TEST_CASE(refund_of_a_coin_in_the_next_bundle_after_200_smallest_refundable_deposits)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    const uint256 hashL1a = ArithToUint256(arith_uint256(0x7ea1)), hashE1 = ArithToUint256(arith_uint256(0x7ee1));
+    MainCacheScope cache({ArithToUint256(arith_uint256(0x7ea0)), hashL1a, hashE1});
+    const CScript scriptSmall = RefundTestScript(0x5e), scriptCoin = RefundTestScript(0xc0);
+    const CAmount nSmall = SmallestRefundable(scriptSmall);
+
+    std::vector<SidechainDeposit> vDeposit;
+    for (uint32_t i = 0; i < 200; i++)
+        vDeposit.push_back(UncreditedDeposit(chain, i, nSmall, scriptSmall, hashL1a, i));
+    vDeposit.push_back(UncreditedDeposit(chain, 1000, COIN, scriptCoin, hashL1a, 200));
+    chain.Connect(OnL1(chain.Block({}, [&](CMutableTransaction& cb) {
+        for (const SidechainDeposit& d : vDeposit)
+            AddDepositToCoinbase(cb, d);
+    }), hashE1), "200 smallest refundable deposits and a coin");
+    const std::vector<SidechainWithdrawal> vRows = WaitingRefunds();
+    BOOST_REQUIRE(!vRows.empty() && WithdrawalPayoutScript(vRows.back()) == scriptCoin);   // the coin's row, last
+    const size_t nSmallRows = vRows.size() - 1;
+
+    const auto pblock = chain.Block();
+    SidechainWithdrawalBundle bundle;
+    BOOST_REQUIRE_MESSAGE(BundleOf(*pblock, bundle), "the template carries no bundle");
+    chain.Connect(pblock, "the next bundle");
+    size_t nSmallPaid = 0;
+    bool fCoin = false;
+    for (const CTxOut& out : bundle.tx.vout) {
+        if (out.scriptPubKey == scriptCoin)
+            fCoin = true;
+        else if (out.scriptPubKey == scriptSmall)
+            nSmallPaid++;
+    }
+    BOOST_TEST_MESSAGE("smallest refundable " << nSmall << " sats: " << nSmallRows << " rows of 200 deposits, "
+                       << nSmallPaid << " in the bundle; the coin's refund " << (fCoin ? "in" : "left out"));
+    BOOST_CHECK_MESSAGE(fCoin, "the coin's refund waits behind " << nSmallRows << " rows of the smallest deposits");
+}
+
+// 80 deposits of 0.01 coin in one block, each refundable to its own output: the row made with Q rows waiting before
+// it pays DEPOSIT_REFUND_MAINCHAIN_FEE << min(Q / 5, 8) (D-2026-12-30-1), a deposit that can't pay its fee and leave a
+// payable amount gets no row (here the 36th on), and the next bundle pays every row, first in, first out.
+BOOST_AUTO_TEST_CASE(refund_burst_rows_fee_bounded_and_paid_in_order)
+{
+    PegChain chain(Layout::CUSF, GetCoinbaseScript());
+    const uint256 hashL1a = ArithToUint256(arith_uint256(0x7eb1)), hashE1 = ArithToUint256(arith_uint256(0x7ef1));
+    MainCacheScope cache({ArithToUint256(arith_uint256(0x7eb0)), hashL1a, hashE1});
+    const CAmount nCap = DEPOSIT_REFUND_MAINCHAIN_FEE << 8;
+    const CAmount nDust = 546;
+
+    std::vector<SidechainDeposit> vBurst;
+    for (uint32_t i = 0; i < 80; i++)
+        vBurst.push_back(UncreditedDeposit(chain, 2000 + i, COIN / 100, RefundTestScript((unsigned char)(0x10 + i)),
+                                           hashL1a, i));
+    chain.Connect(OnL1(chain.Block({}, [&](CMutableTransaction& cb) {
+        for (const SidechainDeposit& d : vBurst)
+            AddDepositToCoinbase(cb, d);
+    }), hashE1), "80 deposits of 0.01 coin");
+
+    const std::vector<SidechainWithdrawal> vRows = WaitingRefunds();
+    auto fnFee = [](size_t nQ) { return DEPOSIT_REFUND_MAINCHAIN_FEE << std::min<size_t>(nQ / 5, 8); };
+    size_t nWantRows = 0;
+    while (nWantRows < vBurst.size() && COIN / 100 - fnFee(nWantRows) >= nDust)
+        nWantRows++;
+    BOOST_CHECK_EQUAL(vRows.size(), nWantRows);
+    std::set<CScript> setRowScripts;
+    for (size_t i = 0; i < vRows.size(); i++) {
+        const SidechainWithdrawal& w = vRows[i];
+        BOOST_CHECK_MESSAGE(w.mainchainFee > 0 && w.mainchainFee <= nCap, "a row's fee " << w.mainchainFee);
+        BOOST_CHECK_MESSAGE(w.mainchainFee == fnFee(i), "row " << i << "'s fee " << w.mainchainFee << ", not "
+                            << fnFee(i));
+        setRowScripts.insert(WithdrawalPayoutScript(w));
+    }
+    size_t nForfeit = 0;
+    for (const SidechainDeposit& d : vBurst) {
+        if (!setRowScripts.count(d.dtx.vout.back().scriptPubKey)) {
+            nForfeit++;
+            BOOST_CHECK(d.amtUserPayout < nCap + nDust);
+        }
+    }
+    BOOST_REQUIRE_EQUAL(vRows.size() + nForfeit, vBurst.size());
+
+    // The fees follow the refunds waiting at the parent and the block's earlier rows, so the block disconnected and
+    // connected again, and replayed after a stop with the side DBs at it and the coins at its parent (the replay
+    // writes nothing and asks no count), gives the same rows and the same side DBs, byte for byte.
+    const CBlockIndex* pindexBurst = TipForTest();
+    const auto fnHashes = [] {
+        std::vector<uint256> v;
+        for (const SideDBHash& h : HashSideDBs(0))
+            v.push_back(h.hash);
+        return v;
+    };
+    const std::vector<uint256> vHashBurst = fnHashes();
+    CBlock blockBurst;
+    BOOST_REQUIRE(ReadBlockFromDisk(blockBurst, pindexBurst, Params().GetConsensus()));
+    const auto fnReconnect = [&](const std::string& strWhat) {
+        {
+            LOCK(cs_main);
+            ResetBlockFailureFlags(const_cast<CBlockIndex*>(pindexBurst));
+        }
+        chain.Process(std::make_shared<const CBlock>(blockBurst));
+        BOOST_REQUIRE_MESSAGE(TipForTest() == pindexBurst, strWhat << ": the burst block did not connect again");
+        const std::vector<SidechainWithdrawal> vAgain = WaitingRefunds();
+        BOOST_REQUIRE_EQUAL(vAgain.size(), vRows.size());
+        for (size_t i = 0; i < vRows.size(); i++)
+            BOOST_CHECK_MESSAGE(vAgain[i].GetID() == vRows[i].GetID() && vAgain[i].mainchainFee == vRows[i].mainchainFee,
+                                strWhat << ": row " << i << " differs");
+        BOOST_CHECK_MESSAGE(fnHashes() == vHashBurst, strWhat << ": the side DBs differ");
+    };
+    InvalidateForTest(pindexBurst);
+    BOOST_CHECK(WaitingRefunds().empty());
+    fnReconnect("disconnected and connected again");
+    BOOST_REQUIRE(WriteSharedSideDBMarker(*psidedbroot, ArithToUint256(arith_uint256(0xdead))));
+    InvalidateForTest(pindexBurst);   // the coins alone move back: the side DBs keep the block
+    BOOST_REQUIRE(WriteSharedSideDBMarker(*psidedbroot, pindexBurst->GetBlockHash()));
+    BOOST_REQUIRE_EQUAL(WaitingRefunds().size(), vRows.size());
+    fnReconnect("replayed");
+
+    const auto pblock = chain.Block();
+    SidechainWithdrawalBundle bundle;
+    BOOST_REQUIRE_MESSAGE(BundleOf(*pblock, bundle), "the template carries no bundle");
+    BOOST_REQUIRE(!bundle.vWithdrawalID.empty() && bundle.vWithdrawalID.size() <= vRows.size());
+    BOOST_CHECK_EQUAL(bundle.vWithdrawalID.size(), vRows.size());
+    for (size_t i = 0; i < bundle.vWithdrawalID.size(); i++)
+        BOOST_CHECK_MESSAGE(bundle.vWithdrawalID[i] == vRows[i].GetID(), "bundle place " << i << " isn't row " << i);
+    BOOST_TEST_MESSAGE("burst: " << vRows.size() << " rows, " << nForfeit << " forfeit, " << bundle.vWithdrawalID.size()
+                       << " in the bundle");
+    chain.Connect(pblock, "the bundle");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

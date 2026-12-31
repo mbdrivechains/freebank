@@ -274,12 +274,12 @@ BOOST_AUTO_TEST_CASE(cr1_6_side_dbs_left_ahead_roll_back_with_their_undo_records
     BOOST_REQUIRE(SharedMarker() == pS->GetBlockHash());
 
     // (1) a record between S and P missing: no roll-back at all (the up-front check), and ConnectBlock's stop stands
-    const std::string strRecordKey = SideDBUndoRecordKey(pS->pprev->GetBlockHash());
-    std::string strRecord;
-    BOOST_REQUIRE(psidedbroot->ReadSerialized(strRecordKey, strRecord));
+    const uint256 hashRecord = pS->pprev->GetBlockHash();
+    std::string strRecord, strWhy;
+    BOOST_REQUIRE(ReadSideDBUndoRecordBytes(*psidedbroot, hashRecord, strRecord, strWhy) == ReadResult::Found);
     {
         CDBBatch batch(*psidedbroot);
-        batch.EraseSerialized(strRecordKey);
+        BOOST_REQUIRE(StageEraseSideDBUndoRecord(batch, *psidedbroot, hashRecord) > 0);
         BOOST_REQUIRE(psidedbroot->WriteBatch(batch, true));
     }
     const std::string strCrash = AllSideDBBytes();
@@ -292,7 +292,7 @@ BOOST_AUTO_TEST_CASE(cr1_6_side_dbs_left_ahead_roll_back_with_their_undo_records
     BOOST_CHECK_MESSAGE(AllSideDBBytes() == strCrash, "the side DBs moved although a record was missing");
     {
         CDBBatch batch(*psidedbroot);
-        batch.WriteSerialized(strRecordKey, strRecord);
+        StageSideDBUndoRecordBytes(batch, *psidedbroot, hashRecord, strRecord);
         BOOST_REQUIRE(psidedbroot->WriteBatch(batch, true));
     }
 

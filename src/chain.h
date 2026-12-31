@@ -165,7 +165,25 @@ enum BlockStatus: uint32_t {
     //! Saved with the index, so after a restart a header on it still scores nothing and the mark still clears if the L1
     //! flips back. Cleared with the failure flags, and by a real invalidity (InvalidBlockFound).
     BLOCK_FAILED_ORPHAN_L1  =   256,
+
+    //! FreeBank (rulea_ban.md 3.2.4): with BLOCK_FAILED_VALID, failed only by one of our own self-checks (a SELF check
+    //! reason: our code's postcondition, not the block's bytes). Saved with the index like ORPHAN_L1, so after a restart a
+    //! header on it still scores 0. Set at one place, InvalidBlockFound, for a self-check reason only; cleared with the
+    //! failure flags, and by any other refusal or invalidation of the block.
+    BLOCK_FAILED_SELF       =   512,
 };
+
+class CBlockIndex;
+class CChain;
+/** fbrules: the rules program's header store (null in the node, which holds every header). A walk that would leave the headers
+ *  the program holds comes here, which asks for them or ends with CANTTELL: it never stops short (C4, C5). */
+struct ProofsHeaders {
+    virtual void Below(const CBlockIndex* p, int nLowest, const char* who) = 0;   // make p's pprev links reach height nLowest
+    virtual const CBlockIndex* At(const CBlockIndex* p, int nHeight) = 0;         // p's ancestor at nHeight, 0 <= nHeight <= p's
+    virtual CBlockIndex* InChain(const CChain* c, int nHeight) = 0;               // c's block at a height c holds none for
+    [[noreturn]] virtual void Unsupported(const char* who) = 0;                   // a walk the program doesn't serve: CANTTELL
+};
+extern ProofsHeaders* g_pProofsHeaders;
 
 /** The block chain is a tree shaped structure starting with the
  * genesis block at the root, with each block potentially having multiple
@@ -327,6 +345,7 @@ public:
         int64_t* pbegin = &pmedian[nMedianTimeSpan];
         int64_t* pend = &pmedian[nMedianTimeSpan];
 
+        if (g_pProofsHeaders) g_pProofsHeaders->Below(this, nHeight - nMedianTimeSpan + 1, "GetMedianTimePast");   // fbrules only (src/fbrules); null in freebankd
         const CBlockIndex* pindex = this;
         for (int i = 0; i < nMedianTimeSpan && pindex; i++, pindex = pindex->pprev)
             *(--pbegin) = pindex->GetBlockTime();
@@ -468,6 +487,7 @@ public:
     CBlockIndex *operator[](int nHeight) const {
         if (nHeight < 0 || nHeight >= (int)vChain.size())
             return nullptr;
+        if (!vChain[nHeight] && g_pProofsHeaders) return g_pProofsHeaders->InChain(this, nHeight);   // fbrules only (src/fbrules); null in freebankd
         return vChain[nHeight];
     }
 
@@ -497,6 +517,9 @@ public:
 
     /** Set/initialize a chain with a given tip. */
     void SetTip(CBlockIndex *pindex);
+
+    /** fbrules only: put a block the program holds at its height below the tip (asserts g_pProofsHeaders is set). */
+    void PlaceForRules(int nHeight, CBlockIndex* pindex);
 
     /** Return a CBlockLocator that refers to a block in this chain (by default the tip). */
     CBlockLocator GetLocator(const CBlockIndex *pindex = nullptr) const;

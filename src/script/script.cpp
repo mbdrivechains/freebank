@@ -200,6 +200,50 @@ unsigned int CScript::GetSigOpCount(const CScript& scriptSig) const
     return subscript.GetSigOpCount(true);
 }
 
+unsigned int CScript::GetHashOpCount() const
+{
+    unsigned int n = 0;
+    const_iterator pc = begin();
+    while (pc < end()) {
+        opcodetype opcode;
+        if (!GetOp(pc, opcode))
+            break;
+        if (opcode >= OP_RIPEMD160 && opcode <= OP_HASH256)
+            n++;
+    }
+    return n;
+}
+
+ScriptOpCounts CScript::GetOpCounts() const
+{
+    ScriptOpCounts c;
+    const_iterator pc = begin();
+    opcodetype lastOpcode = OP_INVALIDOPCODE;
+    while (pc < end()) {
+        opcodetype opcode;
+        if (!GetOp(pc, opcode))
+            break;
+        if (opcode == OP_CHECKSIG || opcode == OP_CHECKSIGVERIFY)
+            c.nSigOps++;
+        else if (opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY)
+            c.nSigOps += lastOpcode >= OP_1 && lastOpcode <= OP_16 ? DecodeOP_N(lastOpcode) : MAX_PUBKEYS_PER_MULTISIG;
+        else if (opcode >= OP_RIPEMD160 && opcode <= OP_HASH256)
+            c.nHashOps++;
+        else if (opcode == OP_ROLL)
+            c.nRoll++;
+        else if (opcode == OP_PICK)
+            c.nPick++;
+        else if (opcode == OP_3DUP)
+            c.n3Dup++;
+        else if (opcode == OP_2DUP)
+            c.n2Dup++;
+        else if (opcode == OP_2OVER)
+            c.n2Over++;
+        lastOpcode = opcode;
+    }
+    return c;
+}
+
 bool CScript::IsPayToScriptHash() const
 {
     // Extra-fast test for pay-to-script-hash CScripts:

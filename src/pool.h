@@ -428,7 +428,20 @@ bool DecodePoolPayload(const std::vector<unsigned char>& vch, T& payload);
  * mempool == wallet by construction (the untagged-escrow CRITICAL class
  * cannot recur as a divergence between sites). No-op for non-pool txs and
  * untagged positions. */
-void ApplyPoolCoinTags(const CTransaction& tx, uint32_t n, Coin& coin);
+/** One pool transaction's decoded payload, for ApplyPoolCoinTags called once per output (AddCoins, the mempool view,
+ *  the wallet's loops): decoded on the first call and reused, the same result as a fresh decode. One cache, one
+ *  transaction. */
+struct PoolTagCache {
+    bool fTried = false;
+    bool fOk = false;
+    PoolCreate create;
+    PoolAddLiq add;
+    PoolRemoveLiq rem;
+    PoolSwap swap;
+};
+void ApplyPoolCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, PoolTagCache* pCache = nullptr);
+/** The payload decodes ApplyPoolCoinTags has made (tests). */
+uint64_t PoolTagDecodesForTest();
 
 /** Context-free shape rules for v15 pool txs (no DB, no ECDSA - priors,
  * formulas, sums vs inputs and signatures run contextually in

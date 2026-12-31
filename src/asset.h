@@ -53,6 +53,12 @@ bool IsValidAssetTicker(const std::string& str);
  *  only: a consensus rule must not depend on the node's locale. */
 bool IsValidAssetHeadline(const std::string& str);
 
+/** From the family rules' switch (validation.cpp, CheckSwitchByteRules) a genesis's headline also holds no code point
+ *  of the generated table (asset_headline_table.h, one named Unicode version): categories Cc, Cf, Zl, Zp and Zs but
+ *  U+0020, Default_Ignorable_Code_Point, U+2800, and IsValidAssetHeadline's own list. Byte-range checks only. False
+ *  for bytes that aren't strict UTF-8 too (CheckAssetGenesisShape refuses those first). */
+bool IsAssetHeadlineClearOfTable(const std::string& str);
+
 /** Context-free v10 rule (CheckTransaction): at least 2 outputs; vout[0] (the
  *  control coin) and vout[1] (the whole supply, >= 1 unit) pay spendable
  *  scripts; metadata within limits. False with strReason set otherwise. */

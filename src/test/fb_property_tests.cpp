@@ -71,9 +71,9 @@ bool CheckBillOperation(const CTransaction& tx, CValidationState& state, int nHe
                         const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                         const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                         const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, bool fMempool = false);
+                        CBill& billOut, CHouse& houseOut, bool& fHouseChanged, OpPath path);
 
-BOOST_FIXTURE_TEST_SUITE(fb_property_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(fb_property_tests, CsMainTestingSetup)
 
 namespace {
 
@@ -156,7 +156,7 @@ bool RunWorldOp(World& w, const CMutableTransaction& mtx,
     CValidationState state;
     return CheckBillOperation(CTransaction(mtx), state, w.nHeight, 100000,
                               getBill, haveHash, getHouse, getProofCoin, getBlockHash,
-                              billOut, houseOut, fHouseChanged);
+                              billOut, houseOut, fHouseChanged, OpPath::BLOCK);
 }
 
 // Apply = the ConnectBlock staging step no unit test previously performed.
@@ -403,7 +403,7 @@ WHouse MakeWorldHouse(uint32_t id, int nHeight)
     p.vchPubKey = Pub(wh.partner);
     p.amountPledge = 100 * COIN;
     p.status = HOUSE_PARTNER_ACTIVE;
-    wh.house.vPartner.push_back(p);
+    wh.house.vPartner.Add(p);
     wh.outReserve = COutPoint(uint256S(strprintf("%08x", 0xcafe0000 + id)), 0);
     wh.coinReserve = Coin(CTxOut(100 * COIN,
             GetScriptForDestination(wh.reserve.GetPubKey().GetID())), nHeight - 500, false, false, false, uint256());

@@ -19,6 +19,7 @@
 #include <coins.h>
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
+#include <damage.h>
 #include <house.h>
 #include <key.h>
 #include <keystore.h>
@@ -48,7 +49,14 @@
 
 bool TipCoin(const COutPoint& out, Coin& coin);   // validation.cpp (UR3-9): ATMP's confirmed-coin resolver
 bool MaterializeInsolvency(CHouse& house, int nHeight, const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                           bool fMempool);   // validation_credit.cpp
+                           OpPath path);   // validation_credit.cpp
+bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nHeight,
+                         const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                         const std::function<bool(const uint256&)>& fnHaveHouseHash,
+                         const std::function<bool(const std::string&)>& fnHaveClassID,
+                         const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
+                         const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
+                         CHouse& houseOut, OpPath path, size_t* pnPinnedPayouts = nullptr);
 
 namespace {
 
@@ -155,14 +163,14 @@ struct Mg11Setup : public TestChain100Setup {
         outPledge = Escrow(nID, h.houseID, 10 * COIN);
         p.vOutPledge.push_back(outPledge);
         p.amountPledge = 10 * COIN;
-        h.vEscrowTranche.emplace_back(0u, 10 * COIN, 1u);
-        h.vPartner.push_back(p);
+        h.vEscrowTranche.Edit().emplace_back(0u, 10 * COIN, 1u);
+        h.vPartner.Add(p);
         outC1 = Escrow(nID, h.houseID, COIN);
         outC2 = Escrow(nID, h.houseID, COIN);
         h.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, outC1);
         h.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, outC2);
         const int nSpend = chainActive.Height() + 1;
-        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, TipCoin, false));
+        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, TipCoin, OpPath::BLOCK));
         BOOST_REQUIRE_EQUAL(h.amountInsolventPot, 12 * COIN);
         BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
         CHouse hRead;
@@ -352,6 +360,45 @@ BOOST_AUTO_TEST_CASE(mg1_1_merge_must_not_evict_a_pooled_claim)
         return mtx;
     };
     RunCase("CLAIM", fnClaim, h, outC1, outC2);
+}
+
+// Step L1b (lifecycle.md 3.3): ESCROW_MERGE takes no slot, so it must leave the failure clock's inputs and every
+// partner's split (HousePartnerLiveSplit's older and late money) as they were, at every episode start S that turns the
+// pledge coin late or not. Today it merges only the change and reserve lists, so both hold trivially; a pledge MERGE
+// (optable EC-2) must keep them by carrying each coin's money age.
+BOOST_AUTO_TEST_CASE(l1b_merge_keeps_the_clock_inputs_and_the_split)
+{
+    LOCK(cs_main);
+    COutPoint outPledge, outC1, outC2;
+    const CHouse h = SeedHouse(203, (uint32_t)chainActive.Height(), outPledge, outC1, outC2);
+    const CMutableTransaction M = Merge(h, outC1, outC2);
+    const int nHeight = chainActive.Height() + 1;
+    CValidationState state;
+    CHouse houseOut;
+    bool fOk = false;
+    {
+        DamageScope scope(DamagePath::Block);
+        fOk = CheckHouseOperation(CTransaction(M), state, nHeight,
+            [&h](uint32_t nID, CHouse& out) { if (nID != h.nHouseID) return false; out = h; return true; },
+            [](const uint256&) { return false; }, [](const std::string&) { return false; }, TipCoin,
+            [](uint32_t, uint256&) { return false; }, houseOut, OpPath::BLOCK);
+        BOOST_REQUIRE(!scope.Damaged());
+    }
+    BOOST_REQUIRE_MESSAGE(fOk, "the MERGE was refused: " + state.GetRejectReason());
+    BOOST_CHECK(HouseClockInputsOf(houseOut) == HouseClockInputsOf(h));
+    Coin coin;
+    BOOST_REQUIRE(TipCoin(outPledge, coin));
+    const uint32_t nCoin = coin.nHeight;
+    const uint32_t L = (uint32_t)HouseLateMoneyLookback((uint32_t)nHeight);
+    for (uint32_t S : {0U, nCoin, nCoin + 1, nCoin + L - 1, nCoin + L, nCoin + L + 1, (uint32_t)nHeight}) {
+        for (size_t i = 0; i < h.vPartner.size(); i++) {
+            CAmount w0 = 0, p0 = 0, w1 = 0, p1 = 0;
+            HousePartnerLiveSplit(h, h.vPartner[i], S, TipCoin, w0, p0);
+            HousePartnerLiveSplit(houseOut, houseOut.vPartner[i], S, TipCoin, w1, p1);
+            BOOST_CHECK_MESSAGE(w0 == w1 && p0 == p1, strprintf("partner %u's split at S=%u moved under the MERGE",
+                                                                 (unsigned)i, S));
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

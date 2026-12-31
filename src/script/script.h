@@ -386,6 +386,18 @@ private:
  */
 typedef prevector<28, unsigned char> CScriptBase;
 
+/** The ops a script holds that the block cost's count weighs, in every branch, up to the first op that doesn't decode
+ *  (CScript::GetOpCounts). */
+struct ScriptOpCounts {
+    unsigned int nSigOps = 0;    // as GetSigOpCount(true)
+    unsigned int nHashOps = 0;   // as GetHashOpCount()
+    unsigned int nRoll = 0;      // OP_ROLL
+    unsigned int nPick = 0;      // OP_PICK
+    unsigned int n3Dup = 0;      // OP_3DUP
+    unsigned int n2Dup = 0;      // OP_2DUP
+    unsigned int n2Over = 0;     // OP_2OVER
+};
+
 /** Serialized script, used inside transaction inputs and outputs */
 class CScript : public CScriptBase
 {
@@ -640,6 +652,13 @@ public:
      * pay-to-script-hash transactions:
      */
     unsigned int GetSigOpCount(const CScript& scriptSig) const;
+
+    /** The hash ops (OP_RIPEMD160, OP_SHA1, OP_SHA256, OP_HASH160, OP_HASH256) in the script, in every branch, up to the
+     *  first op that doesn't decode (the block cost's count, as GetSigOpCount counts signature operations). */
+    unsigned int GetHashOpCount() const;
+    /** GetSigOpCount(true), GetHashOpCount() and the OP_ROLL, OP_PICK, OP_3DUP, OP_2DUP and OP_2OVER in the script, in
+     *  one pass. */
+    ScriptOpCounts GetOpCounts() const;
 
     bool IsPayToScriptHash() const;
     bool IsPayToWitnessScriptHash() const;

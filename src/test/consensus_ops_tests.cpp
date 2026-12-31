@@ -18,11 +18,16 @@
 #include <test/consensus_ops_frozen.h>
 
 #include <consensus_ops.h>
+#include <hash.h>     // GU-1: the rotation slot key
+#include <issued.h>   // GU-1: IssuedRotateOpToken
 
 #include <arith_uint256.h>
+#include <chainparams.h>       // the family rules' switch
+#include <chainparamsbase.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <random.h>
+#include <validation.h>        // FamilyRulesOn
 #include <streams.h>
 #include <test/sidechain_test_util.h>
 #include <test/sidedb_test_access.h>
@@ -204,6 +209,65 @@ bool MG1NoSlot(int nVersion, unsigned nOp)
     return nVersion == TRANSACTION_HOUSE_VERSION && nOp == HOUSE_OP_ESCROW_MERGE;
 }
 
+/** Y-1 (family refactor, optable.md 3.2; S1X-58, GU1-P2-a): one protect column serves every guard, so bill RETIRE and
+ *  CLAIM and token ROTATE_FREEZE go from NO to YES, for the id guards. None takes a house slot, so no caller of
+ *  IsHouseSlotProtective (each hands it a house-slot holder or a slot-taking incomer) ever asks about them: the
+ *  classifier's new answer for them is deliberate and unreachable there. */
+bool Y1ProtectNowYes(int nVersion, unsigned nOp)
+{
+    return (nVersion == TRANSACTION_BILL_VERSION && (nOp == BILL_OP_RETIRE || nOp == BILL_OP_CLAIM)) ||
+           (nVersion == TRANSACTION_TOKEN_VERSION && nOp == ISSUED_OP_ROTATE_FREEZE);
+}
+
+/** GU-1 (D-2026-12-23-3, -4): token ops 13-16 are new since the step-1 copy, live from the gold and USD switch.
+ *  CREATE_V2 and BURN_V2 take no slot; the two key rotations take the issuer's slot (one issuer op per token per
+ *  block), so a rotation whose payload decodes has that one key where the step-1 copy had none, and a block with two
+ *  issuer ops on its token is refused. Every other (version, op) must still match the step-1 copy exactly. */
+bool GU1NewTokenOp(int nVersion, unsigned nOp)
+{
+    return nVersion == TRANSACTION_TOKEN_VERSION && nOp >= ISSUED_OP_CREATE_V2 && nOp <= ISSUED_OP_ROTATE_FREEZE;
+}
+std::vector<uint256> GU1RotationKeys(const CTransaction& tx)
+{
+    std::vector<uint256> v;
+    const uint256 tokenID = IssuedRotateOpToken(tx);
+    if (!tokenID.IsNull()) {
+        CHashWriter hw(SER_GETHASH, 0);
+        hw << std::string("fb-slot-token-issuer") << tokenID;
+        v.push_back(hw.GetHash());
+    }
+    return v;
+}
+
+/** GU-1 (D-2026-12-23-3): house op 22, HOUSE_OP_VAULT, is new since the step-1 copy, live from the gold and USD switch.
+ *  Its traits are what an unknown house byte already had there (the house's slot, BYTE0; not protective, no status
+ *  read, no clock lane, no keys), so every classifier still matches the step-1 copy; only CheckTransaction's verdict
+ *  changes: a payload that isn't a vault op is refused by the vault shape check, at 100, where it was bad-house-op. */
+bool GU1VaultOp(int nVersion, unsigned nOp)
+{
+    return nVersion == TRANSACTION_HOUSE_VERSION && nOp == HOUSE_OP_VAULT;
+}
+
+/** R5-9 (D-2026-12-24-4, the two-step failed-house claims): note op 19 and deposit op 8, CLAIM_REGISTER, are new since
+ *  the step-1 copy, live behind the family switch. Their traits are an unknown byte's (no slot, not protective, no
+ *  status read, no keys) but for the clock lane: a registration is a clock tx (it reads the house's claim window), so
+ *  IsClockTx says yes where the step-1 copy said no. CheckTransaction refuses every golden payload as a registration's
+ *  shape, scored 100, where it was bad-note-op / bad-deposit-op. */
+bool R59ClaimRegisterOp(int nVersion, unsigned nOp)
+{
+    return (nVersion == TRANSACTION_NOTE_VERSION && nOp == NOTE_OP_CLAIM_REGISTER) ||
+           (nVersion == TRANSACTION_DEPOSIT_VERSION && nOp == DEPOSIT_OP_CLAIM_REGISTER);
+}
+
+/** R5-9's COLLECT: note op 20, CLAIM_COLLECT, new since the step-1 copy, live behind the family switch. Its traits are
+ *  TOKEN_COLLECT's (the house's slot at byte 0, protective, the clock lane, no status read, no keys), where the step-1
+ *  copy had an unknown byte's (no slot, not protective, no clock lane). CheckTransaction refuses every golden payload
+ *  as a COLLECT's payload or shape, scored 100, where it was bad-note-op. */
+bool R59ClaimCollectOp(int nVersion, unsigned nOp)
+{
+    return nVersion == TRANSACTION_NOTE_VERSION && nOp == NOTE_OP_CLAIM_COLLECT;
+}
+
 void CompareOne(const CTransaction& tx, Reached& r)
 {
     const std::pair<unsigned, unsigned> own = OwnOpAndSize(tx);
@@ -211,14 +275,30 @@ void CompareOne(const CTransaction& tx, Reached& r)
 
     std::vector<uint32_t> vA, vB;
     const bool fA = GetHouseSlotSet(tx, vA), fB = F_GetHouseSlotSet(tx, vB);
+    const bool fCollect = R59ClaimCollectOp(tx.nVersion, own.first);
     if (MG1NoSlot(tx.nVersion, own.first))
         BOOST_CHECK_MESSAGE(!fA && vA.empty(), "MG-1: ESCROW_MERGE takes a slot: " + where);
+    else if (fCollect) {
+        // TOKEN_COLLECT's slot for the same payload (none when the payload holds no house id), where the copy had none
+        CMutableTransaction twin(tx);
+        twin.nNoteOp = NOTE_OP_TOKEN_COLLECT;
+        std::vector<uint32_t> vT;
+        const bool fT = GetHouseSlotSet(CTransaction(twin), vT);
+        BOOST_CHECK_MESSAGE(fA == fT && vA == vT && !fB, "R5-9: a COLLECT takes its house's slot as TOKEN_COLLECT: " + where);
+    }
     else
         BOOST_CHECK_MESSAGE(fA == fB && vA == vB, "GetHouseSlotSet differs: " + where);
     r.Hit("slot", fB);
 
     const bool pA = IsHouseSlotProtective(tx, OPS_HEIGHT), pB = F_IsHouseSlotProtective(tx, OPS_HEIGHT);
-    BOOST_CHECK_MESSAGE(pA == pB, "IsHouseSlotProtective differs: " + where);
+    if (Y1ProtectNowYes(tx.nVersion, own.first)) {
+        BOOST_CHECK_MESSAGE(pA && !pB, "Y-1: not the deliberate NO -> YES: " + where);
+        BOOST_CHECK_MESSAGE(!fA, "Y-1: a NO -> YES op takes a house slot: " + where);
+    } else if (fCollect) {
+        BOOST_CHECK_MESSAGE(pA && !pB, "R5-9: a COLLECT is protective: " + where);
+    } else {
+        BOOST_CHECK_MESSAGE(pA == pB, "IsHouseSlotProtective differs: " + where);
+    }
     r.Hit("protective", pB);
 
     uint32_t nA = 0, nB = 0;
@@ -227,20 +307,30 @@ void CompareOne(const CTransaction& tx, Reached& r)
     r.Hit("status reader", sB);
 
     const bool cA = IsClockTx(tx), cB = F_IsClockTx(tx);
-    BOOST_CHECK_MESSAGE(cA == cB, "IsClockTx differs: " + where);
+    if (R59ClaimRegisterOp(tx.nVersion, own.first) || fCollect)
+        BOOST_CHECK_MESSAGE(cA && !cB, "R5-9: a registration or COLLECT is a clock tx: " + where);
+    else
+        BOOST_CHECK_MESSAGE(cA == cB, "IsClockTx differs: " + where);
     r.Hit("clock", cB);
 
     std::vector<uint256> kA, kB;
     TokenSlotKeys(tx, kA);
     F_TokenSlotKeys(tx, kB);
-    BOOST_CHECK_MESSAGE(kA == kB, "TokenSlotKeys differs: " + where);
+    const bool fGu1 = GU1NewTokenOp(tx.nVersion, own.first);
+    if (fGu1)
+        BOOST_CHECK_MESSAGE(kB.empty() && kA == GU1RotationKeys(tx), "GU-1: TokenSlotKeys of a new token op: " + where);
+    else
+        BOOST_CHECK_MESSAGE(kA == kB, "TokenSlotKeys differs: " + where);
     r.Hit("token slot keys", !kB.empty());
     r.Hit(strprintf("token keys v%d op %u", tx.nVersion, own.first), !kB.empty());
 
     std::vector<uint256> iA, iB;
     PooledIdentityKeys(tx, iA);
     F_PooledIdentityKeys(tx, iB);
-    BOOST_CHECK_MESSAGE(iA == iB, "PooledIdentityKeys differs: " + where);
+    if (fGu1)
+        BOOST_CHECK_MESSAGE(iB.empty() && iA == kA, "GU-1: PooledIdentityKeys of a new token op: " + where);
+    else
+        BOOST_CHECK_MESSAGE(iA == iB, "PooledIdentityKeys differs: " + where);
     r.Hit("identity keys", !iB.empty() && iB.size() > kB.size());
     r.Hit(strprintf("identity keys v%d op %u", tx.nVersion, own.first), iB.size() > kB.size());
 }
@@ -261,6 +351,9 @@ BOOST_AUTO_TEST_CASE(hr1_1_slot_free_house_writers_are_the_four_reviewed)
         {"REGISTER_MO", "a new house id: nothing staged to build on, and no other op of the block can touch it"},
         {"ESCROW_MERGE", "stages a whole record built on the staged one (fnGetHouse); later writers build on it"},
         {"TOKEN_CLAIM", "its totals are a delta added onto the staged record at the block's end"},
+        // R5-9 (D-2026-12-24-4): note op 19 and deposit op 8 share the name; each adds 1 to the house's registration
+        // count, a delta folded onto the staged record at the block's end, as TOKEN_CLAIM's.
+        {"CLAIM_REGISTER", "its totals are a delta added onto the staged record at the block's end"},
     };
     std::map<std::string, std::string> got;
     for (int v = 0; v <= 20; v++) {
@@ -370,7 +463,7 @@ BOOST_AUTO_TEST_CASE(frozen_classifiers_house_state)
     }
 }
 
-// The table is complete: 71 live codes and 8 retired ones, each where the op constants put it; every family is swept at
+// The table is complete: 78 live codes and 8 retired ones, each where the op constants put it; every family is swept at
 // a tip change (S2X-7 was a missing family); the table agrees with the op-byte predicates other callers still use.
 BOOST_AUTO_TEST_CASE(op_table_complete)
 {
@@ -412,6 +505,11 @@ BOOST_AUTO_TEST_CASE(op_table_complete)
         {TRANSACTION_TOKEN_VERSION, ISSUED_OP_FREEZE}, {TRANSACTION_TOKEN_VERSION, ISSUED_OP_UNFREEZE},
         {TRANSACTION_TOKEN_VERSION, ISSUED_OP_POOL_CREATE}, {TRANSACTION_TOKEN_VERSION, ISSUED_OP_POOL_ADD},
         {TRANSACTION_TOKEN_VERSION, ISSUED_OP_POOL_REMOVE}, {TRANSACTION_TOKEN_VERSION, ISSUED_OP_POOL_SWAP},
+        {TRANSACTION_TOKEN_VERSION, ISSUED_OP_CREATE_V2}, {TRANSACTION_TOKEN_VERSION, ISSUED_OP_BURN_V2},
+        {TRANSACTION_TOKEN_VERSION, ISSUED_OP_ROTATE_ISSUER}, {TRANSACTION_TOKEN_VERSION, ISSUED_OP_ROTATE_FREEZE},
+        {TRANSACTION_HOUSE_VERSION, HOUSE_OP_VAULT},
+        {TRANSACTION_NOTE_VERSION, NOTE_OP_CLAIM_REGISTER}, {TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_CLAIM_REGISTER},
+        {TRANSACTION_NOTE_VERSION, NOTE_OP_CLAIM_COLLECT},
     };
     const std::vector<std::pair<int, int>> vRetired = {
         {TRANSACTION_HOUSE_VERSION, HOUSE_OP_RENEW}, // v0.2.18: refused by CheckHouseTransactionShape from block 0
@@ -420,10 +518,10 @@ BOOST_AUTO_TEST_CASE(op_table_complete)
         {TRANSACTION_TOKEN_VERSION, ISSUED_OP_RETIRED_BOND}, {TRANSACTION_TOKEN_VERSION, ISSUED_OP_RETIRED_UNBOND},
         {TRANSACTION_SETTLE_VERSION, 2}, {TRANSACTION_SETTLE_VERSION, 3},
     };
-    BOOST_CHECK_EQUAL(vLive.size(), 71U);
+    BOOST_CHECK_EQUAL(vLive.size(), 79U);
     BOOST_CHECK_EQUAL(vRetired.size(), 8U);
     std::set<std::pair<int, int>> setLive(vLive.begin(), vLive.end()), setRetired(vRetired.begin(), vRetired.end());
-    BOOST_CHECK_EQUAL(setLive.size(), 71U);
+    BOOST_CHECK_EQUAL(setLive.size(), 79U);
     int nLive = 0, nRetired = 0;
     for (int v = 0; v <= 20; v++) {
         for (int op = 0; op < 256; op++) {
@@ -445,7 +543,7 @@ BOOST_AUTO_TEST_CASE(op_table_complete)
                                     "IsNoteSwapOp disagrees: " + where);
         }
     }
-    BOOST_CHECK_EQUAL(nLive, 71);
+    BOOST_CHECK_EQUAL(nLive, 79);
     BOOST_CHECK_EQUAL(nRetired, 8);
     std::set<int> setFamily;
     for (const OpFamilyRule& f : GetOpFamilies()) {
@@ -476,7 +574,10 @@ BOOST_AUTO_TEST_CASE(op_table_matches_frozen_traits)
             const bool fSlot = F_GetHouseSlotSet(tx, vHouse);
             switch (r.slot) {
             case OpSlot::NONE: BOOST_CHECK_MESSAGE(!fSlot || MG1NoSlot(v, op), "slot NONE: " + where); break;
-            case OpSlot::BYTE0: BOOST_CHECK_MESSAGE(fSlot && vHouse == std::vector<uint32_t>{ReadLE32(p.data())}, "slot BYTE0: " + where); break;
+            case OpSlot::BYTE0:
+                BOOST_CHECK_MESSAGE((fSlot && vHouse == std::vector<uint32_t>{ReadLE32(p.data())}) ||
+                                    (R59ClaimCollectOp(v, op) && !fSlot), "slot BYTE0: " + where);   // R5-9: new
+                break;
             case OpSlot::BYTE4: BOOST_CHECK_MESSAGE(fSlot && vHouse == std::vector<uint32_t>{ReadLE32(p.data() + 4)}, "slot BYTE4: " + where); break;
             case OpSlot::SETTLE_SET: {
                 std::vector<uint32_t> vSet;
@@ -486,15 +587,19 @@ BOOST_AUTO_TEST_CASE(op_table_matches_frozen_traits)
             }
             }
             const bool fProt = F_IsHouseSlotProtective(tx, OPS_HEIGHT);
-            if (r.protect == OpProtect::NO || r.protect == OpProtect::YES)
-                BOOST_CHECK_MESSAGE(fProt == (r.protect == OpProtect::YES), "protective: " + where);
+            if (Y1ProtectNowYes(v, op))   // the deliberate NO -> YES (Y1ProtectNowYes), on a row with no house slot
+                BOOST_CHECK_MESSAGE(r.protect == OpProtect::YES && !fProt && r.slot == OpSlot::NONE, "Y-1 protect: " + where);
+            else if (r.protect == OpProtect::NO || r.protect == OpProtect::YES)
+                BOOST_CHECK_MESSAGE(fProt == (r.protect == OpProtect::YES) || (R59ClaimCollectOp(v, op) && !fProt),
+                                    "protective: " + where);
             else if (r.protect == OpProtect::RECOURSE_NAMES_HOUSE)
                 BOOST_CHECK_MESSAGE(fProt, "RECOURSE naming a house is protective: " + where);
             else   // DISCHARGE_HOUSE_AUTH (p is no authorised discharge) and RECLAIM_INSOLVENT (no such house) are not here
                 BOOST_CHECK_MESSAGE(!fProt, "special rule off for this payload: " + where);
             uint32_t nReader = 0;
             BOOST_CHECK_MESSAGE(F_GetHouseStatusReaderID(tx, nReader) == r.fStatusReader, "status reader: " + where);
-            BOOST_CHECK_MESSAGE(F_IsClockTx(tx) == r.fClock, "clock: " + where);
+            BOOST_CHECK_MESSAGE(F_IsClockTx(tx) == r.fClock ||
+                                ((R59ClaimRegisterOp(v, op) || R59ClaimCollectOp(v, op)) && r.fClock), "clock: " + where);
         }
     }
 }
@@ -563,6 +668,44 @@ BOOST_AUTO_TEST_CASE(golden_context_free_verdicts)
         vSeen.resize(256, false);
         for (int op = g.nOpLo; op <= g.nOpHi; op++) {
             vSeen[op] = true;
+            if (GU1NewTokenOp(g.nVersion, (unsigned)op)) {
+                // GU-1: no longer an unknown op; every golden payload is still refused, as a token payload, scored 100.
+                BOOST_CHECK_MESSAGE(!std::get<0>(vRes[op]) && std::get<1>(vRes[op]) == 100 &&
+                                    std::get<2>(vRes[op]).compare(0, 11, "bad-issued-") == 0,
+                                    strprintf("GU-1: v%d op %d payload %d: now %d/%d/%s", g.nVersion, op, g.nPayload,
+                                              std::get<0>(vRes[op]), std::get<1>(vRes[op]), std::get<2>(vRes[op])));
+                continue;
+            }
+            if (R59ClaimCollectOp(g.nVersion, (unsigned)op)) {
+                // R5-9: no longer an unknown note op; every golden payload is refused by the COLLECT's payload or
+                // shape check, scored 100.
+                const std::string strPrefix = "bad-note-collect-";
+                BOOST_CHECK_MESSAGE(!std::get<0>(vRes[op]) && std::get<1>(vRes[op]) == 100 &&
+                                    std::get<2>(vRes[op]).compare(0, strPrefix.size(), strPrefix) == 0,
+                                    strprintf("R5-9: v%d op %d payload %d: now %d/%d/%s", g.nVersion, op, g.nPayload,
+                                              std::get<0>(vRes[op]), std::get<1>(vRes[op]), std::get<2>(vRes[op])));
+                continue;
+            }
+            if (R59ClaimRegisterOp(g.nVersion, (unsigned)op)) {
+                // R5-9: no longer an unknown note/deposit op; every golden payload is refused by the registration's
+                // shape check, scored 100.
+                const std::string strPrefix = g.nVersion == TRANSACTION_NOTE_VERSION ? "bad-claim-register-"
+                                                                                     : "bad-deposit-claim-register-";
+                BOOST_CHECK_MESSAGE(!std::get<0>(vRes[op]) && std::get<1>(vRes[op]) == 100 &&
+                                    std::get<2>(vRes[op]).compare(0, strPrefix.size(), strPrefix) == 0,
+                                    strprintf("R5-9: v%d op %d payload %d: now %d/%d/%s", g.nVersion, op, g.nPayload,
+                                              std::get<0>(vRes[op]), std::get<1>(vRes[op]), std::get<2>(vRes[op])));
+                continue;
+            }
+            if (GU1VaultOp(g.nVersion, (unsigned)op)) {
+                // GU-1: no longer an unknown house op (bad-house-op); every golden payload is refused by the vault
+                // shape check, scored 100.
+                BOOST_CHECK_MESSAGE(!std::get<0>(vRes[op]) && std::get<1>(vRes[op]) == 100 &&
+                                    std::get<2>(vRes[op]).compare(0, 16, "bad-house-vault-") == 0,
+                                    strprintf("GU-1: v%d op %d payload %d: now %d/%d/%s", g.nVersion, op, g.nPayload,
+                                              std::get<0>(vRes[op]), std::get<1>(vRes[op]), std::get<2>(vRes[op])));
+                continue;
+            }
             BOOST_CHECK_MESSAGE(std::get<0>(vRes[op]) == g.fOk && std::get<1>(vRes[op]) == g.nDoS &&
                                 std::get<2>(vRes[op]) == g.pszReject,
                                 strprintf("v%d op %d payload %d: now %d/%d/%s, at step 1 %d/%d/%s", g.nVersion, op,
@@ -620,6 +763,16 @@ std::vector<std::vector<unsigned char>> BlockSlotPayloads()
 
 void CompareBlock(const std::vector<CTransactionRef>& vtx, const std::string& where, Reached& r)
 {
+    // GU-1: two issuer ops on one token in a block, one of them a key rotation, are refused (the rotation's slot).
+    std::set<uint256> setIssuer;
+    bool fGu1Collide = false, fGu1 = false;
+    for (const CTransactionRef& tx : vtx) {
+        std::vector<uint256> vKeys;
+        TokenSlotKeys(*tx, vKeys);
+        fGu1 |= !GU1RotationKeys(*tx).empty();
+        for (const uint256& k : vKeys)
+            fGu1Collide |= !setIssuer.insert(k).second;
+    }
     CBlock block;
     CMutableTransaction cb;
     cb.vin.resize(1);
@@ -632,6 +785,13 @@ void CompareBlock(const std::vector<CTransactionRef>& vtx, const std::string& wh
     int nA = 0, nB = 0;
     sA.IsInvalid(nA);
     sB.IsInvalid(nB);
+    if (fGu1 && fGu1Collide && fB) {
+        BOOST_CHECK_MESSAGE(!fA && nA == 100 && sA.GetRejectReason() == "bad-blk-token-slot",
+                            strprintf("GU-1: two issuer ops on a token, one a rotation: %s: now %d/%d/%s", where, fA, nA,
+                                      sA.GetRejectReason()));
+        r.Hit("GU-1 rotation slot", true);
+        return;
+    }
     BOOST_CHECK_MESSAGE(fA == fB && nA == nB && sA.GetRejectReason() == sB.GetRejectReason(),
                         strprintf("CheckBlockCreditSlots differs: %s: now %d/%d/%s, at step 1 %d/%d/%s", where, fA, nA,
                                   sA.GetRejectReason(), fB, nB, sB.GetRejectReason()));
@@ -669,6 +829,39 @@ BOOST_AUTO_TEST_CASE(frozen_block_credit_slots)
         BOOST_CHECK_MESSAGE(r.m[psz] > 0, strprintf("no block reached %s: the inputs miss a branch", psz));
     for (const auto& e : r.m)
         BOOST_TEST_MESSAGE(strprintf("frozen_block_credit_slots: %s %d", e.first, e.second));
+}
+
+// The family refactor's rule changes (FAMILY_REFACTOR_PLAN.md) sit behind one switch, separate from the gold and USD
+// switch: never on main and beta until main's switch-on release, from block 1 on easynet's fresh chain, never by
+// default on regtest (-familyruleheight); the helper is the only reader.
+BOOST_AUTO_TEST_CASE(family_rule_switch_per_network)
+{
+    for (const std::string& net : {CBaseChainParams::MAIN, CBaseChainParams::BETA, CBaseChainParams::REGTEST}) {
+        BOOST_CHECK_MESSAGE(CreateChainParams(net)->GetConsensus().nFamilyRuleHeight == Consensus::FAMILY_RULE_HEIGHT_NEVER,
+                            net + ": the family rules' switch must be never");
+    }
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::EASYNET)->GetConsensus().nFamilyRuleHeight, 1);
+    BOOST_CHECK(CreateChainParams(CBaseChainParams::EASYNET)->GetConsensus().FamilyRulesOn(1));
+    BOOST_CHECK(!CreateChainParams(CBaseChainParams::EASYNET)->GetConsensus().FamilyRulesOn(0));
+    const int nBefore = Params().GetConsensus().nFamilyRuleHeight;
+    const int nNativeBefore = Params().GetConsensus().nNativeTokenHeight;
+    BOOST_CHECK(nBefore == Consensus::FAMILY_RULE_HEIGHT_NEVER);
+    for (int h : {0, 1, 1000000, std::numeric_limits<int>::max() - 1, std::numeric_limits<int>::max()})
+        BOOST_CHECK(!FamilyRulesOn(h));   // never: no height reaches it, a sentinel or saturated one included
+    UpdateFamilyRuleHeight(0);            // -familyruleheight=0: from genesis
+    BOOST_CHECK(FamilyRulesOn(0));
+    BOOST_CHECK(FamilyRulesOn(1));
+    UpdateFamilyRuleHeight(150);          // a gate's switch: off below, on from it
+    BOOST_CHECK(!FamilyRulesOn(149));
+    BOOST_CHECK(FamilyRulesOn(150));
+    BOOST_CHECK(FamilyRulesOn(151));
+    // The two switches are separate: moving one leaves the other where it was.
+    BOOST_CHECK_EQUAL(Params().GetConsensus().nNativeTokenHeight, nNativeBefore);
+    UpdateNativeTokenHeight(0);
+    BOOST_CHECK(!FamilyRulesOn(149));
+    UpdateNativeTokenHeight(nNativeBefore);
+    UpdateFamilyRuleHeight(nBefore);
+    BOOST_CHECK(!FamilyRulesOn(151));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

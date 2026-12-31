@@ -210,6 +210,7 @@ std::string CreditOpName(int nVersion, uint8_t nOp)
         {{TRANSACTION_HOUSE_VERSION, HOUSE_OP_CLOSE}, "close"},
         {{TRANSACTION_HOUSE_VERSION, HOUSE_OP_RATE}, "rate"},
         {{TRANSACTION_HOUSE_VERSION, HOUSE_OP_CHARTER}, "charter"},
+        {{TRANSACTION_HOUSE_VERSION, HOUSE_OP_VAULT}, "vault"},
         {{TRANSACTION_NOTE_VERSION, NOTE_OP_MINT}, "mint"},
         {{TRANSACTION_NOTE_VERSION, NOTE_OP_TRANSFER}, "transfer"},
         {{TRANSACTION_NOTE_VERSION, NOTE_OP_REDEEM}, "redeem"},
@@ -224,6 +225,8 @@ std::string CreditOpName(int nVersion, uint8_t nOp)
         {{TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP_PROTEST}, "swap_protest"},
         {{TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP_EXPIRE}, "swap_expire"},
         {{TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP_CLAIM}, "swap_claim"},
+        {{TRANSACTION_NOTE_VERSION, NOTE_OP_CLAIM_REGISTER}, "claim_register"},
+        {{TRANSACTION_NOTE_VERSION, NOTE_OP_CLAIM_COLLECT}, "claim_collect"},
         {{TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_ORIGINATE}, "originate"},
         {{TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_TRANSFER}, "transfer"},
         {{TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_WITHDRAW}, "withdraw"},
@@ -231,6 +234,7 @@ std::string CreditOpName(int nVersion, uint8_t nOp)
         {{TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_DEMAND}, "demand"},
         {{TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_PROTEST}, "protest"},
         {{TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_DISCHARGE}, "discharge"},
+        {{TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_CLAIM_REGISTER}, "claim_register"},
         {{TRANSACTION_POOL_VERSION, POOL_OP_CREATE}, "create"},
         {{TRANSACTION_POOL_VERSION, POOL_OP_ADD_LIQ}, "add_liq"},
         {{TRANSACTION_POOL_VERSION, POOL_OP_REMOVE_LIQ}, "remove_liq"},
@@ -248,6 +252,10 @@ std::string CreditOpName(int nVersion, uint8_t nOp)
         {{TRANSACTION_TOKEN_VERSION, ISSUED_OP_POOL_ADD}, "pool_add"},
         {{TRANSACTION_TOKEN_VERSION, ISSUED_OP_POOL_REMOVE}, "pool_remove"},
         {{TRANSACTION_TOKEN_VERSION, ISSUED_OP_POOL_SWAP}, "pool_swap"},
+        {{TRANSACTION_TOKEN_VERSION, ISSUED_OP_CREATE_V2}, "create_v2"},
+        {{TRANSACTION_TOKEN_VERSION, ISSUED_OP_BURN_V2}, "burn_v2"},
+        {{TRANSACTION_TOKEN_VERSION, ISSUED_OP_ROTATE_ISSUER}, "rotate_issuer"},
+        {{TRANSACTION_TOKEN_VERSION, ISSUED_OP_ROTATE_FREEZE}, "rotate_freeze"},
     };
     const auto it = mapNames.find(std::make_pair(nVersion, nOp));
     return it != mapNames.end() ? std::string(it->second) : strprintf("op_%u", (unsigned int)nOp);

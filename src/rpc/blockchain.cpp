@@ -1040,6 +1040,13 @@ UniValue gettxout(const JSONRPCRequest& request)
             "     ]\n"
             "  },\n"
             "  \"coinbase\" : true|false   (boolean) Coinbase or not\n"
+            "  \"issued\" : {              (json object, only for an issued-token coin)\n"
+            "     \"token_id\" : \"hex\",    (string) the token's id\n"
+            "     \"units\" : n,           (numeric) the token units the coin carries\n"
+            "     \"frozen\" : n           (numeric) of those, the units frozen as consensus counts them: a FREEZE or\n"
+            "                            UNFREEZE record for this outpoint, else the creating tx's annex. Read at the\n"
+            "                            tip, so a FREEZE still in the mempool isn't counted\n"
+            "  },\n"
             "  \"asset\" : {               (json object, only for a confirmed asset coin)\n"
             "     \"asset_id\" : \"hex\",    (string) the asset's genesis txid\n"
             "     \"kind\" : \"units\"|\"control\",\n"
@@ -1100,6 +1107,7 @@ UniValue gettxout(const JSONRPCRequest& request)
         UniValue issued(UniValue::VOBJ);
         issued.pushKV("token_id", coin.assetID.GetHex());
         issued.pushKV("units", (uint64_t)coin.nIssuedUnits);
+        issued.pushKV("frozen", IssuedFrozenUnits(punitsdb.get(), hash, n, coin.nIssuedFrozen));
         ret.pushKV("issued", issued);
     } else if (coin.IsAssetColoured()) {
         UniValue asset(UniValue::VOBJ);
@@ -1230,8 +1238,13 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
             "  \"dollar_pools_open\": true|false, (boolean) dollar-token pools are open for the next block\n"
             "  \"later_rules_time\": n|null,     (numeric) when the two pool rules switch on by themselves (unix time, judged by the tip's median time;\n"
             "                                  main: 1824940800 = 31 Oct 2027 00:00 UTC); null if never\n"
-            "  \"clock_blocks\": n,             (numeric) Gold B: the credit windows' clock at the tip, in clock blocks (600 s of chain\n"
-            "                                  active time each; equal to the height on regtest)\n"
+            "  \"nativetokenheight\": n|null,    (numeric) the gold and USD switch: the first height its rules apply at; null if never (every\n"
+            "                                  public network in this release; regtest sets it with -nativetokenheight)\n"
+            "  \"familyruleheight\": n|null,     (numeric) the family refactor's switch: the first height its rule changes apply at; null if\n"
+            "                                  never (main and beta in this release; easynet's is 1; regtest sets it with -familyruleheight)\n"
+            "  \"clock_blocks\": n,             (numeric) Gold B: the credit windows' clock the tip block was judged on (its parent's\n"
+            "                                  clock record), in clock blocks (600 s of chain active time each; equal to the\n"
+            "                                  height on regtest)\n"
             "  \"blocks\": xxxxxx,             (numeric) the current number of blocks processed in the server\n"
             "  \"headers\": xxxxxx,            (numeric) the current number of headers we have validated\n"
             "  \"bestblockhash\": \"...\",       (string) the hash of the currently best block\n"
@@ -1310,7 +1323,13 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
         const int64_t nTime = cp.nNotePoolTime;
         if (nTime == Consensus::LATER_RULE_NEVER) obj.pushKV("later_rules_time", NullUniValue);
         else obj.pushKV("later_rules_time", nTime);
-        obj.pushKV("clock_blocks", ClockAtHeight(chainActive.Height()));   // GOLD_B §6
+        // The gold and USD switch (D-2026-12-23-3): null when never.
+        if (cp.nNativeTokenHeight == Consensus::NATIVE_TOKEN_HEIGHT_NEVER) obj.pushKV("nativetokenheight", NullUniValue);
+        else obj.pushKV("nativetokenheight", cp.nNativeTokenHeight);
+        // The family refactor's switch: null when never.
+        if (cp.nFamilyRuleHeight == Consensus::FAMILY_RULE_HEIGHT_NEVER) obj.pushKV("familyruleheight", NullUniValue);
+        else obj.pushKV("familyruleheight", cp.nFamilyRuleHeight);
+        obj.pushKV("clock_blocks", ClockAtHeight(chainActive.Height()).ValueOr(CLOCK_IF_UNKNOWN));   // GOLD_B §6
     }
     obj.pushKV("blocks",                (int)chainActive.Height());
     obj.pushKV("headers",               pindexBestHeader ? pindexBestHeader->nHeight : -1);

@@ -14,6 +14,8 @@
 #include <streams.h>
 #include <version.h>
 
+#include <atomic>
+
 uint256 PoolEscrowTag(uint32_t nPoolID)
 {
     CHashWriter ss(SER_GETHASH, 0);
@@ -101,15 +103,38 @@ template bool DecodePoolPayload<PoolRemoveLiq>(const std::vector<unsigned char>&
 template bool DecodePoolPayload<PoolSwap>(const std::vector<unsigned char>&, PoolSwap&);
 template bool DecodePoolPayload<PoolRetire>(const std::vector<unsigned char>&, PoolRetire&);
 
-void ApplyPoolCoinTags(const CTransaction& tx, uint32_t n, Coin& coin)
+static std::atomic<uint64_t> g_nPoolTagDecodes{0};
+
+uint64_t PoolTagDecodesForTest() { return g_nPoolTagDecodes; }
+
+/** The tx's payload as T: from the cache when the caller passes one (decoded on its first use), else decoded into local.
+ *  Null when it does not decode. */
+template <typename T>
+static const T* PoolTagPayload(const CTransaction& tx, PoolTagCache* pCache, T* pCached, T& local)
+{
+    if (!pCache) {
+        g_nPoolTagDecodes++;
+        return DecodePoolPayload(tx.vchPoolPayload, local) ? &local : nullptr;
+    }
+    if (!pCache->fTried) {
+        g_nPoolTagDecodes++;
+        pCache->fOk = DecodePoolPayload(tx.vchPoolPayload, *pCached);
+        pCache->fTried = true;
+    }
+    return pCache->fOk ? pCached : nullptr;
+}
+
+void ApplyPoolCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, PoolTagCache* pCache)
 {
     if (tx.nVersion != TRANSACTION_POOL_VERSION)
         return;
 
     if (tx.nPoolOp == POOL_OP_CREATE) {
-        PoolCreate create;
-        if (!DecodePoolPayload(tx.vchPoolPayload, create))
+        PoolCreate local;
+        const PoolCreate* p = PoolTagPayload(tx, pCache, pCache ? &pCache->create : nullptr, local);
+        if (!p)
             return;
+        const PoolCreate& create = *p;
         if (n == 0) {
             coin.SetNote(create.nPoolID, create.nInitNoteUnits);
             coin.SetPoolEscrow(create.nPoolID);
@@ -124,9 +149,11 @@ void ApplyPoolCoinTags(const CTransaction& tx, uint32_t n, Coin& coin)
         }
     }
     else if (tx.nPoolOp == POOL_OP_ADD_LIQ) {
-        PoolAddLiq add;
-        if (!DecodePoolPayload(tx.vchPoolPayload, add))
+        PoolAddLiq local;
+        const PoolAddLiq* p = PoolTagPayload(tx, pCache, pCache ? &pCache->add : nullptr, local);
+        if (!p)
             return;
+        const PoolAddLiq& add = *p;
         if (n == 0) {
             coin.SetNote(add.nPoolID, add.nPriorNoteReserve + add.nAddNoteUnits);
             coin.SetPoolEscrow(add.nPoolID);
@@ -139,9 +166,11 @@ void ApplyPoolCoinTags(const CTransaction& tx, uint32_t n, Coin& coin)
         }
     }
     else if (tx.nPoolOp == POOL_OP_REMOVE_LIQ) {
-        PoolRemoveLiq rem;
-        if (!DecodePoolPayload(tx.vchPoolPayload, rem))
+        PoolRemoveLiq local;
+        const PoolRemoveLiq* p = PoolTagPayload(tx, pCache, pCache ? &pCache->rem : nullptr, local);
+        if (!p)
             return;
+        const PoolRemoveLiq& rem = *p;
         if (rem.nNoteOut > rem.nPriorNoteReserve)
             return;   // shape-rejected upstream; never tag from inconsistent data
         if (n == 0) {
@@ -169,9 +198,11 @@ void ApplyPoolCoinTags(const CTransaction& tx, uint32_t n, Coin& coin)
             coin.SetLpShare(rem.nPoolID, rem.nLpChangeUnits);
     }
     else if (tx.nPoolOp == POOL_OP_SWAP) {
-        PoolSwap swap;
-        if (!DecodePoolPayload(tx.vchPoolPayload, swap))
+        PoolSwap local;
+        const PoolSwap* p = PoolTagPayload(tx, pCache, pCache ? &pCache->swap : nullptr, local);
+        if (!p)
             return;
+        const PoolSwap& swap = *p;
         if (swap.nDirection == POOL_SWAP_NOTE_TO_BTX) {
             if (n == 0) {
                 coin.SetNote(swap.nPoolID, swap.nPriorNoteReserve + swap.nAmountIn);

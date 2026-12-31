@@ -65,7 +65,7 @@ TESTS =
 BENCHMARKS =
 
 if BUILD_BITCOIND
-  bin_PROGRAMS += freebankd
+  bin_PROGRAMS += freebankd fbrules/fbrules
 endif
 
 if BUILD_BITCOIN_UTILS
@@ -83,6 +83,7 @@ BITCOIN_CORE_H = \
   blockencodings.h \
   bmmcache.h \
   asset.h \
+  asset_headline_table.h \
   issued.h \
   chain.h \
   chainparams.h \
@@ -99,6 +100,7 @@ BITCOIN_CORE_H = \
   compressor.h \
   consensus_ops.h \
   consensus/consensus.h \
+  consensus/family_outputs.h \
   consensus/tx_verify.h \
   core_io.h \
   core_memusage.h \
@@ -110,6 +112,7 @@ BITCOIN_CORE_H = \
   init.h \
   key.h \
   keystore.h \
+  damage.h \
   dbwrapper.h \
   limitedmap.h \
   mainchainaddress.h \
@@ -131,6 +134,7 @@ BITCOIN_CORE_H = \
   policy/withdrawalbundle.h \
   protocol.h \
   random.h \
+  refusal_ban.h \
   reverse_iterator.h \
   reverselock.h \
   rpc/blockchain.h \
@@ -149,7 +153,10 @@ BITCOIN_CORE_H = \
   script/standard.h \
   bill.h \
   house.h \
+  house_clock.h \
   houserate.h \
+  readout.h \
+  readview.h \
   note.h \
   cashu.h \
   token.h \
@@ -174,6 +181,7 @@ BITCOIN_CORE_H = \
   torcontrol.h \
   txdb.h \
   units.h \
+  sidedb_records.h \
   txmempool.h \
   ui_interface.h \
   undo.h \
@@ -218,6 +226,7 @@ libbitcoin_server_a_SOURCES = \
   bmmcache.cpp \
   chain.cpp \
   checkpoints.cpp \
+  consensus/family_outputs.cpp \
   consensus/tx_verify.cpp \
   httprpc.cpp \
   httpserver.cpp \
@@ -250,6 +259,7 @@ libbitcoin_server_a_SOURCES = \
   torcontrol.cpp \
   txdb.cpp \
   units.cpp \
+  sidedb_records.cpp \
   houserate.cpp \
   issued_connect.cpp \
   txmempool.cpp \
@@ -260,6 +270,7 @@ libbitcoin_server_a_SOURCES = \
   validation_bill.cpp \
   validation_note.cpp \
   validation_token.cpp \
+  validation_claim.cpp \
   validation_deposit.cpp \
   validation_pool.cpp \
   validation_settle.cpp \
@@ -328,12 +339,14 @@ libbitcoin_consensus_a_SOURCES = \
   amount.h \
   arith_uint256.cpp \
   arith_uint256.h \
+  consensus/arith.h \
   consensus/merkle.cpp \
   consensus/merkle.h \
   consensus/params.h \
   consensus/validation.h \
   creditbind.cpp \
   creditbind.h \
+  credittrailer.h \
   hash.cpp \
   hash.h \
   prevector.h \
@@ -368,6 +381,8 @@ libbitcoin_common_a_SOURCES = \
   bech32.cpp \
   bill.cpp \
   house.cpp \
+  house_clock.cpp \
+  damage.cpp \
   note.cpp \
   cashu.cpp \
   token.cpp \
@@ -387,6 +402,7 @@ libbitcoin_common_a_SOURCES = \
   netbase.cpp \
   policy/feerate.cpp \
   protocol.cpp \
+  refusal_ban.cpp \
   scheduler.cpp \
   script/ismine.cpp \
   script/sign.cpp \
@@ -459,6 +475,34 @@ freebankd_LDADD = \
 
 freebankd_LDADD += $(BOOST_LIBS) $(BDB_LIBS) $(SSL_LIBS) $(CRYPTO_LIBS) $(MINIUPNPC_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(ZMQ_LIBS)
 
+# fbrules binary: FreeBank's rules program for a miner's checker (src/fbrules; built as fbrules/fbrules, installed as fbrules), from the node's own libraries #
+fbrules_fbrules_SOURCES = \
+  fbrules/evidence.cpp \
+  fbrules/evidence.h \
+  fbrules/hooks.h \
+  fbrules/ledger_trie.h \
+  fbrules/main.cpp \
+  fbrules/rules.cpp
+fbrules_fbrules_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
+if ENABLE_FBRULES_TEST_KNOBS
+fbrules_fbrules_CPPFLAGS += -DFBRULES_TEST_KNOBS
+endif
+fbrules_fbrules_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+fbrules_fbrules_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
+# No wallet and no RPC server: fbrules/main.cpp stubs the three calls that would pull them in
+fbrules_fbrules_LDADD = \
+  $(LIBBITCOIN_SERVER) \
+  $(LIBBITCOIN_COMMON) \
+  $(LIBUNIVALUE) \
+  $(LIBBITCOIN_UTIL) \
+  $(LIBBITCOIN_CONSENSUS) \
+  $(LIBBITCOIN_CRYPTO) \
+  $(LIBLEVELDB) \
+  $(LIBLEVELDB_SSE42) \
+  $(LIBMEMENV) \
+  $(LIBSECP256K1)
+fbrules_fbrules_LDADD += $(BOOST_LIBS) $(BDB_LIBS) $(SSL_LIBS) $(CRYPTO_LIBS) $(MINIUPNPC_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS)
+
 # freebank-cli binary #
 freebank_cli_SOURCES = freebank-cli.cpp
 freebank_cli_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(EVENT_CFLAGS)
@@ -510,7 +554,7 @@ endif
 
 libbitcoinconsensus_la_LDFLAGS = $(AM_LDFLAGS) -no-undefined $(RELDFLAGS)
 libbitcoinconsensus_la_LIBADD = $(LIBSECP256K1)
-libbitcoinconsensus_la_CPPFLAGS = $(AM_CPPFLAGS) -I$(builddir)/obj -I$(srcdir)/secp256k1/include -DBUILD_BITCOIN_INTERNAL
+libbitcoinconsensus_la_CPPFLAGS = $(AM_CPPFLAGS) -I$(builddir)/obj -I$(srcdir)/secp256k1/include $(BOOST_CPPFLAGS) -DBUILD_BITCOIN_INTERNAL
 libbitcoinconsensus_la_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 
 endif

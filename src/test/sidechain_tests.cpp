@@ -5,6 +5,7 @@
 // TODO move all BMM Cache tests to bmmcache_tests.cpp
 #include "bmmcache.h"
 #include "base58.h"
+#include "bech32.h"
 #include "chainparams.h"
 #include "chainparamsbase.h"
 #include "consensus/consensus.h"
@@ -24,6 +25,7 @@
 #include "policy/corepolicy.h"
 #include "miner.h"
 #include "policy/policy.h"
+#include "policy/withdrawalbundle.h"
 #include "random.h"
 #include "script/sigcache.h"
 #include "sidechain.h"
@@ -53,6 +55,8 @@ static BlockAssembler AssemblerForTest(const CChainParams& params) {
     options.blockMinFeeRate = blockMinFeeRate;
     return BlockAssembler(params, options);
 }
+
+void EvictAtFamilySwitch();   // validation.cpp: the crossing arm (cs_main held)
 
 BOOST_FIXTURE_TEST_SUITE(sidechain_tests, TestChain100Setup)
 
@@ -746,6 +750,39 @@ BOOST_AUTO_TEST_CASE(deposit_payout_claim_is_consumed)
         std::set<size_t> setClaimed;
         BOOST_CHECK(!ClaimDepositPayoutOutput(required, vout, setClaimed));
     }
+
+    // CoinbasePayoutIndex claims exactly what ClaimDepositPayoutOutput claims, in the same order: random coinbases of
+    // a few repeated outputs, index 0 and some others claimed beforehand, random claims
+    FastRandomContext rng(true);
+    for (int round = 0; round < 200; round++) {
+        std::vector<CTxOut> vKinds;
+        for (int k = 0; k < 4; k++)
+            vKinds.emplace_back(CAmount(1000 + k), CScript() << OP_TRUE << std::vector<unsigned char>(1, (unsigned char)k));
+        std::vector<CTxOut> vout;
+        const int nOut = 1 + rng.randrange(40);
+        for (int i = 0; i < nOut; i++)
+            vout.push_back(vKinds[rng.randrange(vKinds.size())]);
+        std::set<size_t> setScan{0}, setIndexed{0};
+        for (int i = 1; i < nOut; i++) {
+            if (rng.randrange(5) == 0) {
+                setScan.insert(i);
+                setIndexed.insert(i);
+            }
+        }
+        CoinbasePayoutIndex index(vout);
+        for (int c = 0; c < 60; c++) {
+            const CTxOut& want = rng.randrange(6) == 0 ? CTxOut(CAmount(5), CScript() << OP_FALSE) : vKinds[rng.randrange(vKinds.size())];
+            const bool fScan = ClaimDepositPayoutOutput(want, vout, setScan);
+            const bool fIndexed = index.Claim(want, setIndexed);
+            BOOST_CHECK_EQUAL(fScan, fIndexed);
+            BOOST_CHECK(setScan == setIndexed);
+            if (rng.randrange(10) == 0) {   // a claim made another way, in both
+                const size_t i = rng.randrange(nOut);
+                setScan.insert(i);
+                setIndexed.insert(i);
+            }
+        }
+    }
 }
 
 // A deposit that is owed nothing must not demand an output (D-2, unit level).
@@ -1416,6 +1453,209 @@ BOOST_AUTO_TEST_CASE(withdrawal_guard_connectblock)
 }
 
 namespace {
+/** Moves the family rules' switch for one test and puts it back however the test exits. */
+struct FamilySwitchScope {
+    const int nSaved = Params().GetConsensus().nFamilyRuleHeight;
+    void Set(int nHeight) { UpdateFamilyRuleHeight(nHeight); }
+    ~FamilySwitchScope() { UpdateFamilyRuleHeight(nSaved); }
+};
+
+/** A base58check string of exactly nLen characters (leading zero bytes, each one '1', before 40 bytes of 0xff). */
+std::string Base58CheckOfLength(size_t nLen)
+{
+    for (size_t z = 0; z < nLen; z++) {
+        std::vector<unsigned char> v(z, 0);
+        v.insert(v.end(), 40, 0xff);
+        const std::string str = EncodeBase58Check(v);
+        if (str.size() == nLen)
+            return str;
+    }
+    return "";
+}
+
+/** The honest withdrawal carriers: each supported L1 payout type as createwithdrawal stores it (h20 = 01..14,
+ *  h32 = 01..20), and a deposit refund's P2PKH carrier (prefix 0). RegtestFamilyScope held. */
+std::vector<std::string> HonestCarriers()
+{
+    std::vector<std::string> v;
+    for (const char* pszHex : {"76a9140102030405060708090a0b0c0d0e0f101112131488ac",
+                               "a9140102030405060708090a0b0c0d0e0f101112131487",
+                               "00140102030405060708090a0b0c0d0e0f1011121314",
+                               "00200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                               "51200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"})
+        v.push_back(EncodeMainchainCarrier(ScriptFromHex(pszHex)));
+    v.push_back(MainchainRefundCarrier(ScriptFromHex("76a9140102030405060708090a0b0c0d0e0f101112131488ac")));
+    return v;
+}
+} // namespace
+
+// A withdrawal address string's encoding (WithdrawalAddressCanonical): empty, or at most 90 bytes and the base58check
+// encoding of its own bytes or the lowercase bech32 / bech32m encoding of its own hrp and data, whatever the L1 family.
+BOOST_AUTO_TEST_CASE(withdrawal_address_strings_canonical)
+{
+    RegtestFamilyScope family;
+    CKey key;
+    key.MakeNewKey(true);
+    const std::string strRefund = EncodeDestination(key.GetPubKey().GetID());
+    std::vector<std::string> vHonest = HonestCarriers();
+    vHonest.push_back(strRefund);
+    vHonest.push_back(L1_P2PKH_REGTEST);
+    vHonest.push_back("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2");   // an L1 main-family P2PKH
+    vHonest.push_back(bech32::EncodeM("bc", std::vector<uint8_t>(53, 3)));
+    for (const std::string& str : vHonest) {
+        BOOST_REQUIRE(!str.empty());
+        BOOST_CHECK_MESSAGE(WithdrawalAddressCanonical(str), "refused: " << str);
+    }
+    for (bool fMain : {false, true}) {   // never the node's L1 family
+        g_fMainchainMainFamily = fMain;
+        for (const std::string& str : vHonest)
+            BOOST_CHECK_MESSAGE(WithdrawalAddressCanonical(str), "refused (family " << fMain << "): " << str);
+    }
+    g_fMainchainMainFamily = false;
+    const std::string strBech = vHonest[2];   // the P2WPKH carrier
+    std::string strUpper = strBech, strMixed = strBech;
+    std::transform(strUpper.begin(), strUpper.end(), strUpper.begin(), ::toupper);
+    strMixed[strMixed.size() - 1] = toupper(strMixed[strMixed.size() - 1]);
+    std::string strBadSum = L1_P2PKH_REGTEST;
+    strBadSum[strBadSum.size() - 1] = strBadSum[strBadSum.size() - 1] == 'x' ? 'y' : 'x';
+    BOOST_CHECK(WithdrawalAddressCanonical(""));
+    const std::vector<std::string> vRefused = {
+        " " + L1_P2PKH_REGTEST, L1_P2PKH_REGTEST + " ", "\t" + strRefund, strRefund + "\n", " " + strBech,
+        strBech + " ", L1_P2PKH_REGTEST + std::string(1, '\0'), L1_P2PKH_REGTEST + std::string(1, '\0') + "x",
+        std::string(1, '\0') + L1_P2PKH_REGTEST, strBech.substr(0, 10) + std::string(1, '\0') + strBech.substr(10),
+        strUpper, strMixed, strBadSum, "garbage", "refund:0000000001:000000"};
+    for (const std::string& str : vRefused)
+        BOOST_CHECK_MESSAGE(!WithdrawalAddressCanonical(str), "accepted: " << HexStr(str));
+    // A bech32 string that is also valid base58 (no '0' or 'l'): accepted through its bech32 reading
+    {
+        std::string strBoth;
+        for (uint8_t v = 0; v < 32 && strBoth.empty(); v++) {
+            const std::string str = bech32::Encode("fbkrt", std::vector<uint8_t>(33, v));
+            std::vector<unsigned char> vch;
+            if (str.find_first_of("0l") == std::string::npos && DecodeBase58(str, vch))
+                strBoth = str;
+        }
+        BOOST_REQUIRE(!strBoth.empty());
+        BOOST_CHECK_MESSAGE(WithdrawalAddressCanonical(strBoth), strBoth);
+    }
+    // The cap: 90 bytes, either encoding
+    const std::string str90 = Base58CheckOfLength(90), str91 = Base58CheckOfLength(91);
+    BOOST_REQUIRE_EQUAL(str90.size(), 90U);
+    BOOST_REQUIRE_EQUAL(str91.size(), 91U);
+    BOOST_CHECK(WithdrawalAddressCanonical(str90));
+    BOOST_CHECK(!WithdrawalAddressCanonical(str91));
+    const std::string strB90 = bech32::Encode("fbkrt", std::vector<uint8_t>(78, 1));
+    const std::string strB91 = bech32::Encode("fbkrt", std::vector<uint8_t>(79, 1));
+    BOOST_REQUIRE_EQUAL(strB90.size(), 90U);
+    BOOST_REQUIRE_EQUAL(strB91.size(), 91U);
+    BOOST_CHECK(WithdrawalAddressCanonical(strB90));
+    BOOST_CHECK(!WithdrawalAddressCanonical(strB91));
+    BOOST_CHECK_EQUAL(MAX_WITHDRAWAL_ADDRESS_BYTES, 90U);
+    // The record at the cap: both strings 90 bytes
+    SidechainWithdrawal wt;
+    wt.strDestination = str90;
+    wt.strRefundDestination = strB90;
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << wt;
+    BOOST_CHECK_EQUAL(ss.size(), 2U + 2 * (1 + MAX_WITHDRAWAL_ADDRESS_BYTES) + 8 + 8 + 1 + 32);
+}
+
+// From the family rules' switch, a withdrawal's two address strings must be canonical (bad-withdrawal-address-
+// encoding), in the mempool and in a block. Below the switch a padded address is pooled and connects as before; a tx
+// pooled below the switch that fails the rule at it leaves the pool at the crossing (EvictAtFamilySwitch). Every
+// honest carrier is pooled and connects above the switch, and so does an empty refund string; the 90-byte boundary
+// holds in both.
+BOOST_AUTO_TEST_CASE(withdrawal_address_strings_from_the_switch)
+{
+    RegtestFamilyScope family;
+    FamilySwitchScope familySwitch;
+    SideDBScope sideDBs;
+    MempoolClearScope mempoolClear;
+    NodeStandardnessScope standardness;
+    BlockCheckedRecorder checked;
+    const CScript scriptCoinbase = GetCoinbaseScript();
+    BOOST_REQUIRE(gArgs.GetArg("-rpcuser", "").empty() && gArgs.GetArg("-rpcpassword", "").empty());
+    CKey key;
+    key.MakeNewKey(true);
+    const std::string strRefund = EncodeDestination(key.GetPubKey().GetID());
+    const std::vector<std::string> vHonest = HonestCarriers();
+    const std::string strBech = vHonest[2];
+    std::string strUpper = strBech;
+    std::transform(strUpper.begin(), strUpper.end(), strUpper.begin(), ::toupper);
+    int nCoin = 40;
+    auto fnTx = [&](const std::string& strDest, const std::string& strRefundTo) {
+        return MakeWithdrawalTx(FundCoinForTest(nCoin++, COIN), COIN, strDest, COIN / 10, 5000, strRefundTo);
+    };
+    auto fnConnect = [&](const CTransactionRef& tx, const std::string& strWant, const std::string& strWhat) {
+        const CBlockIndex* const pindexTip = TipForTest();
+        const std::shared_ptr<const CBlock> pblock = BlockWithTx(tx, scriptCoinbase);
+        BOOST_CHECK_MESSAGE(ProcessBlockWithoutMainchain(pblock), strWhat << ": block not stored");
+        BOOST_CHECK_MESSAGE(checked.Reason(pblock->GetHash()) == strWant,
+                            strWhat << ": " << checked.Reason(pblock->GetHash()));
+        if (strWant.empty())
+            BOOST_CHECK_MESSAGE(TipForTest()->GetBlockHash() == pblock->GetHash(), strWhat << ": did not connect");
+        else
+            BOOST_CHECK_MESSAGE(TipForTest() == pindexTip, strWhat << ": tip moved");
+    };
+    std::string strReject;
+    const std::vector<std::pair<std::string, std::pair<std::string, std::string>>> vBad = {
+        {"leading space", {" " + L1_P2PKH_REGTEST, strRefund}},
+        {"trailing space", {L1_P2PKH_REGTEST + " ", strRefund}},
+        {"refund trailing newline", {L1_P2PKH_REGTEST, strRefund + "\n"}},
+        {"refund leading tab", {L1_P2PKH_REGTEST, "\t" + strRefund}},
+        {"embedded NUL", {L1_P2PKH_REGTEST + std::string(1, '\0') + "x", strRefund}},
+        {"refund trailing NUL", {L1_P2PKH_REGTEST, strRefund + std::string(1, '\0')}},
+        {"uppercase bech32", {strUpper, strRefund}},
+        {"refund of 91 bytes", {L1_P2PKH_REGTEST, Base58CheckOfLength(91)}},
+    };
+
+    // The mempool. Below the switch (the next block below it) a padded tx is pooled; when the next block is at the
+    // switch (the chain reaching it, played by moving the switch) it leaves the pool, and the rule refuses it.
+    const int nTip = TipForTest()->nHeight;
+    familySwitch.Set(nTip + 2);
+    {
+        LOCK(cs_main);
+        EvictAtFamilySwitch();   // below the switch: armed
+    }
+    const CTransactionRef txPooled = fnTx(" " + L1_P2PKH_REGTEST, strRefund + " ");
+    BOOST_CHECK_MESSAGE(AcceptForTest(txPooled, strReject), "below the switch: " << strReject);
+    familySwitch.Set(nTip + 1);
+    {
+        LOCK(cs_main);
+        EvictAtFamilySwitch();
+    }
+    BOOST_CHECK(!InMempool(txPooled));
+    BOOST_CHECK(!AcceptForTest(txPooled, strReject));
+    BOOST_CHECK_EQUAL(strReject, "bad-withdrawal-address-encoding");
+    for (const auto& p : vBad) {
+        BOOST_CHECK_MESSAGE(!AcceptForTest(fnTx(p.second.first, p.second.second), strReject), p.first << ": pooled");
+        BOOST_CHECK_MESSAGE(strReject == "bad-withdrawal-address-encoding", p.first << ": " << strReject);
+    }
+    for (const std::string& strDest : vHonest)
+        BOOST_CHECK_MESSAGE(AcceptForTest(fnTx(strDest, strRefund), strReject), strDest << ": " << strReject);
+    BOOST_CHECK_MESSAGE(AcceptForTest(fnTx(L1_P2PKH_REGTEST, Base58CheckOfLength(90)), strReject), strReject);
+    BOOST_CHECK_MESSAGE(AcceptForTest(fnTx(L1_P2PKH_REGTEST, ""), strReject), "no refund string: " << strReject);
+    {
+        LOCK(cs_main);
+        mempool.clear();   // the blocks below are built on an empty pool
+    }
+
+    // Blocks. Below the switch (the next two blocks) padded and NUL strings connect
+    familySwitch.Set(nTip + 3);
+    fnConnect(fnTx(L1_P2PKH_REGTEST + " ", strRefund), "", "padded, below the switch");
+    fnConnect(fnTx(L1_P2PKH_REGTEST, std::string(1, '\0') + strRefund), "", "a NUL, below the switch");
+    BOOST_REQUIRE_EQUAL(TipForTest()->nHeight, nTip + 2);
+    // At and above the switch: refused
+    for (const auto& p : vBad)
+        fnConnect(fnTx(p.second.first, p.second.second), "bad-withdrawal-address-encoding", p.first);
+    // Every honest carrier connects, and a refund string of exactly 90 bytes
+    for (const std::string& strDest : vHonest)
+        fnConnect(fnTx(strDest, strRefund), "", strDest);
+    fnConnect(fnTx(L1_P2PKH_REGTEST, Base58CheckOfLength(90)), "", "refund of 90 bytes");
+    fnConnect(fnTx(L1_P2PKH_REGTEST, ""), "", "no refund string");
+}
+
+namespace {
 /** ATMP, returning the reject reason and the DoS score. */
 bool AcceptForTestDoS(const CTransactionRef& tx, std::string& strReject, int& nDoS)
 {
@@ -1772,7 +2012,7 @@ BOOST_AUTO_TEST_CASE(ref1_make_deposit_refund_rules)
     SidechainDeposit d1 = Ref1Deposit(strProbe, COIN / 100, {REF1_P2PKH});
     CTxOut credit;
     BOOST_REQUIRE(!GetDepositPayoutOutput(d1, credit));                            // FreeBank doesn't credit it
-    BOOST_REQUIRE(MakeDepositRefund(d1, 123, 4, r));
+    BOOST_REQUIRE(MakeDepositRefund(d1, 123, 4, 0, r));
     BOOST_CHECK(WithdrawalPayoutScript(r) == spkProbe);                            // paid to the address it named
     BOOST_CHECK_EQUAL(r.amount, COIN / 100);
     BOOST_CHECK_EQUAL(r.mainchainFee, DEPOSIT_REFUND_MAINCHAIN_FEE);
@@ -1800,12 +2040,12 @@ BOOST_AUTO_TEST_CASE(ref1_make_deposit_refund_rules)
     for (bool fMain : {true, false}) {
         g_fMainchainMainFamily = fMain;
         for (const std::string& strNamed : {EncodeBase58Check(vMain), EncodeBase58Check(vTest)}) {
-            BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit(strNamed, COIN, {}), 50, 0, r));
+            BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit(strNamed, COIN, {}), 50, 0, 0, r));
             BOOST_CHECK(WithdrawalPayoutScript(r) == ScriptFromHex(REF1_P2PKH));
             setDest.insert(r.strDestination);
         }
         // and rule 2 for a P2PKH other output
-        BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", COIN, {REF1_P2PKH}), 50, 1, r));
+        BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", COIN, {REF1_P2PKH}), 50, 1, 0, r));
         setId.insert(r.GetID());
         setDest.insert(r.strDestination);
     }
@@ -1816,17 +2056,17 @@ BOOST_AUTO_TEST_CASE(ref1_make_deposit_refund_rules)
 
     // Rule 2: a destination that isn't an address, and exactly one other output: paid there
     SidechainDeposit d2 = Ref1Deposit("not an address", COIN, {REF1_P2WPKH});
-    BOOST_REQUIRE(MakeDepositRefund(d2, 123, 5, r));
+    BOOST_REQUIRE(MakeDepositRefund(d2, 123, 5, 0, r));
     BOOST_CHECK(WithdrawalPayoutScript(r) == ScriptFromHex(REF1_P2WPKH));
 
     // Rule 2 needs EXACTLY one other output (design D1): two, or none, pay nobody
     SidechainDeposit d3 = Ref1Deposit("not an address", COIN, {REF1_P2PKH, REF1_P2WPKH});
-    BOOST_CHECK(!MakeDepositRefund(d3, 123, 6, r));
+    BOOST_CHECK(!MakeDepositRefund(d3, 123, 6, 0, r));
     SidechainDeposit d4 = Ref1Deposit("not an address", COIN, {});
-    BOOST_CHECK(!MakeDepositRefund(d4, 123, 7, r));
+    BOOST_CHECK(!MakeDepositRefund(d4, 123, 7, 0, r));
     // ... and an OP_RETURN never counts as the other output
     SidechainDeposit d5 = Ref1Deposit("not an address", COIN, {"6a0101"});
-    BOOST_CHECK(!MakeDepositRefund(d5, 123, 8, r));
+    BOOST_CHECK(!MakeDepositRefund(d5, 123, 8, 0, r));
 
     // A deposit FreeBank credits gets no refund (security S4: GetDepositPayoutOutput is the split), including a
     // FreeBank bech32 carrier string
@@ -1836,70 +2076,299 @@ BOOST_AUTO_TEST_CASE(ref1_make_deposit_refund_rules)
                                      EncodeMainchainCarrier(ScriptFromHex(REF1_P2WPKH))}) {
         SidechainDeposit d6 = Ref1Deposit(strFb, COIN, {REF1_P2PKH});
         BOOST_REQUIRE(GetDepositPayoutOutput(d6, credit));
-        BOOST_CHECK(!MakeDepositRefund(d6, 123, 9, r));
+        BOOST_CHECK(!MakeDepositRefund(d6, 123, 9, 0, r));
     }
 
     // Too little left after the fee to pay (security S1: the guard's dust test)
     SidechainDeposit d7 = Ref1Deposit(strProbe, DEPOSIT_REFUND_MAINCHAIN_FEE + 1, {});
-    BOOST_CHECK(!MakeDepositRefund(d7, 123, 10, r));
+    BOOST_CHECK(!MakeDepositRefund(d7, 123, 10, 0, r));
     SidechainDeposit d7b = Ref1Deposit(strProbe, DEPOSIT_REFUND_MAINCHAIN_FEE, {});
-    BOOST_CHECK(!MakeDepositRefund(d7b, 123, 10, r));
+    BOOST_CHECK(!MakeDepositRefund(d7b, 123, 10, 0, r));
 
     // A bundle's change return (a record to "D" that credits nothing) is never refunded
     SidechainDeposit d8 = Ref1Deposit(SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST, COIN, {REF1_P2PKH});
     d8.amtUserPayout = 0;
-    BOOST_CHECK(!MakeDepositRefund(d8, 123, 11, r));
+    BOOST_CHECK(!MakeDepositRefund(d8, 123, 11, 0, r));
     // PB1-12: a record to "D" that credits something is a real deposit made out to the address "D" (only an
     // enforcer-listed deposit can credit); FreeBank pays it nothing, so it is refunded by rule 2
     SidechainDeposit d8d = Ref1Deposit(SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST, COIN, {REF1_P2PKH});
     CTxOut credit8;
     BOOST_CHECK(!GetDepositPayoutOutput(d8d, credit8));
-    BOOST_REQUIRE(MakeDepositRefund(d8d, 123, 11, r));
+    BOOST_REQUIRE(MakeDepositRefund(d8d, 123, 11, 0, r));
     BOOST_CHECK_EQUAL(r.amount, COIN);
     BOOST_CHECK(WithdrawalPayoutScript(r) == ScriptFromHex(REF1_P2PKH));
     // ... and by rule 2 only: with no single other output, no refund
     SidechainDeposit d8n = Ref1Deposit(SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST, COIN, {});
-    BOOST_CHECK(!MakeDepositRefund(d8n, 123, 11, r));
+    BOOST_CHECK(!MakeDepositRefund(d8n, 123, 11, 0, r));
     // the index stays inside its 6 digits
-    BOOST_CHECK(!MakeDepositRefund(d1, 123, DEPOSIT_REFUND_MAX_INDEX, r));
-    BOOST_CHECK(MakeDepositRefund(d1, 123, DEPOSIT_REFUND_MAX_INDEX - 1, r));
+    BOOST_CHECK(!MakeDepositRefund(d1, 123, DEPOSIT_REFUND_MAX_INDEX, 0, r));
+    BOOST_CHECK(MakeDepositRefund(d1, 123, DEPOSIT_REFUND_MAX_INDEX - 1, 0, r));
 
     // A pure function: the same record, height and place give the same row (DisconnectBlock erases by its id)
     SidechainWithdrawal r2;
-    BOOST_REQUIRE(MakeDepositRefund(d1, 123, 4, r));
-    BOOST_REQUIRE(MakeDepositRefund(d1, 123, 4, r2));
+    BOOST_REQUIRE(MakeDepositRefund(d1, 123, 4, 0, r));
+    BOOST_REQUIRE(MakeDepositRefund(d1, 123, 4, 0, r2));
     BOOST_CHECK(r.GetID() == r2.GetID());
 }
 
-BOOST_AUTO_TEST_CASE(ref1_bundle_order_users_first_then_refunds_fifo)
+// D-2026-12-30-1: the fee a refund is queued with doubles for every 5 refunds waiting, to at most 2,560,000
+BOOST_AUTO_TEST_CASE(ref1_refund_fee_by_refunds_waiting)
 {
-    auto User = [](CAmount fee, const std::string& dest) {
+    const std::vector<std::pair<uint64_t, CAmount>> vCase = {
+        {0, 10000}, {4, 10000}, {5, 20000}, {9, 20000}, {10, 40000}, {34, 640000}, {35, 1280000}, {39, 1280000},
+        {40, 2560000}, {41, 2560000}, {1ULL << 31, 2560000}, {std::numeric_limits<uint64_t>::max(), 2560000}};
+    for (const auto& c : vCase)
+        BOOST_CHECK_MESSAGE(DepositRefundFee(c.first) == c.second,
+                            strprintf("Q %u: fee %d, not %d", c.first, DepositRefundFee(c.first), c.second));
+    // The row carries the fee for the refunds waiting; a deposit too small to pay it and leave a payable amount
+    // gets no row
+    SidechainWithdrawal r;
+    BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", COIN, {REF1_P2PKH}), 7, 0, 23, r));
+    BOOST_CHECK_EQUAL(r.mainchainFee, 160000);
+    BOOST_CHECK(!WithdrawalPayoutRefused(r));
+    BOOST_CHECK(MakeDepositRefund(Ref1Deposit("not an address", 2560500, {REF1_P2PKH}), 7, 1, 0, r));
+    BOOST_CHECK(!MakeDepositRefund(Ref1Deposit("not an address", 2560500, {REF1_P2PKH}), 7, 1, 40, r));   // 500 left: dust
+}
+
+// A bundle pays up to 20 waiting refunds first, first in first out (height 9 < 10 < 200: padded, so not "10" < "9";
+// then place in the block); then user withdrawals, highest fee first; then more refunds in the weight left.
+BOOST_AUTO_TEST_CASE(ref1_bundle_order_reserved_refunds_then_users_then_refunds)
+{
+    RegtestFamilyScope family;
+    std::vector<SidechainWithdrawal> vRefund;
+    const std::vector<std::pair<int, unsigned int>> vPlace = {{200, 1}, {9, 3}, {200, 0}, {10, 0}};
+    for (const auto& place : vPlace) {
         SidechainWithdrawal w;
-        w.nSidechain = THIS_SIDECHAIN;
-        w.strDestination = dest;
-        w.strRefundDestination = "user";
-        w.amount = COIN;
-        w.mainchainFee = fee;
-        return w;
-    };
-    auto Refund = [](int nHeight, unsigned int nIndex) {
+        BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", COIN + place.first * 10 + place.second,
+                                                    {REF1_P2PKH}), place.first, place.second, 0, w));
+        vRefund.push_back(w);
+    }
+    for (unsigned int i = 0; i < RESERVED_REFUND_PLACES; i++) {   // queued after those four
         SidechainWithdrawal w;
-        BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", COIN + nHeight + nIndex, {REF1_P2PKH}), nHeight,
-                                        nIndex, w));
-        return w;
+        BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", 2 * COIN + i, {REF1_P2PKH}), 300, i, 0, w));
+        vRefund.push_back(w);
+    }
+    const SidechainWithdrawal u1 = MakeWithdrawalRow(L1_P2PKH_REGTEST, 3 * COIN, 500, 1);
+    const SidechainWithdrawal u2 = MakeWithdrawalRow(L1_P2PKH_REGTEST, 3 * COIN + 1, 900, 2);
+    std::vector<SidechainWithdrawal> vAll = vRefund;
+    vAll.push_back(u1);
+    vAll.push_back(u2);
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vAll));
+
+    std::vector<SidechainWithdrawal> vFifo = vRefund;
+    std::sort(vFifo.begin(), vFifo.end(), [](const SidechainWithdrawal& a, const SidechainWithdrawal& b) {
+        return a.strRefundDestination < b.strRefundDestination;
+    });
+    BOOST_REQUIRE_EQUAL(vFifo[0].strRefundDestination, "refund:0000000009:000003");
+    BOOST_REQUIRE_EQUAL(vFifo[1].strRefundDestination, "refund:0000000010:000000");
+    BOOST_REQUIRE_EQUAL(vFifo[2].strRefundDestination, "refund:0000000200:000000");
+    BOOST_REQUIRE_EQUAL(vFifo[3].strRefundDestination, "refund:0000000200:000001");
+    std::vector<CAmount> vWant;
+    for (size_t i = 0; i < RESERVED_REFUND_PLACES; i++)
+        vWant.push_back(vFifo[i].amount - vFifo[i].mainchainFee);
+    vWant.push_back(u2.amount - u2.mainchainFee);
+    vWant.push_back(u1.amount - u1.mainchainFee);
+    for (size_t i = RESERVED_REFUND_PLACES; i < vFifo.size(); i++)
+        vWant.push_back(vFifo[i].amount - vFifo[i].mainchainFee);
+
+    for (const bool fReplication : {true, false}) {
+        CTransactionRef tx, dtx;
+        BOOST_REQUIRE(CreateWithdrawalBundleTx(1, tx, dtx, fReplication, false, 0));
+        std::vector<CAmount> vGot;
+        for (const CTxOut& out : tx->vout)
+            if (out.nValue > 0)
+                vGot.push_back(out.nValue);
+        BOOST_CHECK_MESSAGE(vGot == vWant, strprintf("fReplication %d: %u outputs, %u wanted", fReplication,
+                                                     vGot.size(), vWant.size()));
+    }
+}
+
+// The bundle against the rule, from every row (not the unspent index): up to 20 refunds first in, first out; user
+// withdrawals by fee, then id, to the first that doesn't fit; then more refunds to the first that doesn't fit; rows a
+// bundle would refuse never. Random rows over rounds: fee ties, outputs of two sizes so the weight breaks mid-list,
+// rows of each class spent; both the replication and the template path, and -minwithdrawal at its edge.
+BOOST_AUTO_TEST_CASE(bundle_fill_follows_the_rule_at_random)
+{
+    RegtestFamilyScope family;
+    FastRandomContext rng(true);
+    const auto fnScript = [&](bool fP2SH) {
+        std::vector<unsigned char> v(20);
+        for (unsigned char& c : v)
+            c = (unsigned char)rng.randbits(8);
+        return fP2SH ? GetScriptForDestination(CScriptID(uint160(v))) : GetScriptForDestination(CKeyID(uint160(v)));
     };
-    std::vector<SidechainWithdrawal> v = {Refund(200, 0), User(500, "a"), Refund(9, 3), Refund(200, 1), User(900, "b"),
-                                          Refund(10, 0)};
-    OrderWithdrawalsForBundle(v);
-    BOOST_REQUIRE_EQUAL(v.size(), 6U);
-    // Users first, highest fee first
-    BOOST_CHECK(!IsDepositRefund(v[0]) && v[0].mainchainFee == 900);
-    BOOST_CHECK(!IsDepositRefund(v[1]) && v[1].mainchainFee == 500);
-    // Then refunds, first in first out: height 9 < 10 < 200 (padded, so not "10" < "9"), then place in the block
-    BOOST_CHECK_EQUAL(v[2].strRefundDestination, "refund:0000000009:000003");
-    BOOST_CHECK_EQUAL(v[3].strRefundDestination, "refund:0000000010:000000");
-    BOOST_CHECK_EQUAL(v[4].strRefundDestination, "refund:0000000200:000000");
-    BOOST_CHECK_EQUAL(v[5].strRefundDestination, "refund:0000000200:000001");
+    int nRowSeq = 0;
+    unsigned int nRefundSeq = 0;
+    std::vector<SidechainWithdrawal> vLive;   // rows written unspent, some later marked spent
+    const size_t nPayoutAt = UseCUSFBundleFormat() ? 1 : 2;
+    for (int nRound = 0; nRound < 8; nRound++) {
+        std::vector<SidechainWithdrawal> vNew;
+        const int nUsers = 40 + (int)rng.randrange(160), nRefunds = (int)rng.randrange(40), nRefused = (int)rng.randrange(8);
+        for (int i = 0; i < nUsers; i++)
+            vNew.push_back(MakeWithdrawalRow(EncodeMainchainAddress(fnScript(rng.randbool())), COIN + (CAmount)rng.randrange(1000),
+                                             1000 + (CAmount)rng.randrange(4) * 500, ++nRowSeq));
+        for (int i = 0; i < nRefused; i++)
+            vNew.push_back(MakeWithdrawalRow(rng.randbool() ? std::string("not an address") : L1_P2PKH_REGTEST, COIN,
+                                             rng.randbool() ? 0 : 1000, ++nRowSeq));
+        for (int i = 0; i < nRefunds; i++) {
+            SidechainWithdrawal w;
+            BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", COIN + 7 * nRefundSeq,
+                                                        {HexStr(fnScript(rng.randbool()))}),
+                                            1 + nRound, nRefundSeq, rng.randrange(50), w));
+            nRefundSeq++;
+            vNew.push_back(w);
+        }
+        // Some earlier rows leave the queue (a refund request's payment, or a bundle)
+        for (SidechainWithdrawal& w : vLive) {
+            if (w.status == WITHDRAWAL_UNSPENT && rng.randrange(10) == 0) {
+                w.status = rng.randbool() ? WITHDRAWAL_SPENT : WITHDRAWAL_IN_BUNDLE;
+                vNew.push_back(w);
+            }
+        }
+        BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vNew));
+        for (const SidechainWithdrawal& w : vNew)
+            if (w.status == WITHDRAWAL_UNSPENT)
+                vLive.push_back(w);
+
+        std::vector<SidechainWithdrawal> vRefund, vUser;
+        for (const SidechainWithdrawal& w : psidechaintree->GetWithdrawals(THIS_SIDECHAIN))
+            if (w.status == WITHDRAWAL_UNSPENT && !WithdrawalPayoutRefused(w))
+                (IsDepositRefund(w) ? vRefund : vUser).push_back(w);
+        std::sort(vRefund.begin(), vRefund.end(), [](const SidechainWithdrawal& a, const SidechainWithdrawal& b) {
+            return a.strRefundDestination < b.strRefundDestination;
+        });
+        std::sort(vUser.begin(), vUser.end(), [](const SidechainWithdrawal& a, const SidechainWithdrawal& b) {
+            return a.mainchainFee != b.mainchainFee ? a.mainchainFee > b.mainchainFee : a.GetID() < b.GetID();
+        });
+
+        for (const bool fReplication : {true, false}) {
+            CTransactionRef tx, dtx;
+            BOOST_REQUIRE(CreateWithdrawalBundleTx(1, tx, dtx, fReplication, false, 0));
+            // The rule, on the bundle's own fixed part (its fee output as the builder sizes it while filling)
+            CMutableTransaction mtx(*tx);
+            mtx.vout.resize(nPayoutAt);
+            if (!UseCUSFBundleFormat())
+                mtx.vout[1].scriptPubKey = CScript() << OP_RETURN << CScriptNum(1LL << 40);
+            else
+                mtx.vout[0].scriptPubKey = EncodeWithdrawalFeesCUSF(0);
+            std::vector<CTxOut> vWant;
+            const auto fnTake = [&](const std::vector<SidechainWithdrawal>& v, size_t nFrom, size_t nMax) {
+                size_t i = nFrom;
+                for (; i < v.size() && i - nFrom < nMax; i++) {
+                    mtx.vout.push_back(CTxOut(v[i].amount - v[i].mainchainFee, WithdrawalPayoutScript(v[i])));
+                    if (GetTransactionWeight(mtx) > MAX_WITHDRAWAL_BUNDLE_WEIGHT) {
+                        mtx.vout.pop_back();
+                        return std::make_pair(i, true);
+                    }
+                    vWant.push_back(mtx.vout.back());
+                }
+                return std::make_pair(i, false);
+            };
+            const auto reserved = fnTake(vRefund, 0, RESERVED_REFUND_PLACES);
+            if (!reserved.second) {
+                fnTake(vUser, 0, vUser.size());
+                if (reserved.first == RESERVED_REFUND_PLACES)
+                    fnTake(vRefund, RESERVED_REFUND_PLACES, vRefund.size());
+            }
+            const std::vector<CTxOut> vGot(tx->vout.begin() + nPayoutAt, tx->vout.end());
+            BOOST_CHECK_MESSAGE(vGot == vWant, strprintf("round %d, fReplication %d: %u outputs, the rule's %u (%u "
+                                                         "refunds, %u users waiting)", nRound, fReplication,
+                                                         vGot.size(), vWant.size(), vRefund.size(), vUser.size()));
+        }
+        // -minwithdrawal at its edge: the payable rows, and one more
+        const size_t nPayable = vRefund.size() + vUser.size();
+        CTransactionRef tx, dtx;
+        gArgs.ForceSetArg("-minwithdrawal", std::to_string(nPayable));
+        BOOST_CHECK(CreateWithdrawalBundleTx(1, tx, dtx, false, false, 0));
+        gArgs.ForceSetArg("-minwithdrawal", std::to_string(nPayable + 1));
+        BOOST_CHECK(!CreateWithdrawalBundleTx(1, tx, dtx, false, false, 0));
+        gArgs.ForceSetArg("-minwithdrawal", std::to_string(DEFAULT_MIN_WITHDRAWAL_CREATE_BUNDLE));
+    }
+}
+
+// A waiting deposit refund keeps a place in the bundle when user rows at the lowest fee are enough to fill its weight:
+// user rows outbid one another, a refund can't bid.
+BOOST_AUTO_TEST_CASE(ref1_bundle_refund_keeps_a_place_behind_full_user_rows)
+{
+    RegtestFamilyScope family;
+    const size_t nUsers = MAX_WITHDRAWAL_BUNDLE_WEIGHT / (WITNESS_SCALE_FACTOR * 34) + 40;   // P2PKH outputs, past full
+    std::vector<SidechainWithdrawal> vUser;
+    for (size_t i = 0; i < nUsers; i++)
+        vUser.push_back(MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, 1 /* sat */, (int)i));
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vUser));
+    SidechainWithdrawal refund;
+    BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", COIN, {REF1_P2PKH}), 1, 0, 0, refund));
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, {refund}));
+
+    CTransactionRef tx, dtx;
+    BOOST_REQUIRE(CreateWithdrawalBundleTx(1, tx, dtx, true, false));
+    const CScript scriptRefund = WithdrawalPayoutScript(refund);
+    size_t nUserOutputs = 0;
+    bool fRefund = false;
+    for (const CTxOut& out : tx->vout) {
+        if (out.scriptPubKey == scriptRefund)
+            fRefund = true;
+        else if (out.nValue == COIN)
+            nUserOutputs++;
+    }
+    BOOST_TEST_MESSAGE("bundle: " << nUserOutputs << " user outputs of " << nUsers << " rows, refund "
+                       << (fRefund ? "in" : "left out"));
+    BOOST_REQUIRE(nUserOutputs > 0 && nUserOutputs < nUsers);   // the user rows filled the bundle
+    BOOST_CHECK_MESSAGE(fRefund, "the bundle's user rows left the waiting refund no place");
+}
+
+// The bundle builder reads the rows it bundles and at most two more (one past the user rows it takes, one past the
+// refunds), however many unspent rows wait, rows a bundle would refuse included; at a bundle block and in a template.
+BOOST_AUTO_TEST_CASE(bundle_rows_read_bounded_by_rows_bundled)
+{
+    RegtestFamilyScope family;
+    std::vector<SidechainWithdrawal> vRow;
+    for (int i = 0; i < 2000; i++)
+        vRow.push_back(MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, 1000 + i % 7, i));   // fee ties
+    for (int i = 0; i < 100; i++)
+        vRow.push_back(MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, 0, 10000 + i));      // no fee: refused
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vRow));
+    std::vector<SidechainWithdrawal> vRefund;
+    for (unsigned int i = 0; i < 50; i++) {
+        SidechainWithdrawal refund;
+        BOOST_REQUIRE(MakeDepositRefund(Ref1Deposit("not an address", COIN + i, {REF1_P2PKH}), 1, i, 0, refund));
+        vRefund.push_back(refund);
+    }
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vRefund));
+
+    for (const bool fReplication : {true, false}) {
+        CTransactionRef tx, dtx;
+        const uint64_t nBefore = UnspentWithdrawalRowsRead();
+        BOOST_REQUIRE(CreateWithdrawalBundleTx(1, tx, dtx, fReplication, false, 0));
+        const uint64_t nRead = UnspentWithdrawalRowsRead() - nBefore;
+        size_t nBundled = 0;
+        for (const CTxOut& out : tx->vout)
+            nBundled += out.nValue > 0;
+        BOOST_TEST_MESSAGE("bundle " << (fReplication ? "replicated" : "template") << ": " << nRead << " rows read for "
+                           << nBundled << " bundled, of " << vRow.size() + vRefund.size() << " unspent");
+        BOOST_CHECK_MESSAGE(nRead <= nBundled + 2, nRead << " rows read for " << nBundled << " bundled");
+    }
+}
+
+// A template with fewer payable rows than -minwithdrawal builds no bundle and reads at most that many rows, however
+// many rows a bundle would refuse wait beside them.
+BOOST_AUTO_TEST_CASE(bundle_template_short_of_minwithdrawal_reads_at_most_that_many)
+{
+    RegtestFamilyScope family;
+    const uint64_t nMin = gArgs.GetArg("-minwithdrawal", DEFAULT_MIN_WITHDRAWAL_CREATE_BUNDLE);
+    BOOST_REQUIRE(nMin > 1);
+    std::vector<SidechainWithdrawal> vRow;
+    for (int i = 0; i < (int)nMin - 1; i++)
+        vRow.push_back(MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, 1000, i));
+    for (int i = 0; i < 1000; i++)
+        vRow.push_back(MakeWithdrawalRow(L1_P2PKH_REGTEST, COIN, 0, 10000 + i));   // no fee: refused
+    BOOST_REQUIRE(SideDBTestAccess::WriteWithdrawalUpdate(*psidechaintree, vRow));
+    CTransactionRef tx, dtx;
+    const uint64_t nBefore = UnspentWithdrawalRowsRead();
+    BOOST_CHECK(!CreateWithdrawalBundleTx(1, tx, dtx, false, false, 0));
+    const uint64_t nRead = UnspentWithdrawalRowsRead() - nBefore;
+    BOOST_TEST_MESSAGE("template short of -minwithdrawal " << nMin << ": " << nRead << " rows read of " << vRow.size());
+    BOOST_CHECK_MESSAGE(nRead <= nMin, nRead << " rows read, -minwithdrawal " << nMin);
 }
 
 // S5X-5 (security + testing 11-19): DepositNeverFitsTemplate is the builder's own test, against DepositMaxWeight

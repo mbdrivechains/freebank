@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -70,6 +71,8 @@ std::string ChainNameFromEnforcerChainInfo(const UniValue& response);
  *  follows the same L1. False (signet/testnet family, prefix 111) until the probe runs.
  *  Defined in base58.cpp (common layer) so freebank-tx links; SET here. */
 extern bool g_fMainchainMainFamily;
+//! True once g_fMainchainMainFamily is set from the L1's answer (at init, before the side DB's start-up checks).
+extern bool g_fMainchainFamilyKnown;
 
 /** The double-propose guard (ListWithdrawalBundleStatus) reads the L1 withdrawal events of only this many recent
  *  L1 blocks; above the largest preset's bundle max age (26,300). -pegbundlewindow sets it, on regtest only, so a gate
@@ -456,6 +459,19 @@ L1TxFetch ClassifyRawTxBody(std::string body, CMutableTransaction& tx);
  *  UNDECODABLE if the block cannot be read. Pure. */
 L1TxFetch FindL1TxInBlock(const std::vector<unsigned char>& vchBlock, const uint256& txid, CMutableTransaction& tx, int& nTx);
 
+/** FindL1TxInBlock over one raw L1 block read once: Find gives what FindL1TxInBlock gives for the same bytes (the
+ *  first tx with that id before any bytes it cannot read, else UNDECODABLE if it stopped at such bytes, else FAILED). */
+class L1BlockTxIndex
+{
+public:
+    explicit L1BlockTxIndex(const std::vector<unsigned char>& vchBlock);
+    L1TxFetch Find(const uint256& txid, CMutableTransaction& tx, int& nTx) const;
+
+private:
+    std::map<uint256, std::pair<int, CMutableTransaction>> m_tx;   // the first of each id, with its index
+    bool m_fUndecodable{false};                                    // the read stopped at bytes it could not read
+};
+
 /** The double-propose guard's decision from a fetched event history: appends
  * the still-pending m6ids to vHashWithdrawalBundle and returns true iff there
  * is at least one (then no new bundle may be proposed). The body of
@@ -515,6 +531,8 @@ static const int ENFORCER_WHOLE_HISTORY_TIMEOUT = 60;
 
 /** Unit tests only: called with (method, timeout seconds) at the start of every EnforcerL1Client enforcer call. */
 extern std::function<void(const std::string&, int)> g_fnEnforcerCallSpyForTest;
+/** The deposit rows the enforcer client's UpdateDeposits has read for its whole-history recorded position, since start. */
+uint64_t UpdateDepositsHistoryRowsRead();
 
 /**
  * L1Oracle: the L1 answers ConnectBlock and CheckBlock depend on, asked as of a
@@ -588,6 +606,28 @@ L1Answer ClassifyPegEventsError(const std::string& strError);
 
 /** The injected test oracle if one is set, else the transport-backed one. */
 L1Oracle& GetL1Oracle();
+
+/** One block's answers to GetL1Oracle().EventsInWindow(h, h), asked once per L1 block hash h. Local to one
+ *  ConnectBlock or one block build: the deposit and unexpected-payout checks ask about a handful of L1 blocks, one
+ *  record at a time, and each answer is the same for every record of the same L1 block. Every answer is kept,
+ *  UNKNOWN included (the block or the record fails as "can't tell" either way). Nothing is kept across blocks. */
+class L1BlockEventsMemo
+{
+public:
+    struct Answer {
+        L1Answer answer;
+        L1PegEvents events;
+        /** The first deposit event of each outpoint, as its index in events.vDeposit */
+        std::map<COutPoint, size_t> mapDepositByOutpoint;
+    };
+    /** The answer for L1 block hashMainBlock (valid while the memo lives). */
+    const Answer& Get(const uint256& hashMainBlock);
+    /** Distinct L1 blocks asked so far. */
+    size_t Size() const { return m_answers.size(); }
+
+private:
+    std::map<uint256, Answer> m_answers;
+};
 
 /** While the enforcer is not
  *  verified (unreachable at startup and not yet checked, or disagreeing with

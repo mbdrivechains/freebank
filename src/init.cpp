@@ -14,11 +14,14 @@
 
 #include <addrman.h>
 #include <amount.h>
+#include <bmmcache.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <checkpoints.h>
 #include <compat/sanity.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>
+#include <damage.h>
 #include <fs.h>
 #include <house.h>
 #include <httpserver.h>
@@ -42,6 +45,7 @@
 #include <script/sigcache.h>
 #include <scheduler.h>
 #include <timedata.h>
+#include <sidedb_records.h>
 #include <txdb.h>
 #include <units.h>
 #include <txmempool.h>
@@ -49,6 +53,7 @@
 #include <ui_interface.h>
 #include <util.h>
 #include <utilmoneystr.h>
+#include <utilstrencodings.h>
 #include <validationinterface.h>
 #ifdef ENABLE_WALLET
 #include <wallet/init.h>
@@ -307,6 +312,7 @@ void Shutdown()
     // CScheduler/checkqueue threadGroup
     threadGroup.interrupt_all();
     threadGroup.join_all();
+    StopSideDBIdleThread();   // after the scheduler, which hands it switches; before the side DB closes
 
     if (fDumpMempoolLater && gArgs.GetArg("-persistmempool", DEFAULT_PERSIST_MEMPOOL)) {
         DumpMempool();
@@ -547,6 +553,8 @@ std::string HelpMessage(HelpMessageMode mode)
         strUsage += HelpMessageOpt("-checklevel=<n>", strprintf(_("How thorough the block verification of -checkblocks is (0-4, default: %u)"), DEFAULT_CHECKLEVEL));
         strUsage += HelpMessageOpt("-checkblockindex", strprintf("Do a full consistency check for mapBlockIndex, setBlockIndexCandidates, chainActive and mapBlocksUnlinked occasionally. Also sets -checkmempool (default: %u)", defaultChainParams->DefaultConsistencyChecks()));
         strUsage += HelpMessageOpt("-checkmempool=<n>", strprintf("Run checks every <n> transactions (default: %u)", defaultChainParams->DefaultConsistencyChecks()));
+        strUsage += HelpMessageOpt("-checkstages=<0|1|record>", strprintf("Check the stage order of each FreeBank op check: 1 aborts on a read its stage doesn't allow, 0 logs each kind once (tagged FB-STAGE-ORDER), record logs every one and every index or scan read before an op's authorizer; 1 and record on regtest only (default: %u)", defaultChainParams->DefaultConsistencyChecks()));
+        strUsage += HelpMessageOpt("-checkclockindex", strprintf("Read each clock record the clock index serves from the units database too, and abort on a difference (regtest only; default: %u)", defaultChainParams->DefaultConsistencyChecks()));
         strUsage += HelpMessageOpt("-checkpoints", strprintf("Disable expensive verification for known chain history (default: %u)", DEFAULT_CHECKPOINTS_ENABLED));
         strUsage += HelpMessageOpt("-disablesafemode", strprintf("Disable safemode, override a real safe mode event (default: %u)", DEFAULT_DISABLE_SAFEMODE));
         strUsage += HelpMessageOpt("-deprecatedrpc=<method>", "Allows deprecated RPC method(s) to be used");
@@ -564,8 +572,12 @@ std::string HelpMessage(HelpMessageMode mode)
         strUsage += HelpMessageOpt("-depositstartheight=<n>", "Credit only slot-130 treasury changes in L1 blocks at or above this L1 height, as a chain restarted on an L1 with a treasury history does (regtest-only; default: 0, all)");
         strUsage += HelpMessageOpt("-housepooltime=<t>", "Median time from which house note pools are open (regtest-only; 0 = from genesis; default: never)");
         strUsage += HelpMessageOpt("-dollarpooltime=<t>", "Median time from which dollar-token pools are open (regtest-only; 0 = from genesis; default: never)");
+        strUsage += HelpMessageOpt("-nativetokenheight=<n>", "Height from which the gold and USD rules apply, while they are being built (regtest-only; 0 = from genesis; default: never)");
+        strUsage += HelpMessageOpt("-familyruleheight=<n>", "Height from which the family refactor's rule changes apply, while it is being built (regtest-only; 0 = from genesis; default: never)");
         strUsage += HelpMessageOpt("-realclock", "Count Gold B's windows (swap deadlines, cures, 30/90-day highs, ramps) on the real chain clock - 600 s of active time per clock block, from block median times - as public networks do, instead of in blocks (regtest-only test hook; move time with setmocktime)");
         strUsage += HelpMessageOpt("-maxmempoolbytes=<n>", "Keep the transaction memory pool below <n> bytes, overriding -maxmempool (regtest-only test hook)");
+        strUsage += HelpMessageOpt("-checkdamagescope", "Assert that every units read has a damage scope open and that every scope's owner consults it (regtest-only check; the strict suite sets it)");
+        strUsage += HelpMessageOpt("-testdamagepoint=<name>[@<height>]", "Record a damaged read at the named point, as a damaged record read there would: connect-pertx, connect-writephase, mempool, sweep, miner, startup, replay, disconnect, wallet-before-commit or wallet-after-commit. With @<height>, only at that block height (the next block's for mempool, sweep and miner), else at every hit (regtest-only test hook)");
         strUsage += HelpMessageOpt("-testcrashpoint=<name>[@<height>]", "Exit at once, without flushing, at the named side-DB point: connect-before-sidedb (the block's side-DB batch staged, not committed), connect-after-sidedb or disconnect-after-sidedb (right after the one side-DB commit or restore). The per-DB names from before refactor 2, connect-after-<db> (<db> one of sidechain, bill, redo, house, units, pool) and disconnect-after-<db> (sidechain, units, pool, house, bill), are aliases of the point after the one commit or restore. connect-sidedb-throw and disconnect-sidedb-throw do not exit: the one side-DB commit or restore throws, as a disk error does (CR1-7). With @<height>, only at the block of that height, else at the first hit (regtest-only test hook)");
         strUsage += HelpMessageOpt("-replaylog", "Write FBREJ (each op's verdict), FBDBH (side-DB hashes after each block connect, disconnect and replay), FBEVICT (tip-change evictions) and FBTPL (each template's txids) lines to replay.log in the data directory, for the record/replay harness (regtest-only test hook)");
         strUsage += HelpMessageOpt("-replaylogbymeaning=<n>", "With -replaylog, the form of FBDBH's hashes and counts, as getsidedbhashes <n> gives them: 1 (or the bare switch) leaves out the bill and house last-id record while it holds 0; 2 also leaves out the bookkeeping records refactor step 3 changes (house N and u, bill u and r, pool u); 4 (RF-6) as 2, with each house record as master's v15 bytes and house O and P left out; 0 byte for byte (regtest-only test hook)");
@@ -661,6 +673,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-rampperiod=<n>", _("Regtest only: override the escrow ramp period in clock blocks (default: 1 on regtest; integration-gate knob for a TOPUP merging into a young tranche)"));
     strUsage += HelpMessageOpt("-stressedwindow=<n>", _("Regtest only: override the Stressed->Insolvent window in blocks (default: 1008; integration-gate knob)"));
     strUsage += HelpMessageOpt("-diskformatversion=<n>", _("Regtest only: write and demand this on-disk undo/coins record format version (default: compiled-in; exists so the format gate itself can be tested)"));
+    strUsage += HelpMessageOpt("-disklayoutstamp=<hex>", _("Regtest only: write and demand this on-disk layout stamp, 16 hex digits (default: compiled-in; exists so the stamp gate itself can be tested)"));
 
     return strUsage;
 }
@@ -1379,6 +1392,17 @@ bool AppInitParameterInteraction()
         nDiskFormatVersion = (int)nFmt;
         LogPrintf("REGTEST override: on-disk record format version %d\n", nDiskFormatVersion);
     }
+    // The layout stamp's twin of -diskformatversion: it changes the stamp written and demanded, never a layout.
+    if (gArgs.IsArgSet("-disklayoutstamp") && chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
+        return InitError(_("-disklayoutstamp is a regtest-only test override; on other networks the on-disk layout "
+                           "stamp is fixed by the binary."));
+    if (chainparams.NetworkIDString() == CBaseChainParams::REGTEST && gArgs.IsArgSet("-disklayoutstamp")) {
+        const std::string strStamp = gArgs.GetArg("-disklayoutstamp", "");
+        if (strStamp.size() != 16 || !IsHex(strStamp))
+            return InitError(_("-disklayoutstamp must be 16 hex digits."));
+        nDiskLayoutStamp = std::stoull(strStamp, nullptr, 16);
+        LogPrintf("REGTEST override: on-disk layout stamp %016x\n", nDiskLayoutStamp);
+    }
 
     // Port guard: -rpcallowip without -rpcbind binds RPC on 0.0.0.0/::
     // (httpserver.cpp HTTPBindAddresses). Refuse outside regtest.
@@ -1442,6 +1466,25 @@ bool AppInitParameterInteraction()
         mempool.setSanityCheck(1.0 / ratio);
     }
     fCheckBlockIndex = gArgs.GetBoolArg("-checkblockindex", chainparams.DefaultConsistencyChecks());
+    // RULE-A's stage gate (consensus_ops.h) asserts where the consistency checks run (regtest); it never changes a verdict
+    {
+        const bool fRecord = gArgs.GetArg("-checkstages", "") == "record";
+        const bool fCheck = !fRecord && gArgs.GetBoolArg("-checkstages", chainparams.DefaultConsistencyChecks());
+        if (!CheckStagesAllowed(chainparams.NetworkIDString(), fCheck, fRecord))
+            return InitError(strprintf(_("-checkstages=%s is for regtest only: on %s a stage-order bug would stop "
+                                         "the node, or fill its log"),
+                                       fRecord ? "record" : "1", chainparams.NetworkIDString()));
+        g_fRecordStages = fRecord;
+        g_fCheckStages = fCheck;
+        g_fCheckHouseHeaderReads = fCheck;   // each header read against the whole record's (txdb.h)
+        // and each side DB write is checked against the record kinds' table (sidedb_records.h)
+        g_fnSideDBBatchCheck = fCheck ? &CheckSideDBWritesOnTable : nullptr;
+    }
+    // The clock index's cross-read (units.h), regtest only as -checkstages
+    g_fCheckClockIndex = gArgs.GetBoolArg("-checkclockindex", chainparams.DefaultConsistencyChecks());
+    if (!CheckStagesAllowed(chainparams.NetworkIDString(), g_fCheckClockIndex, false))
+        return InitError(strprintf(_("-checkclockindex is for regtest only: on %s a difference would stop the node"),
+                                   chainparams.NetworkIDString()));
     fCheckpointsEnabled = gArgs.GetBoolArg("-checkpoints", DEFAULT_CHECKPOINTS_ENABLED);
 
     hashAssumeValid = uint256S(gArgs.GetArg("-assumevalid", chainparams.GetConsensus().defaultAssumeValid.GetHex()));
@@ -1642,6 +1685,28 @@ bool AppInitParameterInteraction()
         g_nMaxMempoolBytesOverride = n;
         LogPrintf("Mempool limit %d bytes (regtest -maxmempoolbytes)\n", n);
     }
+    if (gArgs.GetBoolArg("-checkdamagescope", false)) {
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
+            return InitError("-checkdamagescope may only be set on regtest.");
+        g_fCheckDamageScope = true;
+        LogPrintf("Damage scopes checked: an unscoped units read or an unconsulted scope asserts (regtest)\n");
+    }
+    if (gArgs.IsArgSet("-testdamagepoint")) {
+        if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
+            return InitError("-testdamagepoint may only be set on regtest.");
+        const std::string strArg = gArgs.GetArg("-testdamagepoint", "");
+        const size_t nAt = strArg.find('@');
+        const std::string strPoint = strArg.substr(0, nAt);
+        if (!IsKnownTestDamagePoint(strPoint))
+            return InitError(strprintf("Unknown -testdamagepoint '%s'", strPoint));
+        int32_t nDamageHeight = -1;
+        if (nAt != std::string::npos && (!ParseInt32(strArg.substr(nAt + 1), &nDamageHeight) || nDamageHeight < 0))
+            return InitError(strprintf("-testdamagepoint height '%s' is not a block height", strArg.substr(nAt + 1)));
+        g_strTestDamagePoint = strPoint;
+        g_nTestDamageHeight = nDamageHeight;
+        LogPrintf("Test damage point armed: %s%s (regtest)\n", strPoint,
+                  nDamageHeight >= 0 ? strprintf(" at height %d", nDamageHeight) : std::string());
+    }
     if (gArgs.IsArgSet("-testcrashpoint")) {
         if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)
             return InitError("-testcrashpoint may only be set on regtest.");
@@ -1708,11 +1773,32 @@ bool AppInitParameterInteraction()
         return InitError("-housepoolheight is replaced by -housepooltime (no forks: the later rules switch on by time).");
     if (gArgs.IsArgSet("-oracleunbonddelay") || gArgs.IsArgSet("-fullforfeittime"))
         return InitError("-oracleunbonddelay and -fullforfeittime are gone with the gold oracle (Gold B).");
-    if (gArgs.IsArgSet("-housepooltime") || gArgs.IsArgSet("-dollarpooltime")) {
+    if (gArgs.IsArgSet("-housepooltime") || gArgs.IsArgSet("-dollarpooltime") || gArgs.IsArgSet("-nativetokenheight") ||
+            gArgs.IsArgSet("-familyruleheight")) {
         // No forks (D-2026-11-05-3): every public network switches the later rules on at one time. Regtest may set
         // each alone so the gates exercise the code before and after.
         if (chainparams.NetworkIDString() != CBaseChainParams::REGTEST)   // by network
-            return InitError("-housepooltime and -dollarpooltime may only be set on regtest.");
+            return InitError("-housepooltime, -dollarpooltime, -familyruleheight and -nativetokenheight may only be set on regtest.");
+        if (gArgs.IsArgSet("-nativetokenheight")) {
+            // Strict: a gate's -nonativetokenheight, empty value or typo would otherwise read as 0 (on from genesis).
+            int64_t nNative = 0;
+            if (gArgs.IsArgNegated("-nativetokenheight") ||
+                    !ParseInt64(gArgs.GetArg("-nativetokenheight", ""), &nNative) ||
+                    nNative < 0 || nNative > Consensus::NATIVE_TOKEN_HEIGHT_NEVER)
+                return InitError("-nativetokenheight must be a height, 0 to 2147483647 (0 = from genesis)");
+            LogPrintf("-nativetokenheight=%d (regtest)\n", nNative);
+            UpdateNativeTokenHeight((int)nNative);
+        }
+        if (gArgs.IsArgSet("-familyruleheight")) {
+            // Strict, as -nativetokenheight: a negation, empty value or typo would otherwise read as 0 (on from genesis).
+            int64_t nFamily = 0;
+            if (gArgs.IsArgNegated("-familyruleheight") ||
+                    !ParseInt64(gArgs.GetArg("-familyruleheight", ""), &nFamily) ||
+                    nFamily < 0 || nFamily > Consensus::FAMILY_RULE_HEIGHT_NEVER)
+                return InitError("-familyruleheight must be a height, 0 to 2147483647 (0 = from genesis)");
+            LogPrintf("-familyruleheight=%d (regtest)\n", nFamily);
+            UpdateFamilyRuleHeight((int)nFamily);
+        }
         const Consensus::Params& cp = chainparams.GetConsensus();
         int64_t v[2] = {cp.nNotePoolTime, cp.nDollarPoolTime};
         const char* names[2] = {"-housepooltime", "-dollarpooltime"};
@@ -1808,6 +1894,7 @@ bool AppInitLockDataDirectory()
 bool AppInitMain()
 {
     const CChainParams& chainparams = Params();
+    assert(!g_pProofsHeaders && !g_pProofsL1);   // only src/fbrules sets the rules program's hooks
     // ********************************************************* Step 4a: application initialization
 #ifndef WIN32
     CreatePidFile(GetPidFile(), getpid());
@@ -2058,6 +2145,8 @@ bool AppInitMain()
     LogPrintf("* Using %.1fMiB for block index database\n", nBlockTreeDBCache * (1.0 / 1024 / 1024));
     LogPrintf("* Using %.1fMiB for chain state database\n", nCoinDBCache * (1.0 / 1024 / 1024));
     LogPrintf("* Using %.1fMiB for in-memory UTXO set (plus up to %.1fMiB of unused mempool space)\n", nCoinCacheUsage * (1.0 / 1024 / 1024), nMempoolSizeMax * (1.0 / 1024 / 1024));
+    LogPrintf("* Using %.1fMiB for the side DB's cache, and a write buffer of %.1fMiB (up to two held at once)\n",
+              nSideDBCache * (1.0 / 1024 / 1024), SIDEDB_WRITE_BUFFER_SIZE * (1.0 / 1024 / 1024));
 
     bool fLoaded = false;
     while (!fLoaded && !fRequestShutdown) {
@@ -2067,6 +2156,10 @@ bool AppInitMain()
         uiInterface.InitMessage(_("Loading block index..."));
 
         nStart = GetTimeMillis();
+        // This pass's reads (damage.h): a damaged record refuses the start with -reindex advice. -reindex-chainstate keeps
+        // the side DBs (blocks/sidedb is wiped only under fReset), so it can't recover them.
+        bool fSideDBDamaged = false;
+        DamageScope scopeStartup(DamagePath::Startup);
         do {
             try {
                 UnloadBlockIndex();
@@ -2077,6 +2170,47 @@ bool AppInitMain()
                 // fails if it's still open from the previous loop. Close it first:
                 pblocktree.reset();
                 pblocktree.reset(new CBlockTreeDB(nBlockTreeDBCache, false, fReset));
+                // Disk-format gate, EARLY half: the block-index entry
+                // format itself can change between format versions (v2 grew
+                // hashLastDeposit), so a stamped-mismatched datadir must be
+                // refused BEFORE LoadBlockIndex tries to deserialize entries
+                // it cannot parse, and before any side DB start-up step
+                // writes (the chunk conversion, the two index checks): a
+                // refused datadir is left as it was, so the build that
+                // wrote it still reads it - that failure would surface as a generic
+                // "Error loading block database" instead of naming the remedy.
+                // Unstamped = fresh datadir (nothing to misread) or
+                // pre-versioning (LoadBlockIndex fails with the generic
+                // error); the main gate at the undo/chainstate checks
+                // below still covers everything this one cannot see yet.
+                if (!fReset) {
+                    int nOnDisk = 0;
+                    const bool fFormatStamped = pblocktree->ReadDiskFormatVersion(nOnDisk);
+                    if (fFormatStamped && nOnDisk != nDiskFormatVersion) {
+                        strLoadError = strprintf(_("This datadir's on-disk records (block index, blocks/rev*.dat, chainstate) are record format %d, but this build reads and writes format %d. Restart with -reindex to regenerate them (-reindex-chainstate is NOT sufficient)."),
+                                                 nOnDisk, nDiskFormatVersion);
+                        break;
+                    }
+                    // The layout stamp (coins.h FREEBANK_DISK_LAYOUT_STAMP), checked with the format: a datadir
+                    // written by a build whose records have other bytes is refused before any is read. An
+                    // unstamped one is refused below, once the block index shows it holds blocks.
+                    uint64_t nStampOnDisk = 0;
+                    const bool fLayoutStamped = pblocktree->ReadDiskLayoutStamp(nStampOnDisk);
+                    if (fLayoutStamped && nStampOnDisk != nDiskLayoutStamp) {
+                        strLoadError = strprintf(_("This datadir's on-disk records (block index, blocks/rev*.dat, chainstate, side databases) have layout stamp %016x, but this build reads and writes layout %016x. Restart with -reindex to regenerate them (-reindex-chainstate is NOT sufficient)."),
+                                                 nStampOnDisk, nDiskLayoutStamp);
+                        break;
+                    }
+                    // The stamp is written before the format marker (LoadBlockIndexDB's end), so a marker with no
+                    // stamp was written by a build from before the stamp
+                    if (fFormatStamped && !fLayoutStamped) {
+                        strLoadError = strprintf(_("This datadir's on-disk records (block index, blocks/rev*.dat, chainstate, side databases) have layout stamp %s, but this build reads and writes layout %016x. Restart with -reindex to regenerate them (-reindex-chainstate is NOT sufficient)."),
+                                                 std::string("none (written by a build before the stamp)"), nDiskLayoutStamp);
+                        break;
+                    }
+                }
+
+
                 // Refactor 2: the six side DBs are views on blocks/sidedb, so a block's side writes can commit in
                 // one batch. -reindex removes the old layout's six directories (their wipe, as before).
                 psidechaintree.reset();
@@ -2105,7 +2239,22 @@ bool AppInitMain()
                         break;
                     }
                 }
-                psidedbroot.reset(new CDBWrapper(GetDataDir() / "blocks" / "sidedb", nSideDBCache, false, fReset));
+                psidedbroot.reset(new CDBWrapper(GetDataDir() / "blocks" / "sidedb", nSideDBCache, false, fReset, false,
+                                                 SIDEDB_WRITE_BUFFER_SIZE));
+                psidedbroot->MarkSideDB();   // its own keys (the shared marker, the undo records) are side records too
+                {
+                    // Block undo records and house partner records stored whole (a datadir from before chunks)
+                    // rewritten in chunks, before any other read of them; once per datadir (the format record).
+                    size_t nUndo = 0, nPartners = 0;
+                    std::string strChunkError;
+                    if (!ConvertSideDBToChunks(*psidedbroot, nUndo, nPartners, strChunkError)) {
+                        strLoadError = strChunkError;
+                        break;
+                    }
+                    if (nUndo || nPartners)
+                        LogPrintf("Side DB: %u block undo records and %u house partner records rewritten in chunks\n",
+                                  nUndo, nPartners);
+                }
                 psidechaintree.reset(new CSidechainTreeDB(*psidedbroot));
                 // The deposit outpoint index (DEPOSITS_664_SPEC R3), rebuilt from the deposit rows every start
                 if (!psidechaintree->BuildDepositOutpointIndex()) {
@@ -2142,25 +2291,6 @@ bool AppInitMain()
 
                 if (fRequestShutdown) break;
 
-                // Disk-format gate, EARLY half: the block-index entry
-                // format itself can change between format versions (v2 grew
-                // hashLastDeposit), so a stamped-mismatched datadir must be
-                // refused BEFORE LoadBlockIndex tries to deserialize entries
-                // it cannot parse - that failure would surface as a generic
-                // "Error loading block database" instead of naming the remedy.
-                // Unstamped = fresh datadir (nothing to misread) or
-                // pre-versioning (LoadBlockIndex fails with the generic
-                // error); the main gate at the undo/chainstate checks
-                // below still covers everything this one cannot see yet.
-                if (!fReset) {
-                    int nOnDisk = 0;
-                    if (pblocktree->ReadDiskFormatVersion(nOnDisk) && nOnDisk != nDiskFormatVersion) {
-                        strLoadError = strprintf(_("This datadir's on-disk records (block index, blocks/rev*.dat, chainstate) are record format %d, but this build reads and writes format %d. Restart with -reindex to regenerate them (-reindex-chainstate is NOT sufficient)."),
-                                                 nOnDisk, nDiskFormatVersion);
-                        break;
-                    }
-                }
-
                 // LoadBlockIndex will load fTxIndex from the db, or set it if
                 // we're reindexing. It will also load fHavePruned if we've
                 // ever removed a block file from disk.
@@ -2172,8 +2302,11 @@ bool AppInitMain()
                 }
 
                 // If the loaded chain has a wrong genesis, bail out immediately
-                if (!mapBlockIndex.empty() && mapBlockIndex.count(chainparams.GetConsensus().hashGenesisBlock) == 0)
+                if (!mapBlockIndex.empty() && mapBlockIndex.count(chainparams.GetConsensus().hashGenesisBlock) == 0) {
+                    if (scopeStartup.Damaged())
+                        LogPrintf("A side database record was unreadable too: %s\n", scopeStartup.What());
                     return InitError(_("Incorrect or no genesis block found. Wrong datadir for network?"));
+                }
 
                 // Check for changed -txindex state
                 if (fTxIndex != gArgs.GetBoolArg("-txindex", DEFAULT_TXINDEX)) {
@@ -2197,6 +2330,16 @@ bool AppInitMain()
                         strLoadError = strprintf(_("This datadir's undo data (blocks/rev*.dat) is record format %s, but this build reads and writes format %d. Restart with -reindex to regenerate it (-reindex-chainstate is NOT sufficient)."),
                                                  fStamped ? std::to_string(nOnDisk) : std::string("unstamped (pre-versioning)"),
                                                  nDiskFormatVersion);
+                        break;
+                    }
+                    // A datadir with blocks and no layout stamp was written by a build before the stamp, whose
+                    // records may have other bytes under the same format number: refused the same way.
+                    uint64_t nStampOnDisk = 0;
+                    const bool fLayoutStamped = pblocktree->ReadDiskLayoutStamp(nStampOnDisk);
+                    if (!fLayoutStamped || nStampOnDisk != nDiskLayoutStamp) {
+                        strLoadError = strprintf(_("This datadir's on-disk records (block index, blocks/rev*.dat, chainstate, side databases) have layout stamp %s, but this build reads and writes layout %016x. Restart with -reindex to regenerate them (-reindex-chainstate is NOT sufficient)."),
+                                                 fLayoutStamped ? strprintf("%016x", nStampOnDisk) : std::string("none (written by a build before the stamp)"),
+                                                 nDiskLayoutStamp);
                         break;
                     }
                 }
@@ -2251,8 +2394,14 @@ bool AppInitMain()
                 }
 
                 // ReplayBlocks is a no-op if we cleared the coinsviewdb with -reindex or -reindex-chainstate
-                if (!ReplayBlocks(chainparams, pcoinsdbview.get())) {
-                    strLoadError = _("Unable to replay blocks. You will need to rebuild the database using -reindex-chainstate.");
+                bool fReplayDamaged = false;
+                if (!ReplayBlocks(chainparams, pcoinsdbview.get(), &fReplayDamaged)) {
+                    if (fReplayDamaged) {   // the replay's own scope saw it (it answers for itself)
+                        fSideDBDamaged = true;
+                        strLoadError = _("A side database record is unreadable (damaged). Restart with -reindex");
+                    } else {
+                        strLoadError = _("Unable to replay blocks. You will need to rebuild the database using -reindex-chainstate.");
+                    }
                     break;
                 }
 
@@ -2434,16 +2583,26 @@ bool AppInitMain()
                 break;
             }
 
+            {
+                LOCK(cs_main);
+                TestDamagePoint("startup", chainActive.Height());
+            }
             NoteSideDBsAheadOfCoins();   // HR2-4: the pledge cache stays off while the side DBs are ahead of the coins
             fLoaded = true;
         } while(false);
+        if (scopeStartup.Damaged()) {   // every break in the pass reaches here
+            fLoaded = false;
+            fSideDBDamaged = true;
+            strLoadError = _("A side database record is unreadable (damaged). Restart with -reindex");
+        }
 
         if (!fLoaded && !fRequestShutdown) {
             // first suggest a reindex
             if (!fReset) {
                 bool fRet = uiInterface.ThreadSafeQuestion(
                     strLoadError + ".\n\n" + _("Do you want to rebuild the block database now?"),
-                    strLoadError + ".\nPlease restart with -reindex or -reindex-chainstate to recover.",
+                    strLoadError + (fSideDBDamaged ? ".\nPlease restart with -reindex to recover (-reindex-chainstate keeps the side databases)."
+                                                   : ".\nPlease restart with -reindex or -reindex-chainstate to recover."),
                     "", CClientUIInterface::MSG_ERROR | CClientUIInterface::BTN_ABORT);
                 if (fRet) {
                     fReindex = true;
@@ -2468,6 +2627,9 @@ bool AppInitMain()
     }
     if (fLoaded) {
         LogPrintf(" block index %15dms\n", GetTimeMillis() - nStart);
+        // The clock index (units.h): loaded once the side DBs have passed every start-up check, before any block connects
+        LOCK(cs_main);
+        ClockIndexAttach(*punitsdb);
     }
 
     fs::path est_path = GetDataDir() / FEE_ESTIMATES_FILENAME;
@@ -2724,6 +2886,10 @@ bool AppInitMain()
     // A failed mainchain check turns network activity off; look every 30 s for the
     // mainchain to answer again and turn it back on.
     scheduler.scheduleEvery(&MaybeRestoreMainchainConnection, 30 * 1000);
+    // When no block has committed for a while, the side DB's memtable is written out and its level 0 compacted, on the
+    // idle switch's own thread, so that work falls between blocks
+    StartSideDBIdleThread();
+    scheduler.scheduleEvery([] { SideDBIdleSwitch(); }, 1000);
     scheduler.scheduleEvery(&MaybeVerifyEnforcer, 30 * 1000);
     // A pending withdrawal bundle eCash has not seen is sent again (STUCK_BUNDLE_DESIGN part A)
     scheduler.scheduleEvery(&MaybeReproposeWithdrawalBundle, 60 * 1000);

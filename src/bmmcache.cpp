@@ -11,6 +11,8 @@
 // The bid state and the small sets beside it (see csBid in bmmcache.h), also a leaf mutex.
 #define LOCK_BID std::lock_guard<std::mutex> lockBid(csBid)
 
+ProofsL1List* g_pProofsL1 = nullptr;   // fbrules only (src/fbrules); null in freebankd
+
 BMMCache::BMMCache()
 {
 
@@ -77,12 +79,14 @@ std::vector<uint256> BMMCache::GetBroadcastedWithdrawalBundleCache() const
 
 std::vector<uint256> BMMCache::GetMainBlockHashCache() const
 {
+    if (g_pProofsL1) g_pProofsL1->Unsupported("GetMainBlockHashCache");   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     return vMainBlockHash;
 }
 
 std::vector<uint256> BMMCache::GetRecentMainBlockHashes() const
 {
+    if (g_pProofsL1) { return GetLastMainBlockHashes(3); }   // fbrules only (src/fbrules); null in freebankd
     // Return up to three of the most recent mainchain block hashes
     LOCK_MAIN_CACHE;
     std::vector<uint256> vHash;
@@ -98,6 +102,7 @@ std::vector<uint256> BMMCache::GetRecentMainBlockHashes() const
 
 std::vector<uint256> BMMCache::GetLastMainBlockHashes(size_t n) const
 {
+    if (g_pProofsL1) { std::vector<uint256> v; const size_t c = g_pProofsL1->Count(); if (n > 2016) g_pProofsL1->Unsupported("GetLastMainBlockHashes"); for (size_t i = c > n ? c - n : 0; i < c; i++) v.push_back(g_pProofsL1->At(i, "GetLastMainBlockHashes")); return v; }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     size_t nStart = vMainBlockHash.size() > n ? vMainBlockHash.size() - n : 0;
     return std::vector<uint256>(vMainBlockHash.begin() + nStart, vMainBlockHash.end());
@@ -105,12 +110,14 @@ std::vector<uint256> BMMCache::GetLastMainBlockHashes(size_t n) const
 
 uint256 BMMCache::GetMainChildBlockHash(const uint256& hashBlock) const
 {
+    if (g_pProofsL1) { size_t i; return g_pProofsL1->Pos(hashBlock, i, "GetMainChildBlockHash") && i + 1 < g_pProofsL1->Count() ? g_pProofsL1->At(i + 1, "GetMainChildBlockHash") : uint256(); }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     return GetMainChildBlockHashLocked(hashBlock);
 }
 
 uint256 BMMCache::GetMainChildBlockHashLocked(const uint256& hashBlock) const
 {
+    if (g_pProofsL1) g_pProofsL1->Unsupported("GetMainChildBlockHashLocked");   // fbrules only (src/fbrules); null in freebankd
     std::map<uint256, MainBlockIndex>::const_iterator it = mapMainBlock.find(hashBlock);
     if (it == mapMainBlock.end())
         return uint256();
@@ -316,6 +323,7 @@ std::vector<uint256> BMMCache::GetVerifiedDepositCache() const
 
 void BMMCache::CacheMainBlockHash(const uint256& hash)
 {
+    if (g_pProofsL1) g_pProofsL1->Unsupported("CacheMainBlockHash");   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     CacheMainBlockHashLocked(hash);
 }
@@ -347,6 +355,7 @@ void BMMCache::CacheMainBlockHashLocked(const uint256& hash)
 
 bool BMMCache::UpdateMainBlockCache(std::deque<uint256>& deqHashNew, bool& fReorg, std::vector<uint256>& vOrphan)
 {
+    if (g_pProofsL1) g_pProofsL1->Unsupported("UpdateMainBlockCache");   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     if (deqHashNew.empty()) {
         LogPrintf("%s: Error - called with empty list of new block hashes!\n", __func__);
@@ -405,6 +414,7 @@ bool BMMCache::UpdateMainBlockCache(std::deque<uint256>& deqHashNew, bool& fReor
 
 uint256 BMMCache::GetLastMainBlockHash() const
 {
+    if (g_pProofsL1) return g_pProofsL1->Count() ? g_pProofsL1->At(g_pProofsL1->Count() - 1, "GetLastMainBlockHash") : uint256();   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     if (vMainBlockHash.empty())
         return uint256();
@@ -414,6 +424,7 @@ uint256 BMMCache::GetLastMainBlockHash() const
 
 uint256 BMMCache::GetMainPrevBlockHash(const uint256& hashBlock) const
 {
+    if (g_pProofsL1) { size_t i; return g_pProofsL1->Count() >= 2 && g_pProofsL1->Pos(hashBlock, i, "GetMainPrevBlockHash") && i > 0 ? g_pProofsL1->At(i - 1, "GetMainPrevBlockHash") : uint256(); }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     if (vMainBlockHash.size() < 2)
         return uint256();
@@ -436,12 +447,14 @@ uint256 BMMCache::GetMainPrevBlockHash(const uint256& hashBlock) const
 
 int BMMCache::GetCachedBlockCount() const
 {
+    if (g_pProofsL1) return (int)g_pProofsL1->Count();   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     return vMainBlockHash.size();
 }
 
 int BMMCache::GetMainchainBlockHeight(const uint256& hash) const
 {
+    if (g_pProofsL1) { size_t i; return g_pProofsL1->Pos(hash, i, "GetMainchainBlockHeight") ? (int)i - 1 : -1; }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     if (!mapMainBlock.count(hash))
         return -1;
@@ -453,6 +466,7 @@ int BMMCache::GetMainchainBlockHeight(const uint256& hash) const
 
 void BMMCache::GetMainchainBlockHeights(const uint256& hashA, const uint256& hashB, int& nA, int& nB) const
 {
+    if (g_pProofsL1) { size_t i; nA = g_pProofsL1->Pos(hashA, i, "GetMainchainBlockHeights") ? (int)i - 1 : -1; nB = g_pProofsL1->Pos(hashB, i, "GetMainchainBlockHeights") ? (int)i - 1 : -1; return; }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     auto itA = mapMainBlock.find(hashA);
     auto itB = mapMainBlock.find(hashB);
@@ -462,6 +476,7 @@ void BMMCache::GetMainchainBlockHeights(const uint256& hashA, const uint256& has
 
 bool BMMCache::GetMainBlockPositions(const uint256& hashA, const uint256& hashB, size_t& nA, size_t& nB) const
 {
+    if (g_pProofsL1) { size_t a, b; if (!g_pProofsL1->Pos(hashA, a, "GetMainBlockPositions") || !g_pProofsL1->Pos(hashB, b, "GetMainBlockPositions")) return false; nA = a; nB = b; return true; }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     auto itA = mapMainBlock.find(hashA);
     auto itB = mapMainBlock.find(hashB);
@@ -474,6 +489,7 @@ bool BMMCache::GetMainBlockPositions(const uint256& hashA, const uint256& hashB,
 
 bool BMMCache::HaveMainBlock(const uint256& hash) const
 {
+    if (g_pProofsL1) { size_t i; return g_pProofsL1->Pos(hash, i, "HaveMainBlock"); }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     return mapMainBlock.count(hash);
 }
@@ -504,6 +520,7 @@ bool BMMCache::MainBlockChecked(const uint256& hashBlock) const
 
 void BMMCache::ResetMainBlockCache()
 {
+    if (g_pProofsL1) g_pProofsL1->Unsupported("ResetMainBlockCache");   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     vMainBlockHash.clear();
     mapMainBlock.clear();
@@ -511,6 +528,7 @@ void BMMCache::ResetMainBlockCache()
 
 void BMMCache::ReplaceMainBlockCache(const std::deque<uint256>& deqHash)
 {
+    if (g_pProofsL1) g_pProofsL1->Unsupported("ReplaceMainBlockCache");   // fbrules only (src/fbrules); null in freebankd
     // Build the replacement outside the lock, then swap it in: a reader sees
     // the old cache or the new one, never an empty or half-built one.
     std::vector<uint256> vHash;
@@ -537,6 +555,7 @@ void BMMCache::ReplaceMainBlockCache(const std::deque<uint256>& deqHash)
 
 bool BMMCache::GetMainBlockHashesFrom(int nHeight, size_t n, std::vector<uint256>& vHash) const
 {
+    if (g_pProofsL1) { vHash.clear(); if (nHeight < 0 || (size_t)nHeight + n > g_pProofsL1->Count()) return false; if (n > 2016) g_pProofsL1->Unsupported("GetMainBlockHashesFrom"); for (size_t i = 0; i < n; i++) vHash.push_back(g_pProofsL1->At(nHeight + i, "GetMainBlockHashesFrom")); return true; }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     vHash.clear();
     if (nHeight < 0 || (size_t)nHeight + n > vMainBlockHash.size())
@@ -548,6 +567,7 @@ bool BMMCache::GetMainBlockHashesFrom(int nHeight, size_t n, std::vector<uint256
 bool BMMCache::GetMainBlocksAfter(const uint256& hashFrom, std::vector<std::pair<size_t, uint256>>& vAfter,
                                   size_t& nTipPos) const
 {
+    if (g_pProofsL1) g_pProofsL1->Unsupported("GetMainBlocksAfter");   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     vAfter.clear();
     if (vMainBlockHash.empty())
@@ -568,6 +588,7 @@ bool BMMCache::GetMainBlocksAfter(const uint256& hashFrom, std::vector<std::pair
 
 uint256 BMMCache::GetMainBlockThroughT(const uint256& hashMain, const uint256& hashPrevMain) const
 {
+    if (g_pProofsL1) { size_t i; return g_pProofsL1->Pos(hashMain, i, "GetMainBlockThroughT") && i > 0 && g_pProofsL1->At(i - 1, "GetMainBlockThroughT") == hashPrevMain ? hashMain : GetMainChildBlockHash(hashPrevMain); }   // fbrules only (src/fbrules); null in freebankd
     LOCK_MAIN_CACHE;
     std::map<uint256, MainBlockIndex>::const_iterator it = mapMainBlock.find(hashMain);
     if (it != mapMainBlock.end() && it->second.index > 0 && vMainBlockHash[it->second.index - 1] == hashPrevMain)

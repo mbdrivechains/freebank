@@ -13,9 +13,23 @@
 #include <script/script.h>
 #include <uint256.h>
 
+#include <atomic>
+#include <limits>
+
 typedef std::vector<unsigned char> valtype;
 
 namespace {
+
+// The script work counters (ScriptWorkCounts), off unless a test turns them on
+std::atomic<bool> g_fScriptWorkCounting{false};
+std::atomic<uint64_t> g_nHashOpsRun{0};
+std::atomic<uint64_t> g_nLegacyDigestBytes{0};
+std::atomic<uint64_t> g_nWitnessScriptCodeBytes{0};
+
+inline bool ScriptWorkCounting()
+{
+    return g_fScriptWorkCounting.load(std::memory_order_relaxed);
+}
 
 inline bool set_success(ScriptError* ret)
 {
@@ -249,6 +263,70 @@ bool static CheckMinimalPush(const valtype& data, opcodetype opcode) {
     return true;
 }
 
+namespace {
+/** A data type to abstract out the condition stack during script execution.
+ *
+ * Conceptually it acts like a vector of booleans, one for each level of nested
+ * IF/THEN/ELSE, indicating whether we're in the active or inactive branch of
+ * each.
+ *
+ * The elements on the stack cannot be observed individually; we only need to
+ * expose whether the stack is empty and whether or not any false values are
+ * present at all. To implement OP_ELSE, a toggle_top modifier is added, which
+ * flips the last value without returning it.
+ *
+ * This uses an optimized implementation that does not materialize the
+ * actual stack. Instead, it just stores the size of the would-be stack,
+ * and the position of the first false value in it.
+ */
+class ConditionStack {
+private:
+    //! A constant for m_first_false_pos to indicate there are no falses.
+    static constexpr uint32_t NO_FALSE = std::numeric_limits<uint32_t>::max();
+
+    //! The size of the implied stack.
+    uint32_t m_stack_size = 0;
+    //! The position of the first false value on the implied stack, or NO_FALSE if all true.
+    uint32_t m_first_false_pos = NO_FALSE;
+
+public:
+    bool empty() { return m_stack_size == 0; }
+    bool all_true() { return m_first_false_pos == NO_FALSE; }
+    void push_back(bool f)
+    {
+        if (m_first_false_pos == NO_FALSE && !f) {
+            // The stack consists of all true values, and a false is added.
+            // The first false value will appear at the current size.
+            m_first_false_pos = m_stack_size;
+        }
+        ++m_stack_size;
+    }
+    void pop_back()
+    {
+        assert(m_stack_size > 0);
+        --m_stack_size;
+        if (m_first_false_pos == m_stack_size) {
+            // When popping off the first false value, everything becomes true.
+            m_first_false_pos = NO_FALSE;
+        }
+    }
+    void toggle_top()
+    {
+        assert(m_stack_size > 0);
+        if (m_first_false_pos == NO_FALSE) {
+            // The current stack is all true values; the first false will be the top.
+            m_first_false_pos = m_stack_size - 1;
+        } else if (m_first_false_pos == m_stack_size - 1) {
+            // The top is the first false value; toggling it will make everything true.
+            m_first_false_pos = NO_FALSE;
+        } else {
+            // There is a false value, but not on top. No action is needed as toggling
+            // anything but the first false value is unobservable.
+        }
+    }
+};
+} // namespace
+
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* serror)
 {
     static const CScriptNum bnZero(0);
@@ -264,7 +342,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
     CScript::const_iterator pbegincodehash = script.begin();
     opcodetype opcode;
     valtype vchPushValue;
-    std::vector<bool> vfExec;
+    ConditionStack vfExec;
     std::vector<valtype> altstack;
     set_error(serror, SCRIPT_ERR_UNKNOWN_ERROR);
     if (script.size() > MAX_SCRIPT_SIZE)
@@ -276,7 +354,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
     {
         while (pc < pend)
         {
-            bool fExec = !count(vfExec.begin(), vfExec.end(), false);
+            bool fExec = vfExec.all_true();
 
             //
             // Read instruction
@@ -466,7 +544,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 {
                     if (vfExec.empty())
                         return set_error(serror, SCRIPT_ERR_UNBALANCED_CONDITIONAL);
-                    vfExec.back() = !vfExec.back();
+                    vfExec.toggle_top();
                 }
                 break;
 
@@ -857,6 +935,8 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     if (stack.size() < 1)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
                     valtype& vch = stacktop(-1);
+                    if (ScriptWorkCounting())
+                        g_nHashOpsRun.fetch_add(1, std::memory_order_relaxed);
                     valtype vchHash((opcode == OP_RIPEMD160 || opcode == OP_SHA1 || opcode == OP_HASH160) ? 20 : 32);
                     if (opcode == OP_RIPEMD160)
                         CRIPEMD160().Write(vch.data(), vch.size()).Finalize(vchHash.data());
@@ -1270,6 +1350,8 @@ uint256 SignatureHash(const CScript& scriptCode, const CTransaction& txTo, unsig
         // may already be contain in hashSequence.
         ss << txTo.vin[nIn].prevout;
         ss << scriptCode;
+        if (ScriptWorkCounting())
+            g_nWitnessScriptCodeBytes.fetch_add(::GetSerializeSize(scriptCode, SER_GETHASH, 0), std::memory_order_relaxed);
         ss << amount;
         ss << txTo.vin[nIn].nSequence;
         // Outputs (none/one/all, depending on flags)
@@ -1307,6 +1389,8 @@ uint256 SignatureHash(const CScript& scriptCode, const CTransaction& txTo, unsig
     if (pSigHashCache) {
         const CHashWriter* pMid = pSigHashCache->Load(nHashType, scriptCode);
         if (pMid) {
+            if (ScriptWorkCounting())
+                g_nLegacyDigestBytes.fetch_add(sizeof(nHashType), std::memory_order_relaxed);
             CHashWriter ss(*pMid);
             ss << nHashType;
             return ss.GetHash();
@@ -1315,6 +1399,9 @@ uint256 SignatureHash(const CScript& scriptCode, const CTransaction& txTo, unsig
 
     // Wrapper to serialize only the necessary parts of the transaction being signed
     CTransactionSignatureSerializer txTmp(txTo, scriptCode, nIn, nHashType, pCreditBinding);
+    if (ScriptWorkCounting())
+        g_nLegacyDigestBytes.fetch_add(::GetSerializeSize(txTmp, SER_GETHASH, 0) + sizeof(nHashType),
+                                       std::memory_order_relaxed);
 
     // Serialize and hash
     CHashWriter ss(SER_GETHASH, 0);
@@ -1330,8 +1417,36 @@ bool TransactionSignatureChecker::VerifySignature(const std::vector<unsigned cha
     return pubkey.Verify(sighash, vchSig);
 }
 
+size_t LegacySignatureDigestSize(const CTransaction& txTo)
+{
+    // SIGHASH_ALL serialises every input and output; every other hash type serialises a part of them
+    const uint256 binding;
+    const CScript scriptCodeEmpty;   // the serializer keeps a reference
+    const CTransactionSignatureSerializer txTmp(txTo, scriptCodeEmpty, 0, SIGHASH_ALL,
+                                                IsCreditBindingVersion(txTo.nVersion) ? &binding : nullptr);
+    return ::GetSerializeSize(txTmp, SER_GETHASH, 0) + sizeof(int);
+}
+
+void SetScriptWorkCounting(bool fOn)
+{
+    g_fScriptWorkCounting.store(fOn, std::memory_order_relaxed);
+}
+
+ScriptWorkCounts GetScriptWorkCounts()
+{
+    ScriptWorkCounts c;
+    c.nHashOps = g_nHashOpsRun.load(std::memory_order_relaxed);
+    c.nLegacyDigestBytes = g_nLegacyDigestBytes.load(std::memory_order_relaxed);
+    c.nWitnessScriptCodeBytes = g_nWitnessScriptCodeBytes.load(std::memory_order_relaxed);
+    return c;
+}
+
+static std::atomic<uint64_t> g_nScriptCheckSigCalls{0};
+uint64_t ScriptCheckSigCalls() { return g_nScriptCheckSigCalls.load(std::memory_order_relaxed); }
+
 bool TransactionSignatureChecker::CheckSig(const std::vector<unsigned char>& vchSigIn, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const
 {
+    g_nScriptCheckSigCalls.fetch_add(1, std::memory_order_relaxed);
     CPubKey pubkey(vchPubKey);
     if (!pubkey.IsValid())
         return false;
@@ -1651,4 +1766,28 @@ size_t CountWitnessSigOps(const CScript& scriptSig, const CScript& scriptPubKey,
     }
 
     return 0;
+}
+
+bool GetWitnessV0Script(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness,
+                        unsigned int flags, CScript& scriptOut)
+{
+    if ((flags & SCRIPT_VERIFY_WITNESS) == 0 || !witness || witness->stack.empty())
+        return false;
+    int witnessversion;
+    std::vector<unsigned char> witnessprogram;
+    bool fProgram = scriptPubKey.IsWitnessProgram(witnessversion, witnessprogram);
+    if (!fProgram && scriptPubKey.IsPayToScriptHash() && scriptSig.IsPushOnly()) {
+        // CountWitnessSigOps' P2SH-wrapped program: the scriptSig's last push
+        CScript::const_iterator pc = scriptSig.begin();
+        std::vector<unsigned char> data;
+        while (pc < scriptSig.end()) {
+            opcodetype opcode;
+            scriptSig.GetOp(pc, opcode, data);
+        }
+        fProgram = CScript(data.begin(), data.end()).IsWitnessProgram(witnessversion, witnessprogram);
+    }
+    if (!fProgram || witnessversion != 0 || witnessprogram.size() != 32)
+        return false;
+    scriptOut = CScript(witness->stack.back().begin(), witness->stack.back().end());
+    return true;
 }

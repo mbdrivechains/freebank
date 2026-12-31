@@ -116,6 +116,8 @@ void Strip(HouseEscrowMerge&) {}   // unsigned; the inputs and the output are pi
 void Strip(BillTitleRelease&) {}   // the title's own input signature authorises it
 void Strip(HouseRate& p) { p.vchRateSig.clear(); p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(HouseCharter& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
+// The vault address's own signature blob is bound: the approvers sign the entry as listed (D-2026-12-23-3).
+void Strip(HouseVault& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 
 void Strip(NoteMint& p) { ClearProofSigs(p.vReserveProofs); p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(NoteTransfer& p) { p.vchSenderSig.clear(); }
@@ -131,6 +133,7 @@ void Strip(NoteSwapClaim&) {}
 void Strip(NoteLock& p) { p.vchHolderSig.clear(); p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(NoteUnlock& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(NoteClaim& p) { p.vchHolderSig.clear(); }
+void Strip(FailedClaimRegister& p) { p.vchHolderSig.clear(); }   // the note and deposit registrations' payload
 void Strip(NoteDemand& p) { p.vchHolderSig.clear(); p.vchPreAuthSig.clear(); }
 void Strip(NoteProtest& p) { p.vchHolderSig.clear(); }
 void Strip(NoteTokenKeyset& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
@@ -139,6 +142,7 @@ void Strip(NoteTokenPost& p) { p.vchSig.clear(); }
 // bound.
 void Strip(NoteTokenClaim&) {}
 void Strip(NoteTokenCollect&) {}
+void Strip(FailedClaimCollect&) {}   // no signature: every amount and script it pays is fixed by the records
 
 void Strip(DepositOriginate& p) { p.vApproverIndex.clear(); p.vApproverSig.clear(); }
 void Strip(DepositTransfer& p) { p.vchSenderSig.clear(); }
@@ -171,6 +175,10 @@ void Strip(SettleNet& p) { p.vPresentSig.clear(); p.vApproverIndex.clear(); p.vA
 void Strip(IssuedCreate& p) { p.vchIssuerSig.clear(); }
 void Strip(IssuedMint& p) { p.vchIssuerSig.clear(); }
 void Strip(IssuedBurn&) {}
+void Strip(IssuedCreateV2& p) { p.vchIssuerSig.clear(); p.vchFreezeKeySig.clear(); }
+void Strip(IssuedBurnV2&) {}
+void Strip(IssuedRotateIssuer& p) { p.vchIssuerSig.clear(); p.vchNewKeySig.clear(); }
+void Strip(IssuedRotateFreeze& p) { p.vchIssuerSig.clear(); p.vchFreezeSig.clear(); p.vchNewKeySig.clear(); }
 void Strip(IssuedFreeze& p) { p.vchFreezeSig.clear(); }
 void Strip(IssuedPoolCreate&) {}
 void Strip(IssuedPoolAdd&) {}
@@ -239,6 +247,7 @@ void BindHouse(CHashWriter& ss, uint8_t nOp, const std::vector<unsigned char>& v
     case HOUSE_OP_CLOSE: Bind<HouseClose>(ss, vch); break;
     case HOUSE_OP_RATE: Bind<HouseRate>(ss, vch); break;
     case HOUSE_OP_CHARTER: Bind<HouseCharter>(ss, vch); break;
+    case HOUSE_OP_VAULT: Bind<HouseVault>(ss, vch); break;
     default: BindRaw(ss, vch);
     }
 }
@@ -264,6 +273,8 @@ void BindNote(CHashWriter& ss, uint8_t nOp, const std::vector<unsigned char>& vc
     case NOTE_OP_SWAP_PROTEST: Bind<NoteSwapProtest>(ss, vch); break;
     case NOTE_OP_SWAP_EXPIRE: Bind<NoteSwapExpire>(ss, vch); break;
     case NOTE_OP_SWAP_CLAIM: Bind<NoteSwapClaim>(ss, vch); break;
+    case NOTE_OP_CLAIM_REGISTER: Bind<FailedClaimRegister>(ss, vch); break;
+    case NOTE_OP_CLAIM_COLLECT: Bind<FailedClaimCollect>(ss, vch); break;
     default: BindRaw(ss, vch);
     }
 }
@@ -278,6 +289,7 @@ void BindDeposit(CHashWriter& ss, uint8_t nOp, const std::vector<unsigned char>&
     case DEPOSIT_OP_DEMAND: Bind<DepositDemand>(ss, vch); break;
     case DEPOSIT_OP_PROTEST: Bind<DepositProtest>(ss, vch); break;
     case DEPOSIT_OP_DISCHARGE: Bind<DepositDischarge>(ss, vch); break;
+    case DEPOSIT_OP_CLAIM_REGISTER: Bind<FailedClaimRegister>(ss, vch); break;
     default: BindRaw(ss, vch);
     }
 }
@@ -315,6 +327,10 @@ void BindIssued(CHashWriter& ss, uint8_t nOp, const std::vector<unsigned char>& 
     case ISSUED_OP_POOL_ADD: Bind<IssuedPoolAdd>(ss, vch); break;
     case ISSUED_OP_POOL_REMOVE: Bind<IssuedPoolRemove>(ss, vch); break;
     case ISSUED_OP_POOL_SWAP: Bind<IssuedPoolSwap>(ss, vch); break;
+    case ISSUED_OP_CREATE_V2: Bind<IssuedCreateV2>(ss, vch); break;
+    case ISSUED_OP_BURN_V2: Bind<IssuedBurnV2>(ss, vch); break;
+    case ISSUED_OP_ROTATE_ISSUER: Bind<IssuedRotateIssuer>(ss, vch); break;
+    case ISSUED_OP_ROTATE_FREEZE: Bind<IssuedRotateFreeze>(ss, vch); break;
     default: BindRaw(ss, vch);   // TRANSFER's empty payload included
     }
 }

@@ -4,6 +4,9 @@
 
 #include <l1client.h>
 
+#include <bmmcache.h>
+#include <enforcerconnect.h>
+
 #include <chainparams.h>
 #include <core_io.h>
 #include <fs.h>
@@ -1151,7 +1154,31 @@ BOOST_AUTO_TEST_CASE(l1client_find_l1_tx_in_block)
     BOOST_CHECK_EQUAL(nTx, 0);
     BOOST_CHECK(FindL1TxInBlock(vchBlock, uint256S("99"), tx, nTx) == L1TxFetch::FAILED);
     BOOST_CHECK_EQUAL(nTx, -1);
+    // L1BlockTxIndex gives what FindL1TxInBlock gives, for the whole block (a duplicate tx in it too) and for every
+    // shorter prefix of its bytes
+    vchBlock.insert(vchBlock.end(), ssTxs.begin() + 1, ssTxs.begin() + 1 + ::GetSerializeSize(vtx[0], SER_NETWORK, PROTOCOL_VERSION));
+    vchBlock[80] = 4;   // a fourth tx: vtx[0] again
+    for (size_t nLen = 0; nLen <= vchBlock.size(); nLen++) {
+        const std::vector<unsigned char> vchPrefix(vchBlock.begin(), vchBlock.begin() + nLen);
+        const L1BlockTxIndex index(vchPrefix);
+        for (const uint256& txid : {vtx[0].GetHash(), vtx[1].GetHash(), vtx[2].GetHash(), uint256S("99")}) {
+            CMutableTransaction txScan, txIndexed;
+            int nScan = -7, nIndexed = -7;
+            const L1TxFetch scan = FindL1TxInBlock(vchPrefix, txid, txScan, nScan);
+            BOOST_CHECK(index.Find(txid, txIndexed, nIndexed) == scan);
+            BOOST_CHECK_EQUAL(nIndexed, nScan);
+            if (scan == L1TxFetch::OK)
+                BOOST_CHECK(L1MutableTransaction(txIndexed).GetHash() == txid);
+        }
+    }
+    CMutableTransaction txDup;
+    int nDup = -1;
+    BOOST_CHECK(L1BlockTxIndex(vchBlock).Find(vtx[0].GetHash(), txDup, nDup) == L1TxFetch::OK);
+    BOOST_CHECK_EQUAL(nDup, 0);
+
     vchBlock.resize(vchBlock.size() - 5);
+    BOOST_CHECK(FindL1TxInBlock(vchBlock, vtx[2].GetHash(), tx, nTx) == L1TxFetch::OK);
+    vchBlock.resize(80 + 1 + ::GetSerializeSize(vtx[0], SER_NETWORK, PROTOCOL_VERSION) + 3);
     BOOST_CHECK(FindL1TxInBlock(vchBlock, vtx[2].GetHash(), tx, nTx) == L1TxFetch::UNDECODABLE);
 }
 
@@ -1360,6 +1387,65 @@ BOOST_AUTO_TEST_CASE(testing_ur5_2_withdrawal_history_uses_whole_history_timeout
     fs::remove_all(dir);
 }
 
+// testing (2026-12-23), max peg-l1 pass 1 PL1-6 (security: Medium; a gap in UR5-2's fix). UR5-2 gave the WHOLE-history
+// GetTwoWayPegData ENFORCER_WHOLE_HISTORY_TIMEOUT, but a WINDOWED one (hashStart set) still ran with the 15 s default.
+// A timeout is UNKNOWN, GetBundleOutcomeOnL1 falls back to the whole history only on NO, and ConnectBlock checks every
+// paid or failed mark over a window from the bundle's creating L1 block (at least 6,048 eCash blocks to pay, 12,096 to
+// fail, plus the wait before proposal): a node whose enforcer can't serve that window in 15 s stalls at the marked block,
+// and no builder can mark. The rule as built (freebankd's fix, agreed with security 12-23): a window of at most
+// ENFORCER_SHORT_WINDOW_BLOCKS (144) with both ends in the node's L1 list keeps the 15 s default; a longer window, or
+// one whose ends aren't in the list, gets ENFORCER_WHOLE_HISTORY_TIMEOUT. This case leaves the list empty, so it checks
+// the second branch (on master every windowed call ran at 15 s); pl1_6_the_peg_event_timeout_follows_the_window_length
+// seeds the list and walks the rest. Drive the real GetPegEvents through a fake grpcurl and record each call's timeout
+// with the 5633feb spy; the whole-history call is the control (it must be recorded, and at
+// ENFORCER_WHOLE_HISTORY_TIMEOUT).
+BOOST_AUTO_TEST_CASE(pl1_6_a_window_off_the_l1_list_waits_as_long_as_a_whole_history_read)
+{
+    const fs::path dir = fs::temp_directory_path() / fs::unique_path("fb_fake_grpcurl_%%%%%%%%");
+    BOOST_REQUIRE(fs::create_directories(dir));
+    const fs::path script = dir / "grpcurl";
+    {
+        fs::ofstream f(script);
+        f << "#!/bin/sh\n"
+             "for last; do :; done\n"
+             "case \"$last\" in\n"
+             "  */GetTwoWayPegData) echo '{\"blocks\": []}' ;;\n"
+             "  *) exit 1 ;;\n"
+             "esac\n";
+    }
+    BOOST_REQUIRE_EQUAL(chmod(script.string().c_str(), 0700), 0);
+    gArgs.ForceSetArg("-grpcurlbin", script.string());
+    gArgs.ForceSetArg("-enforcertransport", "grpcurl");
+
+    const uint256 hashStart = uint256S("0000000000000000000000000000000000000000000000000000000000000001");
+    const uint256 hashEnd = uint256S("00000000000000000000000000000000000000000000000000000000000000ff");
+    auto timeouts = [&](const uint256& hashFrom) {
+        std::vector<int> vTimeout;
+        g_fnEnforcerCallSpyForTest = [&](const std::string& strMethod, int nTimeoutSecs) {
+            if (strMethod == "GetTwoWayPegData") vTimeout.push_back(nTimeoutSecs);
+        };
+        L1PegEvents events;
+        GetEnforcerL1Client().GetPegEvents(hashFrom, hashEnd, events);
+        g_fnEnforcerCallSpyForTest = nullptr;
+        return vTimeout;
+    };
+    const std::vector<int> vWhole = timeouts(uint256());   // the control: the whole history
+    const std::vector<int> vWindow = timeouts(hashStart);  // a window whose ends are not in the L1 list
+
+    // No vacuous pass: both reads reached the enforcer call, and the control ran at the whole-history timeout
+    BOOST_REQUIRE_MESSAGE(!vWhole.empty(), "the whole-history GetPegEvents never called GetTwoWayPegData");
+    BOOST_REQUIRE_MESSAGE(!vWindow.empty(), "the windowed GetPegEvents never called GetTwoWayPegData");
+    BOOST_CHECK_EQUAL(vWhole.front(), ENFORCER_WHOLE_HISTORY_TIMEOUT);
+    for (int nTimeout : vWindow)
+        BOOST_CHECK_MESSAGE(nTimeout >= vWhole.front(),
+                            "a windowed GetTwoWayPegData ran with a " << nTimeout << " s timeout, the whole history gets "
+                            << vWhole.front() << " s");
+
+    gArgs.ForceSetArg("-grpcurlbin", "grpcurl");
+    gArgs.ForceSetArg("-enforcertransport", DEFAULT_ENFORCER_TRANSPORT);
+    fs::remove_all(dir);
+}
+
 // UR5-11 (the JSON-RPC transport, regtest/BitcoinX only): BitcoinX's listsidechaindepositsbyblock reply, captured
 // 2026-11-11 from a BitcoinX regtest node (three deposits of 25, 7 and 3 BTX to slot 130; the last two in one block),
 // read as v0.2.17 deposit events. The last treasury outpoint is the CTIP BitcoinX itself reported (listsidechainctip).
@@ -1488,6 +1574,73 @@ BOOST_AUTO_TEST_CASE(testing_ur5_10_bmm_commitment_parsers_agree)
     std::vector<std::pair<bool, uint256>> vNotFound;
     BOOST_CHECK_MESSAGE(!ParseEnforcerBmmCommitments(notFound, vNotFound) || vNotFound.empty(),
                         "UR5-10: the batched read answered for a block the enforcer doesn't know");
+}
+
+// freebankd (2026-12-23), PL1-6, the rule as built (security agreed the design 12-23): a GetTwoWayPegData whose two ends
+// are in the node's L1 list and at most 144 L1 blocks apart keeps the 15 s default (the deposit reads ask one block, the
+// builder's shortfall scan 144); a longer window, an end not in the list, a start above the end, or the whole history
+// waits ENFORCER_WHOLE_HISTORY_TIMEOUT. Only the wait changes, never an answer. (The list's first entry has no height,
+// GetMainchainBlockHeight -1, so a window starting there waits the long timeout too.) The pl1_6 test above reaches the long
+// timeout through ends not in the list; this one seeds the list and walks each branch.
+BOOST_AUTO_TEST_CASE(pl1_6_the_peg_event_timeout_follows_the_window_length)
+{
+    const fs::path dir = fs::temp_directory_path() / fs::unique_path("fb_fake_grpcurl_%%%%%%%%");
+    BOOST_REQUIRE(fs::create_directories(dir));
+    const fs::path script = dir / "grpcurl";
+    {
+        fs::ofstream f(script);
+        f << "#!/bin/sh\n"
+             "for last; do :; done\n"
+             "case \"$last\" in\n"
+             "  */GetTwoWayPegData) echo '{\"blocks\": []}' ;;\n"
+             "  *) exit 1 ;;\n"
+             "esac\n";
+    }
+    BOOST_REQUIRE_EQUAL(chmod(script.string().c_str(), 0700), 0);
+    gArgs.ForceSetArg("-grpcurlbin", script.string());
+    gArgs.ForceSetArg("-enforcertransport", "grpcurl");
+
+    std::vector<uint256> vMain;
+    for (int i = 0; i < 300; i++)
+        vMain.push_back(uint256S(strprintf("%064x", 0xc100 + i)));
+    bmmCache.ResetMainBlockCache();
+    for (const uint256& h : vMain)
+        bmmCache.CacheMainBlockHash(h);
+    const uint256 hashNotListed = uint256S(strprintf("%064x", 0xdead));
+
+    auto timeout = [&](const uint256& hashFrom, const uint256& hashTo) {
+        std::vector<int> vTimeout;
+        g_fnEnforcerCallSpyForTest = [&](const std::string& strMethod, int nTimeoutSecs) {
+            if (strMethod == "GetTwoWayPegData") vTimeout.push_back(nTimeoutSecs);
+        };
+        L1PegEvents events;
+        GetEnforcerL1Client().GetPegEvents(hashFrom, hashTo, events);
+        g_fnEnforcerCallSpyForTest = nullptr;
+        return vTimeout.empty() ? -1 : vTimeout.front();
+    };
+    const int nShort = enforcerconnect::DEFAULT_CALL_TIMEOUT, nLong = ENFORCER_WHOLE_HISTORY_TIMEOUT;
+    BOOST_REQUIRE(nLong > nShort);
+    const struct { const char* name; uint256 from, to; int want; } cases[] = {
+        {"10 blocks", vMain[10], vMain[20], nShort},
+        {"144 blocks (the builder's shortfall scan)", vMain[1], vMain[145], nShort},
+        {"one block (the deposit reads)", vMain[5], vMain[5], nShort},
+        {"145 blocks", vMain[1], vMain[146], nLong},
+        {"298 blocks", vMain[1], vMain[299], nLong},
+        {"a start at the list's first entry (the genesis slot has no height)", vMain[0], vMain[10], nLong},
+        {"start above the end", vMain[20], vMain[10], nLong},
+        {"start not in the list", hashNotListed, vMain[20], nLong},
+        {"end not in the list", vMain[10], hashNotListed, nLong},
+        {"the whole history", uint256(), vMain[20], nLong},
+    };
+    for (const auto& c : cases) {
+        const int nGot = timeout(c.from, c.to);
+        BOOST_CHECK_MESSAGE(nGot == c.want, c.name << ": GetTwoWayPegData ran with " << nGot << " s, want " << c.want << " s");
+    }
+
+    bmmCache.ResetMainBlockCache();
+    gArgs.ForceSetArg("-grpcurlbin", "grpcurl");
+    gArgs.ForceSetArg("-enforcertransport", DEFAULT_ENFORCER_TRANSPORT);
+    fs::remove_all(dir);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

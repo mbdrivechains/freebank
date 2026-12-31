@@ -15,7 +15,9 @@ JSON_TEST_FILES = \
   test/data/base58_keys_invalid.json \
   test/data/tx_invalid.json \
   test/data/tx_valid.json \
-  test/data/sighash.json
+  test/data/sighash.json \
+  test/data/secp_equiv.json \
+  test/data/wycheproof_ecdsa_secp256k1_sha256_bitcoin_test.json
 
 RAW_TEST_FILES =
 
@@ -44,38 +46,64 @@ GENERATED_TEST_FILES = $(JSON_TEST_FILES:.json=.json.h) $(RAW_TEST_FILES:.raw=.r
 # test_bitcoin binary #
 BITCOIN_TESTS =\
   test/scriptnum10.h \
+  test/block_cost_unit.h \
   test/txvalidation_tests.cpp \
   test/txvalidationcache_tests.cpp \
   test/a5_strictsig_tests.cpp \
   test/addrman_tests.cpp \
   test/amount_tests.cpp \
+  test/arith_tests.cpp \
   test/asset_tests.cpp \
   test/allocator_tests.cpp \
+  test/ban_score_tests.cpp \
   test/base32_tests.cpp \
   test/base58_tests.cpp \
   test/base64_tests.cpp \
   test/bech32_tests.cpp \
   test/bip32_tests.cpp \
+  test/bill_expiry_tests.cpp \
   test/bill_tests.cpp \
   test/discount_tests.cpp \
   test/b3_contextual_tests.cpp \
   test/b3_primitives_tests.cpp \
   test/fb_property_tests.cpp \
+  test/format_golden.h \
+  test/format_golden.inc \
+  test/format_golden_tests.cpp \
+  test/house_expiry_tests.cpp \
   test/house_tests.cpp \
+  test/house_clock_frozen.h \
+  test/house_clock_tests.cpp \
   test/note_tests.cpp \
+  test/binding_fields_tests.cpp \
   test/creditbind_tests.cpp \
   test/cashu_tests.cpp \
   test/token_tests.cpp \
+  test/failed_claim_collect_tests.cpp \
+  test/failed_claim_register_tests.cpp \
   test/deposit_tests.cpp \
+  test/deposit_high_mark_tests.cpp \
   test/pool_tests.cpp \
   test/pooled_credit_parent_tests.cpp \
   test/nt3_2_self_discharge_slot_tests.cpp \
   test/units_tests.cpp \
   test/issued_tests.cpp \
   test/houserate_tests.cpp \
+  test/damage_tests.cpp \
+  test/damage_record_tests.cpp \
+  test/sidedb_records_tests.cpp \
+  test/damage_watch.h \
+  test/gu_doc_tests.cpp \
+  test/gu_vault_tests.cpp \
+  test/gu_keysig_block_tests.cpp \
+  test/gu_roundtrip_tests.cpp \
   test/settle_tests.cpp \
   test/settle_net_tests.cpp \
   test/sidedb_undo_tests.cpp \
+  test/block_cost_tests.cpp \
+  test/block_cost_sigcheck_tests.cpp \
+  test/sigcheck_budget_tests.cpp \
+  test/check_units_tests.cpp \
   test/bmmcache_tests.cpp \
   test/bswap_tests.cpp \
   test/checkqueue_tests.cpp \
@@ -94,6 +122,14 @@ BITCOIN_TESTS =\
   test/consensus_ops3c_frozen.h \
   test/consensus_ops3c_tests.cpp \
   test/crypto_tests.cpp \
+  test/family_outputs_tests.cpp \
+  test/optrue_scriptsig_tests.cpp \
+  test/family_rule_scope.h \
+  test/op_switch_tests.cpp \
+  test/op_bounds_tests.cpp \
+  test/y1_id_guard_yield_tests.cpp \
+  test/ec1_escrow_lists_tests.cpp \
+  test/ec2_pledge_merge_tests.cpp \
   test/cuckoocache_tests.cpp \
   test/DoS_tests.cpp \
   test/p2p_dos_fixes_tests.cpp \
@@ -103,6 +139,7 @@ BITCOIN_TESTS =\
   test/limitedmap_tests.cpp \
   test/mainchainaddress_tests.cpp \
   test/dbwrapper_tests.cpp \
+  test/fbrules_tests.cpp \
   test/mempool_tests.cpp \
   test/merkle_tests.cpp \
   test/multisig_tests.cpp \
@@ -116,7 +153,9 @@ BITCOIN_TESTS =\
   test/family_a_cost_house_tests.cpp \
   test/s1x65_capital_walk_tests.cpp \
   test/family_a_cost_nosig_tests.cpp \
+  test/family_a_cost_ops_tests.cpp \
   test/rf6_claim_probe_tests.cpp \
+  test/rulea_stage_tests.cpp \
   test/gs_c1_r_carry_tests.cpp \
   test/gs_c4_units_undo_tests.cpp \
   test/rf2_sidedb_tests.cpp \
@@ -125,6 +164,7 @@ BITCOIN_TESTS =\
   test/hr1_12_close_connect_cost_tests.cpp \
   test/hr2_4_pledge_cache_catchup_tests.cpp \
   test/hr3_2_late_topup_split_tests.cpp \
+  test/house_failure_model_tests.cpp \
   test/pmt_tests.cpp \
   test/policyestimator_tests.cpp \
   test/prevector_tests.cpp \
@@ -133,13 +173,17 @@ BITCOIN_TESTS =\
   test/reverselock_tests.cpp \
   test/rpc_tests.cpp \
   test/sanity_tests.cpp \
+  test/standardness_carveout_tests.cpp \
   test/scheduler_tests.cpp \
   test/script_P2SH_tests.cpp \
+  test/script_condition_tests.cpp \
   test/script_tests.cpp \
   test/script_standard_tests.cpp \
   test/scriptnum_tests.cpp \
+  test/secp_equiv_tests.cpp \
   test/serialize_tests.cpp \
   test/sidechain_tests.cpp \
+  test/fa_stage_util.h \
   test/sidechain_test_util.h \
   test/sidedb_test_access.h \
   test/sighash_tests.cpp \
@@ -152,6 +196,7 @@ BITCOIN_TESTS =\
   test/timedata_tests.cpp \
   test/torcontrol_tests.cpp \
   test/transaction_tests.cpp \
+  test/verify_unit_tests.cpp \
   test/versionbits_tests.cpp \
   test/uint256_tests.cpp \
   test/util_tests.cpp
@@ -160,13 +205,15 @@ BITCOIN_TESTS =\
 if ENABLE_WALLET
 BITCOIN_TESTS += \
   wallet/test/accounting_tests.cpp \
+  wallet/test/bmm_refusal_box_tests.cpp \
   wallet/test/crypto_tests.cpp \
+  wallet/test/format_golden_wallet_tests.cpp \
   wallet/test/wallet_test_fixture.cpp \
   wallet/test/wallet_test_fixture.h \
   wallet/test/wallet_tests.cpp
 endif
 
-test_test_bitcoin_SOURCES = $(BITCOIN_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)
+test_test_bitcoin_SOURCES = $(BITCOIN_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES) fbrules/evidence.cpp
 test_test_bitcoin_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(TESTDEFS) $(EVENT_CFLAGS)
 test_test_bitcoin_LDADD =
 if ENABLE_WALLET
@@ -228,7 +275,7 @@ bitcoin_test_clean : FORCE
 check-local:
 #	@echo "Running test/util/bitcoin-util-test.py..."
 #	$(PYTHON) $(top_builddir)/test/util/bitcoin-util-test.py
-#	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -C secp256k1 check
+	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -C secp256k1 check
 #if EMBEDDED_UNIVALUE
 #	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -C univalue check
 #endif

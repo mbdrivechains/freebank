@@ -2,7 +2,7 @@ dnl require autoconf 2.60 (AS_ECHO/AS_ECHO_N)
 AC_PREREQ([2.60])
 define(_CLIENT_VERSION_MAJOR, 1)
 define(_CLIENT_VERSION_MINOR, 2)
-define(_CLIENT_VERSION_REVISION, 11)
+define(_CLIENT_VERSION_REVISION, 12)
 define(_CLIENT_VERSION_BUILD, 0)
 define(_CLIENT_VERSION_IS_RELEASE, false)
 define(_COPYRIGHT_YEAR, 2023)
@@ -144,6 +144,13 @@ AC_ARG_ENABLE(bench,
     AS_HELP_STRING([--disable-bench],[do not compile benchmarks (default is to compile)]),
     [use_bench=$enableval],
     [use_bench=yes])
+
+dnl fbrules' test knobs (PROOFS_MUTATE, PROOFS_WINDOW, PROOFS_ASK_ALL, PROOFS_TRACE): for the proofs session's tests only.
+dnl A release never sets it, so a release fbrules reads no environment.
+AC_ARG_ENABLE([fbrules-test-knobs],
+    AS_HELP_STRING([--enable-fbrules-test-knobs],[build fbrules with its test knobs, read from the environment (default is no; never in a release)]),
+    [use_fbrules_test_knobs=$enableval],
+    [use_fbrules_test_knobs=no])
 
 AC_ARG_ENABLE([extended-functional-tests],
     AS_HELP_STRING([--enable-extended-functional-tests],[enable expensive functional tests when using lcov (default no)]),
@@ -1219,6 +1226,7 @@ AM_CONDITIONAL([ENABLE_TESTS],[test x$BUILD_TEST = xyes])
 AM_CONDITIONAL([ENABLE_QT],[test x$bitcoin_enable_qt = xyes])
 AM_CONDITIONAL([ENABLE_QT_TESTS],[test x$BUILD_TEST_QT = xyes])
 AM_CONDITIONAL([ENABLE_BENCH],[test x$use_bench = xyes])
+AM_CONDITIONAL([ENABLE_FBRULES_TEST_KNOBS],[test x$use_fbrules_test_knobs = xyes])
 AM_CONDITIONAL([USE_QRCODE], [test x$use_qr = xyes])
 AM_CONDITIONAL([USE_LCOV],[test x$use_lcov = xyes])
 AM_CONDITIONAL([GLIBC_BACK_COMPAT],[test x$use_glibc_compat = xyes])
@@ -1307,7 +1315,7 @@ if test x$need_bundled_univalue = xyes; then
   AC_CONFIG_SUBDIRS([src/univalue])
 fi
 
-ac_configure_args="${ac_configure_args} --disable-shared --with-pic --with-bignum=no --enable-module-recovery --disable-jni"
+ac_configure_args="${ac_configure_args} --disable-shared --with-pic --enable-benchmark=no --enable-module-recovery --enable-module-ecdh --disable-module-extrakeys --disable-module-schnorrsig --disable-module-musig --disable-module-ellswift --disable-module-silentpayments --disable-examples"
 AC_CONFIG_SUBDIRS([src/secp256k1])
 
 AC_OUTPUT

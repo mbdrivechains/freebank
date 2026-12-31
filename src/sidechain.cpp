@@ -7,6 +7,7 @@
 #include <clientversion.h>
 #include <core_io.h>
 #include <base58.h>
+#include <bech32.h>
 #include <script/standard.h>
 #include <hash.h>
 #include <mainchainaddress.h>
@@ -435,6 +436,27 @@ bool ClaimDepositPayoutOutput(const CTxOut& required,
     return false;
 }
 
+CoinbasePayoutIndex::CoinbasePayoutIndex(const std::vector<CTxOut>& vout)
+{
+    for (size_t i = 0; i < vout.size(); i++)
+        m_free[std::make_pair(vout[i].nValue, vout[i].scriptPubKey)].push_back(i);
+}
+
+bool CoinbasePayoutIndex::Claim(const CTxOut& required, std::set<size_t>& setClaimed)
+{
+    const auto it = m_free.find(std::make_pair(required.nValue, required.scriptPubKey));
+    if (it == m_free.end())
+        return false;
+    std::deque<size_t>& q = it->second;
+    while (!q.empty() && setClaimed.count(q.front()))   // claimed another way (index 0, a caller's own claim)
+        q.pop_front();
+    if (q.empty())
+        return false;
+    setClaimed.insert(q.front());
+    q.pop_front();
+    return true;
+}
+
 bool CheckWithdrawalPayable(const SidechainWithdrawal& withdrawal, std::string& strReason)
 {
     if (!(withdrawal.amount > 0 && withdrawal.mainchainFee > 0 && withdrawal.amount > withdrawal.mainchainFee)) {
@@ -455,6 +477,47 @@ bool CheckWithdrawalPayable(const SidechainWithdrawal& withdrawal, std::string& 
     if (CoreIsDust(CTxOut(withdrawal.amount - withdrawal.mainchainFee, scriptPayout), CFeeRate(DUST_RELAY_TX_FEE))) {
         strReason = "withdrawal payout is below the mainchain dust threshold";
         return false;
+    }
+    return true;
+}
+
+bool WithdrawalAddressCanonical(const std::string& str)
+{
+    if (str.empty())
+        return true;   // nothing to encode
+    if (str.size() > MAX_WITHDRAWAL_ADDRESS_BYTES)
+        return false;
+    // base58check: the base58 bytes end in the checksum of the rest, and encode back to str (DecodeBase58Check is
+    // inline in base58.cpp only)
+    std::vector<unsigned char> vch;
+    if (DecodeBase58(str, vch) && vch.size() >= 4 && EncodeBase58(vch) == str) {
+        const uint256 hash = Hash(vch.begin(), vch.end() - 4);
+        if (memcmp(hash.begin(), &vch[vch.size() - 4], 4) == 0)
+            return true;
+    }
+    const bech32::DecodeResult dec = bech32::DecodeEx(str);
+    if (dec.encoding == bech32::Encoding::BECH32)
+        return bech32::Encode(dec.hrp, dec.data) == str;
+    if (dec.encoding == bech32::Encoding::BECH32M)
+        return bech32::EncodeM(dec.hrp, dec.data) == str;
+    return false;
+}
+
+bool TxWithdrawalAddressesCanonical(const CTransaction& tx, std::string& strReject)
+{
+    for (const CTxOut& txout : tx.vout) {
+        std::vector<unsigned char> vch;
+        if (!txout.scriptPubKey.IsSidechainObj(vch))
+            continue;
+        std::unique_ptr<SidechainObj> obj(ParseSidechainObj(vch));
+        if (!obj || obj->sidechainop != DB_SIDECHAIN_WITHDRAWAL_OP)
+            continue;
+        const SidechainWithdrawal* withdrawal = dynamic_cast<const SidechainWithdrawal*>(obj.get());
+        if (withdrawal && !(WithdrawalAddressCanonical(withdrawal->strDestination) &&
+                            WithdrawalAddressCanonical(withdrawal->strRefundDestination))) {
+            strReject = "bad-withdrawal-address-encoding";
+            return false;
+        }
     }
     return true;
 }

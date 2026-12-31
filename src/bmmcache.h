@@ -19,6 +19,16 @@ struct MainBlockIndex
 
 class CBlockHeader;
 
+/** fbrules: the rules program's eCash list (null in the node). The program holds E, the block that committed to the block it judges, and
+ *  what it has asked about. Every reader of the list comes here instead: a block it doesn't hold is asked for, never taken as absent (C3). */
+struct ProofsL1List {
+    virtual size_t Count() = 0;                                                  // the list's size: E's height + 1
+    virtual bool Pos(const uint256& hash, size_t& nPos, const char* who) = 0;    // its height, if on eCash at or below E
+    virtual uint256 At(size_t nPos, const char* who) = 0;                        // the hash at a height up to E
+    [[noreturn]] virtual void Unsupported(const char* who) = 0;                  // a reader the program doesn't serve: CANTTELL
+};
+extern ProofsL1List* g_pProofsL1;
+
 /** The hash a FreeBank block's BMM bid carries on the L1 (h*, the M8 "critical hash"), at every height - a tagged
  *  hash of the network (genesis hash) and nVersion, hashPrevBlock, hashMerkleRoot and hashWithdrawalBundle. The L1
  *  block E the bid lands in fixes the two fields left out (hashMainchainBlock = E, nTime pinned to E's), so one paid

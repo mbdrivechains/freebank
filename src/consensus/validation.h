@@ -101,15 +101,22 @@ public:
     std::string GetDebugMessage() const { return strDebugMessage; }
 };
 
-/** A FreeBank op checker on the mempool path refuses without a ban. Its verdicts
+/** Which path runs a FreeBank op checker: admission to the mempool, the mempool's stale sweep at a new tip, or a block
+ *  (ConnectBlock, and the template, which judges what a block will hold). Every checker and the helpers below them
+ *  take it with no default, and no bool converts to it, so each call site names its path. */
+enum class OpPath : uint8_t { ATMP, SWEEP, BLOCK };
+
+/** A FreeBank op checker on the mempool's paths refuses without a ban. Its verdicts
  *  read chain state (house and pool records, status, height, caps, clocks, the L1 view), which an honest peer one
- *  block apart sees differently, so a refusal there must not score DoS > 0. Declared first in each checker; when
- *  fActive and the checker leaves the state invalid, the guard re-issues the same code, reason, corruption flag and
+ *  block apart sees differently, so a refusal there must not score DoS > 0. Declared first in each checker; on ATMP
+ *  and SWEEP, when the checker leaves the state invalid, the guard re-issues the same code, reason, corruption flag and
  *  debug message at DoS 0 (nDoS only adds up, so via a fresh state). A run-time error, or a state already invalid on
- *  entry, is left alone. The block path (fActive false) keeps every score. */
+ *  entry, is left alone. The block path keeps every score. */
 class MempoolRefusalScoresZero {
 public:
-    MempoolRefusalScoresZero(CValidationState& state, bool fActive) : m_state(state), m_fActive(fActive && state.IsValid()) {}
+    MempoolRefusalScoresZero(CValidationState& state, OpPath path)
+        : m_state(state), m_fActive(path != OpPath::BLOCK && state.IsValid()) {}
+    MempoolRefusalScoresZero(CValidationState& state, bool fActive) = delete;   // name the path
     ~MempoolRefusalScoresZero()
     {
         if (!m_fActive || !m_state.IsInvalid() || m_state.StateIndependent())   // a state-free refusal keeps its score

@@ -8,12 +8,14 @@
 // refused dial with its backoff, a timeout), then the real EnforcerL1Client
 // driven through the fake over -enforcertransport=connect.
 
+#include <bmmcache.h>
 #include <enforcerconnect.h>
 #include <l1client.h>
 
 #include <test/test_bitcoin.h>
 #include <uint256.h>
 #include <util.h>
+#include <validation.h>
 
 #include <atomic>
 #include <chrono>
@@ -612,6 +614,42 @@ BOOST_AUTO_TEST_CASE(enforcerconnect_through_enforcer_client)
     BOOST_CHECK(txid.IsNull());
     BOOST_CHECK(fNotSent);
 
+    gArgs.ForceSetArg("-enforceraddr", "127.0.0.1:50051");
+    gArgs.ForceSetArg("-enforcertransport", DEFAULT_ENFORCER_TRANSPORT);
+}
+
+// freebankd (2026-12-23), PL1-6 (security: Medium), the real deadline through the connect transport. An enforcer that
+// needs 20 s to answer a long window (199 L1 blocks of the node's list): at the 15 s default the read timed out, UNKNOWN,
+// so a node whose enforcer was this slow stalled at a marked block and no builder could mark; with the window-length
+// timeout it waits and gets the answer.
+BOOST_AUTO_TEST_CASE(pl1_6_a_slow_enforcer_still_answers_a_long_window)
+{
+    FakeEnforcer fake([](const std::string& strPath, const std::string&) -> std::pair<int, std::string> {
+        if (strPath == "/cusf.mainchain.v1.ValidatorService/GetTwoWayPegData")
+            return {200, "{\"blocks\": []}"};
+        return {404, ""};
+    });
+    fake.nStallMs = 20000;
+    gArgs.ForceSetArg("-enforcertransport", "connect");
+    gArgs.ForceSetArg("-enforceraddr", fake.Addr());
+
+    std::vector<uint256> vMain;
+    for (int i = 0; i < 300; i++)
+        vMain.push_back(uint256S(strprintf("%064x", 0xc500 + i)));
+    bmmCache.ResetMainBlockCache();
+    for (const uint256& h : vMain)
+        bmmCache.CacheMainBlockHash(h);
+
+    L1PegEvents events;
+    const int64_t nStart = GetTimeMillis();
+    const L1Answer answer = GetEnforcerL1Client().GetPegEvents(vMain[1], vMain[200], events);
+    const int64_t nMs = GetTimeMillis() - nStart;
+    BOOST_CHECK_MESSAGE(answer == L1Answer::YES, "a 199-block window from a 20 s enforcer: "
+                        << (answer == L1Answer::NO ? "NO" : "UNKNOWN") << " after " << nMs << " ms, want YES");
+    if (answer == L1Answer::YES)   // and it really waited for the slow enforcer
+        BOOST_CHECK_MESSAGE(nMs >= 19000, "answered after " << nMs << " ms: the enforcer was not slow");
+
+    bmmCache.ResetMainBlockCache();
     gArgs.ForceSetArg("-enforceraddr", "127.0.0.1:50051");
     gArgs.ForceSetArg("-enforcertransport", DEFAULT_ENFORCER_TRANSPORT);
 }

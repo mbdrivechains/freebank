@@ -74,6 +74,11 @@ CDataStream AddrmanToStream(CAddrManSerializationMock& _addrman)
     return CDataStream(vchData, SER_DISK, CLIENT_VERSION);
 }
 
+// rpc/misc.cpp: get_block_template's "behind" verdict after its time boxes (not static, for these tests); file scope,
+// outside the suite namespace.
+BMMBehind BMMBehindVerdict(const std::string& strMethod, bool fIBD, const PeerTipEvidence& evidence,
+                           const uint256& hashTip, const uint256& hashBetterHeader, int nTipHeight, int nBestHeaderHeight);
+
 BOOST_FIXTURE_TEST_SUITE(net_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(cnode_listen_port)
@@ -262,6 +267,160 @@ BOOST_AUTO_TEST_CASE(bmm_behind_judgement)
     PeerTipEvidence seed;
     seed.nPeers = 1;
     BOOST_CHECK(JudgeBMMBehind(true, seed, false) == BMMBehind::NO);
+}
+
+// rpc run 2 #14 and #13 (security: both Medium, 12-23): one refusal budget per tip. Every refusal that rests on peer
+// claims or a lone better header (PEER, HEADER, IBD with peers) counts against one box keyed on the tip, started at
+// the first call that sees the tip, refusing or not; only a new tip resets it. IBD with no peers stays refused. These
+// drive BMMBehindVerdict (rpc/misc.cpp) under mocktime. Each run uses fresh random tip and header hashes, so the boxes
+// (static there, keyed on those hashes) start clean.
+static const int64_t BMM_TEST_BUDGET = 300;     // BMM_PEER_STALL_SECONDS
+static const int64_t BMM_TEST_T0 = 1800000000;
+
+static BMMBehind BMMVerdictAt(int64_t nSecs, bool fIBD, const PeerTipEvidence& evidence, const uint256& hashTip,
+                              const uint256& hashHeader = uint256())
+{
+    SetMockTime(BMM_TEST_T0 + nSecs);
+    return BMMBehindVerdict("get_block_template", fIBD, evidence, hashTip, hashHeader, 100, hashHeader.IsNull() ? -1 : 101);
+}
+
+struct BMMRun {
+    int64_t nLastRefusal = -1;   //!< the last second refused
+    int64_t nFirstBid = -1;      //!< the first second not refused
+    int nWrong = 0;              //!< refusals whose verdict was not the one expected for that second's evidence
+};
+
+/** One call a second for nSpan seconds at one new tip (tip height 100). Within each nCycle seconds the evidence is a
+ *  for the first nSwitch seconds, then b; with fHeader, a better header at 101 (never connected) is known throughout. */
+static BMMRun BMMAlternate(bool fIBD, bool fHeader, const PeerTipEvidence& a, BMMBehind va,
+                           const PeerTipEvidence& b, BMMBehind vb, int64_t nCycle, int64_t nSwitch, int64_t nSpan)
+{
+    const uint256 tip = InsecureRand256();
+    const uint256 header = fHeader ? InsecureRand256() : uint256();
+    BMMRun run;
+    for (int64_t t = 0; t < nSpan; t++) {
+        const bool fA = t % nCycle < nSwitch;
+        const BMMBehind v = BMMVerdictAt(t, fIBD, fA ? a : b, tip, header);
+        if (v == BMMBehind::NO) {
+            if (run.nFirstBid < 0) run.nFirstBid = t;
+        } else {
+            run.nLastRefusal = t;
+            if (v != (fA ? va : vb)) run.nWrong++;
+        }
+    }
+    SetMockTime(0);
+    return run;
+}
+
+// The first call (t = 0) sees the tip and starts its budget, so the figures are exact: refused through second 299, a
+// template from second 300 on and never refused after (testing's own tests allow BMM_REFUSAL_SECONDS of slack).
+static void BMMCheckBudgetRun(const BMMRun& run)
+{
+    BOOST_CHECK_EQUAL(run.nWrong, 0);
+    BOOST_CHECK_EQUAL(run.nLastRefusal, BMM_TEST_BUDGET - 1);
+    BOOST_CHECK_EQUAL(run.nFirstBid, BMM_TEST_BUDGET);
+}
+
+// #14: a withheld won bid's header H at tip + 1 (never connected, never marked failed), and a peer that claims more
+// for 200 s, drops for 50 s (H stands alone: its 60 s box opens) and reconnects. The PEER and header boxes used to reset
+// each other, so every call refused, indefinitely. Now refusals stop once the tip has stood still 300 s, for good.
+BOOST_AUTO_TEST_CASE(bmm_tip_budget_peer_and_header_alternating)
+{
+    PeerTipEvidence gone;   // the peer dropped; an honest peer at our tip stays
+    gone.nPeers = 1;
+
+    // The reconnecting peer claims tip + 1 in its version message.
+    PeerTipEvidence claim = gone;
+    claim.nPeers = 2;
+    claim.nStartingHeight = claim.nRecentStartingHeight = 101;
+    BMMCheckBudgetRun(BMMAlternate(false, true, claim, BMMBehind::PEER, gone, BMMBehind::HEADER, 250, 200, 1500));
+
+    // The reconnecting peer re-announces H: an announced block, not just a claim. The same budget.
+    PeerTipEvidence known = gone;
+    known.nPeers = 2;
+    known.nBestKnownHeight = 101;
+    BMMCheckBudgetRun(BMMAlternate(false, true, known, BMMBehind::PEER, gone, BMMBehind::HEADER, 250, 200, 1500));
+
+    // A lone header alone, no peer evidence at all: its own 60 s box still ends it first.
+    const BMMRun run = BMMAlternate(false, true, gone, BMMBehind::HEADER, gone, BMMBehind::HEADER, 1, 1, 400);
+    BOOST_CHECK_EQUAL(run.nWrong, 0);
+    BOOST_CHECK_EQUAL(run.nLastRefusal, 59);
+    BOOST_CHECK_EQUAL(run.nFirstBid, 60);
+}
+
+// #13: in IBD, one connected peer whose starting height (of any age) is above our tip, and nothing ever announced up to
+// it (a junk won bid: no header at all), refused for as long as the node stayed in IBD, with no box. Now IBD with
+// peers counts against the tip's budget too, whatever its grounds: starting heights, an announced block, the header box.
+BOOST_AUTO_TEST_CASE(bmm_tip_budget_ibd_with_peers)
+{
+    PeerTipEvidence claim;   // an old connection: nRecentStartingHeight stays -1
+    claim.nPeers = 1;
+    claim.nStartingHeight = 101;
+    BMMCheckBudgetRun(BMMAlternate(true, false, claim, BMMBehind::IBD, claim, BMMBehind::IBD, 1, 1, 1000));
+
+    // A withheld header H with the peer claiming or re-announcing it, dropping and reconnecting.
+    PeerTipEvidence gone;
+    gone.nPeers = 1;
+    BMMCheckBudgetRun(BMMAlternate(true, true, claim, BMMBehind::IBD, gone, BMMBehind::IBD, 250, 200, 1500));
+    PeerTipEvidence known = gone;
+    known.nBestKnownHeight = 101;
+    BMMCheckBudgetRun(BMMAlternate(true, true, known, BMMBehind::IBD, gone, BMMBehind::IBD, 250, 200, 1500));
+}
+
+// The budget runs from the first call that sees the tip, refusing or not; a change of verdict or evidence at that tip
+// never restarts it; a new tip does.
+BOOST_AUTO_TEST_CASE(bmm_tip_budget_new_tip_resets)
+{
+    const uint256 tipA = InsecureRand256();
+    const uint256 tipB = InsecureRand256();
+    PeerTipEvidence quiet;
+    quiet.nPeers = 2;
+    PeerTipEvidence known = quiet;
+    known.nBestKnownHeight = 101;
+
+    // Tip A arrives with nothing ahead: no refusal, but its budget starts.
+    BOOST_CHECK(BMMVerdictAt(0, false, quiet, tipA) == BMMBehind::NO);
+    BOOST_CHECK(BMMVerdictAt(250, false, known, tipA) == BMMBehind::PEER);
+    BOOST_CHECK(BMMVerdictAt(299, false, known, tipA) == BMMBehind::PEER);
+    BOOST_CHECK(BMMVerdictAt(300, false, known, tipA) == BMMBehind::NO);   // 300 s since A arrived, 50 s of refusals
+    // A new lone header at A (its own 60 s box open) gets no fresh budget, nor does IBD with peers.
+    BOOST_CHECK(BMMVerdictAt(310, false, quiet, tipA, InsecureRand256()) == BMMBehind::NO);
+    BOOST_CHECK(BMMVerdictAt(320, true, known, tipA) == BMMBehind::NO);
+
+    // Tip B: a fresh budget from its first call.
+    BOOST_CHECK(BMMVerdictAt(400, false, known, tipB) == BMMBehind::PEER);
+    BOOST_CHECK(BMMVerdictAt(699, false, known, tipB) == BMMBehind::PEER);
+    BOOST_CHECK(BMMVerdictAt(700, false, known, tipB) == BMMBehind::NO);
+    SetMockTime(0);
+}
+
+// IBD with no peers at all rests on no peer's claim: refused however long the tip stands still, with or without a
+// better header. The regtest lone-node exception is unchanged.
+BOOST_AUTO_TEST_CASE(bmm_tip_budget_ibd_no_peers_stays_refused)
+{
+    const uint256 tip = InsecureRand256();
+    const uint256 header = InsecureRand256();
+    PeerTipEvidence alone;
+    PeerTipEvidence claim;
+    claim.nPeers = 1;
+    claim.nStartingHeight = 101;
+
+    BOOST_CHECK(BMMVerdictAt(0, true, alone, tip) == BMMBehind::IBD);
+    BOOST_CHECK(BMMVerdictAt(299, true, alone, tip) == BMMBehind::IBD);
+    BOOST_CHECK(BMMVerdictAt(300, true, alone, tip) == BMMBehind::IBD);
+    BOOST_CHECK(BMMVerdictAt(10000, true, alone, tip) == BMMBehind::IBD);
+    BOOST_CHECK(BMMVerdictAt(10001, true, alone, tip, header) == BMMBehind::IBD);
+    // A peer's claim at the same tip falls under the budget, long spent...
+    BOOST_CHECK(BMMVerdictAt(10002, true, claim, tip) == BMMBehind::NO);
+    // ...and with the peer gone, refused again.
+    BOOST_CHECK(BMMVerdictAt(10003, true, alone, tip) == BMMBehind::IBD);
+
+    // Regtest: a lone node with no better header is not behind, even in IBD; a better header with no peers still is.
+    SelectParams(CBaseChainParams::REGTEST);
+    BOOST_CHECK(BMMVerdictAt(10004, true, alone, tip) == BMMBehind::NO);
+    BOOST_CHECK(BMMVerdictAt(10005, true, alone, tip, header) == BMMBehind::IBD);
+    SelectParams(CBaseChainParams::BETA);
+    SetMockTime(0);
 }
 
 BOOST_AUTO_TEST_CASE(invalid_header_backoff_schedule)

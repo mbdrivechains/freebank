@@ -7,7 +7,7 @@
 // result. This test keeps the v1.2.8 walk (partners x tranches, ClockSince per counted tranche) as a reference and
 // compares the two over randomised houses on a real clock: out-of-range partner indices, tail partners, tranches over the
 // pledge, start heights past the check height, protests and suspensions, and missing clock records (the -1 path and
-// g_fClockRecordMissing).
+// the damage the read records).
 
 #include <chainparams.h>
 #include <consensus/tx_verify.h>
@@ -17,6 +17,7 @@
 #include <random.h>
 #include <script/standard.h>
 #include <test/sidechain_test_util.h>
+#include <test/damage_watch.h>
 #include <test/test_bitcoin.h>
 #include <validation.h>
 
@@ -70,7 +71,7 @@ bool RefCapital(const CHouse& house, int nHeight, CAmount amountTillSats, CHouse
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
     const uint64_t nMaxMultiple = std::max<uint64_t>(1, 10000 / std::max<uint32_t>(1, gp.nCapitalMinBps));
     uint64_t nBidMax = 0, nAskMax = 0;
-    if (!HouseRateMaxForChecks(house.nHouseID, nHeight, 30, nBidMax, nAskMax) || nAskMax == 0)
+    if (!HouseRateMaxForChecks(ReadView::SoFar, house.nHouseID, nHeight, 30, nBidMax, nAskMax) || nAskMax == 0)
         return false;
     cap.nEscrowMg = RefSatsToMgAt(house.ActiveEscrow(), nAskMax);
     cap.nTillMg = RefSatsToMgAt(amountTillSats, nAskMax);
@@ -79,7 +80,9 @@ bool RefCapital(const CHouse& house, int nHeight, CAmount amountTillSats, CHouse
         if (amount <= 0)
             return;
         const uint32_t nClean = std::max({nStart, house.nProtestHeight, house.nDeferEndedHeight});
-        const int64_t nPeriods = gp.nRampPeriodBlocks ? ClockSince(nClean, nHeight) / (int64_t)gp.nRampPeriodBlocks : 63;
+        // v1.2.8's in-band -1 for a missing record (-1 / the period is 0 on these values)
+        const int64_t nSince = ClockSince(nClean, nHeight).ValueOr(CLOCK_IF_UNKNOWN);
+        const int64_t nPeriods = gp.nRampPeriodBlocks ? nSince / (int64_t)gp.nRampPeriodBlocks : 63;
         const uint64_t m = nPeriods >= 16 ? nMaxMultiple : std::min<uint64_t>(nMaxMultiple, (uint64_t)1 << nPeriods);
         nCapacity += (unsigned __int128)RefSatsToMgAt(amount, nAskMax) * m;
     };
@@ -164,7 +167,7 @@ BOOST_AUTO_TEST_CASE(s1x65_one_pass_walk_matches_v128)
             HousePartner p;
             p.status = rng.randrange(5) == 0 ? HOUSE_PARTNER_TAIL : HOUSE_PARTNER_ACTIVE;
             p.amountPledge = (CAmount)(rng.randrange(40) + 1) * HOUSE_MIN_PLEDGE;
-            h.vPartner.push_back(p);
+            h.vPartner.Add(p);
         }
         const size_t nTranches = rng.randrange(rng.randrange(4) == 0 ? 600 : 40);
         for (size_t t = 0; t < nTranches; t++) {
@@ -172,18 +175,18 @@ BOOST_AUTO_TEST_CASE(s1x65_one_pass_walk_matches_v128)
             const uint32_t nPartner = rng.randrange(10) == 0 ? (uint32_t)(nPartners + rng.randrange(3))
                                                              : (uint32_t)rng.randrange(nPartners);
             const CAmount amount = rng.randrange(12) == 0 ? 0 : (CAmount)(rng.randrange(8) + 1) * HOUSE_MIN_PLEDGE;
-            h.vEscrowTranche.emplace_back(nPartner, amount, fnHeightNear(N));
+            h.vEscrowTranche.Edit().emplace_back(nPartner, amount, fnHeightNear(N));
         }
         const CAmount amountTill = rng.randrange(3) == 0 ? 0 : (CAmount)rng.randrange(50) * COIN;
 
         CHouseCapital capRef, capNew;
-        g_fClockRecordMissing = false;
+        TestDamageWatch watch;
         const bool fRef = RefCapital(h, nHeight, amountTill, capRef);
-        const bool fRefMissing = g_fClockRecordMissing;
-        g_fClockRecordMissing = false;
+        const bool fRefMissing = watch.Seen();
+        watch.Reset();
         const bool fNew = HouseCapitalForChecks(h, nHeight, amountTill, capNew);
-        const bool fNewMissing = g_fClockRecordMissing;
-        g_fClockRecordMissing = false;
+        const bool fNewMissing = watch.Seen();
+        watch.Reset();
 
         BOOST_CHECK_MESSAGE(fRef == fNew, strprintf("iter %d: result %d vs %d", iter, fRef, fNew));
         BOOST_CHECK_MESSAGE(fRefMissing == fNewMissing, strprintf("iter %d: missing-record flag %d vs %d", iter,
@@ -200,7 +203,7 @@ BOOST_AUTO_TEST_CASE(s1x65_one_pass_walk_matches_v128)
         // The till-only reader (no walk) gives the same verdict and till.
         uint64_t nTillOnly = 0;
         const bool fTill = HouseTillMgForChecks(h, nHeight, amountTill, nTillOnly);
-        g_fClockRecordMissing = false;
+        watch.Reset();
         BOOST_CHECK_EQUAL(fTill, fRef);
         if (fRef)
             BOOST_CHECK_EQUAL(nTillOnly, capRef.nTillMg);
@@ -229,7 +232,7 @@ bool CheckHouseOperation(const CTransaction& tx, CValidationState& state, int nH
                          const std::function<bool(const std::string&)>& fnHaveClassID,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                          const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                         CHouse& houseOut, bool fMempool = false, size_t* pnPinnedPayouts = nullptr);
+                         CHouse& houseOut, OpPath path, size_t* pnPinnedPayouts = nullptr);
 
 namespace {
 struct RampPeriodScope {
@@ -266,13 +269,13 @@ BOOST_AUTO_TEST_CASE(s1x65_topup_merges_into_a_young_tranche)
         p.amountPledge = 2 * HOUSE_MIN_PLEDGE;
         p.vOutPledge.push_back(COutPoint(uint256S(strprintf("a%d", i)), 0));
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     // Partner 0: registration tranche (old), then a young one at H - 10. Partner 1: one old tranche at H - 150.
     // Partner 2: no tranche (a pre-tranche record).
-    house.vEscrowTranche.emplace_back(0u, HOUSE_MIN_PLEDGE, 1000u);
-    house.vEscrowTranche.emplace_back(1u, 2 * HOUSE_MIN_PLEDGE, (uint32_t)(H - 150));
-    house.vEscrowTranche.emplace_back(0u, HOUSE_MIN_PLEDGE, (uint32_t)(H - 10));
+    house.vEscrowTranche.Edit().emplace_back(0u, HOUSE_MIN_PLEDGE, 1000u);
+    house.vEscrowTranche.Edit().emplace_back(1u, 2 * HOUSE_MIN_PLEDGE, (uint32_t)(H - 150));
+    house.vEscrowTranche.Edit().emplace_back(0u, HOUSE_MIN_PLEDGE, (uint32_t)(H - 10));
     BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
 
     auto fnBuild = [&](uint32_t nPartner, CAmount nValue, CAmount amountPrior, uint32_t nPriorStart) {
@@ -302,7 +305,7 @@ BOOST_AUTO_TEST_CASE(s1x65_topup_merges_into_a_young_tranche)
         if (!CheckTransaction(tx, s1))
             return "shape: " + s1.GetRejectReason();
         CValidationState s2;
-        if (!CheckHouseOperation(tx, s2, H, fnGetHouse, fnNoHash, fnNoClass, fnNoCoin, fnNoBlock, houseOut))
+        if (!CheckHouseOperation(tx, s2, H, fnGetHouse, fnNoHash, fnNoClass, fnNoCoin, fnNoBlock, houseOut, OpPath::BLOCK))
             return "contextual: " + s2.GetRejectReason();
         return std::string();
     };
@@ -344,9 +347,9 @@ BOOST_AUTO_TEST_CASE(s1x65_topup_merges_into_a_young_tranche)
     // Exactly one period old is no longer young.
     {
         CHouse saved = house;
-        house.vEscrowTranche[1].nStartHeight = (uint32_t)(H - (int)P);
+        house.vEscrowTranche.Edit()[1].nStartHeight = (uint32_t)(H - (int)P);
         BOOST_CHECK(!HouseTopupMergeRequired(house, 1, H, nNewest));
-        house.vEscrowTranche[1].nStartHeight = (uint32_t)(H - (int)P + 1);
+        house.vEscrowTranche.Edit()[1].nStartHeight = (uint32_t)(H - (int)P + 1);
         BOOST_CHECK(HouseTopupMergeRequired(house, 1, H, nNewest));
         house = saved;
     }
@@ -360,7 +363,7 @@ BOOST_AUTO_TEST_CASE(s1x65_topup_merges_into_a_young_tranche)
     // A merged amount past MAX_MONEY: refused.
     {
         CHouse saved = house;
-        house.vEscrowTranche[2].amount = MAX_MONEY;
+        house.vEscrowTranche.Edit()[2].amount = MAX_MONEY;
         BOOST_CHECK_EQUAL(fnCheck(fnBuild(0, V, MAX_MONEY, H - 10), out), "contextual: bad-house-topup-merge-prior");
         house = saved;
     }
@@ -372,13 +375,13 @@ void ApplyTopup(CHouse& house, CAmount amount, int h)
 {
     size_t nNewest = 0;
     if (HouseTopupMergeRequired(house, 0, h, nNewest)) {
-        CEscrowTranche& tr = house.vEscrowTranche[nNewest];
+        CEscrowTranche& tr = house.vEscrowTranche.Edit()[nNewest];
         uint32_t nMerged = 0;
         BOOST_REQUIRE(HouseTopupMergedStart(tr.amount, tr.nStartHeight, amount, (uint32_t)h, nMerged));
         tr.amount += amount;
         tr.nStartHeight = nMerged;
     } else {
-        house.vEscrowTranche.emplace_back(0u, amount, (uint32_t)h);
+        house.vEscrowTranche.Edit().emplace_back(0u, amount, (uint32_t)h);
     }
 }
 CHouse OnePartnerHouse()
@@ -386,8 +389,8 @@ CHouse OnePartnerHouse()
     CHouse house;
     HousePartner p;
     p.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(p);
-    house.vEscrowTranche.emplace_back(0u, HOUSE_MIN_PLEDGE, 1000u);
+    house.vPartner.Add(p);
+    house.vEscrowTranche.Edit().emplace_back(0u, HOUSE_MIN_PLEDGE, 1000u);
     return house;
 }
 } // namespace

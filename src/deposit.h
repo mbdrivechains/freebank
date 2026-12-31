@@ -6,6 +6,7 @@
 #define BITCOIN_DEPOSIT_H
 
 #include <amount.h>
+#include <issued.h>   // DemandTokenChoice (draft 4 A)
 #include <pubkey.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
@@ -53,6 +54,9 @@ static const uint8_t DEPOSIT_OP_CLAIM     = 4;   // holder takes the subordinate
 static const uint8_t DEPOSIT_OP_DEMAND    = 5;   // holder: matured receipt into custody + pre-authorized payout (Open/Stressed)
 static const uint8_t DEPOSIT_OP_PROTEST   = 6;   // holder: unpaid nDemandWindow after the demand -> the house is Stressed
 static const uint8_t DEPOSIT_OP_DISCHARGE = 7;   // anyone: pays a demanded receipt to its payout script (Open/Stressed)
+// D-2026-12-24-4 (switch-on): at a failed house the holder registers a claim (FailedClaimRegister, token.h), burning
+// one receipt; a later note-version COLLECT pays it. No house slot.
+static const uint8_t DEPOSIT_OP_CLAIM_REGISTER = 8;
 
 // Dust base-value each receipt UTXO carries (it holds the claim, not value).
 static const CAmount DEPOSIT_DUST_VALUE = 1000;
@@ -194,6 +198,37 @@ struct DepositClaim {
 // Pure helpers (deposit.cpp)
 //
 
+/** A deposit DEMAND's trailer (D-2026-12-23-9): without S, the choice trailer alone (SerChoiceTrailer: nothing, or the
+ *  choice), so those keep their bytes; with S, the choice slot always (kind 0 and no ids for none), then S. One encoding:
+ *  a slot of kind 0 decodes only with S after it and no ids in it, and S is never 0. */
+template <typename Stream>
+void SerDepositDemandTrailer(Stream& s, DemandTokenChoice& c, uint32_t& nBidHeight, CSerActionSerialize)
+{
+    if (nBidHeight == 0) {
+        SerChoiceTrailer(s, c, CSerActionSerialize());
+        return;
+    }
+    ::Serialize(s, c);
+    ::Serialize(s, nBidHeight);
+}
+template <typename Stream>
+void SerDepositDemandTrailer(Stream& s, DemandTokenChoice& c, uint32_t& nBidHeight, CSerActionUnserialize)
+{
+    if (s.empty())
+        return;
+    ::Unserialize(s, c);
+    if (s.empty()) {
+        if (!c.IsSet())
+            throw std::ios_base::failure("a token choice trailer of no kind");
+        return;
+    }
+    if (!c.IsSet() && !c.vTokenID.empty())
+        throw std::ios_base::failure("token ids under no kind");
+    ::Unserialize(s, nBidHeight);
+    if (nBidHeight == 0)
+        throw std::ios_base::failure("a bid height trailer of 0");
+}
+
 /** DEMAND: the receipt's terms ride in the payload (AddCoins tags the re-issued vout[0] from it alone;
  * tx_verify pins them to the spent receipt). vout[0] = the receipt on NoteDemandCustodyScript(holder, DepositDemandId),
  * dust value. The pre-auth signature covers (house, terms, payout script, demand id) only - no transaction - so the
@@ -207,8 +242,15 @@ struct DepositDemand {
     std::vector<unsigned char> vchHolderPubKey;           // the receipt's P2PKH key; its keyid goes into the custody script
     std::vector<unsigned char> vchPayoutScript;           // where the house must pay
     std::vector<unsigned char> vchPreAuthSig;             // over DepositPreAuthSigHash
+    // Draft 4 A, from the gold and USD switch: the holder's token choice, an optional trailer (SerChoiceTrailer). In the
+    // demand id and the pre-auth digest only when set.
+    DemandTokenChoice choice;
+    // D-2026-12-23-9, from the switch (never before it): S, the height whose bid the holder saw; the demand confirms
+    // only at S <= h <= S + 11. In the trailer after the choice (SerDepositDemandTrailer) and in the demand id when
+    // present (so in the pre-auth digest, which signs the id); 0 is none.
+    uint32_t nBidHeight;
 
-    DepositDemand() : nHouseID(0), nPrincipal(0), nRateBps(0), nMaturityHeight(0), nOriginationHeight(0) {}
+    DepositDemand() : nHouseID(0), nPrincipal(0), nRateBps(0), nMaturityHeight(0), nOriginationHeight(0), nBidHeight(0) {}
 
     ADD_SERIALIZE_METHODS
 
@@ -222,6 +264,7 @@ struct DepositDemand {
         READWRITE(vchHolderPubKey);
         READWRITE(vchPayoutScript);
         READWRITE(vchPreAuthSig);
+        SerDepositDemandTrailer(s, choice, nBidHeight, ser_action);
     }
 };
 
@@ -242,6 +285,9 @@ struct DepositProtest {
     std::vector<unsigned char> vchPayoutScript;           // the DEMAND's, re-stated (re-verified) so the receipt's
     std::vector<unsigned char> vchPreAuthSig;             //   creating tx always carries what a DISCHARGE needs
     std::vector<unsigned char> vchHolderSig;              // over DepositProtestSigHash
+    // The DEMAND's token choice, re-stated with its pre-auth (an optional trailer, as the DEMAND's): the re-verified
+    // pre-auth binds it.
+    DemandTokenChoice choice;
 
     DepositProtest() : nHouseID(0), nPrincipal(0), nRateBps(0), nMaturityHeight(0), nOriginationHeight(0),
                        nDemandTag(0), nPrevProtestOpen(0), nPrevProtestHeight(0), nPrevProtestDemandHeight(0) {}
@@ -263,6 +309,7 @@ struct DepositProtest {
         READWRITE(vchPayoutScript);
         READWRITE(vchPreAuthSig);
         READWRITE(vchHolderSig);
+        SerChoiceTrailer(s, choice, ser_action);
     }
 };
 
@@ -312,6 +359,10 @@ struct DepositDischarge {
     // strips only the signature), so a relay can't strip the authorisation.
     std::vector<unsigned char> vchHousePubKey;
     std::vector<unsigned char> vchHouseSig;
+    // Draft 4 A and G, from the gold and USD switch: entry i's token choice as its DEMAND stated it (nKind 0: none), one
+    // per entry, an optional trailer (SerChoiceTrailer). With it the issued annex is allowed and the house may pay a
+    // choice receipt in the tokens it named; a choice receipt's pre-auth verifies only with its choice re-stated.
+    std::vector<DemandTokenChoice> vChoice;
 
     DepositDischarge() : nHouseID(0), nPrevProtestOpen(0), nRateNamed(0), fBrassage(0) {}
 
@@ -326,6 +377,7 @@ struct DepositDischarge {
         READWRITE(fBrassage);
         READWRITE(vchHousePubKey);
         READWRITE(vchHouseSig);
+        SerChoiceTrailer(s, vChoice, ser_action);
     }
 };
 
@@ -343,6 +395,7 @@ uint256 DepositOriginateSigHash(const CTransaction& tx, const uint256& houseID);
 uint256 DepositTransferSigHash(const CTransaction& tx);    // CreditTxSigHash
 uint256 DepositWithdrawSigHash(const CTransaction& tx);    // CreditTxSigHash
 uint256 DepositClaimSigHash(const CTransaction& tx);       // CreditTxSigHash
+uint256 DepositClaimRegisterSigHash(const CTransaction& tx);   // CreditTxSigHash (D-2026-12-24-4)
 /** What the house's rate key signs to authorise a DISCHARGE (vchHouseSig): the whole transaction except the signatures,
  *  bound to the house's permanent id. */
 uint256 DepositDischargeHouseSigHash(const CTransaction& tx, const uint256& houseID);
@@ -350,20 +403,27 @@ uint256 DepositDischargeHouseSigHash(const CTransaction& tx, const uint256& hous
  * built by anyone re-verifies it. */
 uint256 DepositPreAuthSigHash(uint32_t nHouseID, uint64_t nPrincipal, uint32_t nRateBps, uint32_t nMaturityHeight,
                               uint32_t nOriginationHeight, const std::vector<unsigned char>& vchPayoutScript,
-                              const uint256& demandId);
+                              const uint256& demandId,
+                              const DemandTokenChoice& choice = DemandTokenChoice());   // bound only when set (draft 4 A)
 /** A deposit demand's id - H(the receipt the DEMAND spends, its terms, its
  *  payout). It goes into the custody script at DEMAND, PROTEST copies it, DISCHARGE reads it from the receipt it spends,
  *  and the standing pre-auth signs it: another receipt's pre-auth (another outpoint) or a replaced DEMAND's (another
  *  payout) pays nothing. The receipt outpoint rather than every prevout: the wallet funds a DEMAND after the holder has
  *  signed its pre-auth, and the receipt is what makes the demand unique. */
-uint256 DepositDemandId(const COutPoint& receipt, const DepositDemand& d);
+uint256 DepositDemandId(const COutPoint& receipt, const DepositDemand& d);   // d's choice in the preimage only when set
+/** From the family rules' switch, the id a PROTEST re-issues the receipt under: H(the prior id, the payout it restates,
+ *  its choice when set). The pre-auth it restates signs this id, so the DEMAND's pre-auth (over the prior id, to the
+ *  DEMAND's payout) no longer discharges the receipt. Below the switch the re-issue keeps the prior id. */
+uint256 DepositProtestDemandId(const uint256& priorId, const std::vector<unsigned char>& vchPayoutScript,
+                               const DemandTokenChoice& choice);
 uint256 DepositProtestSigHash(const CTransaction& tx);     // CreditTxSigHash: it protests only the receipt it spends
 
 /** Accrued interest on a matured receipt: principal held nBlocks at rateBps per
  * year, pro-rated by block (simple, not compounding). 128-bit intermediate
  * (principal <= MAX_MONEY times an unbounded block count overflows u64). Returns
- * the INTEREST only, capped at MAX_MONEY. */
-CAmount DepositMaturityInterest(uint64_t nPrincipal, uint32_t nBlocks, uint32_t nRateBps);
+ * the INTEREST only, capped at MAX_MONEY. Rounded down, or up with fUp: from the family rules' switch a receipt's
+ * interest rounds up (nobody can split a receipt), and the wallets' builders round it up at every height. */
+CAmount DepositMaturityInterest(uint64_t nPrincipal, uint32_t nBlocks, uint32_t nRateBps, bool fUp = false);
 
 /** Sum a principal vector with overflow protection (false on overflow or a zero
  * total / any zero element). */

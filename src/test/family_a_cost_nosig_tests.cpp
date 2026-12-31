@@ -5,7 +5,8 @@
 // ===========================================================================
 // testing (2026-11-26): family A cost, Stage 0 (D-2026-11-26-1), the "no signature-bearing input" shape. Security's
 // ask in its review of mb/stage0-bc (relayed by freebankd 11-26): rule A's step 2 (after the fee floor, ATMP verifies the
-// first input whose coin carries a signature: CheckInputScriptEarly, validation.cpp ~1898, InputCarriesSignature ~1930)
+// first input whose coin carries a signature: CheckInputScriptEarly, validation.cpp ~1898, InputCarriesSignature ~1930;
+// since RULE-A S7 the first input whose scripts carry a sigop, EarlyInputSigOps, and a SCRIPT op needs a passing check)
 // is skipped when no input carries one, e.g. an escrow-funded CLAIM. So such a tx reaches the FreeBank checks with no
 // proof that its sender owns anything: the family custody scripts (<push> OP_DROP [<push> OP_DROP] OP_TRUE) are
 // anyone-can-spend, restricted only by tags. Each probe here spends ONLY such coins, and they pay the fee.
@@ -42,6 +43,7 @@
 #include <script/sign.h>
 #include <script/standard.h>
 #include <test/sidechain_test_util.h>
+#include <test/fa_stage_util.h>   // RULE-A S11: stage counters, the quiet-box timing gate
 #include <test/test_bitcoin.h>
 #include <test/sidedb_test_access.h>
 #include <txdb.h>
@@ -64,8 +66,7 @@
  *  and GitHub's runners only report it. Refusal reasons and DoS scores stay hard assertions everywhere. */
 static bool FamilyACostEnforced()
 {
-    const char* p = getenv("FAMILY_A_COST_ENFORCE");
-    return p && *p && std::string(p) != "0" && !getenv("FAMILY_A_COST_REPORT_ONLY");
+    return FaCostEnforced();   // test/fa_stage_util.h: also FAMILY_A_COST_ENFORCE=quiet (the nightly job)
 }
 
 
@@ -92,6 +93,7 @@ struct NsResult {
     int nDoS = 0;
     int64_t nBase = 0;
     bool fCounts = true;
+    FaStages stages;   // RULE-A: the stage the last run was refused in, and its reads per stage (once its arm is staged)
 };
 
 struct FamilyACostNoSigSetup : public TestChain100Setup {
@@ -143,9 +145,11 @@ struct FamilyACostNoSigSetup : public TestChain100Setup {
             const CTransactionRef ptx = MakeTransactionRef(std::move(mtx));
             r.nBytes = ::GetSerializeSize(*ptx, SER_NETWORK, PROTOCOL_VERSION);
             CValidationState state;
+            FaStages::Mark();
             const int64_t t0 = GetTimeMicros();
             const bool fOk = AcceptToMemoryPool(mempool, state, ptx, nullptr, nullptr, false, 0);
             v.push_back(GetTimeMicros() - t0);
+            r.stages = FaStages::Read();
             BOOST_REQUIRE_MESSAGE(!fOk, "family A cost (no-sig): a probe was accepted (" + strName + ")");
             r.strReason = state.GetRejectReason();
             int nDoS = 0;
@@ -337,7 +341,7 @@ BOOST_AUTO_TEST_CASE(family_a_cost_nosig_preauth_discharge_custody_only)
     partner.vchPubKey = NsV(keyApprover.GetPubKey());
     partner.amountPledge = COIN;
     partner.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(partner);
+    house.vPartner.Add(partner);
     BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
 
     const CScript scriptPayout = NsP2PKH(0x77);

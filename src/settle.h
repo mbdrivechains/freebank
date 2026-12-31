@@ -183,11 +183,17 @@ uint256 SettleExchangeSigHash(const CTransaction& tx, const uint256& housesID);
  *           |dU|*lo <= amountResidual*1000 <= |dU|*hi, lo the lower bid and
  *           hi the higher ask (sats per gram). With both rates 0 (the
  *           context-free shape check) only the structure is checked.
+ * fWide (the family rules, from their switch: FamilyRulesOn): the band to the
+ * whole sat, floor(|dU|*lo/1000) <= amountResidual <= ceil(|dU|*hi/1000), i.e.
+ * |dU|*lo <= amountResidual*1000 + 999 and amountResidual*1000 <= |dU|*hi + 999.
+ * The exact band holds no whole residual when lo == hi and |dU|*lo is not a
+ * multiple of 1000; the wide one always holds one, and no more than a sat off.
  * All arithmetic u128 under the SETTLE_MAX_UNITS envelope (callers must have
  * shape-checked units <= SETTLE_MAX_UNITS and amountResidual in [0, MAX_MONEY]
  * first; the helper additionally hard-bounds both). */
 bool SettleResidualInBand(uint64_t nUnitsANotes, uint64_t nUnitsBNotes,
-                          uint8_t nMode, CAmount amountResidual, uint64_t nLoSatsPerGram, uint64_t nHiSatsPerGram);
+                          uint8_t nMode, CAmount amountResidual, uint64_t nLoSatsPerGram, uint64_t nHiSatsPerGram,
+                          bool fWide = false);
 
 /** One bundle of a NET round: nUnits of nIssuer's notes handed in by nPresenter (both in the round, never the same
  * house), spent as nCount consecutive inputs on the presenter's key. */

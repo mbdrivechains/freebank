@@ -9,6 +9,8 @@
 #include <house.h>   // BLOCKS_PER_YEAR (deferral interest)
 #include <issued.h>  // IsGoldUnpayableScript
 
+#include <chainparams.h>   // the family rules' switch height (a token claim's keyset txids at shape)
+#include <consensus/arith.h>   // DivUp, ClampMoney (the interest owed from the family rules' switch)
 #include <coins.h>   // Coin, for the shared payload-pure output tagger
 #include <consensus/validation.h>
 #include <algorithm>
@@ -90,13 +92,18 @@ uint256 NoteHashPrevouts(const CTransaction& tx)
 }
 
 uint256 NoteDemandId(const CTransaction& tx, const std::vector<uint64_t>& vUnits,
-                     const std::vector<unsigned char>& vchPayoutScript)
+                     const std::vector<unsigned char>& vchPayoutScript, const DemandTokenChoice& choice,
+                     uint32_t nBidHeight)
 {
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankNote/demandid");
     ss << NoteHashPrevouts(tx);
     ss << vUnits;
     ss << vchPayoutScript;
+    if (choice.IsSet())   // draft 4 A: a choice demand's id commits to its kind and set; one without keeps its old id
+        ss << choice;
+    if (nBidHeight != 0)   // D-2026-12-23-9: S, so a relayer can't re-date it (the pre-auth signs the id); none, the old id
+        ss << nBidHeight;
     return ss.GetHash();
 }
 
@@ -130,6 +137,13 @@ uint256 NoteClaimSigHash(const CTransaction& tx)
     return CreditTxSigHash(tx, "FreeBankNote/claim");
 }
 
+uint256 NoteClaimRegisterSigHash(const CTransaction& tx)
+{
+    // The whole transaction except the signatures (issued.h CreditTxSigHash): the burned coins, the payout script, the
+    // fee terms and every output.
+    return CreditTxSigHash(tx, "FreeBankNote/claim-register");
+}
+
 bool NoteSwapOpHashLock(const CTransaction& tx, uint256& hashLock)
 {
     if (tx.nVersion != TRANSACTION_NOTE_VERSION || !IsNoteSwapOp(tx.nNoteOp))
@@ -158,7 +172,8 @@ uint256 NoteDemandSigHash(const CTransaction& tx)
 }
 
 uint256 NotePreAuthSigHash(uint32_t nHouseID, const std::vector<uint64_t>& vUnits,
-                           const std::vector<unsigned char>& vchPayoutScript, const uint256& demandId)
+                           const std::vector<unsigned char>& vchPayoutScript, const uint256& demandId,
+                           const DemandTokenChoice& choice)
 {
     CHashWriter ss(SER_GETHASH, 0);
     ss << std::string("FreeBankNote/preauth");   // domain-separated: NOT the demand digest
@@ -167,6 +182,10 @@ uint256 NotePreAuthSigHash(uint32_t nHouseID, const std::vector<uint64_t>& vUnit
     ss << vUnits;
     ss << vchPayoutScript;
     ss << demandId;   // this one demand (NoteDemandId of its DEMAND), never a later one by the same key
+    // Draft 4 A: the holder's choice, signed, so a discharge that restates another kind or set doesn't verify (the
+    // discharge can't recompute the id: it doesn't spend the DEMAND's inputs). Absent: the old digest.
+    if (choice.IsSet())
+        ss << choice;
     return ss.GetHash();
 }
 
@@ -199,11 +218,12 @@ uint32_t DeferInterestBpsAt(const std::vector<Consensus::DeferInterestStep>& vSc
     return nBps;
 }
 
-CAmount NoteDeferralInterest(uint64_t nUnits, uint32_t nFrom, uint32_t nTo,
-                             const std::vector<Consensus::DeferInterestStep>& vSchedule)
+unsigned __int128 NoteDeferralBpsBlocks(uint32_t nFrom, uint32_t nTo,
+                                        const std::vector<Consensus::DeferInterestStep>& vSchedule)
 {
-    if (nUnits == 0 || nTo <= nFrom)
-        return 0;
+    // nFrom, nTo and the schedule's step heights are all clock blocks (600 s of chain active time each): the callers
+    // map their heights through the clock (NoteDemandInterest), so a step's nHeight is the clock block it starts at,
+    // not a block height. Every network has the single step {0, 1000}, where the two agree.
     // Sum bps*blocks over the schedule segments that overlap [nFrom, nTo).
     // Segment i covers [step_i.nHeight, step_{i+1}.nHeight) (the last one is
     // open-ended). Blocks before the first step accrue nothing (the schedule
@@ -218,9 +238,17 @@ CAmount NoteDeferralInterest(uint64_t nUnits, uint32_t nFrom, uint32_t nTo,
         if (b > a)
             bpsBlocks += (unsigned __int128)vSchedule[i].nBps * (unsigned __int128)(b - a);
     }
+    return bpsBlocks;
+}
+
+CAmount NoteDeferralInterest(uint64_t nUnits, uint32_t nFrom, uint32_t nTo,
+                             const std::vector<Consensus::DeferInterestStep>& vSchedule)
+{
+    if (nUnits == 0 || nTo <= nFrom)
+        return 0;
     // units * sum(bps*blocks) / (10000 * blocks_per_year); 128-bit throughout
     // (units <= 2^64, sum <= 2^32 * 2^32 -> product < 2^128).
-    const unsigned __int128 num = (unsigned __int128)nUnits * bpsBlocks;
+    const unsigned __int128 num = (unsigned __int128)nUnits * NoteDeferralBpsBlocks(nFrom, nTo, vSchedule);
     const unsigned __int128 den = (unsigned __int128)10000 * (unsigned __int128)BLOCKS_PER_YEAR;
     unsigned __int128 interest = num / den;
     // Never let interest alone leave the money range (a pathological block
@@ -228,88 +256,6 @@ CAmount NoteDeferralInterest(uint64_t nUnits, uint32_t nFrom, uint32_t nTo,
     if (interest > (unsigned __int128)MAX_MONEY)
         interest = (unsigned __int128)MAX_MONEY;
     return (CAmount)interest;
-}
-
-void NoteDemandAccrualWindow(const CHouse& house, uint32_t nDemandTag, uint32_t nPayHeight,
-                             uint32_t nDemandWindow, uint32_t& nStartOut, uint32_t& nEndOut)
-{
-    // THE TAG IS READ MASKED: the raw field carries the marker bits (bit 31
-    // pre-auth, bit 30 protested, bit 29 queue); read raw, the height would be
-    // ~2^31 and the floor would vanish on exactly the coins the markers protect.
-    const uint32_t nDemandHeight = NoteDemandHeightOf(nDemandTag);
-    // A formal demand (pre-auth, filed at Open/Stressed) starts at window LAPSE
-    // ("pay in a week and it costs you par"). The suspension queue - every plain
-    // demand, and a pre-auth demand carrying the queue marker - accrues from the
-    // demand itself.
-    uint32_t nStart = nDemandHeight;
-    if (!NoteDemandAccruesFromDemand(nDemandTag))
-        nStart += nDemandWindow;
-    // Accrue until PAID, except after a reopen E with the house open at
-    // payment:
-    //  - paid within W of E (INCLUSIVE: paying at E + W is in time): stop at E;
-    //  - later, a QUEUE demand (plain, or pre-auth with the queue marker) stops
-    //    at E + W (no perpetual bond). For a plain demand the
-    //    house cannot pay alone, so the holder's week to cash in at par ends the
-    //    clock. For a pre-auth queue demand the holder's remedy after that week
-    //    is PROTEST (its window also starts at E), not more interest - which
-    //    also closes the side door of upgrading a plain demand long after the
-    //    reopen to restart its clock;
-    //  - later, a formal demand (filed at Open) keeps accruing to payment: the
-    //    house can discharge it alone at any time.
-    // A demand in the same block as the reopen (D == E) has a zero window. A
-    // payment while the house is suspended again accrues to payment: a reopen
-    // followed by re-suspension can never freeze a clock. (A queue demand from
-    // an older episode paid during a later suspension may thereby also accrue
-    // across the open gap between them; the house record keeps only the latest
-    // episode, and the error is in the holder's favour.)
-    uint32_t nEnd = nPayHeight;
-    const uint32_t E = house.nDeferEndedHeight;
-    if (house.nDeferInvokedHeight == 0 && E != 0 && E >= nDemandHeight && E < nPayHeight) {
-        const uint64_t nCap = (uint64_t)E + nDemandWindow;
-        if ((uint64_t)nPayHeight <= nCap)
-            nEnd = E;
-        else if (NoteDemandAccruesFromDemand(nDemandTag))
-            nEnd = (uint32_t)nCap;
-    }
-    nStartOut = nStart;
-    nEndOut = nEnd;
-}
-
-CAmount NoteDemandInterest(const CHouse& houseIn, uint32_t nDemandTagIn, uint64_t nUnits,
-                           uint32_t nPayHeightIn, const Consensus::Params& consensus)
-{
-    if (NoteDemandHeightOf(nDemandTagIn) == 0)
-        return 0;
-    // Clocks in time (GOLD_B.md §6): the heights below - the demand, the reopen E, the re-suspension I and the
-    // payment - are read as clock blocks (600 s of chain active time each), so interest accrues by time, not by how many
-    // blocks the chain happened to make. The window logic is the same; only its inputs are mapped (monotone, so every
-    // order between them holds). Identity when the clock is the height (regtest, unit tests).
-    auto fnClock = [](uint32_t h) -> uint32_t {
-        const int64_t c = ClockAtHeight((int)h);
-        return c <= 0 ? 0 : c >= (int64_t)NOTE_DEMAND_QUEUE_BIT ? NOTE_DEMAND_QUEUE_BIT - 1 : (uint32_t)c;
-    };
-    CHouse house = houseIn;
-    if (house.nDeferEndedHeight != 0) house.nDeferEndedHeight = std::max<uint32_t>(fnClock(house.nDeferEndedHeight), 1);
-    if (house.nDeferInvokedHeight != 0) house.nDeferInvokedHeight = std::max<uint32_t>(fnClock(house.nDeferInvokedHeight), 1);
-    const uint32_t nDemandTag = (nDemandTagIn & NOTE_DEMAND_TAG_BITS) |
-                                std::max<uint32_t>(fnClock(NoteDemandHeightOf(nDemandTagIn)), 1);
-    const uint32_t nPayHeight = fnClock(nPayHeightIn);
-    uint32_t nStart = 0, nEnd = 0;
-    NoteDemandAccrualWindow(house, nDemandTag, nPayHeight, consensus.nDemandWindow, nStart, nEnd);
-    // A QUEUE demand from an earlier episode, paid while the house is suspended
-    // AGAIN after an open gap longer than the holder's week: it accrues to the
-    // end of that week (E + W) and again from the new suspension (I) to payment,
-    // but not across the open gap - the holder could have cashed in at par there,
-    // and for a plain demand the house could not pay it alone. A re-suspension
-    // INSIDE the week (I <= E + W) accrues continuously (the window above).
-    const uint32_t E = house.nDeferEndedHeight, I = house.nDeferInvokedHeight;
-    const uint64_t nCap = (uint64_t)E + consensus.nDemandWindow;
-    if (I != 0 && E != 0 && E >= NoteDemandHeightOf(nDemandTag) && NoteDemandAccruesFromDemand(nDemandTag) &&
-            (uint64_t)I > nCap && I < nPayHeight && nStart < nCap) {
-        return NoteDeferralInterest(nUnits, nStart, (uint32_t)nCap, consensus.vDeferInterestSchedule) +
-               NoteDeferralInterest(nUnits, I, nPayHeight, consensus.vDeferInterestSchedule);
-    }
-    return NoteDeferralInterest(nUnits, nStart, nEnd, consensus.vDeferInterestSchedule);
 }
 
 CAmount ClaimSatsEntitlement(uint64_t nUnits, uint64_t nGoldMg, const CAmount& amountPot, uint64_t nSnapshotUnits,
@@ -330,6 +276,22 @@ CAmount SeniorSatsReserved(uint64_t nSeniorMg, uint64_t nGoldMg, const CAmount& 
         return 0;
     const unsigned __int128 need = ((unsigned __int128)(nSeniorMg - nGoldMg) * nSatsPerGram + 999) / 1000;
     return need < (unsigned __int128)amountPot ? (CAmount)need : amountPot;
+}
+
+CAmount FailedClaimEntitlement(const CHouseHeader& house, const CFailedClaim& rec)
+{
+    const uint64_t nClaimGoldMg = 0;   // no gold on FreeBank; claims are paid in sECX only
+    if (rec.nKind == FAILED_CLAIM_NOTE)   // the note CLAIM's (validation_note.cpp)
+        return ClaimSatsEntitlement(rec.nAmount, nClaimGoldMg, house.amountInsolventPot, house.nInsolventUnits,
+                                    house.nInsolventSatsPerGram);
+    if (rec.nKind == FAILED_CLAIM_DEPOSIT) {   // the deposit CLAIM's (validation_deposit.cpp): the junior tranche
+        const CAmount amountDepositPot = house.amountInsolventPot -
+            SeniorSatsReserved(house.nInsolventUnits, house.nInsolventGoldMg, house.amountInsolventPot,
+                               house.nInsolventSatsPerGram);
+        return ClaimSatsEntitlement(rec.nAmount, nClaimGoldMg, amountDepositPot, house.nInsolventDepositPrincipal,
+                                    house.nInsolventSatsPerGram);
+    }
+    return 0;
 }
 
 CAmount HouseResidualShare(const CAmount& amountPledge, const CAmount& amountResidual, const CAmount& amountPledgeSum)
@@ -429,6 +391,8 @@ template bool DecodeNotePayload<NoteSwapPay>(const std::vector<unsigned char>&, 
 template bool DecodeNotePayload<NoteSwapProtest>(const std::vector<unsigned char>&, NoteSwapProtest&);
 template bool DecodeNotePayload<NoteSwapExpire>(const std::vector<unsigned char>&, NoteSwapExpire&);
 template bool DecodeNotePayload<NoteSwapClaim>(const std::vector<unsigned char>&, NoteSwapClaim&);   // used elsewhere
+template bool DecodeNotePayload<FailedClaimRegister>(const std::vector<unsigned char>&, FailedClaimRegister&);
+template bool DecodeNotePayload<FailedClaimCollect>(const std::vector<unsigned char>&, FailedClaimCollect&);
 
 /** The op's payload, decoded once per transaction when the caller passes a cache (AddCoins: one call per output),
  *  else decoded into `local`. Null if it doesn't decode. */
@@ -524,6 +488,11 @@ void ApplyNoteCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, bool fCon
         NoteTokenCollect c;
         if (DecodeNotePayload(tx.vchNotePayload, c) && c.fEscrowChange)
             coin.SetHouseEscrow(fConnected ? c.nHouseID : 0);
+    } else if (tx.nNoteOp == NOTE_OP_CLAIM_COLLECT && n == 0) {
+        // A failed-house COLLECT may return escrow change at vout[0], as a token collect; its check pinned the script.
+        FailedClaimCollect c;
+        if (DecodeNotePayload(tx.vchNotePayload, c) && c.fEscrowChange)
+            coin.SetHouseEscrow(fConnected ? c.nHouseID : 0);
     }
 }
 
@@ -544,8 +513,10 @@ static bool IsNotePubKeyShape(const std::vector<unsigned char>& vch)
 
 /** vout[0..nUnits-1] must each be a dust-valued note output: P2PKH normally,
  * or (fCustody) the consensus-custody shape a pre-auth re-issue moves the
- * coins onto. Shape only; the exact keyid inside a custody script is
- * contextual (it must be the demanding holder's - CheckNoteOperation). */
+ * coins onto: the form that carries the demand id, the only one the contextual
+ * checks accept. Shape only; the exact keyid and id inside a custody script are
+ * contextual (they must be the demanding holder's and the demand's -
+ * CheckNoteOperation). */
 static bool CheckNoteOutputs(const CTransaction& tx, size_t nUnits, CValidationState& state,
                              bool fCustody = false)
 {
@@ -556,7 +527,7 @@ static bool CheckNoteOutputs(const CTransaction& tx, size_t nUnits, CValidationS
     for (size_t i = 0; i < nUnits; i++) {
         if (tx.vout[i].nValue != NOTE_DUST_VALUE)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-output-value");
-        if (fCustody ? !IsNotePreAuthScript(tx.vout[i].scriptPubKey)
+        if (fCustody ? !IsNoteDemandCustodyScript(tx.vout[i].scriptPubKey)
                      : !IsNoteP2PKH(tx.vout[i].scriptPubKey))
             return state.DoS(100, false, REJECT_INVALID, "bad-note-output-script");
     }
@@ -581,6 +552,41 @@ static bool CheckNoteApproverShape(const std::vector<uint32_t>& vIndex, const st
     return true;
 }
 
+bool CheckFailedClaimRegisterShape(const CTransaction& tx, const FailedClaimRegister& reg, bool fNote,
+                                   CValidationState& state)
+{
+    // D-2026-12-24-4. The scripts: COLLECT pays the payout script, and the relayer script when there is a fee, so each
+    // must be one every stock node relays and a house can pay (IsHousePayableScript), as a token claim's are. A
+    // pre-auth or fund script fits in 34 bytes but no COLLECT could pay it, and the house can't close while a
+    // registered claim is unpaid.
+    if (reg.nHouseID == 0)
+        return state.DoS(100, false, REJECT_INVALID, fNote ? "bad-claim-register-payload" : "bad-deposit-claim-register-payload");
+    if (!IsValidNotePubKey(reg.vchHolderPubKey) || reg.vchHolderSig.empty() || reg.vchHolderSig.size() > 80)
+        return state.DoS(100, false, REJECT_INVALID, fNote ? "bad-claim-register-auth" : "bad-deposit-claim-register-auth");
+    if (reg.vchPayoutScript.empty() || reg.vchPayoutScript.size() > MAX_TOKEN_PAYOUT_SCRIPT ||
+            !IsHousePayableScript(CScript(reg.vchPayoutScript.begin(), reg.vchPayoutScript.end())))
+        return state.DoS(100, false, REJECT_INVALID, fNote ? "bad-claim-register-payout" : "bad-deposit-claim-register-payout");
+    if (reg.nFeeBps > TOKEN_FEE_BPS_MAX || (reg.nFeeBps == 0) != reg.vchRelayerScript.empty() ||
+            reg.vchRelayerScript.size() > MAX_TOKEN_RELAYER_SCRIPT)
+        return state.DoS(100, false, REJECT_INVALID, fNote ? "bad-claim-register-fee" : "bad-deposit-claim-register-fee");
+    if (!reg.vchRelayerScript.empty() &&
+            !IsHousePayableScript(CScript(reg.vchRelayerScript.begin(), reg.vchRelayerScript.end())))
+        return state.DoS(100, false, REJECT_INVALID,
+                         fNote ? "bad-claim-register-relayer-script" : "bad-deposit-claim-register-relayer-script");
+    // The price (a dust registration delays CLOSE): vout[0] burns at least FAILED_CLAIM_REGISTER_BURN to a bare
+    // OP_RETURN, so no block producer gets it back; the fee floor is CheckTxInputs'.
+    if (tx.vout.empty() || tx.vout[0].scriptPubKey != (CScript() << OP_RETURN) ||
+            tx.vout[0].nValue < FAILED_CLAIM_REGISTER_BURN)
+        return state.DoS(100, false, REJECT_INVALID, fNote ? "bad-claim-register-burn" : "bad-deposit-claim-register-burn");
+    // Every other output is the payer's change: no second OP_RETURN, nothing unspendable, and no escrow, pre-auth,
+    // pool or fund script (a registration tags no output, so such a coin would be anyone's).
+    for (size_t o = 1; o < tx.vout.size(); o++) {
+        if (IsGoldUnpayableScript(tx.vout[o].scriptPubKey))
+            return state.DoS(100, false, REJECT_INVALID, fNote ? "bad-claim-register-output" : "bad-deposit-claim-register-output");
+    }
+    return true;
+}
+
 bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
 {
     if (tx.IsCoinBase())
@@ -588,7 +594,10 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
 
     // LOCK (4) and UNLOCK (5) are the token mint and burn record (D-2026-10-08-1);
     // 9-12 are the token holders' claim at a failed house (token.h).
-    if (tx.nNoteOp < NOTE_OP_MINT || (tx.nNoteOp > NOTE_OP_PROTEST && !IsTokenClaimOp(tx.nNoteOp) && !IsNoteSwapOp(tx.nNoteOp)))
+    // 19 registers a failed-house claim and 20 collects registered ones (D-2026-12-24-4).
+    if (tx.nNoteOp < NOTE_OP_MINT || (tx.nNoteOp > NOTE_OP_PROTEST && !IsTokenClaimOp(tx.nNoteOp) &&
+                                      !IsNoteSwapOp(tx.nNoteOp) && tx.nNoteOp != NOTE_OP_CLAIM_REGISTER &&
+                                      tx.nNoteOp != NOTE_OP_CLAIM_COLLECT))
         return state.DoS(100, false, REJECT_INVALID, "bad-note-op");
 
     // GOLD_B.md §4: the swap ops' shapes. A SWAP hands notes in (no note outputs); the others carry no notes.
@@ -698,7 +707,7 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
 
         if (redeem.fBrassage > 1)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-flag");
-        if (redeem.fPreAuthDischarge > 1)
+        if (redeem.fPreAuthDischarge > NOTE_DISCHARGE_CHOICE)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-flag");
         if (!redeem.fPreAuthDischarge) {
             // The plain form: the holder's key and fresh signature; no discharge entries.
@@ -745,6 +754,21 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
                 if (e.vchPreAuthSig.empty() || e.vchPreAuthSig.size() > 80)
                     return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-sig");
             }
+            // Draft 4 A: the form that restates each entry's token choice has one per entry, each none (kind 0, no
+            // ids) or a well-formed choice, and at least one set: without one it is the plain discharge's other
+            // encoding.
+            if (redeem.fPreAuthDischarge == NOTE_DISCHARGE_CHOICE) {
+                if (redeem.vDischargeChoice.size() != nEntries)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-choice");
+                bool fAnySet = false;
+                for (const DemandTokenChoice& c : redeem.vDischargeChoice) {
+                    if (c.IsSet() ? !DemandTokenChoiceShapeOK(c) : !c.vTokenID.empty())
+                        return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-choice");
+                    fAnySet |= c.IsSet();
+                }
+                if (!fAnySet)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-discharge-choice");
+            }
             // Entry i pays vout[NoteDischargePayoutVout(i)]; the brassage output, when flagged, is vout[1].
             if (tx.vout.size() < nEntries + (redeem.fBrassage ? 1 : 0))
                 return state.DoS(100, false, REJECT_INVALID, "bad-note-redeem-vout");
@@ -774,8 +798,16 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         // carrying a payout script with fPreAuth clear would be a standing
         // authorisation consensus never checks, and fPreAuth set with no script
         // would be a discharge target that cannot exist.
-        if (dem.fPreAuth > NOTE_DEMAND_MODE_PREAUTH_QUEUE)
+        if (dem.fPreAuth > NOTE_DEMAND_MODE_PREAUTH_QUEUE_CHOICE)
             return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-flag");
+        // Draft 4 A: a choice (modes 3 and 4) is well formed, and the demand is at least the swap's 10 g: tiny choice
+        // demands would force sECX payments and raise the public count cheaply (design, minimum size).
+        if (NoteDemandModeHasChoice(dem.fPreAuth)) {
+            if (!DemandTokenChoiceShapeOK(dem.choice))
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-choice");
+            if (total < NOTE_SWAP_MIN_MG)
+                return state.DoS(100, false, REJECT_INVALID, "bad-note-demand-choice-small");
+        }
         if (dem.fPreAuth) {
             // A payout script must be a plausible standard script - it is what
             // the house is forced to pay, and consensus compares it literally.
@@ -821,6 +853,22 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
         // they need the house record and the insolvency snapshot).
         if (tx.vout.empty() || (claim.fEscrowChange && tx.vout.size() < 2))
             return state.DoS(100, false, REJECT_INVALID, "bad-note-claim-vout");
+    }
+    else if (tx.nNoteOp == NOTE_OP_CLAIM_REGISTER) {
+        // D-2026-12-24-4: no note output (it burns its note inputs; the tagger tags none of its outputs).
+        FailedClaimRegister reg;
+        if (!DecodeNotePayload(tx.vchNotePayload, reg))
+            return state.DoS(100, false, REJECT_INVALID, "bad-claim-register-payload");
+        if (!CheckFailedClaimRegisterShape(tx, reg, /*fNote=*/true, state))
+            return false;
+    }
+    else if (tx.nNoteOp == NOTE_OP_CLAIM_COLLECT) {
+        // D-2026-12-24-4: 1 to 100 claims; no note output (the tagger tags only the escrow change at vout[0]).
+        FailedClaimCollect col;
+        if (!DecodeNotePayload(tx.vchNotePayload, col))
+            return state.DoS(100, false, REJECT_INVALID, "bad-note-collect-payload");
+        if (col.vClaim.empty() || col.vClaim.size() > MAX_FAILED_CLAIM_COLLECT_ENTRIES || col.fEscrowChange > 1)
+            return state.DoS(100, false, REJECT_INVALID, "bad-note-collect-shape");
     }
     else if (tx.nNoteOp == NOTE_OP_LOCK) {
         NoteLock lock;
@@ -901,7 +949,12 @@ bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state)
     }
     else if (tx.nNoteOp == NOTE_OP_TOKEN_CLAIM) {
         NoteTokenClaim claim;
-        if (!DecodeNotePayload(tx.vchNotePayload, claim))
+        // The keyset txids, when present, are one per entry. While the family rules' switch is never, none is valid
+        // (today's refusal of trailing bytes); once a height is configured the contextual check judges it.
+        if (!DecodeNotePayload(tx.vchNotePayload, claim) ||
+                (!claim.vKeysetTxid.empty() &&
+                 (claim.vKeysetTxid.size() != claim.vEntry.size() ||
+                  Params().GetConsensus().nFamilyRuleHeight == Consensus::FAMILY_RULE_HEIGHT_NEVER)))
             return state.DoS(100, false, REJECT_INVALID, "bad-token-claim-payload");
         if (claim.vEntry.empty() || claim.vEntry.size() > MAX_TOKEN_CLAIM_ENTRIES)
             return state.DoS(100, false, REJECT_INVALID, "bad-token-claim-size");

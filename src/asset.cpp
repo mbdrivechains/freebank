@@ -4,9 +4,12 @@
 
 #include <asset.h>
 
+#include <asset_headline_table.h>
 #include <coins.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
+
+#include <algorithm>
 
 bool IsValidAssetTicker(const std::string& str)
 {
@@ -44,10 +47,11 @@ static bool IsForbiddenHeadlineCodePoint(uint32_t cp)
     return false;
 }
 
-bool IsValidAssetHeadline(const std::string& str)
+/** Strict UTF-8 (shortest form, no surrogates, <= U+10FFFF), each code point passed to fAllowed: false at the first
+ *  byte that isn't strict UTF-8 or the first code point fAllowed refuses. Byte-range checks only. */
+template <typename F>
+static bool HeadlineCodePointsAllowed(const std::string& str, F fAllowed)
 {
-    if (str.size() > ASSET_HEADLINE_MAX)
-        return false;
     const unsigned char* p = reinterpret_cast<const unsigned char*>(str.data());
     const size_t n = str.size();
     size_t i = 0;
@@ -68,10 +72,29 @@ bool IsValidAssetHeadline(const std::string& str)
         if (len == 3 && cp < 0x800) return false;           // overlong
         if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
         if (cp >= 0xD800 && cp <= 0xDFFF) return false;     // surrogates
-        if (IsForbiddenHeadlineCodePoint(cp)) return false;
+        if (!fAllowed(cp)) return false;
         i += len;
     }
     return true;
+}
+
+bool IsValidAssetHeadline(const std::string& str)
+{
+    if (str.size() > ASSET_HEADLINE_MAX)
+        return false;
+    return HeadlineCodePointsAllowed(str, [](uint32_t cp) { return !IsForbiddenHeadlineCodePoint(cp); });
+}
+
+bool IsAssetHeadlineClearOfTable(const std::string& str)
+{
+    return HeadlineCodePointsAllowed(str, [](uint32_t cp) {
+        // The first range starting above cp; cp is in the table if the range before it reaches cp.
+        const uint32_t (*pBegin)[2] = ASSET_HEADLINE_TABLE;
+        const uint32_t (*pEnd)[2] = ASSET_HEADLINE_TABLE + sizeof(ASSET_HEADLINE_TABLE) / sizeof(ASSET_HEADLINE_TABLE[0]);
+        const uint32_t (*pNext)[2] = std::upper_bound(pBegin, pEnd, cp,
+                                                      [](uint32_t v, const uint32_t (&r)[2]) { return v < r[0]; });
+        return pNext == pBegin || cp > (*(pNext - 1))[1];
+    });
 }
 
 bool CheckAssetGenesisShape(const CTransaction& tx, std::string& strReason)

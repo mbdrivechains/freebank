@@ -74,6 +74,9 @@ private:
     unsigned int entryHeight;  //!< Chain height when entering the mempool
     bool spendsCoinbase;       //!< keep track of transactions that spend a coinbase
     bool fWithdrawalRefund;            //!< Track transactions that are Withdrawalrefund requests
+    bool fFailsAtFamilySwitch = false; //!< Admitted below the family rules' switch and fails them at it (ATMP)
+    unsigned int nLegacySigOps = 0;    //!< GetSpentLegacySigOps at admission (ATMP)
+    uint64_t nCheckUnits = 0;          //!< GetTxCheckUnits at admission (ATMP)
     uint256 wtID;              //!< The ID of a Withdrawalfor a Withdrawalrefund (if it is one)
     int64_t sigOpCost;         //!< Total sigop cost
     int64_t feeDelta;          //!< Used for determining the priority of the transaction for mining in a block
@@ -127,6 +130,24 @@ public:
     bool GetSpendsCoinbase() const { return spendsCoinbase; }
 
     bool IsWithdrawalRefund() const { return fWithdrawalRefund; }
+
+    /** CheckSwitchByteRules' verdict at the family rules' switch height, and the OP_TRUE scriptSig rule's
+     *  (FamilyOpTrueScriptSigsEmpty), recorded by ATMP when it admits the tx below a set switch. Those rules read the
+     *  bytes alone, or with the scripts the tx's outpoints fix, and hold at every height from the switch, so the
+     *  verdict can't change, and the crossing arm (EvictAtFamilySwitch) reads this bit instead of re-running them over
+     *  the pool. */
+    bool FailsAtFamilySwitch() const { return fFailsAtFamilySwitch; }
+    void SetFailsAtFamilySwitch(bool fFails) { fFailsAtFamilySwitch = fFails; }
+    /** The legacy signature operations the tx runs (GetSpentLegacySigOps), recorded by ATMP. The count reads only the
+     *  tx and the outputs it spends, so it holds in any block that can include it; the template charges it against
+     *  the per-block budget (MAX_BLOCK_LEGACY_SIGOPS). */
+    unsigned int GetLegacySigOps() const { return nLegacySigOps; }
+    void SetLegacySigOps(unsigned int n) { nLegacySigOps = n; }
+    /** The signature checks the tx can make, in units (GetTxCheckUnits), recorded by ATMP. Like the legacy count it reads
+     *  only the tx and the outputs it spends; the template charges it against the per-block budget
+     *  (MAX_BLOCK_CHECK_UNITS). */
+    uint64_t GetCheckUnits() const { return nCheckUnits; }
+    void SetCheckUnits(uint64_t n) { nCheckUnits = n; }
     uint256 GetWITHDRAWALID() const { return wtID; }
 
     uint64_t GetCountWithAncestors() const { return nCountWithAncestors; }
@@ -451,6 +472,11 @@ public:
  * and a token pool's CREATE / ADD / REMOVE by the pool's token. Domain-tagged hashes, so no key of one kind equals another.
  * Empty for every other tx. ATMP computes the incomer's keys the same way, so the two sides can't drift. */
 void PooledIdentityKeys(const CTransaction& tx, std::vector<uint256>& vKeys);
+/** Is tx an op of the rate walks' index (CTxMemPool::RateAndStampedOps): a rate op, CHARTER, VAULT or SWAP_DONE?
+ *  The one list of them: CTxMemPool::AddSlotIndex indexes what it names, and CTxMemPool::check() asserts that every
+ *  pooled op the walks' own tests pass (IsLastPassOp, IsHouseRatePostTx, HouseRateOpStaleCountable) is indexed, so an op
+ *  added to one of those and not here fails the regtest gates instead of silently skipping eviction. Pure byte read. */
+bool IsRateWalkOp(const CTransaction& tx);
 /** The identity key of one token (Y id) claimed at a house: a pooled NOTE_OP_TOKEN_CLAIM carries one per entry. */
 uint256 TokenClaimIdentityKey(uint32_t nHouseID, const uint256& y);
 
@@ -588,6 +614,10 @@ private:
     std::map<uint32_t /* house */, std::set<uint256> /* txids */> mapHouseSlotTxs, mapHouseReaderTxs, mapMemberOpTxs,
                                                                   mapRateOpTxs;
     std::map<uint32_t /* pool */, std::set<uint256> /* txids */> mapPoolOpTxs;
+    // The pooled rate-walk ops (IsRateWalkOp) mapRateOpTxs doesn't hold (CHARTER, VAULT and SWAP_DONE): with
+    // mapRateOpTxs, every op the stale rate sweep and the template's rate pass look at (RateAndStampedOps), so neither
+    // walks mapTx.
+    std::set<uint256> setCharterVaultDoneTxs;
     // Decode once: the coins each pooled FreeBank tx makes, tagged once when it enters (the shared payload-pure
     // taggers, PooledOutputCoin). CCoinsViewMemPool::GetCoin returns these, so a child's input fetch and
     // SpendsPooledCreditOutput don't decode the parent's payload per input (that costs ~141 ms for 2,400 inputs off
@@ -613,6 +643,12 @@ public:
      * check does nothing.
      */
     void check(const CCoinsViewCache *pcoins) const;
+    /** The pooled txs the rate walks' own tests pass (IsRateWalkOp, IsLastPassOp, IsHouseRatePostTx,
+     *  HouseRateOpStaleCountable) that their index (RateAndStampedOps) doesn't hold, in txid order; check() asserts there
+     *  are none. A walk of mapTx: for check() and the unit suite only. */
+    std::vector<uint256> UnindexedRateWalkOps() const;
+    /** Unit suite only: drop a pooled tx from the slot index, as an op AddSlotIndex didn't know would be. */
+    void DropSlotIndexForTest(const uint256& hash) { AssertLockHeld(cs); RemoveSlotIndex(hash); }
     void setSanityCheck(double dFrequency = 1.0) { nCheckFrequency = static_cast<uint32_t>(dFrequency * 4294967295.0); }
 
     // addUnchecked must updated state for all ancestors of a given transaction,
@@ -812,6 +848,10 @@ public:
     std::vector<uint256> MemberOpTxs(uint32_t nHouse) const;
     std::vector<uint256> RateOpTxs(uint32_t nHouse) const;
     std::vector<uint256> PoolOpTxs(uint32_t nPool) const;
+    /** Every pooled rate op (POST, SETKEY; mapRateOpTxs, all houses) and every pooled CHARTER, VAULT and SWAP_DONE, in
+     *  txid order: the ops the stale rate sweep (EvictStaleRatePosts) and the template's rate pass (addRateTxs,
+     *  ReserveRateWeight) filter, found without a walk of mapTx. Each caller keeps its own filter. */
+    std::vector<txiter> RateAndStampedOps() const;
     /** A pooled FreeBank tx's output as tagged at its admission; false if out isn't one (the caller tags
      *  a plain pooled tx's output itself). */
     bool GetPooledOutCoin(const COutPoint& out, Coin& coin) const;
@@ -833,6 +873,11 @@ public:
     std::vector<TxMempoolInfo> infoAll() const;
 
     size_t DynamicMemoryUsage() const;
+    /** What DynamicMemoryUsage() counts for these entries' own allocations: each one's mapTx node, its transaction and
+     *  links (cachedInnerUsage), its mapLinks node, and one mapNextTx node per input. The per-op indexes (identity keys,
+     *  slots, swap locks and the rest) are left out, a few small nodes an entry, so the sum is a little under what
+     *  removing the entries frees. Caller holds cs. */
+    size_t EntriesUsage(const setEntries& entries) const;
 
     boost::signals2::signal<void (CTransactionRef)> NotifyEntryAdded;
     boost::signals2::signal<void (CTransactionRef, MemPoolRemovalReason)> NotifyEntryRemoved;

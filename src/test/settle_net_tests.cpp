@@ -6,6 +6,7 @@
 // slot reader; nets and burns; shape rules; the digest; the input layer per bundle; the contextual rules (eligibility,
 // "attested since its last settle", priors, destinations, every signature); a large round with no cap on houses.
 
+#include <consensus_ops.h>   // RULE-A S6's stage counts
 #include <settle.h>
 
 #include <arith_uint256.h>
@@ -15,7 +16,7 @@
 #include <coins.h>
 #include <consensus/params.h>   // GramParams (SA-W1)
 #include <houserate.h>        // per-house rates in a test view (SA-W1)
-#include <issued.h>           // UnitsCheckScope (SA-W1)
+#include <issued.h>           // ReadViewScope (SA-W1)
 #include <units.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
@@ -38,10 +39,13 @@
 
 bool CheckSettleNetOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                              const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                             std::vector<CHouse>& vHousesOut, bool fMempool = false);
+                             std::vector<CHouse>& vHousesOut, OpPath path);
 bool CheckSettleOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                           const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                          CHouse& houseAOut, CHouse& houseBOut, bool fMempool = false);
+                          CHouse& houseAOut, CHouse& houseBOut, OpPath path);
+bool CheckSettleTx(const CTransaction& tx, CValidationState& state, int nHeight,
+                   const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                   std::vector<CHouse>& vHousesOut, OpPath path);
 
 // Stage 0 C1 test shim: the transaction with payload p serialized into its op field (a C1 digest takes the whole tx;
 // the payload's signature fields are stripped, so it may be passed before or after they are filled).
@@ -66,7 +70,7 @@ static uint256 C1SettleNetSigHash(const SettleNet& n, const uint256& hp, const u
     return SettleNetSigHash(C1With(m, &CMutableTransaction::vchSettlePayload, n), SettleHousesID(std::vector<uint256>(n.vHouseID.size())));
 }
 
-BOOST_FIXTURE_TEST_SUITE(settle_net_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(settle_net_tests, CsMainTestingSetup)
 
 static std::vector<unsigned char> PK(const CKey& k)
 {
@@ -91,7 +95,7 @@ static CHouse MakeHouse(uint32_t id, const std::vector<CKey>& partners, uint32_t
         HousePartner p;
         p.vchPubKey = PK(k);
         p.amountPledge = 100000;
-        h.vPartner.push_back(p);
+        h.vPartner.Add(p);
     }
     h.nMintedUnits = nMinted;
     h.amountLastAttestReserves = nMinted / 5;   // 2000 bps, above the floor
@@ -119,9 +123,11 @@ struct NetSetup {
         }
     }
 
-    /** The round, signed by everyone unless fSign is false. Priors come from `hs`. */
+    /** The round, signed by everyone unless fSign is false. Priors come from `hs`. fnEdit, when set, changes the round
+     *  and its outputs before anyone signs. */
     CMutableTransaction Build(SettleNet& n, const std::map<uint32_t, CHouse>& hs, bool fSign = true,
-                              uint32_t nExpiry = 0) const
+                              uint32_t nExpiry = 0,
+                              const std::function<void(SettleNet&, CMutableTransaction&)>& fnEdit = nullptr) const
     {
         n = SettleNet();
         n.vHouseID = {1, 2, 3};
@@ -150,6 +156,8 @@ struct NetSetup {
         mtx.vin.push_back(CTxIn(COutPoint(uint256S("0xd0"), 0)));
         mtx.vout.emplace_back(20000, NoteScriptForPubKey(hs.at(1).vchRedemptionDestPK));
         mtx.vout.emplace_back(30000, NoteScriptForPubKey(hs.at(2).vchRedemptionDestPK));
+        if (fnEdit)
+            fnEdit(n, mtx);
 
         if (fSign) {
             const CTransaction ctx(mtx);
@@ -195,7 +203,7 @@ static std::string NetOpReject(const CMutableTransaction& mtx, const std::map<ui
     };
     CValidationState state;
     std::vector<CHouse> vOut;
-    if (!CheckSettleNetOperation(CTransaction(mtx), state, nHeight, fnGetHouse, vOut))
+    if (!CheckSettleNetOperation(CTransaction(mtx), state, nHeight, fnGetHouse, vOut, OpPath::BLOCK))
         return state.GetRejectReason();
     if (pOut) *pOut = vOut;
     return "OK";
@@ -706,7 +714,7 @@ BOOST_AUTO_TEST_CASE(net_then_exchange_cadence)
         auto fnGetHouse = [&hs](uint32_t nID, CHouse& h) { auto it = hs.find(nID); if (it == hs.end()) return false; h = it->second; return true; };
         CValidationState state;
         CHouse outA, outB;
-        if (CheckSettleOperation(CTransaction(fnBuild()), state, nHeight, fnGetHouse, outA, outB))
+        if (CheckSettleOperation(CTransaction(fnBuild()), state, nHeight, fnGetHouse, outA, outB, OpPath::BLOCK))
             return std::string("OK");
         return state.GetRejectReason();
     };
@@ -758,7 +766,7 @@ BOOST_AUTO_TEST_CASE(sa_w1_netting_band_is_narrow)
     for (const Case& c : cases) {
         CUnitsView units(nullptr);
         NW1Post(units, {{1, 1000, 1000}, {2, 1000, 1000}, {3, c.nRate3, c.nRate3}}, H);
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         SettleNet n;
         const std::string r = NetOpReject(s.Build(n, s.houses), s.houses, H);
         if (c.fValid)
@@ -898,6 +906,99 @@ BOOST_AUTO_TEST_CASE(net_shape_a_house_that_presents_nothing_names_no_key_and_no
         y.vPresentSig[2].assign(70, 0x01);
         m.vchSettlePayload = Encode(y);
         BOOST_CHECK_EQUAL(ShapeReject(m), "bad-settle-presenter-key");
+    }
+}
+
+// FR-1 package 1, ARITH step A3, NT1-5 (netting, op 4): a net creditor's receipt in an exact band (every house at
+// bid = ask) whose net times the rate is not a whole number of thousands: refused below the family rules' switch, paid
+// to the whole sat from it.
+namespace {
+struct FamilyRuleHeight {
+    explicit FamilyRuleHeight(int nHeight) { UpdateFamilyRuleHeight(nHeight); }
+    ~FamilyRuleHeight() { UpdateFamilyRuleHeight(Consensus::FAMILY_RULE_HEIGHT_NEVER); }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(nt1_5_a_netting_receipt_in_an_exact_band_is_paid_to_the_whole_sat)
+{
+    NetSetup s;
+    const int H = 1100;
+    const uint64_t nOverridePrev = g_nHouseRateTestOverride;
+    g_nHouseRateTestOverride = 0;
+    {
+        CUnitsView units(nullptr);
+        NW1Post(units, {{1, 1001, 1001}, {2, 1001, 1001}, {3, 1001, 1001}}, H);
+        ReadViewScope scope(&units);
+        // House 1 presents 50,001 mg of house 2's notes: it nets +20,001 mg (20,021.001 sats at 1,001 sats per gram),
+        // house 2 +29,999 mg (30,028.999 sats), house 3 -50,000 mg.
+        auto Round = [&](CAmount nRecv1, CAmount nRecv2) {
+            SettleNet n;
+            const CMutableTransaction mtx = s.Build(n, s.houses, true, 0, [&](SettleNet& x, CMutableTransaction& m) {
+                x.vBundle[0].nUnits = 50001;
+                x.vReceive = {nRecv1, nRecv2, 0};
+                m.vout[0].nValue = nRecv1;
+                m.vout[1].nValue = nRecv2;
+            });
+            return NetOpReject(mtx, s.houses, H);
+        };
+        BOOST_CHECK_EQUAL(Round(20021, 30028), "bad-settle-band");   // house 1's floor: not in the exact band
+        BOOST_CHECK_EQUAL(Round(20022, 30029), "bad-settle-band");   // house 2's ceiling: nor that
+        FamilyRuleHeight sw(H);
+        BOOST_CHECK_EQUAL(Round(20021, 30028), "OK");
+        BOOST_CHECK_EQUAL(Round(20022, 30029), "OK");
+        BOOST_CHECK_EQUAL(Round(20020, 30028), "bad-settle-band");   // a sat below house 1's floor
+        BOOST_CHECK_EQUAL(Round(20021, 30030), "bad-settle-band");   // a sat above house 2's ceiling
+    }
+    g_nHouseRateTestOverride = nOverridePrev;
+}
+
+// RULE-A S6 (gateway docs/freebank/fr1/rulea_ban.md 3.1.6): a round reads every named house's record before its first
+// signature (its digest commits to each house's permanent id), one key read a house, which AllowAuthKeys grants after
+// the shape check bounds the count. Without it a third house's read would break the stage order (-checkstages asserts
+// in the unit tests). The resolver tags its reads as the dispatch sites' does.
+BOOST_AUTO_TEST_CASE(rulea_s6_net_reads_one_key_a_house_before_its_signatures)
+{
+    NetSetup s;
+    const int H = 1100;
+    SettleNet n;
+    auto fnRun = [&](const CMutableTransaction& mtx, OpPath path, int& nDoS, OpStageCounts& counts) {
+        auto fnGetHouse = [&s](uint32_t nID, CHouse& h) {
+            OpRead(OpReadKind::KEY, "fnGetHouse");
+            auto it = s.houses.find(nID);
+            if (it == s.houses.end())
+                return false;
+            h = it->second;
+            return true;
+        };
+        CValidationState state;
+        std::vector<CHouse> vOut;
+        const bool fOk = CheckSettleTx(CTransaction(mtx), state, H, fnGetHouse, vOut, path);   // as dispatched
+        nDoS = -1;
+        state.IsInvalid(nDoS);
+        counts = OpStageLast();
+        return fOk ? std::string("OK") : state.GetRejectReason();
+    };
+    int nDoS = 0;
+    OpStageCounts c{};
+    // The round of three: three key reads in AUTH, then the band in GUARD and the eligibility in WORK.
+    BOOST_CHECK_EQUAL(fnRun(s.Build(n, s.houses), OpPath::BLOCK, nDoS, c), "OK");
+    BOOST_CHECK_EQUAL(c.n[(int)OpStage::AUTH][(int)OpReadKind::KEY], 3U);
+    BOOST_CHECK(c.refusedAt == OpStage::WORK);
+    for (const OpStage st : {OpStage::BYTES, OpStage::AUTH})
+        for (const OpReadKind k : {OpReadKind::INDEX, OpReadKind::SCAN})
+            BOOST_CHECK_EQUAL(c.n[(int)st][(int)k], 0U);
+    BOOST_CHECK(c.n[(int)OpStage::WORK][(int)OpReadKind::SCAN] > 0);   // GoldParEligible's shortfall walk
+    // Forged signatures: refused in AUTH after the three records, with nothing else read (100 in a block, 0 in the
+    // mempool).
+    const CMutableTransaction mtxForged = s.Build(n, s.houses, false);
+    for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP}) {
+        BOOST_CHECK_EQUAL(fnRun(mtxForged, path, nDoS, c), "bad-settle-approver");
+        BOOST_CHECK_EQUAL(nDoS, path == OpPath::BLOCK ? 100 : 0);
+        BOOST_CHECK(c.refusedAt == OpStage::AUTH);
+        BOOST_CHECK_EQUAL(c.n[(int)OpStage::AUTH][(int)OpReadKind::KEY], 3U);
+        for (const OpStage st : {OpStage::BYTES, OpStage::AUTH, OpStage::GUARD, OpStage::WORK})
+            for (const OpReadKind k : {OpReadKind::INDEX, OpReadKind::SCAN})
+                BOOST_CHECK_EQUAL(c.n[(int)st][(int)k], 0U);
     }
 }
 

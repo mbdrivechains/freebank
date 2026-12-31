@@ -2,7 +2,9 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chainparams.h>   // the gold and USD switch (UpdateNativeTokenHeight): the coin-form rule holds on both sides
 #include <coins.h>
+#include <consensus/tx_verify.h>   // Consensus::CheckTxInputs (the coin-form gate)
 #include <script/standard.h>
 #include <uint256.h>
 #include <undo.h>
@@ -877,9 +879,12 @@ BOOST_AUTO_TEST_CASE(ccoins_write)
 //            fDeposit 1 + principal 8 + rate 4 + mat 4 + orig 4  -> 21
 //            fPoolEscrow 1 + fLpShare 1 + nLpUnits 8             -> 10
 //            fCustody 1                                       ->  1
-//   Coin = 1 + 3 + 58 = 62. TxInUndo adds the one-byte legacy version dummy
-//   that is emitted whenever nHeight > 0, so 63. A coloured coin adds the
-//   32-byte asset id: 94 / 95.
+//            fIssued 1 (+ token id 32, units 8 and frozen 8 only
+//            when it is set, v4)                              ->  1
+//            nCoinForm 1 (v8: always, and last)               ->  1
+//   Coin = 1 + 3 + 60 = 64. TxInUndo adds the one-byte legacy version dummy
+//   that is emitted whenever nHeight > 0, so 65. A coloured coin adds the
+//   32-byte asset id: 96 / 97.
 BOOST_AUTO_TEST_CASE(disk_record_format_pin)
 {
     Coin c;
@@ -888,20 +893,20 @@ BOOST_AUTO_TEST_CASE(disk_record_format_pin)
     c.nHeight = 1;
     c.fCoinBase = false;
 
-    // v4 (gram-notes release): +1 for the fIssued flag.
-    BOOST_CHECK_EQUAL(::GetSerializeSize(c, SER_DISK, CLIENT_VERSION), (size_t)63);
+    // v4 (gram-notes release): +1 for the fIssued flag. v8: +1 for the coin form.
+    BOOST_CHECK_EQUAL(::GetSerializeSize(c, SER_DISK, CLIENT_VERSION), (size_t)64);
 
     const TxInUndoSerializer undoser(&c);
-    BOOST_CHECK_EQUAL(::GetSerializeSize(undoser, SER_DISK, CLIENT_VERSION), (size_t)64);
+    BOOST_CHECK_EQUAL(::GetSerializeSize(undoser, SER_DISK, CLIENT_VERSION), (size_t)65);
 
     // v3 (v0.2.18): a coloured coin carries its full 32-byte genesis txid, in
     // the coin and in the undo record, and round-trips it.
     Coin a = c;
     a.fBitAsset = true;
     a.assetID = uint256S("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-    BOOST_CHECK_EQUAL(::GetSerializeSize(a, SER_DISK, CLIENT_VERSION), (size_t)95);
+    BOOST_CHECK_EQUAL(::GetSerializeSize(a, SER_DISK, CLIENT_VERSION), (size_t)96);
     const TxInUndoSerializer undoserA(&a);
-    BOOST_CHECK_EQUAL(::GetSerializeSize(undoserA, SER_DISK, CLIENT_VERSION), (size_t)96);
+    BOOST_CHECK_EQUAL(::GetSerializeSize(undoserA, SER_DISK, CLIENT_VERSION), (size_t)97);
     {
         CDataStream ss(SER_DISK, CLIENT_VERSION);
         ss << a;
@@ -920,9 +925,9 @@ BOOST_AUTO_TEST_CASE(disk_record_format_pin)
     // coin and in the undo record, and round-trips them.
     Coin t = c;
     t.SetIssued(uint256S("aa"), 1000, 40);
-    BOOST_CHECK_EQUAL(::GetSerializeSize(t, SER_DISK, CLIENT_VERSION), (size_t)(63 + 48));
+    BOOST_CHECK_EQUAL(::GetSerializeSize(t, SER_DISK, CLIENT_VERSION), (size_t)(64 + 48));
     const TxInUndoSerializer undoserT(&t);
-    BOOST_CHECK_EQUAL(::GetSerializeSize(undoserT, SER_DISK, CLIENT_VERSION), (size_t)(64 + 48));
+    BOOST_CHECK_EQUAL(::GetSerializeSize(undoserT, SER_DISK, CLIENT_VERSION), (size_t)(65 + 48));
     {
         CDataStream ssu(SER_DISK, CLIENT_VERSION);
         ssu << undoserT;
@@ -930,6 +935,25 @@ BOOST_AUTO_TEST_CASE(disk_record_format_pin)
         TxInUndoDeserializer undodeser(&u);
         ssu >> undodeser;
         BOOST_CHECK(u.fIssued && u.assetID == t.assetID && u.nIssuedUnits == 1000u && u.nIssuedFrozen == 40u);
+    }
+
+    // v8: the coin form is the last byte of both records, after the fIssued block, whatever else the coin carries; a
+    // form that isn't 0 changes no length.
+    for (Coin f : {c, a, t}) {
+        for (const uint8_t nForm : {(uint8_t)0x01, (uint8_t)0xA5}) {
+            const size_t nCoinBytes = ::GetSerializeSize(f, SER_DISK, CLIENT_VERSION);
+            const size_t nUndoBytes = ::GetSerializeSize(TxInUndoSerializer(&f), SER_DISK, CLIENT_VERSION);
+            f.nCoinForm = nForm;
+            CDataStream ss(SER_DISK, CLIENT_VERSION);
+            ss << f;
+            BOOST_REQUIRE_EQUAL(ss.size(), nCoinBytes);
+            BOOST_CHECK_EQUAL((int)(uint8_t)ss[ss.size() - 1], (int)nForm);
+            CDataStream ssu(SER_DISK, CLIENT_VERSION);
+            ssu << TxInUndoSerializer(&f);
+            BOOST_REQUIRE_EQUAL(ssu.size(), nUndoBytes);
+            BOOST_CHECK_EQUAL((int)(uint8_t)ssu[ssu.size() - 1], (int)nForm);
+            f.nCoinForm = COIN_FORM_V0;
+        }
     }
 
     // v2 evidence (D-3): the block-index entry grew hashLastDeposit. A
@@ -942,7 +966,260 @@ BOOST_AUTO_TEST_CASE(disk_record_format_pin)
 
     // A bump without updating the pins above is also a mistake - the sizes are
     // the evidence for the version, so they move together.
-    BOOST_CHECK_EQUAL(FREEBANK_DISK_FORMAT_VERSION, 7);   // v5 (S5X-2), v6 (refactor step 3), v7 (RF-6): the sizes did not move; see coins.h
+    BOOST_CHECK_EQUAL(FREEBANK_DISK_FORMAT_VERSION, 8);   // v5 (S5X-2), v6 (refactor step 3), v7 (RF-6): the sizes did not move; v8 (gold and USD's token and burn records, and the coin form): +1 in the coin and undo records above; see coins.h
+}
+
+// ===========================================================================
+// The reserved coin form (coins.h nCoinForm; disk format v8; the qday single-verifier design's coin-form byte,
+// Michael's yes 2026-12-23): every coin is created with form 0, the byte rides the coin record and the undo record last
+// (so a disconnect restores it), and spending a coin of any other form is invalid (bad-txns-coin-form, DoS 100).
+// ===========================================================================
+namespace {
+//! The first field two coins differ in, or "" when every field matches. (This file's operator== compares only the
+//! height, the coinbase flag and the output.)
+std::string CoinDiff(const Coin& a, const Coin& b)
+{
+#define COIN_DIFF_FIELD(f) if (!(a.f == b.f)) return #f;
+    COIN_DIFF_FIELD(out.nValue) COIN_DIFF_FIELD(out.scriptPubKey) COIN_DIFF_FIELD(fCoinBase) COIN_DIFF_FIELD(nHeight)
+    COIN_DIFF_FIELD(fBitAsset) COIN_DIFF_FIELD(fBitAssetControl) COIN_DIFF_FIELD(assetID)
+    COIN_DIFF_FIELD(fBill) COIN_DIFF_FIELD(fBillEscrow) COIN_DIFF_FIELD(nBillID)
+    COIN_DIFF_FIELD(fHouseEscrow) COIN_DIFF_FIELD(nHouseID)
+    COIN_DIFF_FIELD(fNote) COIN_DIFF_FIELD(nNoteUnits) COIN_DIFF_FIELD(nDemandHeight)
+    COIN_DIFF_FIELD(fDeposit) COIN_DIFF_FIELD(nDepositPrincipal) COIN_DIFF_FIELD(nDepositRateBps)
+    COIN_DIFF_FIELD(nDepositMaturityHeight) COIN_DIFF_FIELD(nDepositOriginationHeight)
+    COIN_DIFF_FIELD(fPoolEscrow) COIN_DIFF_FIELD(fLpShare) COIN_DIFF_FIELD(nLpUnits) COIN_DIFF_FIELD(fCustody)
+    COIN_DIFF_FIELD(fIssued) COIN_DIFF_FIELD(nIssuedUnits) COIN_DIFF_FIELD(nIssuedFrozen) COIN_DIFF_FIELD(nCoinForm)
+#undef COIN_DIFF_FIELD
+    return "";
+}
+
+const CScript& CoinFormScript()
+{
+    static const CScript spk = GetScriptForDestination(CKeyID(uint160(std::vector<unsigned char>(20, 0x4c))));
+    return spk;
+}
+
+//! One coin of each tag kind, with its own values in every field it carries, at form 0.
+std::vector<std::pair<std::string, Coin>> CoinFormKinds()
+{
+    auto Base = [](CAmount nValue) {
+        return Coin(CTxOut(nValue, CoinFormScript()), 7, false, false, false, uint256());
+    };
+    std::vector<std::pair<std::string, Coin>> v;
+    v.emplace_back("plain", Base(50000));
+    Coin c = Base(60000);
+    c.fCoinBase = true;
+    v.emplace_back("coinbase", c);
+    v.emplace_back("asset units", Coin(CTxOut(1000, CoinFormScript()), 7, false, true, false, uint256S("a55e7")));
+    v.emplace_back("asset control", Coin(CTxOut(546, CoinFormScript()), 7, false, false, true, uint256S("a55e7")));
+    c = Base(546);
+    c.SetBill(false, 11);
+    v.emplace_back("bill title", c);
+    c = Base(80000);
+    c.SetBill(true, 12);
+    v.emplace_back("bill escrow", c);
+    c = Base(90000);
+    c.SetHouseEscrow(13);
+    v.emplace_back("house escrow", c);
+    c = Base(546);
+    c.SetNote(14, 123456, 900);
+    v.emplace_back("note (demanded)", c);
+    c = Base(546);
+    c.SetDeposit(15, 250000, 450, 120000, 480);
+    v.emplace_back("deposit receipt", c);
+    c = Base(546);
+    c.SetNote(16, 777);
+    c.SetPoolEscrow(16);   // the pool's note-side custody coin is dual-tagged
+    v.emplace_back("pool escrow", c);
+    c = Base(546);
+    c.SetLpShare(17, 4242);
+    v.emplace_back("LP share", c);
+    c = Base(70000);
+    c.SetCustody();   // a token pool's sats coin
+    v.emplace_back("custody (sats)", c);
+    c = Base(546);
+    c.SetIssued(uint256S("70c0"), 3000, 0);
+    c.SetCustody();   // a token pool's units coin
+    v.emplace_back("custody (token units)", c);
+    c = Base(546);
+    c.SetIssued(uint256S("70c1"), 1000, 40);
+    v.emplace_back("issued", c);
+    return v;
+}
+
+//! The verdict CheckTxInputs gives a plain transaction that spends `coin` from vin[nAt] of three inputs, the others
+//! plain coins: "" when it passes, else the reject reason, with its score in nDoS.
+std::string CoinFormSpendVerdict(const Coin& coin, uint32_t nAt, int& nDoS)
+{
+    CCoinsView base;
+    CCoinsViewCache cache(&base);
+    CMutableTransaction mtx;
+    for (uint32_t i = 0; i < 3; i++) {
+        const COutPoint o(uint256S("f0f0"), i);
+        const Coin plain(CTxOut(50000, CoinFormScript()), 7, false, false, false, uint256());
+        cache.AddCoin(o, i == nAt ? Coin(coin) : Coin(plain), false);
+        mtx.vin.push_back(CTxIn(o));
+    }
+    mtx.vout.push_back(CTxOut(100, CoinFormScript()));
+    CValidationState state;
+    CAmount nFee = 0;
+    nDoS = 0;
+    if (Consensus::CheckTxInputs(CTransaction(mtx), state, cache, 200, nFee))
+        return "";
+    state.IsInvalid(nDoS);
+    return state.GetRejectReason().empty() ? std::string("(refused)") : state.GetRejectReason();
+}
+
+struct CoinFormSwitchGuard {
+    const int nBefore;
+    explicit CoinFormSwitchGuard(int nHeight) : nBefore(Params().GetConsensus().nNativeTokenHeight)
+    {
+        UpdateNativeTokenHeight(nHeight);
+    }
+    ~CoinFormSwitchGuard() { UpdateNativeTokenHeight(nBefore); }
+};
+} // namespace
+
+// Every constructor and Clear() make form 0. Both records carry the form, 0, 1 or 255, and give back every field of
+// every tag kind; each is read into a coin that already holds another kind and form, so the read must set every field.
+BOOST_AUTO_TEST_CASE(coin_form_round_trips_every_tag_kind)
+{
+    const std::vector<std::pair<std::string, Coin>> vKinds = CoinFormKinds();
+    BOOST_REQUIRE_GE(vKinds.size(), 8U);
+    BOOST_CHECK_EQUAL((int)Coin().nCoinForm, (int)COIN_FORM_V0);
+    const CTxOut out(1000, CoinFormScript());
+    BOOST_CHECK_EQUAL((int)Coin(out, 7, false, false, false, uint256()).nCoinForm, (int)COIN_FORM_V0);
+    BOOST_CHECK_EQUAL((int)Coin(CTxOut(out), 7, true, true, false, uint256S("a55e7")).nCoinForm, (int)COIN_FORM_V0);
+    Coin cleared = vKinds.back().second;
+    cleared.nCoinForm = 9;
+    cleared.Clear();
+    BOOST_CHECK_EQUAL((int)cleared.nCoinForm, (int)COIN_FORM_V0);
+
+    Coin used = vKinds.back().second;   // an issued coin, at a form of its own
+    used.nCoinForm = 7;
+    for (const auto& k : vKinds) {
+        BOOST_CHECK_MESSAGE(k.second.nCoinForm == COIN_FORM_V0,
+                            k.first << ": built at form " << (int)k.second.nCoinForm);
+        for (const uint8_t nForm : {(uint8_t)0, (uint8_t)1, (uint8_t)0xFF}) {
+            Coin c = k.second;
+            c.nCoinForm = nForm;
+            CDataStream ss(SER_DISK, CLIENT_VERSION);
+            ss << c;
+            Coin back = used;
+            ss >> back;
+            BOOST_CHECK_MESSAGE(ss.empty() && CoinDiff(c, back).empty(),
+                                k.first << " at form " << (int)nForm << ": the coin record gave back a different "
+                                        << CoinDiff(c, back) << " (" << ss.size() << " bytes left)");
+            CDataStream ssu(SER_DISK, CLIENT_VERSION);
+            ssu << TxInUndoSerializer(&c);
+            Coin undone = used;
+            TxInUndoDeserializer undodeser(&undone);
+            ssu >> undodeser;
+            BOOST_CHECK_MESSAGE(ssu.empty() && CoinDiff(c, undone).empty(),
+                                k.first << " at form " << (int)nForm << ": the undo record gave back a different "
+                                        << CoinDiff(c, undone) << " (" << ssu.size() << " bytes left)");
+        }
+    }
+}
+
+// The reorg case: a connect moves each spent coin into the block's undo record (UpdateCoins's input step), the record
+// goes through the bytes the block files hold (SER_DISK, CLIENT_VERSION, as UndoWriteToDisk and UndoReadFromDisk), and
+// the disconnect restores each coin from it (DisconnectBlock: the outputs spent, then ApplyTxInUndo, last input first).
+// Every coin comes back with its form and every tag field. A form-0 coin can't show the byte was carried (a record
+// without it would also give 0), so coins at forms 1 and 255 are planted beside each kind's form-0 coin.
+BOOST_AUTO_TEST_CASE(coin_form_survives_connect_and_disconnect)
+{
+    CCoinsView base;
+    CCoinsViewCache cache(&base);
+    std::vector<std::pair<COutPoint, Coin>> vPlanted;
+    CMutableTransaction mtx;
+    uint32_t n = 0;
+    for (const auto& k : CoinFormKinds()) {
+        for (const uint8_t nForm : {(uint8_t)0, (uint8_t)1, (uint8_t)0xFF}) {
+            Coin c = k.second;
+            c.nCoinForm = nForm;
+            const COutPoint o(uint256S("c0f0"), n++);
+            cache.AddCoin(o, Coin(c), false);
+            vPlanted.emplace_back(o, c);
+            mtx.vin.push_back(CTxIn(o));
+        }
+    }
+    mtx.vout.push_back(CTxOut(1000, CoinFormScript()));
+    const CTransaction tx(mtx);
+    const COutPoint outNew(tx.GetHash(), 0);
+
+    // The connect.
+    CBlockUndo blockundo;
+    blockundo.vtxundo.emplace_back();
+    for (const CTxIn& in : tx.vin) {
+        blockundo.vtxundo.back().vprevout.emplace_back();
+        BOOST_REQUIRE(cache.SpendCoin(in.prevout, &blockundo.vtxundo.back().vprevout.back()));
+    }
+    cache.AddCoin(outNew, Coin(tx.vout[0], 200, false, false, false, uint256()), false);
+    for (const auto& p : vPlanted)
+        BOOST_CHECK(!cache.HaveCoin(p.first));
+
+    // The undo record, through its disk bytes.
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << blockundo;
+    CBlockUndo readundo;
+    ss >> readundo;
+    BOOST_REQUIRE(ss.empty());
+    BOOST_REQUIRE_EQUAL(readundo.vtxundo.size(), 1U);
+    BOOST_REQUIRE_EQUAL(readundo.vtxundo[0].vprevout.size(), tx.vin.size());
+
+    // The disconnect.
+    BOOST_CHECK(cache.SpendCoin(outNew));
+    for (size_t j = tx.vin.size(); j-- > 0;) {
+        const int nResult = ApplyTxInUndo(std::move(readundo.vtxundo[0].vprevout[j]), cache, tx.vin[j].prevout);
+        BOOST_CHECK_EQUAL(nResult, 0);   // DISCONNECT_OK
+    }
+
+    // Each coin is back as it was, and so is its chainstate record (what the next flush writes, read back).
+    for (const auto& p : vPlanted) {
+        const Coin& restored = cache.AccessCoin(p.first);
+        BOOST_CHECK_MESSAGE(CoinDiff(p.second, restored).empty(),
+                            "input " << p.first.n << " (form " << (int)p.second.nCoinForm
+                                     << "): the disconnect restored a different " << CoinDiff(p.second, restored));
+        CDataStream ssc(SER_DISK, CLIENT_VERSION);
+        ssc << restored;
+        Coin reread;
+        ssc >> reread;
+        BOOST_CHECK_MESSAGE(CoinDiff(p.second, reread).empty(),
+                            "input " << p.first.n << ": its chainstate record after the disconnect gave back a "
+                                     << "different " << CoinDiff(p.second, reread));
+    }
+}
+
+// The gate (CheckTxInputs, first in its input loop, before any family's spend logic): a coin whose form isn't 0 can't
+// be spent, at DoS 100 from the check (ConnectBlock and AcceptToMemoryPool run the same one; ATMP's exit then scores it
+// 0, the reason being STATE in the ban column: ban_score_tests), whatever its tags and wherever it sits in vin. The same coins at form 0 never meet the rule: a plain coin
+// and a matured coinbase pass, and a tagged coin meets its own family's refusal. The rule has no switch: the same
+// before and after the gold and USD switch.
+BOOST_AUTO_TEST_CASE(coin_form_not_0_cannot_be_spent)
+{
+    for (const int nSwitch : {Consensus::NATIVE_TOKEN_HEIGHT_NEVER, 0}) {
+        const CoinFormSwitchGuard sw(nSwitch);
+        for (const auto& k : CoinFormKinds()) {
+            for (const uint32_t nAt : {0U, 2U}) {
+                Coin c = k.second;
+                int nDoS = -1;
+                const std::string strForm0 = CoinFormSpendVerdict(c, nAt, nDoS);
+                BOOST_CHECK_MESSAGE(strForm0 != "bad-txns-coin-form", k.first << " at form 0 met the coin-form rule");
+                if (k.first == "plain" || k.first == "coinbase")
+                    BOOST_CHECK_MESSAGE(strForm0.empty(), k.first << " at form 0, vin[" << nAt << "], switch "
+                                                                  << nSwitch << ": refused, " << strForm0);
+                for (const uint8_t nForm : {(uint8_t)1, (uint8_t)0xFF}) {
+                    c.nCoinForm = nForm;
+                    const std::string str = CoinFormSpendVerdict(c, nAt, nDoS);
+                    BOOST_CHECK_MESSAGE(str == "bad-txns-coin-form" && nDoS == 100,
+                                        k.first << " at form " << (int)nForm << ", vin[" << nAt << "], switch "
+                                                << nSwitch << ": got " << (str.empty() ? std::string("accepted") : str)
+                                                << " at " << nDoS);
+                }
+            }
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -37,6 +37,7 @@
 #include <script/standard.h>
 #include <test/sidechain_test_util.h>
 #include <test/sidedb_test_access.h>   // RF-6 (freebankd): HouseDB::WriteHouse is the test access since step 3
+#include <test/fa_stage_util.h>   // RULE-A S11: stage counters, the quiet-box timing gate
 #include <test/test_bitcoin.h>
 #include <txdb.h>
 #include <txmempool.h>
@@ -55,10 +56,10 @@
 #include <vector>
 
 bool TipCoin(const COutPoint& out, Coin& coin);   // validation.cpp (UR3-9): ATMP's confirmed-coin resolver
-// validation_credit.cpp (declared in validation_credit.h, which needs the pool headers too). RF-6 (freebankd): the
-// fMempool argument (RF6-1's admission cache) is given explicitly here, the header's default not being visible.
+// validation_credit.cpp (declared in validation_credit.h, which needs the pool headers too). The path (OpPath, no
+// default) picks RF6-1's admission cache: ATMP and SWEEP use it, BLOCK never does.
 bool MaterializeInsolvency(CHouse& house, int nHeight, const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                           bool fMempool);
+                           OpPath path);
 
 namespace {
 
@@ -73,6 +74,7 @@ struct Rf6Row {
     size_t nBytes = 0;
     std::string strReason;
     int nDoS = 0;
+    FaStages stages;   // RULE-A: the stage the last run was refused in, and its reads per stage (once its arm is staged)
 };
 
 struct Rf6ClaimProbeSetup : public TestChain100Setup {
@@ -175,8 +177,8 @@ struct Rf6ClaimProbeSetup : public TestChain100Setup {
         p.status = HOUSE_PARTNER_ACTIVE;
         p.vOutPledge.push_back(Escrow(nID, h.houseID, 10 * COIN));
         p.amountPledge = 10 * COIN;
-        h.vEscrowTranche.emplace_back(0u, 10 * COIN, 1u);
-        h.vPartner.push_back(p);
+        h.vEscrowTranche.Edit().emplace_back(0u, 10 * COIN, 1u);
+        h.vPartner.Add(p);
         for (size_t i = 0; i < n; i++)
             h.EscrowListAdd(i % 2 ? HOUSE_ESCROW_LIST_RESERVE : HOUSE_ESCROW_LIST_CHANGE, Escrow(nID, h.houseID, 10000));   // RF-6
         return h;
@@ -269,9 +271,11 @@ struct Rf6ClaimProbeSetup : public TestChain100Setup {
                 BOOST_REQUIRE(pcoinsTip->Flush());
             r.nBytes = ::GetSerializeSize(*ptx, SER_NETWORK, PROTOCOL_VERSION);
             CValidationState state;
+            FaStages::Mark();
             const int64_t t0 = GetTimeMicros();
             const bool fOk = AcceptToMemoryPool(mempool, state, ptx, nullptr, nullptr, false, 0);
             const int64_t dt = GetTimeMicros() - t0;
+            r.stages = FaStages::Read();
             BOOST_REQUIRE_MESSAGE(!fOk, "RF-6 probe: a probe was accepted (" + strName + ")");
             r.strReason = state.GetRejectReason();
             r.nDoS = 0;
@@ -284,10 +288,10 @@ struct Rf6ClaimProbeSetup : public TestChain100Setup {
         std::sort(v.begin(), v.end());
         r.nMin = v.front();
         r.nMedian = v[v.size() / 2];
-        BOOST_TEST_MESSAGE(strprintf("RF-6 probe: %-58s %7d us min, %7d us median%s, %4u bytes, refused %s (DoS %d)",
+        BOOST_TEST_MESSAGE(strprintf("RF-6 probe: %-58s %7d us min, %7d us median%s, %4u bytes, refused %s (DoS %d); %s",
                                      strName, r.nMin, r.nMedian,
                                      fCold ? strprintf(" (cold first probe %d us)", r.nFirst) : std::string(),
-                                     (unsigned)r.nBytes, r.strReason, r.nDoS));
+                                     (unsigned)r.nBytes, r.strReason, r.nDoS, r.stages.ToString()));
         return r;
     }
 };
@@ -324,7 +328,7 @@ BOOST_AUTO_TEST_CASE(rf6_claim_probe_admission_time)
         BOOST_REQUIRE(HouseCollectionDone(hU, nSpend) && !HouseClosed(hU));
         // The walk is real: materializing a copy reads every listed coin as live escrow of this house.
         CHouse hM = hU;
-        BOOST_REQUIRE(MaterializeInsolvency(hM, nSpend, TipCoin, false));
+        BOOST_REQUIRE(MaterializeInsolvency(hM, nSpend, TipCoin, OpPath::BLOCK));
         BOOST_REQUIRE_EQUAL(hM.amountInsolventPot, 10 * COIN + (CAmount)n * 10000);
         // M: the same record, materialized (status Insolvent, U's snapshot), under its own id: its probes don't walk
         hM.nHouseID = ++nHouse;
@@ -357,8 +361,7 @@ BOOST_AUTO_TEST_CASE(rf6_claim_probe_admission_time)
     // tip apart (the min leaves the cold first probe out). With FAMILY_A_COST_ENFORCE=1 on a quiet machine this is RF6-1's
     // failing test: on master it fails at 25,000 (miner1 idle, 12-02: 6,196 us over plain; the materialized record alone
     // 1,142 us). Otherwise it reports, as the family A timings do.
-    const char* pe = getenv("FAMILY_A_COST_ENFORCE");
-    const bool fEnforce = pe && *pe && std::string(pe) != "0" && !getenv("FAMILY_A_COST_REPORT_ONLY");
+    const bool fEnforce = FaCostEnforced();   // test/fa_stage_util.h
     for (const Line& l : vLine) {
         const int64_t nOver = l.u.nMin - l.plain.nMin, nOverRecord = l.m.nMin - l.plain.nMin;
         const std::string strWhat = strprintf("RF6-1: at %u listed outpoints a CLAIM probe is %d us over plain (min), the "
@@ -399,7 +402,7 @@ BOOST_AUTO_TEST_CASE(rf6_close_probe_admission_time)
     uint32_t nHouse = 50;
     for (const size_t n : {(size_t)0, (size_t)1000, (size_t)25000}) {
         CHouse h = SeedFailedHouse(++nHouse, n, nNoCure);
-        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, TipCoin, false));   // the snapshot taken (as by a first claim)
+        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, TipCoin, OpPath::BLOCK));   // the snapshot taken (as by a first claim)
         BOOST_REQUIRE_EQUAL(h.amountInsolventPot, 10 * COIN + (CAmount)n * 10000);
         BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
         // C1's conditions: insolvent and materialized, not closed, the claim window passed, collected, an empty book
@@ -435,8 +438,7 @@ BOOST_AUTO_TEST_CASE(rf6_close_probe_admission_time)
                                      l.claim.nMin - l.plainClaim.nMin, l.claim.nMedian - l.plainClaim.nMedian));
     // C1 under RF6-1's line: a CLOSE probe 1 ms or more over plain (min) fails with FAMILY_A_COST_ENFORCE=1 on a quiet
     // machine; otherwise it reports, as the family A timings do.
-    const char* pe = getenv("FAMILY_A_COST_ENFORCE");
-    const bool fEnforce = pe && *pe && std::string(pe) != "0" && !getenv("FAMILY_A_COST_REPORT_ONLY");
+    const bool fEnforce = FaCostEnforced();   // test/fa_stage_util.h
     for (const Line& l : vLine) {
         const int64_t nOver = l.close.nMin - l.plainClose.nMin;
         const std::string strWhat = strprintf("C1: at %u listed outpoints a refused CLOSE probe is %d us over plain (min); "
@@ -447,6 +449,39 @@ BOOST_AUTO_TEST_CASE(rf6_close_probe_admission_time)
             BOOST_TEST_MESSAGE(strWhat + " (report only: FAMILY_A_COST_ENFORCE=1 on a quiet machine makes it fail)");
         }
     }
+}
+
+// BL1-5 (FR-1 S1, OpPath): the mempool's two paths share the per-tip snapshot cache, and the block path never uses it.
+// The stale sweep re-runs a pooled deposit CLAIM's and a token COLLECT's check with OpPath::SWEEP (validation.cpp's
+// EvictStaleHouseNoteOps), so at a failed house that isn't materialized yet the sweep walks the listed escrow once per
+// tip, and admission at the same tip reuses it (before, the sweep's deposit and token calls named no path and walked
+// every time, uncached). Counted in coin reads: a walk reads every listed coin, a cache hit reads none.
+BOOST_AUTO_TEST_CASE(bl1_5_pool_paths_share_the_per_tip_materialize)
+{
+    LOCK(cs_main);
+    const int nSpend = chainActive.Height() + 1;
+    const size_t n = 40;
+    const CHouse hSeed = SeedFailedHouse(4000, n);
+    BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, hSeed));
+    CHouse hRecord;
+    BOOST_REQUIRE(phousetree->GetHouse(hSeed.nHouseID, hRecord));   // a HouseDB record: the cache's key holds its source
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(hRecord, nSpend), HOUSE_STATUS_INSOLVENT);
+    BOOST_REQUIRE(hRecord.status != HOUSE_STATUS_INSOLVENT);
+    size_t nReads = 0;
+    const auto fnCount = [&](const COutPoint& out, Coin& coin) { ++nReads; return TipCoin(out, coin); };
+    const auto Reads = [&](OpPath path) {
+        CHouse h = hRecord;
+        nReads = 0;
+        BOOST_REQUIRE(MaterializeInsolvency(h, nSpend, fnCount, path));
+        BOOST_CHECK_EQUAL(h.status, HOUSE_STATUS_INSOLVENT);
+        return nReads;
+    };
+    const size_t nWalk = Reads(OpPath::SWEEP);   // the first at this tip walks
+    BOOST_CHECK_GE(nWalk, n);
+    BOOST_CHECK_EQUAL(Reads(OpPath::SWEEP), 0u);   // a second pooled op at the same tip: the cache
+    BOOST_CHECK_EQUAL(Reads(OpPath::ATMP), 0u);    // admission at the same tip: the same cache
+    BOOST_CHECK_EQUAL(Reads(OpPath::BLOCK), nWalk);   // a block never reads the cache
+    BOOST_CHECK_EQUAL(Reads(OpPath::BLOCK), nWalk);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -83,7 +83,7 @@ BOOST_AUTO_TEST_CASE(spent_pledges_carried_from_any_ancestor)
         if (i < DEAD)
             setDead.insert(out);   // spent: no coin
     }
-    house.vPartner.push_back(partner);
+    house.vPartner.Add(partner);
 
     int nReads = 0;
     const auto fnGetCoin = [&](const COutPoint& out, Coin& coin) {
@@ -100,7 +100,7 @@ BOOST_AUTO_TEST_CASE(spent_pledges_carried_from_any_ancestor)
         nReads = 0;
         CAmount amountLive = 0;
         std::string strReject;
-        BOOST_CHECK(!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetCoin, amountLive, strReject, true, true));
+        BOOST_CHECK(!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetCoin, amountLive, strReject, true, OpPath::ATMP));
         BOOST_CHECK_EQUAL(strReject, "incomplete");
         return nReads;
     };
@@ -122,7 +122,12 @@ BOOST_AUTO_TEST_CASE(spent_pledges_carried_from_any_ancestor)
     // A reorg: the entry's tip leaves the chain, so nothing is carried and every pledge is read again
     {
         CValidationState state;
-        BOOST_REQUIRE(InvalidateBlock(state, Params(), const_cast<CBlockIndex*>(pindexOld)));
+        bool fInvalidated;
+        {
+            LOCK(cs_main);   // InvalidateBlock asserts it (as the invalidateblock RPC holds it)
+            fInvalidated = InvalidateBlock(state, Params(), const_cast<CBlockIndex*>(pindexOld));
+        }
+        BOOST_REQUIRE(fInvalidated);
         const CBlockIndex* pindexNew = MineOne(CScript() << OP_2);
         BOOST_CHECK(pindexNew != pindexOld);
         BOOST_CHECK_EQUAL(pindexNew->nHeight, pindexOld->nHeight);
@@ -134,7 +139,7 @@ BOOST_AUTO_TEST_CASE(spent_pledges_carried_from_any_ancestor)
     nReads = 0;
     CAmount amountLive = 0;
     std::string strReject;
-    BOOST_CHECK(!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetCoin, amountLive, strReject, true, false));
+    BOOST_CHECK(!HouseTxSpendsEveryLiveEscrow(house, tx, fnGetCoin, amountLive, strReject, true, OpPath::BLOCK));
     BOOST_CHECK_EQUAL(nReads, N);
 }
 

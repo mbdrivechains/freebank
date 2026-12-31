@@ -6,6 +6,7 @@
 #define BITCOIN_BILL_H
 
 #include <amount.h>
+#include <credittrailer.h>    // SerU32Trailer (the ISSUE expiry)
 #include <house.h>            // AttestProof (the reserve proof a DISCOUNT carries)
 #include <pubkey.h>
 #include <primitives/transaction.h>
@@ -13,6 +14,8 @@
 #include <serialize.h>
 #include <uint256.h>
 
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -90,9 +93,12 @@ static const uint32_t MAX_BILL_GRACE_BLOCKS = 52560;
 // app-layer. PROVISIONAL
 static const uint32_t MAX_BILL_TENOR_BLOCKS = 525600;
 
-// Endorsement-chain DoS rule: fee doubles per endorsement past the soft cap,
-// no hard cap. PROVISIONAL
+// Endorsement-chain DoS rule: fee doubles per endorsement past the soft cap; before the family rules' switch, no hard
+// cap. PROVISIONAL
 static const size_t BILL_ENDORSE_SOFT_CAP = 16;
+// From the family rules' switch a bill's chain holds at most this many links (ENDORSE's and DISCOUNT's "-chain-full"):
+// where the fee floor stops doubling (BillEndorseFeeFloor's shift caps at 30), so a longer chain costs no more a link.
+static const size_t BILL_ENDORSE_MAX_LINKS = BILL_ENDORSE_SOFT_CAP + 30;
 static const CAmount BILL_ENDORSE_BASE_FEE = 10000;
 
 // Value carried by the title (ownership) output - above dust. PROVISIONAL
@@ -273,6 +279,27 @@ struct CBill {
     }
 };
 
+/** The bills a block issues, in the order it issues them, with lookups by id and hash (ConnectBlock's reads of the block
+ *  so far). A block's new bills have distinct ids and hashes (ISSUE refuses a taken hash); a lookup finds the first bill
+ *  added with the key, as a scan of Records() in order would. A later op of the block on a bill it issued replaces
+ *  the bill (Replace). */
+class BlockNewBills
+{
+    std::vector<CBill> m_v;
+    std::map<uint32_t, size_t> m_mapID;
+    std::set<uint256> m_setHash;
+
+public:
+    void Add(const CBill& bill);
+    /** The new bill nID, or nullptr. */
+    const CBill* Find(uint32_t nID) const;
+    /** Replace the new bill with bill's id by bill (an op's result for it); false if the block issued no such bill. */
+    bool Replace(const CBill& bill);
+    bool HaveHash(const uint256& hash) const { return m_setHash.count(hash) != 0; }
+    const std::vector<CBill>& Records() const { return m_v; }
+    size_t size() const { return m_v.size(); }
+};
+
 //
 // v11 trailer payloads, one per BILL_OP_*
 //
@@ -285,9 +312,13 @@ struct BillIssue {
     std::vector<unsigned char> vchDrawerPubKey;
     std::vector<unsigned char> vchAcceptorPubKey;
     std::vector<unsigned char> vchHolderPubKey;
-    std::vector<unsigned char> vchDrawerSig;      // over BillIssueSigHash
-    std::vector<unsigned char> vchAcceptorSig;    // over BillIssueSigHash - this IS acceptance
+    std::vector<unsigned char> vchDrawerSig;      // over BillIssueSigHash (BillIssueSigHashV2 with an expiry)
+    std::vector<unsigned char> vchAcceptorSig;    // over the same digest - this IS acceptance
     uint32_t nRefHouseID;                         // the reference house (see CBill::nRefHouseID)
+    /** The acceptance's last valid height, an optional trailer (credittrailer.h): required from the family
+     *  rules' switch, refused below it, so an ISSUE before the switch keeps its bytes, binding form and digests. With
+     *  one, the drawer and acceptor sign BillIssueSigHashV2, which covers it; the binding keeps it too. 0: none. */
+    uint32_t nExpiryHeight = 0;
 
     BillIssue() : amount(0), nMaturityHeight(0), nGraceBlocks(0), nRefHouseID(0) {}
 
@@ -305,6 +336,7 @@ struct BillIssue {
         READWRITE(vchDrawerSig);
         READWRITE(vchAcceptorSig);
         READWRITE(nRefHouseID);
+        SerU32Trailer(s, nExpiryHeight, ser_action);
     }
 };
 
@@ -525,7 +557,10 @@ struct BillHRetire {
  * of the bond (BillRepaymentOwed). Valid while the owner house is Open or
  * Stressed, like op 7. At Deferred op 10 takes its place with the same par burn;
  * at Insolvent op 10 takes no notes (they are worth less than par there) and
- * pays the whole face in sECX, never less than the bond. The acceptor signs
+ * pays the whole face in sECX, never less than the bond. At a Stressed house
+ * below its till floor the notes still count at par, no spread taken, as op 10
+ * takes them at Deferred (D-2026-11-20-1): notes coming home are a reflux, not a
+ * payout from the till. The acceptor signs
  * its own digest (BillHRetireNotesSigHash: the whole transaction under op 9's
  * domain), so an op 7 signature can never be replayed as op 9. */
 struct BillHRetireNotes {
@@ -568,8 +603,9 @@ struct BillHRetireNotes {
 /** TITLE_RELEASE (op 12): the bill whose title the transaction spends. */
 struct BillTitleRelease {
     uint32_t nBillID;
-    // On a bill op 8 defaulted, the op-8 house's dense id (its status is read; refused
-    // while that house is Deferred, Insolvent or closed); 0 otherwise.
+    // The dense id of the house whose custody key holds the title (its status is read;
+    // refused while that house is Deferred, Insolvent or closed): op 8's house; with the
+    // family rules on, also ops 7 and 9's, and the escrow house after ops 10/11. 0 otherwise.
     uint32_t nHClaimHouseID;
 
     BillTitleRelease() : nBillID(0), nHClaimHouseID(0) {}
@@ -690,6 +726,17 @@ uint256 BillIDFromBody(const std::vector<unsigned char>& vchBody);
 // bound by one of these payload-level signatures.
 //
 uint256 BillIssueSigHash(const uint256& billID, const CAmount& amount, const CAmount& amountEscrow, uint32_t nMaturityHeight, uint32_t nGraceBlocks, const std::vector<unsigned char>& vchDrawerPubKey, const std::vector<unsigned char>& vchAcceptorPubKey, const std::vector<unsigned char>& vchHolderPubKey, uint32_t nRefHouseID, const uint256& refHouseCanonical);
+/** An ISSUE with an expiry (from the family rules' switch): BillIssueSigHash's fields and nExpiryHeight, under its own
+ *  domain ("FreeBankBill/issue/v2"), so a signature over one is never valid as the other. */
+uint256 BillIssueSigHashV2(const uint256& billID, const CAmount& amount, const CAmount& amountEscrow,
+                           uint32_t nMaturityHeight, uint32_t nGraceBlocks,
+                           const std::vector<unsigned char>& vchDrawerPubKey,
+                           const std::vector<unsigned char>& vchAcceptorPubKey,
+                           const std::vector<unsigned char>& vchHolderPubKey, uint32_t nRefHouseID,
+                           const uint256& refHouseCanonical, uint32_t nExpiryHeight);
+/** The digest an ISSUE's drawer and acceptor sign: V2 with an expiry, else the original. */
+uint256 BillIssueDigest(const BillIssue& issue, const uint256& billID, const CAmount& amountEscrow,
+                        const uint256& refHouseCanonical);
 /** The link also binds its endorser and its index in the chain (the bill's vEndorsement.size() when it is
  *  appended). RECOURSE appends no link, so with (bill, to, height) alone the endorsee of a link whose endorser later
  *  paid recourse could replay that link within BILL_ENDORSE_HEIGHT_SLACK and take the bill back. The chain stays
@@ -765,6 +812,8 @@ struct BillTagCache {
     BillDiscount d;
 };
 void ApplyBillCoinTags(const CTransaction& tx, uint32_t n, Coin& coin, BillTagCache* pCache = nullptr);
+/** The DISCOUNT payload decodes ApplyBillCoinTags has made (tests). */
+uint64_t BillTagDecodesForTest();
 
 /** Context-free checks for a v11 transaction (shape, sizes, payload
  * signatures). Called from CheckTransaction. */

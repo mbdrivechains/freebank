@@ -15,6 +15,8 @@
 #include <boost/multi_index_container.hpp>
 #include <boost/multi_index/ordered_index.hpp>
 
+class BlockWalkMeter;
+
 class CBlockIndex;
 class CCoinsViewCache;
 class CUnitsView;
@@ -159,6 +161,10 @@ bool DepositNeverFitsTemplate(const SidechainDeposit& deposit);
 /** Pooled transactions a template drops before it builds the block from no mempool transactions */
 static const int MAX_TEMPLATE_EVICTIONS = 10;
 
+/** Does the template add tx in its last pass, after every reader (a rate op or a SWAP_DONE; miner.cpp)? Each such
+ *  op must be in the mempool's rate-walk index (IsRateWalkOp), which CTxMemPool::check() asserts. */
+bool IsLastPassOp(const CTransaction& tx);
+
 /** The most weight the template holds back for the rate pass (about a dozen rate ops) */
 static const uint64_t RATE_PASS_MAX_RESERVED_WEIGHT = 16000;
 
@@ -193,12 +199,23 @@ private:
     uint64_t nPackageWeightLimit;
     uint64_t nBlockTx;
     uint64_t nBlockSigOpsCost;
+    // From the family rules' switch, the block's walk units (block cost), counted as ConnectBlock counts them with the
+    // tip as the block's start; made on first use (WalkMeter), dropped by resetBlock
+    std::shared_ptr<BlockWalkMeter> pWalkMeter;
+    std::shared_ptr<CUnitsView> pWalkUnitsTip;
     CAmount nFees;
     CTxMemPool::setEntries inBlock;
     // The block's transactions alone, without the coinbase reserve, deposits or refund payouts: the final fit test
     // counts the finished coinbase once, next to these (MP2-16)
     uint64_t nTxWeight;
     int64_t nTxSigOpsCost;
+    // The block's legacy signature operations (each entry's GetLegacySigOps): from the family rules' switch a package
+    // that would take them past MAX_BLOCK_LEGACY_SIGOPS waits for a later block (TestPackageTransactions)
+    unsigned int nBlockLegacySigOps;
+    // The block's signature checks in units (each entry's GetCheckUnits): from the family rules' switch a package that
+    // would take them, with UNITS_WALK for each of the block's walk units (WalkMeter), past MAX_BLOCK_CHECK_UNITS waits
+    // for a later block (TestPackageTransactions)
+    uint64_t nBlockCheckUnits;
     // The refund payouts the template holds: each refund tx's checked payout (by txid), its withdrawal id, and where
     // the coinbase pays it (FindFirstInvalidTx strips the payouts of refunds outside a prefix)
     struct RefundPayout {
@@ -241,13 +258,19 @@ private:
     // Note: Moved to private, should always use GenerateBMMBlock().
     /** Construct a new block template with coinbase to scriptPubKeyIn */
     std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, bool fMineWitnessTx=true, bool fCheckBMM = true, const uint256& hashPrevBlock = uint256(), CAmount* nFeesOut = nullptr, const uint256& hashMainTip = uint256());
+    /** CreateNewBlock inside its TemplateCheck DamageScope (damage.h) */
+    std::unique_ptr<CBlockTemplate> CreateNewBlockBody(const CScript& scriptPubKeyIn, bool fCheckBMM, const uint256& hashPrevBlockIn, CAmount* nFeesOut, const uint256& hashMainTip);
     /** One attempt: fNoMempoolTxs builds the block from no mempool
       * transactions. A template that fails TestBlockValidity comes back with
       * fInvalid set and the failure in state, for CreateNewBlock to find and
       * drop the transaction at fault. Caller holds cs_main and mempool.cs. */
     std::unique_ptr<CBlockTemplate> CreateNewBlockOnce(const CScript& scriptPubKeyIn, const uint256& hashPrevBlock, CAmount* nFeesOut, const uint256& hashMainTip, bool fCheckBMM, bool fNoMempoolTxs, bool& fInvalid, CValidationState& state, struct TemplateL1Inputs& l1);
-    /** A pooled refund's coinbase payout, checked once per template (VerifyWithdrawalRefundRequest); false if it has none */
-    bool RefundPayoutFor(CTxMemPool::txiter iter, RefundPayout& payout);
+    /** A pooled refund's coinbase payout, checked once per template (VerifyWithdrawalRefundRequest); false if it has
+     *  none. With fBlockTests, also false, before any verify, if the block already pays that withdrawal or holds
+     *  MAX_BLOCK_REFUNDS (that refusal is the block's, not the refund's, so it isn't remembered). */
+    bool RefundPayoutFor(CTxMemPool::txiter iter, RefundPayout& payout, bool fBlockTests = false);
+    /** Can this block take one more refund payout, for withdrawal id? */
+    bool RefundFitsBlock(const uint256& id) const;
 
     // utility functions
     /** Clear the block's state and prepare for assembling a new block */
@@ -260,6 +283,11 @@ private:
      *  bad-blk-token-slot). The pool holds one per slot; this is the template's own check when it holds more
      *  (-tokenslotguard=0 on regtest, or a reorg's re-adds). */
     std::set<uint256> setBlockTokenSlots;
+    /** From the family rules' switch, the houses with an escrow-list-adding op (an ADD row) in the template: one
+     *  each. Each pooled add was checked against the tip's list (ATMP, and the tip change's sweep), and nothing else in
+     *  a block grows a list, so one per house can't pass the list cap (bad-escrow-list-full). The pool holds one per
+     *  house (the house slot); this is the template's own check if it ever holds more. */
+    std::set<uint32_t> setBlockEscrowAddHouses;
     /** The units state as the template's issued ops leave it, and the coins they read (null: no check, as when
       * the template builds on a block other than the tip, whose state these views don't hold) */
     CUnitsView* pTemplateUnits = nullptr;
@@ -301,9 +329,13 @@ private:
       * These checks should always succeed, and they're here
       * only as an extra check in case of suboptimal node configuration */
     bool TestPackageTransactions(const CTxMemPool::setEntries& package);
+    /** The block's walk meter (pWalkMeter), made on first use. */
+    BlockWalkMeter& WalkMeter();
     /** Run the package's issued-version txs, in block order, against the template's units state; on success the
       * template state moves on, on failure it is untouched and the package is skipped */
     bool TestPackageIssued(const std::vector<CTxMemPool::txiter>& sortedEntries);
+    /** TestPackageIssued's reads, inside its Miner DamageScope (damage.h): a damaged one leaves the template untouched */
+    bool TestPackageIssuedReads(const std::vector<CTxMemPool::txiter>& sortedEntries);
     /** Return true if given transaction from mapTx has already been evaluated,
       * or if the transaction's cached data in mapTx is incorrect. */
     bool SkipMapTxEntry(CTxMemPool::txiter it, indexed_modified_transaction_set &mapModifiedTx, CTxMemPool::setEntries &failedTx);
@@ -326,6 +358,8 @@ BlockAssembler::Options BMMTemplateAssemblerOptions();
  *  queued demands), DEMAND, PROTEST, CLAIM. Term deposits: WITHDRAW, CLAIM. Houses:
  *  ATTEST (a missed cadence makes a house Stressed). */
 bool IsClockTx(const CTransaction& tx);
+/** The weight the template's clock lane fills to: half the room left under nPackageWeightLimit, none if there is none. */
+uint64_t ClockLaneMaxWeight(uint64_t nBlockWeight, uint64_t nPackageWeightLimit);
 
 /** Modify the extranonce in a block. The coinbase scriptSig becomes
  *  <height> <extranonce> + COINBASE_FLAGS (the -coinbasetag push, or nothing). */
@@ -360,7 +394,19 @@ bool CreateDepositTx(CMutableTransaction& depositTx);
 class UniValue;
 void InclusionLogTemplate(int nHeight, const std::vector<uint256>& vIncluded, const std::vector<uint256>& vLeftOut,
                           const std::string& strReason);
+/** Is this template (height, carried txids in order, left-out reason) the last one logged? Then InclusionLogTemplate
+ *  would log nothing, and CreateNewBlock skips collecting its left-out set (a walk of the pool under LOCK2). */
+bool InclusionLogTemplateIsLast(int nHeight, const std::vector<uint256>& vIncluded, const std::string& strReason);
 void InclusionLogDrop(const uint256& txid, const std::string& strReason);
 UniValue InclusionLogRecent(size_t nMax);
+
+/** Tests only: since start, how many refund requests the template builder verified (VerifyWithdrawalRefundRequest), and
+ *  how many pooled ops its rate pass looked at (addRateTxs, ReserveRateWeight). */
+uint64_t RefundVerifiesForTest();
+uint64_t RatePassVisitsForTest();
+/** Tests only: how many templates had their left-out set collected (a walk of the pool), and the inclusion log's
+ *  kept entries in bytes, as counted against INCLUSION_LOG_KEEP_BYTES and as held. */
+uint64_t InclusionLogWalksForTest();
+std::pair<size_t, size_t> InclusionLogRecentBytesForTest();
 
 #endif // BITCOIN_MINER_H

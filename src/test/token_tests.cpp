@@ -5,10 +5,12 @@
 // The token holders' claim at a failed house (token.h; gateway docs/freebank/TOKEN_CLAIM_DESIGN.md draft 3). Tokens
 // come from a small test mint below (Cashu BDHKE + NUT-12 DLEQ on the node's secp256k1).
 
+#include <arith_uint256.h>
 #include <cashu.h>
 #include <chainparams.h>
 #include <coins.h>
 #include <consensus/tx_verify.h>
+#include <consensus_ops.h>   // OpStageLast (RULE-A S3)
 #include <consensus/validation.h>
 #include <house.h>
 #include <key.h>
@@ -26,6 +28,7 @@
 #include <test/sidedb_test_access.h>
 #include <txmempool.h>
 #include <txdb.h>       // HouseDB (s1x_27 under Stage 0 rule A: a live insolvent house)
+#include <miner.h>      // RULE-A S8: a block that mines nothing, for the tip sweep
 #include <keystore.h>   // s1x_37 under Stage 0 rule A: the NET signs its first input
 #include <script/sign.h>
 #if defined(__GLIBC__)
@@ -43,16 +46,17 @@
 
 #include <boost/test/unit_test.hpp>
 #include <houserate.h>   // CChainClock, CSwapRecord, SwapOpen (S1X-5)
-#include <issued.h>      // UnitsCheckScope (S1X-5)
+#include <issued.h>      // ReadViewScope (S1X-5)
 #include <units.h>       // CUnitsView (S1X-5)
 
 bool CheckTokenOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                          const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                          const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
                          const TokenView& view, TokenEffects& eff,
-                         CHouse& houseOut, bool& fHouseChanged, bool fMempool = false,
+                         CHouse& houseOut, bool& fHouseChanged, OpPath path,
                          const std::vector<CPubKey>* pvClaimY = nullptr,   // Stage 0 rule A
-                         bool fSkipStateFree = false);   // the sweep: only what the chain can change (MP2-5)
+                         TokenKeysetMemo* pKeysets = nullptr,   // RULE-A S8b
+                         size_t* pnPinnedPayouts = nullptr);
 bool CheckNoteTransactionShape(const CTransaction& tx, CValidationState& state);
 
 namespace {
@@ -125,8 +129,8 @@ struct TestMint {
         const CashuScalar nonce = RandScalar();
         BOOST_REQUIRE(CashuHashE({MulG(nonce), MulPoint(t.B, nonce), A, C_}, t.e));
         t.s = t.e;
-        BOOST_REQUIRE(secp256k1_ec_privkey_tweak_mul(Ctx(), t.s.data(), kk.data()));
-        BOOST_REQUIRE(secp256k1_ec_privkey_tweak_add(Ctx(), t.s.data(), nonce.data()));
+        BOOST_REQUIRE(secp256k1_ec_seckey_tweak_mul(Ctx(), t.s.data(), kk.data()));
+        BOOST_REQUIRE(secp256k1_ec_seckey_tweak_add(Ctx(), t.s.data(), nonce.data()));
         BOOST_REQUIRE(CashuVerifyDLEQ(A, t.B, C_, t.e, t.s));
         return t;
     }
@@ -174,7 +178,7 @@ struct FailedHouse {
         p.vchPubKey = V(keyPartner.GetPubKey());
         p.amountPledge = 10 * COIN;
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
         E = HouseInsolventSince(house, 100000);
     }
     std::function<bool(uint32_t, CHouse&)> Get() const
@@ -224,7 +228,8 @@ TokenClaimEntry Entry(uint32_t nHouseID, uint64_t nKeysetID, const TestMint::Tok
 
 std::string Run(const CMutableTransaction& mtx, int nHeight, const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                 Records& rec, TokenEffects* pEff = nullptr, CHouse* pOut = nullptr,
-                const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin = [](const COutPoint&, Coin&) { return false; })
+                const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin = [](const COutPoint&, Coin&) { return false; },
+                bool* pfChanged = nullptr)
 {
     CValidationState state;
     if (!CheckNoteTransactionShape(CTransaction(mtx), state))
@@ -232,10 +237,11 @@ std::string Run(const CMutableTransaction& mtx, int nHeight, const std::function
     TokenEffects eff;
     CHouse out;
     bool fChanged = false;
-    if (!CheckTokenOperation(CTransaction(mtx), state, nHeight, fnGetHouse, fnGetCoin, rec.View(), eff, out, fChanged))
+    if (!CheckTokenOperation(CTransaction(mtx), state, nHeight, fnGetHouse, fnGetCoin, rec.View(), eff, out, fChanged, OpPath::BLOCK))
         return state.GetRejectReason();
     if (pEff) *pEff = eff;
     if (pOut) *pOut = out;
+    if (pfChanged) *pfChanged = fChanged;
     return "OK";
 }
 
@@ -253,7 +259,7 @@ static CTransaction C1With(const T& tx, std::vector<unsigned char> CMutableTrans
     return CTransaction(m);
 }
 
-BOOST_FIXTURE_TEST_SUITE(token_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(token_tests, CsMainTestingSetup)
 
 BOOST_AUTO_TEST_CASE(token_helpers)
 {
@@ -364,10 +370,14 @@ BOOST_AUTO_TEST_CASE(token_claim_rules)
     };
     const int nH = f.E + 1;
 
-    // A good claim of two tokens. It writes no house record (no slot): its totals are staged for the block's end.
+    // A good claim of two tokens. It writes no house record (no slot): its totals are staged for the block's end. So
+    // it never moves the failure clock's inputs (HouseClockInputs, lifecycle.md 3.3: a slot-free op with HS).
     TokenEffects eff;
     CHouse out;
-    BOOST_CHECK_EQUAL(Run(Claim({Entry(5, id, t1, pay), Entry(5, id, t2, pay)}), nH, f.Get(), rec, &eff, &out), "OK");
+    bool fChanged = true;
+    BOOST_CHECK_EQUAL(Run(Claim({Entry(5, id, t1, pay), Entry(5, id, t2, pay)}), nH, f.Get(), rec, &eff, &out,
+                          [](const COutPoint&, Coin&) { return false; }, &fChanged), "OK");
+    BOOST_CHECK(!fChanged);
     BOOST_CHECK_EQUAL(eff.mapClaimTotals[5].first, t1.amount + t2.amount);
     BOOST_CHECK_EQUAL(eff.mapClaimTotals[5].second, 2U);
     BOOST_CHECK_EQUAL(eff.mapClaim.size(), 2U);
@@ -516,6 +526,372 @@ BOOST_AUTO_TEST_CASE(token_post_and_keyset_rules)
     BOOST_REQUIRE(f.keyPartner.Sign(TokenPostSigHash(C1With(mp, &CMutableTransaction::vchNotePayload, post)), post.vchSig));
     SetPayload(mp, post);
     BOOST_CHECK_EQUAL(Run(mp, 1010, GetOpen, rec), "bad-token-post-sig");
+}
+
+// FR-1 RULE-A S3 (gateway docs/freebank/fr1/rulea_ban.md 3.1.6): a KEYSET's and a POST's status read moved behind their
+// authorizer. One double-failure op per moved pair at the failed house: refused now with the authorizer's reason (or the
+// record read the authorizer needs), before with the status; the status alone still refuses it. Wallet classes
+// (wallet.cpp): -keyset-approver and -post-keyset are CURABLE, -keyset-house-status and -post-house-status LASTING, so
+// the wallet re-reads the house's status on those two (wallet_tests' rulea_s3_moved_pairs_wallet_classes);
+// -keyset-exists and -post-sig are LASTING.
+BOOST_AUTO_TEST_CASE(rulea_s3_token_status_reads_follow_the_authorizer)
+{
+    FailedHouse f;
+    BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(f.house, f.E), HOUSE_STATUS_INSOLVENT);
+    TestMint mint;
+    mint.k[0] = RandScalar();
+    CKey keyPost, keyOther;
+    keyPost.MakeNewKey(true);
+    keyOther.MakeNewKey(true);
+    NoteTokenKeyset ks;
+    ks.nHouseID = 5;
+    ks.vchPostingPubKey = V(keyPost.GetPubKey());
+    ks.vKey = mint.Keys();
+    auto keyset = [&](const CKey& keySigns) {
+        CMutableTransaction mtx = NoteOpTx(NOTE_OP_TOKEN_KEYSET);
+        NoteTokenKeyset k = ks;
+        k.vApproverIndex = {0};
+        k.vApproverSig = {std::vector<unsigned char>()};
+        BOOST_REQUIRE(keySigns.Sign(TokenKeysetSigHash(C1With(mtx, &CMutableTransaction::vchNotePayload, k), uint256S("f00d")),
+                                    k.vApproverSig[0]));
+        SetPayload(mtx, k);
+        return mtx;
+    };
+    Records rec;
+    BOOST_CHECK_EQUAL(Run(keyset(keyOther), f.E, f.Get(), rec), "bad-token-keyset-approver");   // before S3: -house-status
+    BOOST_CHECK_EQUAL(Run(keyset(f.keyPartner), f.E, f.Get(), rec), "bad-token-keyset-house-status");
+    {
+        Records rExists;
+        rExists.keyset[{5, TokenKeysetID(ks.vKey)}] = CTokenKeyset();
+        BOOST_CHECK_EQUAL(Run(keyset(f.keyPartner), f.E, f.Get(), rExists), "bad-token-keyset-exists");   // before: status
+    }
+
+    const uint64_t id = TokenKeysetID(ks.vKey);
+    CTokenKeyset rk;
+    rk.nHeight = 1000;
+    rk.vchPostingPubKey = ks.vchPostingPubKey;
+    rk.vKey = ks.vKey;
+    const TestMint::Token t = mint.Issue(0, "s3");
+    auto post = [&](const CKey& keySigns) {
+        NoteTokenPost p;
+        p.nHouseID = 5;
+        p.nKeysetID = id;
+        p.vIssued = {TokenIssued(V(t.B), 1)};
+        CMutableTransaction mtx = NoteOpTx(NOTE_OP_TOKEN_POST);
+        BOOST_REQUIRE(keySigns.Sign(TokenPostSigHash(C1With(mtx, &CMutableTransaction::vchNotePayload, p)), p.vchSig));
+        SetPayload(mtx, p);
+        return mtx;
+    };
+    Records rNoKeyset;
+    BOOST_CHECK_EQUAL(Run(post(keyPost), f.E, f.Get(), rNoKeyset), "bad-token-post-keyset");   // before S3: -house-status
+    Records rKeyset;
+    rKeyset.keyset[{5, id}] = rk;
+    BOOST_CHECK_EQUAL(Run(post(keyOther), f.E, f.Get(), rKeyset), "bad-token-post-sig");      // before S3: -house-status
+    BOOST_CHECK_EQUAL(Run(post(keyPost), f.E, f.Get(), rKeyset), "bad-token-post-house-status");
+}
+
+// The mempool's stale sweep (CheckTokenOperation on OpPath::SWEEP, as EvictStaleHouseNoteOps calls it, inside an
+// FbSigCacheScope) must check again whatever the keyset record names (security 12-22, tokens pass 2 #1).
+// TokenKeysetID hashes only the mint keys, so a reorg can put another record under the same id: another posting key,
+// or the same keys under other amounts. A pooled POST signed under the first record's posting key, or a CLAIM whose
+// DLEQ holds only under the first record's amounts, goes stale at the next tip; before the fix the sweep kept both, and
+// each producer's template dropped ten such ops a block. Under the record each op was admitted against, the sweep keeps
+// it (its checks come from the caches).
+BOOST_AUTO_TEST_CASE(token_sweep_checks_again_what_the_keyset_record_names)
+{
+    FbSigCacheScope scope;   // as the sweep runs
+    auto Sweep = [](const CMutableTransaction& mtx, int nHeight, const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                    Records& rec) {
+        CValidationState state;
+        TokenEffects eff;
+        CHouse out;
+        bool fChanged = false;
+        if (!CheckTokenOperation(CTransaction(mtx), state, nHeight, fnGetHouse,
+                                 [](const COutPoint&, Coin&) { return false; }, rec.View(), eff, out, fChanged,
+                                 OpPath::SWEEP))
+            return state.GetRejectReason();
+        return std::string("OK");
+    };
+
+    // POST
+    {
+        FailedHouse f;
+        CHouse open = f.house;
+        open.nLastAttestHeight = 1000;   // effectively Open at 1010
+        auto GetOpen = [open](uint32_t id, CHouse& h) { if (id != open.nHouseID) return false; h = open; return true; };
+        TestMint mint;
+        mint.k[0] = RandScalar();
+        mint.k[1] = RandScalar();
+        CKey keyPost, keyPostOther;
+        keyPost.MakeNewKey(true);
+        keyPostOther.MakeNewKey(true);
+        CTokenKeyset k1;
+        k1.nHeight = 1000;
+        k1.vchPostingPubKey = V(keyPost.GetPubKey());
+        k1.vKey = mint.Keys();
+        const uint64_t id = TokenKeysetID(k1.vKey);
+        Records rec;
+        rec.keyset[{5, id}] = k1;
+        const TestMint::Token t = mint.Issue(1, "sweep-post");
+        NoteTokenPost post;
+        post.nHouseID = 5;
+        post.nKeysetID = id;
+        post.vIssued = {TokenIssued(V(t.B), 2)};
+        CMutableTransaction mp = NoteOpTx(NOTE_OP_TOKEN_POST);
+        BOOST_REQUIRE(keyPost.Sign(TokenPostSigHash(C1With(mp, &CMutableTransaction::vchNotePayload, post)), post.vchSig));
+        SetPayload(mp, post);
+        BOOST_CHECK_EQUAL(Run(mp, 1010, GetOpen, rec), "OK");     // admitted under k1
+        BOOST_CHECK_EQUAL(Sweep(mp, 1011, GetOpen, rec), "OK");   // k1 still the record: kept
+
+        Records rPostingKey = rec;   // another posting key under the same id
+        CTokenKeyset k2 = k1;
+        k2.vchPostingPubKey = V(keyPostOther.GetPubKey());
+        BOOST_REQUIRE_EQUAL(TokenKeysetID(k2.vKey), id);
+        rPostingKey.keyset[{5, id}] = k2;
+        BOOST_CHECK_EQUAL(Sweep(mp, 1011, GetOpen, rPostingKey), "bad-token-post-sig");
+
+        Records rAmounts = rec;   // the same keys and posting key under other amounts: no key for 2 any more
+        CTokenKeyset k3 = k1;
+        for (TokenKey& k : k3.vKey)
+            k.nExp += 2;
+        BOOST_REQUIRE_EQUAL(TokenKeysetID(k3.vKey), id);
+        rAmounts.keyset[{5, id}] = k3;
+        BOOST_CHECK_EQUAL(Sweep(mp, 1011, GetOpen, rAmounts), "bad-token-post-amount");
+    }
+
+    // CLAIM
+    {
+        FailedHouse f;
+        TestMint mint;
+        mint.k[16] = RandScalar();
+        mint.k[17] = RandScalar();
+        CTokenKeyset k1;
+        k1.nHeight = 150;
+        k1.vKey = mint.Keys();
+        const uint64_t id = TokenKeysetID(k1.vKey);
+        Records rec;
+        rec.keyset[{f.house.nHouseID, id}] = k1;
+        const TestMint::Token t = mint.Issue(17, "sweep-claim");
+        CTokenMark m;
+        m.nHeight = 180;
+        m.nKeysetID = id;
+        m.nAmount = t.amount;
+        rec.issued[{f.house.nHouseID, V(t.B)}] = m;
+        const CScript pay = CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 7) << OP_EQUALVERIFY << OP_CHECKSIG;
+        CMutableTransaction mc = NoteOpTx(NOTE_OP_TOKEN_CLAIM);
+        NoteTokenClaim c;
+        c.nHouseID = f.house.nHouseID;
+        c.vEntry = {Entry(5, id, t, pay)};
+        SetPayload(mc, c);
+        const int nH = f.E + 1;
+        BOOST_CHECK_EQUAL(Run(mc, nH, f.Get(), rec), "OK");     // admitted under k1
+        BOOST_CHECK_EQUAL(Sweep(mc, nH, f.Get(), rec), "OK");   // k1 still the record: kept
+
+        // The same two keys under the next amounts up (still strictly ascending, as a KEYSET must be): same id, and the
+        // key for 2^17 is now the one the mint used for 2^16
+        Records rShifted = rec;
+        CTokenKeyset k2 = k1;
+        for (TokenKey& k : k2.vKey)
+            k.nExp += 1;
+        BOOST_REQUIRE_EQUAL(TokenKeysetID(k2.vKey), id);
+        rShifted.keyset[{f.house.nHouseID, id}] = k2;
+        BOOST_CHECK_EQUAL(Sweep(mc, nH, f.Get(), rShifted), "bad-token-claim-dleq");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 RULE-A S8b, SWEEP-COST (b) (rulea_ban.md, the SWEEP-COST row). The stale sweep runs a pooled POST's keyset checks
+// (its posting signature, its amounts' keys) and a pooled CLAIM's (its DLEQs) only when a keyset record differs from the
+// one they last passed against: one hash over each whole record the op read (TokenKeysetMemo), so a record that differs
+// anywhere, not only in the mint keys TokenKeysetID hashes, runs them again. The skip is shown with ops whose keyset
+// check fails: kept on the sweep while the memo matches, refused once any record differs, and refused on ATMP's and a
+// block's paths whatever the memo says.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(rulea_s8b_sweep_runs_keyset_checks_only_when_a_record_changed)
+{
+    FbSigCacheScope scope;   // as ATMP and the sweep run
+    auto Check = [](const CMutableTransaction& mtx, int nHeight, const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
+                    Records& rec, OpPath path, TokenKeysetMemo* pMemo) {
+        CValidationState state;
+        TokenEffects eff;
+        CHouse out;
+        bool fChanged = false;
+        if (!CheckTokenOperation(CTransaction(mtx), state, nHeight, fnGetHouse,
+                                 [](const COutPoint&, Coin&) { return false; }, rec.View(), eff, out, fChanged, path,
+                                 nullptr, pMemo))
+            return state.GetRejectReason();
+        return std::string("OK");
+    };
+    auto Memo = [](const uint256& hash) { TokenKeysetMemo m; m.hashPassed = hash; return m; };
+
+    // POST
+    {
+        FailedHouse f;
+        CHouse open = f.house;
+        open.nLastAttestHeight = 1000;   // effectively Open at 1010
+        auto GetOpen = [open](uint32_t id, CHouse& h) { if (id != open.nHouseID) return false; h = open; return true; };
+        TestMint mint;
+        mint.k[0] = RandScalar();
+        mint.k[1] = RandScalar();
+        CKey keyPost, keyOther;
+        keyPost.MakeNewKey(true);
+        keyOther.MakeNewKey(true);
+        CTokenKeyset k1;
+        k1.nHeight = 1000;
+        k1.txid = uint256S("5eb1");
+        k1.vchPostingPubKey = V(keyPost.GetPubKey());
+        k1.vKey = mint.Keys();
+        const uint64_t id = TokenKeysetID(k1.vKey);
+        Records rec;
+        rec.keyset[{5, id}] = k1;
+        const TestMint::Token t = mint.Issue(1, "s8b-post");
+        auto Post = [&](uint64_t nAmount, const CKey& key) {
+            NoteTokenPost post;
+            post.nHouseID = 5;
+            post.nKeysetID = id;
+            post.vIssued = {TokenIssued(V(t.B), nAmount)};
+            CMutableTransaction mp = NoteOpTx(NOTE_OP_TOKEN_POST);
+            BOOST_REQUIRE(key.Sign(TokenPostSigHash(C1With(mp, &CMutableTransaction::vchNotePayload, post)), post.vchSig));
+            SetPayload(mp, post);
+            return mp;
+        };
+        const CMutableTransaction mp = Post(2, keyPost);
+        const CMutableTransaction mpWrongKey = Post(2, keyOther);   // its posting signature fails against k1
+        const CMutableTransaction mpNoKey = Post(4, keyPost);       // k1 has no key for 4
+
+        TokenKeysetMemo m0;
+        BOOST_CHECK_EQUAL(Check(mp, 1010, GetOpen, rec, OpPath::ATMP, &m0), "OK");   // admitted: the memo's hash
+        const uint256 h1 = m0.hashRead;
+        BOOST_REQUIRE(!h1.IsNull());
+        TokenKeysetMemo m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mp, 1011, GetOpen, rec, OpPath::SWEEP, &m), "OK");
+        BOOST_CHECK(m.Seen());
+
+        for (const CMutableTransaction* pmtx : {&mpWrongKey, &mpNoKey}) {
+            const std::string strWant = pmtx == &mpWrongKey ? "bad-token-post-sig" : "bad-token-post-amount";
+            m = Memo(h1);
+            BOOST_CHECK_EQUAL(Check(*pmtx, 1011, GetOpen, rec, OpPath::SWEEP, &m), "OK");   // the record they passed: skipped
+            BOOST_CHECK_EQUAL(Check(*pmtx, 1011, GetOpen, rec, OpPath::SWEEP, nullptr), strWant);
+            m = TokenKeysetMemo();
+            BOOST_CHECK_EQUAL(Check(*pmtx, 1011, GetOpen, rec, OpPath::SWEEP, &m), strWant);   // no memo yet
+            m = Memo(h1);
+            BOOST_CHECK_EQUAL(Check(*pmtx, 1010, GetOpen, rec, OpPath::ATMP, &m), strWant);    // the sweep only
+            m = Memo(h1);
+            BOOST_CHECK_EQUAL(Check(*pmtx, 1010, GetOpen, rec, OpPath::BLOCK, &m), strWant);
+        }
+
+        // Records under the same id that differ from k1 only outside the mint keys: the checks run again
+        CTokenKeyset kTxid = k1, kHeight = k1, kPostingKey = k1, kAmounts = k1;
+        kTxid.txid = uint256S("5eb2");
+        kHeight.nHeight = 999;
+        kPostingKey.vchPostingPubKey = V(keyOther.GetPubKey());
+        for (TokenKey& k : kAmounts.vKey)
+            k.nExp += 2;   // the same keys under other amounts: no key for 2 any more
+        for (const CTokenKeyset* pks : {&kTxid, &kHeight, &kPostingKey, &kAmounts})
+            BOOST_REQUIRE_EQUAL(TokenKeysetID(pks->vKey), id);
+        Records r = rec;
+        r.keyset[{5, id}] = kTxid;
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mpWrongKey, 1011, GetOpen, r, OpPath::SWEEP, &m), "bad-token-post-sig");
+        BOOST_CHECK(m.hashRead != h1);
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mp, 1011, GetOpen, r, OpPath::SWEEP, &m), "OK");   // ran, and passed: the new hash to keep
+        BOOST_CHECK(!m.Seen() && !m.hashRead.IsNull() && m.hashRead != h1);
+        r.keyset[{5, id}] = kHeight;
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mpNoKey, 1011, GetOpen, r, OpPath::SWEEP, &m), "bad-token-post-amount");
+        r.keyset[{5, id}] = kPostingKey;
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mp, 1011, GetOpen, r, OpPath::SWEEP, &m), "bad-token-post-sig");
+        r.keyset[{5, id}] = kAmounts;
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mp, 1011, GetOpen, r, OpPath::SWEEP, &m), "bad-token-post-amount");
+    }
+
+    // CLAIM: two entries under two keysets; the DLEQs skipped while both records match, run when either differs
+    {
+        FailedHouse f;
+        const uint32_t nHouse = f.house.nHouseID;
+        TestMint mint1, mint2;
+        mint1.k[16] = RandScalar();
+        mint1.k[17] = RandScalar();
+        mint2.k[3] = RandScalar();
+        CTokenKeyset k1, k2;
+        k1.nHeight = 150;
+        k1.txid = uint256S("5ec1");
+        k1.vKey = mint1.Keys();
+        k2.nHeight = 151;
+        k2.txid = uint256S("5ec2");
+        k2.vKey = mint2.Keys();
+        const uint64_t id1 = TokenKeysetID(k1.vKey), id2 = TokenKeysetID(k2.vKey);
+        BOOST_REQUIRE(id1 != id2);
+        Records rec;
+        rec.keyset[{nHouse, id1}] = k1;
+        rec.keyset[{nHouse, id2}] = k2;
+        const TestMint::Token t1 = mint1.Issue(17, "s8b-claim-1"), t2 = mint2.Issue(3, "s8b-claim-2");
+        for (const auto& ti : {std::make_pair(&t1, id1), std::make_pair(&t2, id2)}) {
+            CTokenMark mark;
+            mark.nHeight = 180;
+            mark.nKeysetID = ti.second;
+            mark.nAmount = ti.first->amount;
+            rec.issued[{nHouse, V(ti.first->B)}] = mark;
+        }
+        const CScript pay = CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 7) << OP_EQUALVERIFY << OP_CHECKSIG;
+        NoteTokenClaim c;
+        c.nHouseID = nHouse;
+        c.vEntry = {Entry(nHouse, id1, t1, pay), Entry(nHouse, id2, t2, pay)};
+        CMutableTransaction mc = NoteOpTx(NOTE_OP_TOKEN_CLAIM);
+        SetPayload(mc, c);
+        NoteTokenClaim cBad = c;
+        cBad.vEntry[1].vchS[31] ^= 1;   // the second DLEQ fails; the holder's signature doesn't cover it
+        CMutableTransaction mcBad = NoteOpTx(NOTE_OP_TOKEN_CLAIM);
+        SetPayload(mcBad, cBad);
+        const int nH = f.E + 1;
+
+        TokenKeysetMemo m0;
+        BOOST_CHECK_EQUAL(Check(mc, nH, f.Get(), rec, OpPath::ATMP, &m0), "OK");
+        const uint256 h1 = m0.hashRead;
+        BOOST_REQUIRE(!h1.IsNull());
+        // Real DLEQs at a sweep with both caches' generations gone: none while the memo matches; two without it
+        RotateFbDleqCacheForTest();
+        RotateFbDleqCacheForTest();
+        uint64_t n0 = FbDleqVerifiedForTest();
+        TokenKeysetMemo m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mc, nH, f.Get(), rec, OpPath::SWEEP, &m), "OK");
+        BOOST_CHECK(m.Seen());
+        BOOST_CHECK_EQUAL(FbDleqVerifiedForTest() - n0, 0U);
+        n0 = FbDleqVerifiedForTest();
+        m = TokenKeysetMemo();
+        BOOST_CHECK_EQUAL(Check(mc, nH, f.Get(), rec, OpPath::SWEEP, &m), "OK");
+        BOOST_CHECK_EQUAL(FbDleqVerifiedForTest() - n0, 2U);
+        BOOST_CHECK(m.hashRead == h1);
+
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mcBad, nH, f.Get(), rec, OpPath::SWEEP, &m), "OK");   // skipped
+        BOOST_CHECK_EQUAL(Check(mcBad, nH, f.Get(), rec, OpPath::SWEEP, nullptr), "bad-token-claim-dleq");
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mcBad, nH, f.Get(), rec, OpPath::ATMP, &m), "bad-token-claim-dleq");
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mcBad, nH, f.Get(), rec, OpPath::BLOCK, &m), "bad-token-claim-dleq");
+
+        // Only the second entry's record differs (its txid): both DLEQs run again
+        Records r = rec;
+        CTokenKeyset k2Txid = k2;
+        k2Txid.txid = uint256S("5ec3");
+        r.keyset[{nHouse, id2}] = k2Txid;
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mcBad, nH, f.Get(), r, OpPath::SWEEP, &m), "bad-token-claim-dleq");
+        BOOST_CHECK(m.hashRead != h1);
+        // The first record's keys under the next amounts up (same id): the key for 2^17 is the one the mint used for 2^16
+        r = rec;
+        CTokenKeyset k1Shifted = k1;
+        for (TokenKey& k : k1Shifted.vKey)
+            k.nExp += 1;
+        BOOST_REQUIRE_EQUAL(TokenKeysetID(k1Shifted.vKey), id1);
+        r.keyset[{nHouse, id1}] = k1Shifted;
+        m = Memo(h1);
+        BOOST_CHECK_EQUAL(Check(mc, nH, f.Get(), r, OpPath::SWEEP, &m), "bad-token-claim-dleq");
+    }
 }
 
 BOOST_AUTO_TEST_CASE(token_collect_pays_a_notes_share)
@@ -742,7 +1118,7 @@ BOOST_AUTO_TEST_CASE(s4x_1_claim_gap_exceeds_a_block_of_the_smallest_entries)
 
 // #include lines to add at the top of token_tests.cpp:
 //   #include <houserate.h>   // CChainClock, CSwapRecord, SwapOpen (S1X-5)
-//   #include <issued.h>      // UnitsCheckScope (S1X-5)
+//   #include <issued.h>      // ReadViewScope (S1X-5)
 //   #include <units.h>       // CUnitsView (S1X-5)
 
 // ---------------------------------------------------------------------------
@@ -805,7 +1181,7 @@ BOOST_AUTO_TEST_CASE(s1x_5_token_collect_is_never_held_by_a_swap_past_the_deadli
             r.vchPayoutScript = ParseHex("76a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac");
             SwapOpen(units, uint256S("5150"), r);
         }
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         return Run(mtx, h, f.Get(), rec);
     };
     BOOST_CHECK_EQUAL(verdict((int)h1, true), "bad-token-collect-window-open");
@@ -872,7 +1248,7 @@ struct TokenPoolSetup : public TestChain100Setup {
         HousePartner partner;
         partner.vchPubKey = vchPoint;
         partner.amountPledge = COIN;
-        house.vPartner.push_back(partner);
+        house.vPartner.Add(partner);
         BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
         BOOST_REQUIRE_MESSAGE(HouseInsolventSince(house, chainActive.Height() + 1) != 0, "S1X-27 setup: house 5 is not insolvent");
         return house;
@@ -1176,7 +1552,7 @@ BOOST_AUTO_TEST_CASE(s1x_27_token_claim_dleq_cost_of_a_64_token_claim)
         bool fChanged = false;
         const int64_t t0 = GetTimeMicros();
         const bool fOk = CheckTokenOperation(tx, state, f.E + 1, f.Get(), [](const COutPoint&, Coin&) { return false; },
-                                             rec.View(), eff, out, fChanged, true);
+                                             rec.View(), eff, out, fChanged, OpPath::ATMP);
         vT.push_back(GetTimeMicros() - t0);
         BOOST_REQUIRE_MESSAGE(fOk, "the 64-token claim must pass the token checks: " + state.GetRejectReason());
     }
@@ -1763,6 +2139,459 @@ BOOST_FIXTURE_TEST_CASE(mp5_2_a_pooled_claims_entry_survives_refused_claims, Tok
     BOOST_CHECK_EQUAL(PooledClaimYEntriesForTest(), nBefore + 1);
     BOOST_CHECK_MESSAGE(HasPooledClaimYForTest(ptxPooled->GetHash()), "MP5-2: the pooled claim's entry did not survive the refused claims");
     mempool.clear();
+}
+
+namespace {
+/** The family rules' switch at nHeight for one scope; never again after it. */
+struct FamilyRuleHeight {
+    explicit FamilyRuleHeight(int nHeight) { UpdateFamilyRuleHeight(nHeight); }
+    ~FamilyRuleHeight() { UpdateFamilyRuleHeight(Consensus::FAMILY_RULE_HEIGHT_NEVER); }
+};
+} // namespace
+
+// FR-1 package 1, BINDING step B5, TK2-1: from the family rules' switch each token claim entry names its keyset record
+// by the KEYSET's txid (a trailer, one per entry). An entry's 56-bit keyset id hashes the mint keys alone, so a reorg
+// can put another record under it; with the txid the claim is refused as stale state ("bad-token-claim-keyset", DoS
+// 10), not by the DLEQ (DoS 100, state-independent), so a peer on the other branch isn't banned. Where the trailer may
+// sit: never while the switch is never (shape, "-payload"); below a configured switch, contextual "-trailer-early";
+// from it, required ("-keyset-txids"); one per entry at any height (shape).
+BOOST_AUTO_TEST_CASE(tk2_1_a_claim_names_its_keyset_records_txid)
+{
+    FailedHouse f;
+    TestMint mint;
+    mint.k[16] = RandScalar();
+    mint.k[17] = RandScalar();
+    CTokenKeyset k1;
+    k1.nHeight = 150;
+    k1.txid = uint256S("6b1");
+    k1.vKey = mint.Keys();
+    const uint64_t id = TokenKeysetID(k1.vKey);
+    Records rec;
+    rec.keyset[{f.house.nHouseID, id}] = k1;
+    const TestMint::Token t = mint.Issue(17, "tk2-1");
+    CTokenMark m;
+    m.nHeight = 180;
+    m.nKeysetID = id;
+    m.nAmount = t.amount;
+    rec.issued[{f.house.nHouseID, V(t.B)}] = m;
+    const CScript pay = CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 7) << OP_EQUALVERIFY
+                                  << OP_CHECKSIG;
+    const TokenClaimEntry e = Entry(5, id, t, pay);
+    auto Claim = [&](const std::vector<uint256>& vTxid) {
+        CMutableTransaction mtx = NoteOpTx(NOTE_OP_TOKEN_CLAIM);
+        NoteTokenClaim c;
+        c.nHouseID = f.house.nHouseID;
+        c.vEntry = {e};
+        c.vKeysetTxid = vTxid;
+        SetPayload(mtx, c);
+        return mtx;
+    };
+    // Shape, then the contextual check: the refusal ("OK" when valid) and its score.
+    auto Judge = [&](const CMutableTransaction& mtx, int nHeight, Records& r, OpPath path = OpPath::BLOCK) {
+        CValidationState state;
+        int nDoS = 0;
+        if (!CheckNoteTransactionShape(CTransaction(mtx), state)) {
+            state.IsInvalid(nDoS);
+            return "shape: " + state.GetRejectReason() + " " + std::to_string(nDoS);
+        }
+        TokenEffects eff;
+        CHouse out;
+        bool fChanged = false;
+        auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+        if (!CheckTokenOperation(CTransaction(mtx), state, nHeight, f.Get(), fnNoCoin, r.View(), eff, out, fChanged,
+                                 path)) {
+            state.IsInvalid(nDoS);
+            return state.GetRejectReason() + " " + std::to_string(nDoS);
+        }
+        return std::string("OK");
+    };
+    const int nH = f.E + 1;
+    const std::vector<uint256> vNone, vGood = {k1.txid}, vTwo = {k1.txid, k1.txid};
+
+    // The same keys under the next amounts up: the same id, another record (another KEYSET, another txid). The mint's
+    // key for 2^17 is now the record's key for 2^18, so the DLEQ fails under it.
+    Records rShifted = rec;
+    {
+        CTokenKeyset k2 = k1;
+        k2.txid = uint256S("6b2");
+        for (TokenKey& k : k2.vKey)
+            k.nExp += 1;
+        BOOST_REQUIRE_EQUAL(TokenKeysetID(k2.vKey), id);
+        rShifted.keyset[{f.house.nHouseID, id}] = k2;
+    }
+
+    // Never: today's verdicts; a trailer is trailing bytes at shape.
+    BOOST_CHECK_EQUAL(Judge(Claim(vNone), nH, rec), "OK");
+    BOOST_CHECK_EQUAL(Judge(Claim(vGood), nH, rec), "shape: bad-token-claim-payload 100");
+    BOOST_CHECK_EQUAL(Judge(Claim(vNone), nH, rShifted), "bad-token-claim-dleq 100");
+    {
+        // Below a configured switch: no trailer is valid (a claim pooled before it, swept below it, stays); one is
+        // "-trailer-early" (0 in the mempool). One per entry at shape, at any height.
+        FamilyRuleHeight sw(nH + 1);
+        BOOST_CHECK_EQUAL(Judge(Claim(vNone), nH, rec), "OK");
+        BOOST_CHECK_EQUAL(Judge(Claim(vNone), nH, rec, OpPath::SWEEP), "OK");   // the sweep
+        BOOST_CHECK_EQUAL(Judge(Claim(vGood), nH, rec), "bad-token-claim-trailer-early 100");
+        BOOST_CHECK_EQUAL(Judge(Claim(vGood), nH, rec, OpPath::ATMP), "bad-token-claim-trailer-early 0");
+        BOOST_CHECK_EQUAL(Judge(Claim(vTwo), nH, rec), "shape: bad-token-claim-payload 100");
+    }
+    FamilyRuleHeight sw(nH);
+    // From the switch: required (refused at 0 in the mempool: a peer a block behind relaying one isn't banned).
+    BOOST_CHECK_EQUAL(Judge(Claim(vNone), nH, rec), "bad-token-claim-keyset-txids 100");
+    BOOST_CHECK_EQUAL(Judge(Claim(vNone), nH, rec, OpPath::ATMP), "bad-token-claim-keyset-txids 0");
+    BOOST_CHECK_EQUAL(Judge(Claim(vTwo), nH, rec), "shape: bad-token-claim-payload 100");
+    BOOST_CHECK_EQUAL(Judge(Claim(vGood), nH, rec), "OK");
+    BOOST_CHECK_EQUAL(Judge(Claim({uint256S("6b3")}), nH, rec), "bad-token-claim-keyset 10");
+    // The forced collision: another record under the id is stale state, refused before the DLEQ reads its keys.
+    BOOST_CHECK_EQUAL(Judge(Claim(vGood), nH, rShifted), "bad-token-claim-keyset 10");
+    BOOST_CHECK_EQUAL(Judge(Claim(vGood), nH, rShifted, OpPath::SWEEP), "bad-token-claim-keyset 0");   // the sweep
+}
+
+// FR-1 RULE-A S3 on B5 (security's B5 review): the keyset-txid trailer's shape against the switch reads the payload
+// alone, so it is checked in BYTES with the approvals' expiry, before the house read, the insolvency and the window (all
+// GUARD). Its compare with each keyset record stays in the record pass. One double-failure claim per moved pair, on the
+// block and the mempool path: refused now in BYTES with the trailer's reason, having read nothing; before, with the house
+// read's. The displaced check alone still refuses. Wallet classes (wallet.cpp): -keyset-txids and -window-closed are
+// LASTING, -trailer-early, -not-insolvent and -unknown-house CURABLE. The one LASTING reason behind a CURABLE one,
+// -window-closed behind -trailer-early, comes back at the switch, where the trailer is required and stops refusing.
+BOOST_AUTO_TEST_CASE(rulea_s3_claim_trailer_checks_come_before_the_house_reads)
+{
+    FailedHouse f;
+    TestMint mint;
+    mint.k[17] = RandScalar();
+    CTokenKeyset k1;
+    k1.nHeight = 150;
+    k1.txid = uint256S("6b1");
+    k1.vKey = mint.Keys();
+    const uint64_t id = TokenKeysetID(k1.vKey);
+    Records rec;
+    rec.keyset[{f.house.nHouseID, id}] = k1;
+    const TestMint::Token t = mint.Issue(17, "s3-b5");
+    CTokenMark m;
+    m.nHeight = 180;
+    m.nKeysetID = id;
+    m.nAmount = t.amount;
+    rec.issued[{f.house.nHouseID, V(t.B)}] = m;
+    const CScript pay = CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 7) << OP_EQUALVERIFY
+                                  << OP_CHECKSIG;
+    const TokenClaimEntry e = Entry(5, id, t, pay);
+    auto Claim = [&](const std::vector<uint256>& vTxid) {
+        CMutableTransaction mtx = NoteOpTx(NOTE_OP_TOKEN_CLAIM);
+        NoteTokenClaim c;
+        c.nHouseID = f.house.nHouseID;
+        c.vEntry = {e};
+        c.vKeysetTxid = vTxid;
+        SetPayload(mtx, c);
+        return mtx;
+    };
+    const auto fnNoHouse = [](uint32_t, CHouse&) { return false; };
+    // The refusal and its score, and the stage it was refused in; nReads counts what the op read before it.
+    uint32_t nReads = 0;
+    auto Judge = [&](const CMutableTransaction& mtx, int nHeight, bool fHouse, OpPath path = OpPath::BLOCK) {
+        CValidationState state;
+        TokenEffects eff;
+        CHouse out;
+        bool fChanged = false;
+        auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
+        const std::function<bool(uint32_t, CHouse&)> fnGetHouse = fHouse ? f.Get() : fnNoHouse;
+        if (CheckTokenOperation(CTransaction(mtx), state, nHeight, fnGetHouse, fnNoCoin, rec.View(), eff, out, fChanged,
+                                path))
+            return std::string("OK");
+        int nDoS = 0;
+        state.IsInvalid(nDoS);
+        const OpStageCounts& c = OpStageLast();
+        nReads = 0;
+        for (const auto& row : c.n)
+            for (const uint32_t n : row)
+                nReads += n;
+        const char* const pszStage[] = {"OUTSIDE", "BYTES", "AUTH", "GUARD", "WORK"};
+        return state.GetRejectReason() + " " + std::to_string(nDoS) + " in " + pszStage[std::min<int>((int)c.refusedAt, 4)];
+    };
+    const uint32_t W = Params().GetConsensus().nTokenClaimWindow;
+    const std::vector<uint256> vNone, vGood = {k1.txid};
+    const int nEarly = (int)f.E - 1, nClosed = (int)(f.E + W), nOpen = (int)f.E + 1;
+
+    // Below the switch, a trailer: -trailer-early, before each house-read reason.
+    for (const int h : {nEarly, nClosed, nOpen}) {
+        FamilyRuleHeight sw(h + 1);
+        BOOST_CHECK_EQUAL(Judge(Claim(vGood), h, h != nOpen), "bad-token-claim-trailer-early 100 in BYTES");
+        BOOST_CHECK_EQUAL(nReads, 0u);
+        BOOST_CHECK_EQUAL(Judge(Claim(vGood), h, h != nOpen, OpPath::ATMP), "bad-token-claim-trailer-early 0 in BYTES");
+        BOOST_CHECK_EQUAL(nReads, 0u);
+    }
+    {
+        FamilyRuleHeight sw(nClosed + 1);   // the displaced checks alone
+        BOOST_CHECK_EQUAL(Judge(Claim(vNone), nEarly, true), "bad-token-claim-not-insolvent 10 in GUARD");
+        BOOST_CHECK_EQUAL(Judge(Claim(vNone), nClosed, true), "bad-token-claim-window-closed 10 in GUARD");
+        BOOST_CHECK_EQUAL(Judge(Claim(vNone), nOpen, false), "bad-note-unknown-house 100 in GUARD");
+        BOOST_CHECK_EQUAL(Judge(Claim(vNone), nOpen, true), "OK");
+    }
+    // From the switch, no trailer: -keyset-txids, before each house-read reason.
+    FamilyRuleHeight sw(nEarly);
+    for (const int h : {nEarly, nClosed, nOpen}) {
+        BOOST_CHECK_EQUAL(Judge(Claim(vNone), h, h != nOpen), "bad-token-claim-keyset-txids 100 in BYTES");
+        BOOST_CHECK_EQUAL(nReads, 0u);
+        BOOST_CHECK_EQUAL(Judge(Claim(vNone), h, h != nOpen, OpPath::ATMP), "bad-token-claim-keyset-txids 0 in BYTES");
+        BOOST_CHECK_EQUAL(nReads, 0u);
+    }
+    BOOST_CHECK_EQUAL(Judge(Claim(vGood), nEarly, true), "bad-token-claim-not-insolvent 10 in GUARD");
+    BOOST_CHECK_EQUAL(Judge(Claim(vGood), nClosed, true), "bad-token-claim-window-closed 10 in GUARD");
+    BOOST_CHECK_EQUAL(Judge(Claim(vGood), nOpen, false), "bad-note-unknown-house 100 in GUARD");
+    BOOST_CHECK_EQUAL(Judge(Claim(vGood), nOpen, true), "OK");
+}
+
+// A TOKEN_CLAIM reads each keyset id once, however many entries name it: the verdicts (and the first refusing entry)
+// are the per-entry read's, below and from the family rules' switch (each entry's txid still checked against the record).
+BOOST_AUTO_TEST_CASE(token_claim_reads_each_keyset_once)
+{
+    FailedHouse f;
+    TestMint mintA, mintB;
+    mintA.k[16] = RandScalar();
+    mintB.k[16] = RandScalar();
+    CTokenKeyset kA, kB;
+    kA.nHeight = kB.nHeight = 150;
+    kA.txid = uint256S("ca1");
+    kB.txid = uint256S("cb1");
+    kA.vKey = mintA.Keys();
+    kB.vKey = mintB.Keys();
+    const uint64_t idA = TokenKeysetID(kA.vKey), idB = TokenKeysetID(kB.vKey);
+    BOOST_REQUIRE(idA != idB);
+    Records rec;
+    rec.keyset[{f.house.nHouseID, idA}] = kA;
+    rec.keyset[{f.house.nHouseID, idB}] = kB;
+    const CScript pay = CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 7) << OP_EQUALVERIFY
+                                  << OP_CHECKSIG;
+    // Entries naming A, B, A, B
+    std::vector<TokenClaimEntry> vEntry;
+    std::vector<uint256> vTxid;
+    for (int i = 0; i < 4; i++) {
+        TestMint& mint = i % 2 ? mintB : mintA;
+        const uint64_t id = i % 2 ? idB : idA;
+        const TestMint::Token t = mint.Issue(16, strprintf("ks-once-%d", i));
+        CTokenMark m;
+        m.nHeight = 180;
+        m.nKeysetID = id;
+        m.nAmount = t.amount;
+        rec.issued[{f.house.nHouseID, V(t.B)}] = m;
+        vEntry.push_back(Entry(f.house.nHouseID, id, t, pay));
+        vTxid.push_back(i % 2 ? kB.txid : kA.txid);
+    }
+    const int nH = f.E + 1;
+    size_t nReads = 0;
+    auto Judge = [&](const std::vector<uint256>& vClaimTxid, Records& r) {
+        CMutableTransaction mtx = NoteOpTx(NOTE_OP_TOKEN_CLAIM);
+        NoteTokenClaim c;
+        c.nHouseID = f.house.nHouseID;
+        c.vEntry = vEntry;
+        c.vKeysetTxid = vClaimTxid;
+        SetPayload(mtx, c);
+        TokenView v = r.View();
+        const auto fnRead = v.fnGetKeyset;
+        nReads = 0;
+        v.fnGetKeyset = [&](uint32_t h, uint64_t id, CTokenKeyset& out) { nReads++; return fnRead(h, id, out); };
+        CValidationState state;
+        TokenEffects eff;
+        CHouse out;
+        bool fChanged = false;
+        if (!CheckTokenOperation(CTransaction(mtx), state, nH, f.Get(), [](const COutPoint&, Coin&) { return false; }, v,
+                                 eff, out, fChanged, OpPath::BLOCK)) {
+            int nDoS = 0;
+            state.IsInvalid(nDoS);
+            return state.GetRejectReason() + " " + std::to_string(nDoS);
+        }
+        BOOST_CHECK_EQUAL(eff.mapClaim.size(), vEntry.size());
+        return std::string("OK");
+    };
+    BOOST_CHECK_EQUAL(Judge({}, rec), "OK");
+    BOOST_CHECK_EQUAL(nReads, 2U);
+    {
+        Records r2 = rec;   // B's record gone: the first B entry (the second) refuses, after one read of each id
+        r2.keyset.erase({f.house.nHouseID, idB});
+        BOOST_CHECK_EQUAL(Judge({}, r2), "bad-token-claim-keyset 10");
+        BOOST_CHECK_EQUAL(nReads, 2U);
+        r2 = rec;           // A's record at E: the first entry refuses
+        r2.keyset[{f.house.nHouseID, idA}].nHeight = f.E;
+        BOOST_CHECK_EQUAL(Judge({}, r2), "bad-token-claim-keyset 10");
+        BOOST_CHECK_EQUAL(nReads, 1U);
+    }
+    FamilyRuleHeight sw(nH);
+    BOOST_CHECK_EQUAL(Judge(vTxid, rec), "OK");
+    BOOST_CHECK_EQUAL(nReads, 2U);
+    std::vector<uint256> vBad = vTxid;
+    vBad[2] = kB.txid;   // the second A entry names B's txid: refused at it, on A's record read once
+    BOOST_CHECK_EQUAL(Judge(vBad, rec), "bad-token-claim-keyset 10");
+    BOOST_CHECK_EQUAL(nReads, 2U);
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 RULE-A S8, SWEEP-COST (a) (rulea_ban.md 3.1.7, A4). The DLEQ cache and the pooled CLAIMs' Y cache keep two
+// generations: reaching a cap starts a new one and a lookup reads both, so a cap never empties them. Before, a clear at
+// the DLEQ cap made the next sweep verify every pooled claim's DLEQs for real (up to ~39 s under cs_main).
+// - A pooled claim's DLEQs, verified at admission, cost no real verify at the next tip, nor at the tip after both caches
+//   started a new generation (the test-only rotation is what each cap does). Two rotations forget them: the control,
+//   which shows the counter sees the sweep's real verifies.
+// - The Y cache at its real cap (100,000 entries): an entry outlives one rotation, not two.
+// S8b, SWEEP-COST (b): the pool also keeps the keyset records each pooled claim's DLEQs last passed against. While they
+// match, two rotations of both caches cost no real verify either (the sweep doesn't run the DLEQs); the control now
+// forgets that memo too. The memo at its cap: an entry outlives one rotation, not two.
+// ---------------------------------------------------------------------------
+BOOST_FIXTURE_TEST_CASE(rulea_s8_pooled_claim_dleqs_survive_a_cache_rotation, TokenPoolSetup)
+{
+    CTransactionRef ptxPooled;
+    size_t nEntries = 0;
+    {
+        LOCK(cs_main);
+        CHouse house = SeedInsolventHouse5();
+        TestMint mint;
+        mint.k[0] = RandScalar();   // amount 1
+        const std::vector<TokenKey> vKey = mint.Keys();
+        const uint64_t id = TokenKeysetID(vKey);
+        CTokenKeyset ks;
+        ks.nHeight = 0;
+        ks.vchPostingPubKey = vchPoint;
+        ks.vKey = vKey;
+        TokenEffects eff;
+        eff.mapKeyset[std::make_pair((uint32_t)5, id)] = ks;
+        std::vector<TestMint::Token> vTok;
+        while (vTok.size() < MAX_TOKEN_CLAIM_ENTRIES_RELAY) {
+            const std::string str = HexStr(GetRandHash());
+            if (!MapsInOneTry(str))
+                continue;
+            vTok.push_back(mint.Issue(0, str));
+            CTokenMark m;
+            m.nHeight = 0;
+            m.nKeysetID = id;
+            m.nAmount = vTok.back().amount;
+            eff.mapIssued[std::make_pair((uint32_t)5, V(vTok.back().B))] = m;
+        }
+        BOOST_REQUIRE(SideDBTestAccess::WriteBlockEffects(*phousetree, {house}, nullptr, chainActive.Tip()->GetBlockHash(), nullptr, &eff, nullptr));
+        CKey keyFund;
+        keyFund.MakeNewKey(true);
+        CBasicKeyStore ksFund;
+        ksFund.AddKey(keyFund);
+        const CScript spkFund = GetScriptForDestination(keyFund.GetPubKey().GetID());
+        const COutPoint o(uint256S(strprintf("%x", 0xe80000 + ++nNext)), 0);
+        pcoinsTip->AddCoin(o, Coin(CTxOut(COIN, spkFund), chainActive.Height(), false, false, false, uint256()), false);
+        const CScript pay = CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 0x5c) << OP_EQUALVERIFY << OP_CHECKSIG;
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_NOTE_VERSION;
+        mtx.nNoteOp = NOTE_OP_TOKEN_CLAIM;
+        mtx.vin.push_back(CTxIn(o));
+        mtx.vout.push_back(CTxOut(10000, pay));
+        mtx.vout.push_back(CTxOut(COIN - 10000 - 20000, spkFund));
+        NoteTokenClaim c;
+        c.nHouseID = 5;
+        for (const TestMint::Token& t : vTok)
+            c.vEntry.push_back(Entry(5, id, t, pay));
+        SetPayload(mtx, c);
+        BOOST_REQUIRE(SignSignature(ksFund, spkFund, mtx, 0, COIN, SIGHASH_ALL));
+        ptxPooled = MakeTransactionRef(std::move(mtx));
+        nEntries = vTok.size();
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(AcceptToMemoryPool(mempool, state, ptxPooled, nullptr, nullptr, false, 0),
+                              "the claim to pool was refused: " + state.GetRejectReason());
+    }
+    gArgs.ForceSetArg("-blockmaxweight", "4000");   // the block mines nothing: the claim stays pooled
+    auto fnTip = [&]() {
+        CBlock block;
+        std::string strError;
+        BOOST_REQUIRE_MESSAGE(BlockAssembler(Params()).GenerateBMMBlock(block, strError, nullptr,
+            std::vector<CMutableTransaction>(), uint256(), GetCoinbaseScript()), strError);
+        BOOST_REQUIRE_EQUAL(block.vtx.size(), 1U);
+        {
+            LOCK(cs_main);
+            block.nTime = chainActive.Tip()->GetMedianTimePast() + 1;
+        }
+        const uint64_t n0 = FbDleqVerifiedForTest();
+        sidechain_test::ProcessBlockWithoutMainchain(std::make_shared<const CBlock>(block));
+        const uint64_t n = FbDleqVerifiedForTest() - n0;
+        LOCK(cs_main);
+        BOOST_REQUIRE_MESSAGE(mempool.exists(ptxPooled->GetHash()), "setup: the sweep evicted the claim (it must stay valid)");
+        return n;
+    };
+    auto fnRotate = [](int nTimes, bool fKeysets) {
+        LOCK(cs_main);
+        for (int i = 0; i < nTimes; i++) {
+            RotateFbDleqCacheForTest();
+            RotatePooledClaimYsForTest();
+            if (fKeysets)
+                RotatePooledKeysetsForTest();
+        }
+    };
+    const bool fKeysetsAdmitted = [&] { LOCK(cs_main); return HasPooledKeysetsForTest(ptxPooled->GetHash()); }();
+    const uint64_t nPlain = fnTip();
+    fnRotate(1, true);
+    const uint64_t nRotated = fnTip();
+    const bool fYKept = [&] { LOCK(cs_main); return HasPooledClaimYForTest(ptxPooled->GetHash()); }();
+    fnRotate(2, false);
+    const uint64_t nCachesGone = fnTip();
+    fnRotate(2, true);
+    const uint64_t nForgotten = fnTip();
+    gArgs.ForceSetArg("-blockmaxweight", strprintf("%d", DEFAULT_BLOCK_MAX_WEIGHT));
+    BOOST_TEST_MESSAGE("SWEEP-COST (a): a pooled " << nEntries << "-entry claim's real DLEQ verifies at the next tip: "
+                       << nPlain << "; after one rotation of both caches and the keyset memo: " << nRotated << " (its Ys "
+                       << (fYKept ? "kept" : "lost") << "); SWEEP-COST (b): after two rotations of both caches, the memo kept: "
+                       << nCachesGone << "; after two of all three: " << nForgotten);
+    BOOST_CHECK_MESSAGE(fKeysetsAdmitted, "SWEEP-COST (b): admission kept no keyset memo for the pooled claim");
+    BOOST_CHECK_EQUAL(nPlain, 0U);
+    BOOST_CHECK_MESSAGE(nRotated == 0, "SWEEP-COST (a): a cache rotation made the sweep verify " << nRotated << " DLEQs for real");
+    BOOST_CHECK_MESSAGE(fYKept, "SWEEP-COST (a): a rotation of the Y cache dropped the pooled claim's Ys");
+    BOOST_CHECK_MESSAGE(nCachesGone == 0, "SWEEP-COST (b): with its keyset records unchanged the sweep verified "
+                        << nCachesGone << " DLEQs for real once both caches forgot them");
+    BOOST_CHECK_MESSAGE(nForgotten == nEntries, "control: after two rotations of all three the sweep verified " << nForgotten
+                        << " DLEQs for real, not " << nEntries);
+    LOCK(cs_main);
+    mempool.clear();
+}
+
+BOOST_FIXTURE_TEST_CASE(rulea_s8_claim_y_cache_keeps_a_generation_at_its_cap, TokenPoolSetup)
+{
+    LOCK(cs_main);
+    static const size_t N_CAP = 100000;   // MAX_POOLED_CLAIM_Y_ENTRIES, a generation's
+    RotatePooledClaimYsForTest();
+    RotatePooledClaimYsForTest();   // both generations empty
+    BOOST_REQUIRE_EQUAL(PooledClaimYEntriesForTest(), 0U);
+    auto fnTxid = [](size_t n) { return ArithToUint256(arith_uint256(0x5800000000ULL + n)); };
+    const std::vector<CPubKey> vY;
+    for (size_t n = 0; n < N_CAP; n++)
+        RememberPooledClaimYs(fnTxid(n), vY);
+    BOOST_CHECK_EQUAL(PooledClaimYEntriesForTest(), N_CAP);
+    RememberPooledClaimYs(fnTxid(N_CAP), vY);   // at the cap: a new generation
+    BOOST_CHECK_MESSAGE(HasPooledClaimYForTest(fnTxid(0)), "SWEEP-COST (a): reaching the cap emptied the Y cache");
+    BOOST_CHECK_EQUAL(PooledClaimYEntriesForTest(), N_CAP + 1);
+    for (size_t n = N_CAP + 1; n < 2 * N_CAP + 1; n++)   // the new generation fills: the next one starts
+        RememberPooledClaimYs(fnTxid(n), vY);
+    BOOST_CHECK_MESSAGE(!HasPooledClaimYForTest(fnTxid(0)), "the Y cache outgrew two generations");
+    BOOST_CHECK(HasPooledClaimYForTest(fnTxid(N_CAP)));
+    BOOST_CHECK_EQUAL(PooledClaimYEntriesForTest(), N_CAP + 1);
+    RotatePooledClaimYsForTest();
+    RotatePooledClaimYsForTest();
+}
+
+BOOST_FIXTURE_TEST_CASE(rulea_s8b_keyset_memo_keeps_a_generation_at_its_cap, TokenPoolSetup)
+{
+    LOCK(cs_main);
+    static const size_t N_CAP = 100000;   // MAX_POOLED_KEYSET_ENTRIES, a generation's
+    RotatePooledKeysetsForTest();
+    RotatePooledKeysetsForTest();   // both generations empty
+    BOOST_REQUIRE_EQUAL(PooledKeysetEntriesForTest(), 0U);
+    auto fnTxid = [](size_t n) { return ArithToUint256(arith_uint256(0x5b00000000ULL + n)); };
+    const uint256 hash = uint256S("5b");
+    for (size_t n = 0; n < N_CAP; n++)
+        RememberPooledKeysets(fnTxid(n), hash);
+    BOOST_CHECK_EQUAL(PooledKeysetEntriesForTest(), N_CAP);
+    RememberPooledKeysets(fnTxid(N_CAP), hash);   // at the cap: a new generation
+    BOOST_CHECK_MESSAGE(HasPooledKeysetsForTest(fnTxid(0)), "SWEEP-COST (b): reaching the cap emptied the keyset memo");
+    BOOST_CHECK_EQUAL(PooledKeysetEntriesForTest(), N_CAP + 1);
+    RememberPooledKeysets(fnTxid(0), hash);   // a sweep's new hash moves an entry to the current generation
+    BOOST_CHECK_EQUAL(PooledKeysetEntriesForTest(), N_CAP + 1);
+    for (size_t n = N_CAP + 1; n < 2 * N_CAP; n++)   // the new generation fills: the next one starts
+        RememberPooledKeysets(fnTxid(n), hash);
+    BOOST_CHECK_MESSAGE(!HasPooledKeysetsForTest(fnTxid(1)), "the keyset memo outgrew two generations");
+    BOOST_CHECK(HasPooledKeysetsForTest(fnTxid(0)));
+    BOOST_CHECK(HasPooledKeysetsForTest(fnTxid(N_CAP)));
+    BOOST_CHECK_EQUAL(PooledKeysetEntriesForTest(), N_CAP + 1);
+    RotatePooledKeysetsForTest();
+    RotatePooledKeysetsForTest();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

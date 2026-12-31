@@ -7,7 +7,7 @@
 #include <deposit.h>     // S1X-63: a real ORIGINATE before the DISCOUNT
 #include <house.h>
 #include <houserate.h>   // SwapPendingKey (UR-ext-11)
-#include <issued.h>      // UnitsCheckScope, g_fnCapitalForChecksTestOverride (UR-ext-11)
+#include <issued.h>      // ReadViewScope, g_fnCapitalForChecksTestOverride (UR-ext-11)
 #include <note.h>
 #include <pool.h>
 #include <token.h>
@@ -16,18 +16,22 @@
 #include <chainparams.h>
 #include <coins.h>
 #include <txdb.h>
+#include <consensus/family_outputs.h>   // OP-1: CheckFamilyOutputs
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>   // OpStageLast (RULE-A S5)
 #include <key.h>
 #include <random.h>
 #include <script/standard.h>
 #include <streams.h>
+#include <test/family_rule_scope.h>
 #include <test/test_bitcoin.h>
 #include <utilstrencodings.h>
 #include <version.h>
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -41,9 +45,9 @@
 bool CheckDepositOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                            const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
                            const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                           CHouse& houseOut, bool& fHouseChanged, bool fMempool);
+                           CHouse& houseOut, bool& fHouseChanged, OpPath path);
 
-BOOST_FIXTURE_TEST_SUITE(discount_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(discount_tests, CsMainTestingSetup)
 
 // Stage 0 C1 shim for the digest tests: the payload goes into a bill tx whose input is hp and whose output pays a script
 // made from ho, and the digest is taken over that tx (C1 digests take the whole transaction).
@@ -136,7 +140,7 @@ static Scene MakeScene()
     p.vchPubKey = Pub(s.partner);
     p.amountPledge = 100 * COIN;
     p.status = HOUSE_PARTNER_ACTIVE;
-    s.house.vPartner.push_back(p);
+    s.house.vPartner.Add(p);
 
     // One plain P2PKH reserve coin, old enough to have existed at ASOF.
     s.outReserve = COutPoint(uint256S("cafe"), 0);
@@ -266,7 +270,7 @@ static bool RunOp(const Scene& s, const CMutableTransaction& mtx, CValidationSta
 {
     const Resolvers r = MakeResolvers(s);
     return CheckBillOperation(CTransaction(mtx), state, nHeight, nFee, r.getBill, r.haveHash,
-                              r.getHouse, r.getProofCoin, r.getBlockHash, billOut, houseOut, fChanged);
+                              r.getHouse, r.getProofCoin, r.getBlockHash, billOut, houseOut, fChanged, OpPath::BLOCK);
 }
 
 // ===========================================================================
@@ -336,8 +340,10 @@ BOOST_AUTO_TEST_CASE(discount_bill_and_house_rejections)
     // the first, and the SAME house cannot double-book it.
     check([](Scene& s) { s.bill.nOwnerHouseID = 9; }, noPre,
           "bad-bill-discount-already-held");
-    // At maturity exactly - a discount is credit against FUTURE payment.
-    check(noScene, noPre, "bad-bill-discount-matured", (int)MATURITY);
+    // At maturity exactly - a discount is credit against FUTURE payment. (RULE-A S5: the link's height is checked
+    // before the maturity, so the link is dated at the block.)
+    check(noScene, [](BillDiscount& d, CMutableTransaction&) { d.endorsement.nAtHeight = MATURITY; },
+          "bad-bill-discount-matured", (int)MATURITY);
     // The two facts every house delta is computed from, byte-exact.
     check(noScene, [](BillDiscount& d, CMutableTransaction&) { d.amountFace = FACE - 1; },
           "bad-bill-discount-bill-mismatch");
@@ -361,7 +367,7 @@ BOOST_AUTO_TEST_CASE(discount_bill_and_house_rejections)
           "bad-bill-discount-custody-key");
 
     // -- 17: capital cap --------------------------------------------------
-    check([](Scene& s) { s.house.vPartner[0].amountPledge = 1000; }, noPre,
+    check([](Scene& s) { s.house.vPartner.Edit(0).amountPledge = 1000; }, noPre,
           "bad-bill-discount-capital-cap");
     // Deposits share the one lambda ceiling, so live D shrinks discount room.
     check([](Scene& s) {
@@ -587,7 +593,7 @@ BOOST_AUTO_TEST_CASE(discount_match_funding_post_state)
     // max(0, L - E), so a heavily over-escrowed house is vacuously fine.
     {
         Scene s = MakeScene();
-        s.house.vPartner[0].amountPledge = 40000000;
+        s.house.vPartner.Edit(0).amountPledge = 40000000;
         s.house.nLoanBookFace = 200000000;
         s.house.SetLoanWtMaturity((unsigned __int128)200000000 * (unsigned __int128)((uint32_t)H + 8640));
         s.house.nDepositUnits = 50000000;
@@ -602,7 +608,7 @@ BOOST_AUTO_TEST_CASE(discount_match_funding_post_state)
     // the house's own control.
     {
         Scene s = MakeScene();
-        s.house.vPartner[0].amountPledge = 40000000;
+        s.house.vPartner.Edit(0).amountPledge = 40000000;
         s.house.nLoanBookFace = 200000000;
         s.house.SetLoanWtMaturity((unsigned __int128)200000000 * (unsigned __int128)((uint32_t)H + 8640));
         s.house.nDepositUnits = 50000000;
@@ -675,6 +681,20 @@ BOOST_AUTO_TEST_CASE(hretire_happy_path_and_rejections)
         CValidationState state; CBill b; CHouse h; bool f = false;
         BOOST_CHECK(RunOp(s, mtx, state, b, h, f));
         BOOST_CHECK_EQUAL(b.status, BILL_STATUS_RETIRED);
+        BOOST_CHECK(b.hclaimHouseID.IsNull());   // before the family rules op 7 records no title house
+        {
+            // Step L2 (R6-G part 1): with the family rules on, op 7 records whose custody key holds the title.
+            const int nBefore = Params().GetConsensus().nFamilyRuleHeight;
+            UpdateFamilyRuleHeight(0);
+            CValidationState state1; CBill b1; CHouse h1; bool f1 = false;
+            BOOST_CHECK(RunOp(s, mtx, state1, b1, h1, f1));
+            UpdateFamilyRuleHeight(nBefore);
+            BOOST_CHECK(b1.hclaimHouseID == s.house.houseID);
+            BOOST_CHECK_EQUAL(b1.status, BILL_STATUS_RETIRED);
+            CDataStream s1(SER_NETWORK, PROTOCOL_VERSION), s0(SER_NETWORK, PROTOCOL_VERSION);
+            s1 << h1; s0 << h;
+            BOOST_CHECK(s1.str() == s0.str());   // the house record doesn't differ
+        }
         // The bill LEAVES the book, in both the face and the weight accumulator.
         BOOST_CHECK_EQUAL(b.nOwnerHouseID, 0);
         BOOST_CHECK(f);
@@ -826,6 +846,19 @@ BOOST_AUTO_TEST_CASE(hretire_notes_part_and_whole)
         BOOST_CHECK_EQUAL(b.status, BILL_STATUS_RETIRED);
         BOOST_CHECK_EQUAL(b.nOwnerHouseID, 0);
         BOOST_CHECK(f);
+        BOOST_CHECK(b.hclaimHouseID.IsNull());   // before the family rules op 9 records no title house
+        {
+            // Step L2 (R6-G part 1): with the family rules on, op 9 records whose custody key holds the title.
+            const int nBefore = Params().GetConsensus().nFamilyRuleHeight;
+            UpdateFamilyRuleHeight(0);
+            CValidationState state1; CBill b1; CHouse h1; bool f1 = false;
+            BOOST_CHECK(RunOp(s, mtx, state1, b1, h1, f1));
+            UpdateFamilyRuleHeight(nBefore);
+            BOOST_CHECK(b1.hclaimHouseID == s.house.houseID);
+            CDataStream s1(SER_NETWORK, PROTOCOL_VERSION), s0(SER_NETWORK, PROTOCOL_VERSION);
+            s1 << h1; s0 << h;
+            BOOST_CHECK(s1.str() == s0.str());   // the house record doesn't differ
+        }
         // The book exits exactly as op 7...
         BOOST_CHECK_EQUAL(h.nLoanBookFace, 0);
         BOOST_CHECK(h.LoanWtMaturity() == 0);
@@ -1105,6 +1138,42 @@ static CMutableTransaction MakeHRetireEscrow(const Scene& s, uint64_t nUnits,
     return mtx;
 }
 
+// FR-1 EC-1, BL1-6 (optable.md 3.3a): op 10 wholly in notes at a Deferred house pays 0 sats into the escrow at vout[0].
+// Below the family rules' switch the 0-sat coin joins RESERVE as before; from the switch ApplyEscrowLists refuses it
+// ("bad-escrow-reserve-zero", 100 in a block, 0 in the mempool), as it refuses DEFER's (ec1_escrow_lists_tests).
+BOOST_AUTO_TEST_CASE(ec1_bl1_6_op10_wholly_in_notes_lists_no_zero_reserve)
+{
+    const int nFamilyBefore = Params().GetConsensus().nFamilyRuleHeight;
+    for (const bool fOn : {false, true}) {
+        UpdateFamilyRuleHeight(fOn ? H : H + 1);
+        const std::string strAt = fOn ? "at the switch" : "below the switch";
+        Scene s = MakeKindScene();
+        MakeDeferred(s);
+        const CMutableTransaction mtx = MakeHRetireEscrow(s, (uint64_t)FACE);
+        BOOST_REQUIRE_EQUAL(mtx.vout[0].nValue, 0);
+        for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP}) {
+            CValidationState state;
+            CBill b;
+            CHouse h;
+            bool f = false;
+            const Resolvers r = MakeResolvers(s);
+            const bool fOk = CheckBillOperation(CTransaction(mtx), state, H, 100000, r.getBill, r.haveHash, r.getHouse,
+                                                r.getProofCoin, r.getBlockHash, b, h, f, path);
+            int nDoS = -1;
+            state.IsInvalid(nDoS);
+            if (fOn) {
+                BOOST_CHECK_MESSAGE(!fOk, strAt + ": op 10's 0-sat escrow coin was listed");
+                BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-escrow-reserve-zero");
+                BOOST_CHECK_EQUAL(nDoS, path == OpPath::BLOCK ? 100 : 0);
+            } else {
+                BOOST_CHECK_MESSAGE(fOk, strAt + ": " + state.GetRejectReason());
+                BOOST_CHECK(h.EscrowListed(HOUSE_ESCROW_LIST_RESERVE, COutPoint(CTransaction(mtx).GetHash(), 0)));
+            }
+        }
+    }
+    UpdateFamilyRuleHeight(nFamilyBefore);
+}
+
 BOOST_AUTO_TEST_CASE(hretire_escrow_pays_the_failed_house_escrow)
 {
     // Deferred: valid, with or without notes. Insolvent: in sECX only (R5-1, D-2026-11-27-3: the house's notes are worth
@@ -1226,6 +1295,18 @@ BOOST_AUTO_TEST_CASE(hclaim_escrow_anyone_after_default)
         mtx.nBillOp = BILL_OP_HCLAIM;
         mtx.vin.push_back(CTxIn(COutPoint(uint256S("0003"), 1)));
         mtx.vout.push_back(CTxOut(ESCROW_BOND - 1000, BillScriptForPubKey(Pub(s.custody))));
+        hc.nPrevLoanBookFace = s.house.nLoanBookFace;
+        hc.nPrevLoanWtMatHi = s.house.nLoanWtMatHi;
+        hc.nPrevLoanWtMatLo = s.house.nLoanWtMatLo;
+        hc.vApproverIndex.push_back(0);
+        // RULE-A S5: the quorum is verified before the house's status, so the op is signed as the quorum would.
+        CDataStream s0(SER_NETWORK, PROTOCOL_VERSION);
+        s0 << hc;
+        mtx.vchBillPayload = std::vector<unsigned char>(s0.begin(), s0.end());
+        std::vector<unsigned char> vchSig;
+        BOOST_REQUIRE(s.partner.Sign(BillClaimSigHash(CTransaction(mtx), s.bill.billID, true, s.house.houseID),
+                                     vchSig));
+        hc.vApproverSig.push_back(vchSig);
         CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
         ss << hc;
         mtx.vchBillPayload = std::vector<unsigned char>(ss.begin(), ss.end());
@@ -1426,7 +1507,8 @@ BOOST_AUTO_TEST_CASE(hretire_of_the_shortest_bill_cannot_freeze_the_house)
 // ===========================================================================
 
 static CMutableTransaction MakeRecourse(const Scene& s, const CKey& payer, CAmount nPay,
-                                        const std::vector<unsigned char>* pPrevHolder = nullptr)
+                                        const std::vector<unsigned char>* pPrevHolder = nullptr,
+                                        const std::vector<CTxOut>& vStray = std::vector<CTxOut>())   // OP-1: after vout[0]
 {
     BillRecourse r;
     r.nBillID = BILL_ID;
@@ -1440,6 +1522,7 @@ static CMutableTransaction MakeRecourse(const Scene& s, const CKey& payer, CAmou
     mtx.nBillOp = BILL_OP_RECOURSE;
     mtx.vin.push_back(CTxIn(COutPoint(uint256S("0004"), 0)));
     mtx.vout.push_back(CTxOut(nPay, BillScriptForPubKey(s.bill.vchHolderPubKey)));
+    mtx.vout.insert(mtx.vout.end(), vStray.begin(), vStray.end());
 
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << r;
@@ -1537,9 +1620,10 @@ BOOST_AUTO_TEST_CASE(recourse_liable_set_and_floor)
             BOOST_CHECK(RunOp(sc, mtx, state, b, h, f, 100000, nLate));
         }
     }
-    // Not before maturity + grace: recourse is a cure for non-payment.
+    // Not before maturity + grace: recourse is a cure for non-payment. (The drawer pays: the over-bonded block's scene
+    // gave keyA a new key, so it is no longer in s's chain. RULE-A S5 checks the liable set before the clock.)
     {
-        const CMutableTransaction mtx = MakeRecourse(s, keyA, FACE);
+        const CMutableTransaction mtx = MakeRecourse(s, s.drawer, FACE);
         CValidationState state; CBill b; CHouse h; bool f = false;
         BOOST_CHECK(!RunOp(s, mtx, state, b, h, f, 100000, (int)MATURITY + (int)GRACE));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-recourse-early");
@@ -1677,8 +1761,9 @@ BOOST_AUTO_TEST_CASE(recourse_prior_pin_and_signature)
         mtx.vout[0].scriptPubKey = BillScriptForPubKey(Pub(s.stranger));
         CValidationState state; CBill b; CHouse h; bool f = false;
         BOOST_CHECK(!RunOp(s, mtx, state, b, h, f, 100000, nLate));
-        // Fails the floor first: the holder is no longer being paid at all.
-        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-recourse-payment");
+        // RULE-A S5: the payer's signature comes before the floor, and the moved output breaks it. (It fails the floor
+        // too: the holder is no longer being paid at all.)
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-recourse-payer-sig");
     }
     {
         CMutableTransaction mtx = MakeRecourse(s, keyA, FACE);
@@ -2448,7 +2533,7 @@ namespace {
 struct URX11Scope {
     std::function<void(const CHouse&, int, CHouseCapital&)> fnPrev;
     CUnitsView units;
-    std::unique_ptr<UnitsCheckScope> pScope;
+    std::unique_ptr<ReadViewScope> pScope;
     URX11Scope(uint32_t nHouseID, uint64_t nPending, uint64_t nShortfallMg = 0, int nHeight = 0)
         : fnPrev(g_fnCapitalForChecksTestOverride), units(nullptr)
     {
@@ -2459,10 +2544,10 @@ struct URX11Scope {
             units.Put(SwapPendingKey(nHouseID), nPending);
         if (nShortfallMg) {
             CShortfallLedger led;
-            led.vEntry.push_back(std::make_pair(ClockAtHeight(nHeight - 1), nShortfallMg));
+            led.vEntry.push_back(std::make_pair(ClockAtHeight(nHeight - 1).Value(), nShortfallMg));
             units.Put(ShortfallLedgerKey(nHouseID), led);
         }
-        pScope.reset(new UnitsCheckScope(&units));
+        pScope.reset(new ReadViewScope(&units));
     }
     ~URX11Scope()
     {
@@ -2486,8 +2571,8 @@ BOOST_AUTO_TEST_CASE(ur_ext_11_discount_ceiling_counts_pending_swaps)
         s.house.nMintedUnits = (uint64_t)MAX_MONEY - (uint64_t)PRICE - 1000;   // + PRICE = MAX_MONEY - 1000
         s.house.amountLastAttestReserves = MAX_MONEY;
         URX11Scope scope(HOUSE_ID, run.nPending, run.nShortfall, H);
-        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(HOUSE_ID), run.nPending);
-        BOOST_REQUIRE_EQUAL(HouseLiveShortfallMgForChecks(HOUSE_ID, ClockAtHeight(H), 1), run.nShortfall);
+        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(ReadView::BlockStart, HOUSE_ID), run.nPending);
+        BOOST_REQUIRE_EQUAL(HouseLiveShortfallMgForChecks(ReadView::BlockStart, HOUSE_ID, ClockAtHeight(H).Value(), 1), run.nShortfall);
 
         BillDiscount d;
         const CMutableTransaction mtx = MakeDiscount(s, d);
@@ -2529,7 +2614,7 @@ BOOST_AUTO_TEST_CASE(ur_ext_11_mint_ceiling_counts_pending_swaps)
         p.vchPubKey = std::vector<unsigned char>(pubApprover.begin(), pubApprover.end());
         p.amountPledge = 100 * COIN;
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
         house.nThresholdM = 1;
         URX11Scope scope(5, run.nPending, run.nShortfall, 1000);
 
@@ -2560,7 +2645,7 @@ BOOST_AUTO_TEST_CASE(ur_ext_11_mint_ceiling_counts_pending_swaps)
         auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
         auto fnBlock = [](uint32_t, uint256& h) { h = uint256S("beef"); return true; };
         CValidationState state; CHouse houseOut; bool fChanged = false;
-        CheckNoteOperation(CTransaction(mtx), state, 1000, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnBlock, houseOut, fChanged);
+        CheckNoteOperation(CTransaction(mtx), state, 1000, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnBlock, houseOut, fChanged, OpPath::BLOCK);
         const std::string strReason = state.GetRejectReason();
         if (run.nPending == 0 && run.nShortfall == 0) {
             BOOST_CHECK_MESSAGE(strReason != "bad-note-mint-over-cap", "UR-ext-11 control: a MINT to MAX_MONEY - 1000 "
@@ -2611,7 +2696,7 @@ BOOST_AUTO_TEST_CASE(s1x_9_match_funding_values_the_escrow_in_mg)
                         {"short deposits", (uint32_t)H + 100, false}};
     for (const Run& run : runs) {
         Scene s = MakeScene();
-        s.house.vPartner[0].amountPledge = PLEDGE;
+        s.house.vPartner.Edit(0).amountPledge = PLEDGE;
         s.house.nLoanBookFace = BOOK;
         s.house.SetLoanWtMaturity((unsigned __int128)BOOK * (unsigned __int128)MATURITY);
         s.house.nDepositUnits = DEP;
@@ -2737,8 +2822,8 @@ BOOST_AUTO_TEST_CASE(s1x65_mint_and_discount_bind_at_the_model_caps)
         house.nRegisteredHeight = 1 + (uint32_t)rng.randrange(3000);
         house.nProtestHeight = rng.randrange(3) == 0 ? house.nRegisteredHeight + (uint32_t)rng.randrange(H - 400 - house.nRegisteredHeight) : 0;
         house.nDeferEndedHeight = rng.randrange(4) == 0 ? house.nRegisteredHeight + (uint32_t)rng.randrange(H - 400 - house.nRegisteredHeight) : 0;
-        house.vPartner.clear();
-        house.vEscrowTranche.clear();
+        house.vPartner.Clear();
+        house.vEscrowTranche.Edit().clear();
         const int nPartners = 1 + (int)rng.randrange(3);
         for (int i = 0; i < nPartners; i++) {
             HousePartner p;
@@ -2749,7 +2834,7 @@ BOOST_AUTO_TEST_CASE(s1x65_mint_and_discount_bind_at_the_model_caps)
             const int nTr = 1 + (int)rng.randrange(4);
             for (int t = 0; t < nTr; t++) {
                 const CAmount a = HOUSE_MIN_PLEDGE + (CAmount)rng.randrange(20 * COIN);
-                house.vEscrowTranche.emplace_back((uint32_t)i, a, house.nRegisteredHeight + (uint32_t)rng.randrange(H - 1 - house.nRegisteredHeight));
+                house.vEscrowTranche.Edit().emplace_back((uint32_t)i, a, house.nRegisteredHeight + (uint32_t)rng.randrange(H - 1 - house.nRegisteredHeight));
                 sum += a;
             }
             if (i == 0) {   // a merged tranche: two parts under a period apart, at the weighted start rounded up
@@ -2759,14 +2844,14 @@ BOOST_AUTO_TEST_CASE(s1x65_mint_and_discount_bind_at_the_model_caps)
                 while (s2 > s1 + 1 && clk(s2) - clk(s1) >= (int64_t)gp.nRampPeriodBlocks) s2--;
                 const unsigned __int128 num = (unsigned __int128)(uint64_t)a1 * s1 + (unsigned __int128)(uint64_t)a2 * s2;
                 const unsigned __int128 den = (unsigned __int128)(uint64_t)(a1 + a2);
-                house.vEscrowTranche.emplace_back(0u, a1 + a2, (uint32_t)((num + den - 1) / den));
+                house.vEscrowTranche.Edit().emplace_back(0u, a1 + a2, (uint32_t)((num + den - 1) / den));
                 sum += a1 + a2;
             }
             p.amountPledge = sum + (rng.randrange(2) ? (CAmount)rng.randrange(5 * COIN) : 0);
-            house.vPartner.push_back(p);
+            house.vPartner.Add(p);
         }
         for (size_t t = house.vEscrowTranche.size(); t > 1; t--)
-            std::swap(house.vEscrowTranche[t - 1], house.vEscrowTranche[rng.randrange(t)]);
+            std::swap(house.vEscrowTranche.Edit()[t - 1], house.vEscrowTranche.Edit()[rng.randrange(t)]);
         const uint64_t D = rng.randrange(2) ? rng.randrange(10000000) : 0;
         const uint64_t nPending = 1 + rng.randrange(5000000);
         const uint64_t nShortfall = rng.randrange(2) ? 1 + rng.randrange(5000000) : 0;
@@ -2838,7 +2923,7 @@ BOOST_AUTO_TEST_CASE(s1x65_mint_and_discount_bind_at_the_model_caps)
             led.vEntry.push_back(std::make_pair(clk(H) - 1 - (int64_t)rng.randrange(std::min<int64_t>(100, nLapse / 2)), nShortfall));
             units.Put(ShortfallLedgerKey(house.nHouseID), led);
         }
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         BOOST_REQUIRE_EQUAL((uint64_t)HouseOwedOutsideNotesMg(house, H), (uint64_t)nOwed);   // the case is what it says
 
         // DISCOUNT
@@ -2873,7 +2958,7 @@ BOOST_AUTO_TEST_CASE(s1x65_mint_and_discount_bind_at_the_model_caps)
             auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
             CValidationState state; CHouse houseOut; bool fChanged = false;
             return CheckNoteOperation(CTransaction(mtx), state, H, 0, r.getHouse, fnNoCoin, r.getProofCoin, r.getBlockHash,
-                                      houseOut, fChanged) ? std::string() : state.GetRejectReason();
+                                      houseOut, fChanged, OpPath::BLOCK) ? std::string() : state.GetRejectReason();
         };
         const std::string strCase = strprintf("house %d (%s binds; room %u mg: capital %u, till %u; owed %u; N %u, D %u; A30 %u)",
                                               k, fCapitalReason ? "capital" : "till", P, Lc, Lt, (uint64_t)nOwed,
@@ -2987,18 +3072,18 @@ BOOST_AUTO_TEST_CASE(fb13_caps_count_escrow_and_till_at_the_30_day_highest_ask)
         clock.nHeight = (uint32_t)(H - 1);
         clock.nMonoTime = clock.nActiveTime = vActive[H - 1];
         units.Put(ChainClockKey(), clock);
-        UnitsCheckScope check(&units);
+        ReadViewScope check(&units);
         {
             uint64_t nBid = 0, nAsk = 0, nBidMax = 0, nAskMax = 0;
-            BOOST_REQUIRE(HouseRateForChecks(HOUSE_ID, H, nBid, nAsk));
-            BOOST_REQUIRE(HouseRateMaxForChecks(HOUSE_ID, H, 30, nBidMax, nAskMax));
+            BOOST_REQUIRE(HouseRateForChecks(ReadView::SoFar, HOUSE_ID, H, nBid, nAsk));
+            BOOST_REQUIRE(HouseRateMaxForChecks(ReadView::SoFar, HOUSE_ID, H, 30, nBidMax, nAskMax));
             BOOST_REQUIRE_EQUAL(nAsk, ASK_NOW);
             BOOST_REQUIRE_EQUAL(nAskMax, ASK_HIGH);
         }
 
         Scene sc = MakeScene();
         CHouse& house = sc.house;
-        house.vPartner[0].amountPledge = c.nPledge;
+        house.vPartner.Edit(0).amountPledge = c.nPledge;
         house.nMintedUnits = c.nCapMg - P;
         sc.coinReserve = Coin(CTxOut(c.nTill, GetScriptForDestination(sc.reserve.GetPubKey().GetID())), H - 500, false,
                               false, false, uint256());
@@ -3034,7 +3119,7 @@ BOOST_AUTO_TEST_CASE(fb13_caps_count_escrow_and_till_at_the_30_day_highest_ask)
             auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
             CValidationState state; CHouse houseOut; bool fChanged = false;
             return CheckNoteOperation(CTransaction(mtx), state, H, 0, r.getHouse, fnNoCoin, r.getProofCoin, r.getBlockHash,
-                                      houseOut, fChanged) ? std::string() : state.GetRejectReason();
+                                      houseOut, fChanged, OpPath::BLOCK) ? std::string() : state.GetRejectReason();
         };
         std::string got = fnDiscount(P);
         BOOST_CHECK_MESSAGE(got.empty(), "FB-13 " << c.name << ": a DISCOUNT exactly at the cap (at the 30-day highest ask) "
@@ -3072,19 +3157,19 @@ BOOST_AUTO_TEST_CASE(s1x_62_reserve_proofs_refuse_an_as_of_older_than_the_stalen
             CAmount amount = -1;
             CValidationState ok;
             BOOST_CHECK_MESSAGE(VerifyReserveProofs(uint256(), (uint32_t)(nHeight - HOUSE_ATTEST_STALENESS), vNone, vin,
-                                                    nHeight, fnNoCoin, fnHash, amount, ok, prefix, fMempool),
+                                                    nHeight, fnNoCoin, fnHash, amount, ok, prefix, fMempool ? OpPath::ATMP : OpPath::BLOCK),
                                 prefix << ": as of exactly the bound must pass, got " << ok.GetRejectReason());
             BOOST_CHECK_EQUAL(amount, 0);
             CValidationState stale;
             BOOST_CHECK(!VerifyReserveProofs(uint256(), (uint32_t)(nHeight - HOUSE_ATTEST_STALENESS - 1), vNone, vin,
-                                             nHeight, fnNoCoin, fnHash, amount, stale, prefix, fMempool));
+                                             nHeight, fnNoCoin, fnHash, amount, stale, prefix, fMempool ? OpPath::ATMP : OpPath::BLOCK));
             BOOST_CHECK_EQUAL(stale.GetRejectReason(), prefix + "-stale");
             int nDoS = -1;
             stale.IsInvalid(nDoS);
             BOOST_CHECK_EQUAL(nDoS, fMempool ? 0 : 100);   // a timing reject, as ATTEST's
             CValidationState future;   // a future as-of stays the block-hash reject
             BOOST_CHECK(!VerifyReserveProofs(uint256(), (uint32_t)nHeight, vNone, vin, nHeight, fnNoCoin, fnHash, amount,
-                                             future, prefix, fMempool));
+                                             future, prefix, fMempool ? OpPath::ATMP : OpPath::BLOCK));
             BOOST_CHECK_EQUAL(future.GetRejectReason(), prefix + "-asof-unknown");
         }
     }
@@ -3162,11 +3247,11 @@ BOOST_AUTO_TEST_CASE(s1x_63_match_funding_counts_terms_on_the_clock)
         clock.nHeight = (uint32_t)(H - 1);
         clock.nMonoTime = clock.nActiveTime = vActive[H - 1];
         units.Put(ChainClockKey(), clock);
-        UnitsCheckScope check(&units);
+        ReadViewScope check(&units);
 
         // The premises, read with the rule each term's own op uses.
-        const uint32_t nDepDeadline = TermDeadlineHeight((uint32_t)H0, c.nMaturity, 0, H);
-        const uint32_t nBillDeadline = TermDeadlineHeight((uint32_t)H - 100, MATURITY, 0, H);
+        const uint32_t nDepDeadline = TermDeadlineHeight((uint32_t)H0, c.nMaturity, 0, H).Value();
+        const uint32_t nBillDeadline = TermDeadlineHeight((uint32_t)H - 100, MATURITY, 0, H).Value();
         BOOST_REQUIRE_EQUAL((int64_t)nBillDeadline - H, BILL_LEFT);
         if (c.fWant)
             BOOST_REQUIRE_MESSAGE((int64_t)nDepDeadline - H >= BILL_LEFT, c.name << ": deposit deadline " << nDepDeadline);
@@ -3175,7 +3260,7 @@ BOOST_AUTO_TEST_CASE(s1x_63_match_funding_counts_terms_on_the_clock)
 
         // The house: registered at 50 (the ramp's x2 by H0), attested 10 blocks before each op.
         Scene s = MakeScene();
-        s.house.vPartner[0].amountPledge = PLEDGE;
+        s.house.vPartner.Edit(0).amountPledge = PLEDGE;
         s.house.nRegisteredHeight = 50;
         s.house.nLastAttestHeight = (uint32_t)H0 - 10;
         s.coinReserve = Coin(CTxOut(1000 * COIN, GetScriptForDestination(s.reserve.GetPubKey().GetID())), H - 500, false,
@@ -3208,7 +3293,7 @@ BOOST_AUTO_TEST_CASE(s1x_63_match_funding_counts_terms_on_the_clock)
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id != HOUSE_ID) return false; out = houseBefore; return true; };
         auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
         CValidationState stOrg; CHouse houseAfter; bool fOrgChanged = false;
-        BOOST_REQUIRE_MESSAGE(CheckDepositOperation(CTransaction(mo), stOrg, H0, fnGetHouse, fnNoCoin, houseAfter, fOrgChanged, false),
+        BOOST_REQUIRE_MESSAGE(CheckDepositOperation(CTransaction(mo), stOrg, H0, fnGetHouse, fnNoCoin, houseAfter, fOrgChanged, OpPath::BLOCK),
                               c.name << ": the ORIGINATE was refused: " << stOrg.GetRejectReason());
         BOOST_REQUIRE(fOrgChanged);
         BOOST_REQUIRE_EQUAL(houseAfter.nDepositUnits, DEP);
@@ -3286,13 +3371,969 @@ BOOST_AUTO_TEST_CASE(bl2_4_a_published_link_pasted_into_a_rebuilt_discount_break
         CValidationState state;
         CBill billOut; CHouse houseOut; bool fChanged = false;
         const bool fAccepted = CheckBillOperation(txPasted, state, H, 100000, r.getBill, r.haveHash, r.getHouse,
-                                                  r.getProofCoin, r.getBlockHash, billOut, houseOut, fChanged, fMempool);
+                                                  r.getProofCoin, r.getBlockHash, billOut, houseOut, fChanged, fMempool ? OpPath::ATMP : OpPath::BLOCK);
         const uint32_t nRecorded = (fAccepted && !billOut.vEndorsement.empty()) ? billOut.vEndorsement.back().nAtHeight : 0;
         BOOST_CHECK_MESSAGE(!fAccepted,
             std::string("BL2-4 (") + (fMempool ? "mempool path" : "block path") + "): the rebuilt DISCOUNT with the "
             "first attempt's link pasted in (no key used) is ACCEPTED under a new txid; the bill records link height " +
             std::to_string(nRecorded) + " (the rebuilt DISCOUNT named " + std::to_string(H) + ")");
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-discount-seller-sig");
+    }
+}
+
+// ===========================================================================
+// OP-1: the stray-output rule on bill ops 3-12 (S1X-52)
+// ===========================================================================
+
+template <typename T>
+static std::vector<unsigned char> Op1Payload(const T& p)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << p;
+    return std::vector<unsigned char>(ss.begin(), ss.end());
+}
+
+// Bill ops 3-11 and TITLE_RELEASE, each built valid with one stray output appended before any signature (each signature
+// covers the outputs): the mutual fund, a note pre-auth script or a token pool script. Below the switch only the op's
+// own checks run (CheckBillTransactionShape, CheckBillOperation): where they leave the stray alone the op is valid, and
+// the stray-output rule (CheckFamilyOutputs) refuses it. From the switch ConnectBlock and ATMP run that rule after the
+// op's checks, 100 in a block and 0 in the mempool (family_outputs_tests: op1_switch_in_blocks_and_mempool, the house
+// and per-op cases). Where an old loop already refuses the stray (ops 10 and 11 the fund, TITLE_RELEASE the pre-auth
+// script) that refusal stands at every height, and the rule refuses it too. The same op with nothing appended passes
+// both.
+BOOST_AUTO_TEST_CASE(op1_bill_ops_stray_family_outputs)
+{
+    const std::string UNTAGGED = "bad-txns-family-output-untagged", FUND = "bad-txns-family-output-fund";
+    std::vector<unsigned char> vchPreAuth(33, 0x39);
+    vchPreAuth[0] = 0x02;
+    struct Stray {
+        std::string strWhat;
+        CTxOut out;
+        std::string strRule;
+    };
+    const std::vector<Stray> vStray = {
+        {"the mutual fund", CTxOut(1000, MutualFundScript()), FUND},
+        {"a note pre-auth script", CTxOut(1000, NotePreAuthScript(vchPreAuth)), UNTAGGED},
+        {"a token pool script", CTxOut(1000, TokenPoolScript(uint256S("70b1"))), UNTAGGED},
+    };
+    typedef std::function<CMutableTransaction(const Scene&, const std::vector<CTxOut>&)> Build;
+    struct Case {
+        uint8_t nOp;
+        std::string strOp;
+        Scene s;
+        int nHeight;
+        Build build;
+        std::map<std::string, std::string> mapOld;   // the old rule's reason for a stray (by strWhat), where it has one
+    };
+    const int nLate = (int)MATURITY + (int)GRACE + 1;
+    std::vector<Case> vCase;
+
+    // Op 3: the drawee retires holder-held paper, face to the holder.
+    vCase.push_back({BILL_OP_RETIRE, "RETIRE", MakeScene(), H, [](const Scene& s, const std::vector<CTxOut>& vOut) {
+        BillRetire r;
+        r.nBillID = BILL_ID;
+        CMutableTransaction m;
+        m.nVersion = TRANSACTION_BILL_VERSION;
+        m.nBillOp = BILL_OP_RETIRE;
+        m.vin.push_back(CTxIn(COutPoint(uint256S("0006"), 1)));
+        m.vout.push_back(CTxOut(FACE, BillScriptForPubKey(s.bill.vchHolderPubKey)));
+        m.vout.insert(m.vout.end(), vOut.begin(), vOut.end());
+        m.vchBillPayload = Op1Payload(r);
+        BOOST_REQUIRE(s.acceptor.Sign(BillRetireSigHash(CTransaction(m), s.bill.billID, false), r.vchAcceptorSig));
+        m.vchBillPayload = Op1Payload(r);
+        return m;
+    }, {}});
+    // Op 4: the holder claims the bond of holder-held paper past maturity and grace.
+    vCase.push_back({BILL_OP_CLAIM, "CLAIM", MakeScene(), nLate, [](const Scene& s, const std::vector<CTxOut>& vOut) {
+        BillClaim c;
+        c.nBillID = BILL_ID;
+        CMutableTransaction m;
+        m.nVersion = TRANSACTION_BILL_VERSION;
+        m.nBillOp = BILL_OP_CLAIM;
+        m.vin.push_back(CTxIn(COutPoint(uint256S("0007"), 1)));
+        m.vout.push_back(CTxOut(ESCROW_BOND, BillScriptForPubKey(s.bill.vchHolderPubKey)));
+        m.vout.insert(m.vout.end(), vOut.begin(), vOut.end());
+        m.vchBillPayload = Op1Payload(c);
+        BOOST_REQUIRE(s.seller.Sign(BillClaimSigHash(CTransaction(m), s.bill.billID, false), c.vchHolderSig));
+        m.vchBillPayload = Op1Payload(c);
+        return m;
+    }, {}});
+    // Op 5: the house discounts the seller's bill.
+    vCase.push_back({BILL_OP_DISCOUNT, "DISCOUNT", MakeScene(), H, [](const Scene& s, const std::vector<CTxOut>& vOut) {
+        BillDiscount d;
+        return MakeDiscount(s, d, [&vOut](BillDiscount&, CMutableTransaction& m) {
+            m.vout.insert(m.vout.end(), vOut.begin(), vOut.end()); });
+    }, {}});
+    // Op 6: endorser A pays the holder by recourse past maturity and grace.
+    {
+        CKey keyA;
+        const Scene s = MakeRecourseScene(keyA);
+        vCase.push_back({BILL_OP_RECOURSE, "RECOURSE", s, nLate, [keyA](const Scene& sc, const std::vector<CTxOut>& vOut) {
+            return MakeRecourse(sc, keyA, FACE, nullptr, vOut);
+        }, {}});
+    }
+    // Op 7: the drawee retires house-held paper.
+    vCase.push_back({BILL_OP_HRETIRE, "HRETIRE", MakeHeldScene(), H, [](const Scene& s, const std::vector<CTxOut>& vOut) {
+        return MakeHRetire(s, [&vOut](BillHRetire&, CMutableTransaction& m) {
+            m.vout.insert(m.vout.end(), vOut.begin(), vOut.end()); });
+    }, {}});
+    // Op 8: the house's quorum claims the bond of house-held paper past maturity and grace.
+    {
+        Scene s = MakeHeldScene();
+        s.house.nLastAttestHeight = (uint32_t)nLate - 10;   // Open at the claim
+        vCase.push_back({BILL_OP_HCLAIM, "HCLAIM", s, nLate, [](const Scene& sc, const std::vector<CTxOut>& vOut) {
+            BillHClaim h;
+            h.nBillID = BILL_ID;
+            h.nOwnerHouseID = HOUSE_ID;
+            h.amountFace = FACE;
+            h.nBillMaturityHeight = MATURITY;
+            h.nPrevLoanBookFace = sc.house.nLoanBookFace;
+            h.nPrevLoanWtMatHi = sc.house.nLoanWtMatHi;
+            h.nPrevLoanWtMatLo = sc.house.nLoanWtMatLo;
+            h.vApproverIndex.push_back(0);
+            CMutableTransaction m;
+            m.nVersion = TRANSACTION_BILL_VERSION;
+            m.nBillOp = BILL_OP_HCLAIM;
+            m.vin.push_back(CTxIn(COutPoint(uint256S("0003"), 1)));
+            m.vout.push_back(CTxOut(ESCROW_BOND, BillScriptForPubKey(Pub(sc.custody))));
+            m.vout.insert(m.vout.end(), vOut.begin(), vOut.end());
+            m.vchBillPayload = Op1Payload(h);
+            std::vector<unsigned char> vchSig;
+            BOOST_REQUIRE(sc.partner.Sign(BillClaimSigHash(CTransaction(m), sc.bill.billID, true, sc.house.houseID), vchSig));
+            h.vApproverSig.push_back(vchSig);
+            m.vchBillPayload = Op1Payload(h);
+            return m;
+        }, {}});
+    }
+    // Op 9: the drawee retires house-held paper with the house's own notes.
+    vCase.push_back({BILL_OP_HRETIRE_NOTES, "HRETIRE_NOTES", MakeKindScene(), H,
+                     [](const Scene& s, const std::vector<CTxOut>& vOut) {
+        return MakeHRetireNotes(s, (uint64_t)PRICE, [&vOut](BillHRetireNotes&, CMutableTransaction& m) {
+            m.vout.insert(m.vout.end(), vOut.begin(), vOut.end()); });
+    }, {}});
+    // Op 10: the drawee pays a deferred house's escrow; its own loop refuses a fund output.
+    {
+        Scene s = MakeKindScene();
+        MakeDeferred(s);
+        vCase.push_back({BILL_OP_HRETIRE_ESCROW, "HRETIRE_ESCROW", s, H, [](const Scene& sc, const std::vector<CTxOut>& vOut) {
+            return MakeHRetireEscrow(sc, (uint64_t)PRICE, [&vOut](BillHRetireNotes&, CMutableTransaction& m) {
+                m.vout.insert(m.vout.end(), vOut.begin(), vOut.end()); });
+        }, {{"the mutual fund", "bad-bill-hretireescrow-stray-escrow"}}});
+    }
+    // Op 11: anyone moves the bond into an insolvent house's escrow after default; its own loop refuses a fund output.
+    {
+        Scene s = MakeHeldScene();
+        s.house.status = HOUSE_STATUS_INSOLVENT;
+        vCase.push_back({BILL_OP_HCLAIM_ESCROW, "HCLAIM_ESCROW", s, nLate, [](const Scene& sc, const std::vector<CTxOut>& vOut) {
+            return MakeHClaimEscrow(sc, [&vOut](BillHClaimEscrow&, CMutableTransaction& m) {
+                m.vout.insert(m.vout.end(), vOut.begin(), vOut.end()); });
+        }, {{"the mutual fund", "bad-bill-hclaimescrow-stray-escrow"}}});
+    }
+    // Op 12: the title of a retired bill; its shape loop refuses a note pre-auth output.
+    {
+        Scene s = MakeScene();
+        s.bill.status = BILL_STATUS_RETIRED;
+        vCase.push_back({BILL_OP_TITLE_RELEASE, "TITLE_RELEASE", s, H, [](const Scene& sc, const std::vector<CTxOut>& vOut) {
+            BillTitleRelease r;
+            r.nBillID = BILL_ID;
+            CMutableTransaction m;
+            m.nVersion = TRANSACTION_BILL_VERSION;
+            m.nBillOp = BILL_OP_TITLE_RELEASE;
+            m.vchBillPayload = Op1Payload(r);
+            m.vin.push_back(CTxIn(COutPoint(uint256S("000c"), 0)));
+            m.vout.push_back(CTxOut(BILL_TITLE_VALUE - 1000, GetScriptForDestination(sc.seller.GetPubKey().GetID())));
+            m.vout.insert(m.vout.end(), vOut.begin(), vOut.end());
+            return m;
+        }, {{"a note pre-auth script", "bad-bill-titlerelease-stray-escrow"}}});
+    }
+
+    // The op's own checks: the shape (CheckTransaction's), then the contextual check at the case's height.
+    auto OldVerdict = [](const Scene& s, const CMutableTransaction& m, int nHeight) {
+        CValidationState state;
+        if (!CheckBillTransactionShape(CTransaction(m), state))
+            return state.GetRejectReason();
+        CValidationState stateOp;
+        CBill b;
+        CHouse h;
+        bool f = false;
+        if (!RunOp(s, m, stateOp, b, h, f, 100000, nHeight))
+            return stateOp.GetRejectReason();
+        return std::string();
+    };
+    BOOST_REQUIRE_EQUAL(vCase.size(), 10U);
+    int nPassOld = 0;
+    for (const Case& c : vCase) {
+        const CMutableTransaction mControl = c.build(c.s, {});
+        BOOST_REQUIRE_EQUAL(mControl.nBillOp, c.nOp);
+        const std::string rControl = OldVerdict(c.s, mControl, c.nHeight);
+        BOOST_CHECK_MESSAGE(rControl.empty(), c.strOp + ", nothing appended: the op's checks refuse it: " + rControl);
+        std::string strRule;
+        BOOST_CHECK_MESSAGE(CheckFamilyOutputs(CTransaction(mControl), strRule),
+                            c.strOp + ", nothing appended: the stray-output rule refuses it: " + strRule);
+        for (const Stray& st : vStray) {
+            const std::string strWhat = c.strOp + " with " + st.strWhat;
+            const CMutableTransaction m = c.build(c.s, {st.out});
+            BOOST_REQUIRE(m.vout.size() == mControl.vout.size() + 1 && m.vout.back() == st.out);
+            const auto it = c.mapOld.find(st.strWhat);
+            const std::string strOld = it == c.mapOld.end() ? std::string() : it->second;
+            const std::string rOld = OldVerdict(c.s, m, c.nHeight);
+            BOOST_CHECK_MESSAGE(rOld == strOld, strWhat + ": the op's checks: want '" + strOld + "', got '" + rOld + "'");
+            if (rOld.empty())
+                nPassOld++;
+            strRule.clear();
+            const bool fRule = CheckFamilyOutputs(CTransaction(m), strRule);
+            BOOST_CHECK_MESSAGE(!fRule && strRule == st.strRule, strWhat + ": the stray-output rule: want " + st.strRule +
+                                ", got " + (fRule ? std::string("a pass") : strRule));
+        }
+    }
+    // 30 strays: 27 the old checks miss (valid below the switch), 3 they refuse.
+    BOOST_CHECK_EQUAL(nPassOld, 27);
+}
+
+// R5-24 (family refactor OP-3, optable.md 3.1d): from the family rules' switch a house buys no bill it accepted itself,
+// through its custody key or a partner's key in its record. Valid below the switch; from it refused
+// "bad-bill-discount-own-acceptance", 100 in a block and 0 on the mempool's paths. A stranger's acceptance stays valid.
+BOOST_AUTO_TEST_CASE(op3_r5_24_a_house_discounts_no_bill_it_accepted)
+{
+    const auto verdict = [](const Scene& s, const CMutableTransaction& mtx, int nHeight, OpPath path) {
+        const Resolvers r = MakeResolvers(s);
+        CValidationState state; CBill billOut; CHouse houseOut; bool fChanged = false;
+        if (CheckBillOperation(CTransaction(mtx), state, nHeight, 100000, r.getBill, r.haveHash, r.getHouse, r.getProofCoin,
+                               r.getBlockHash, billOut, houseOut, fChanged, path))
+            return std::make_pair(std::string(), 0);
+        int nDoS = -1;
+        state.IsInvalid(nDoS);
+        return std::make_pair(state.GetRejectReason(), nDoS);
+    };
+    for (int nWho = 0; nWho < 3; nWho++) {   // the house's custody key, its partner's, a stranger's
+        Scene s = MakeScene();
+        s.bill.vchAcceptorPubKey = Pub(nWho == 0 ? s.custody : nWho == 1 ? s.partner : s.stranger);
+        BillDiscount d;
+        const CMutableTransaction mtx = MakeDiscount(s, d);
+        BOOST_CHECK_EQUAL(verdict(s, mtx, H, OpPath::BLOCK).first, "");   // the switch never set
+        {
+            FamilyRuleScope swNext(H + 1);
+            BOOST_CHECK_EQUAL(verdict(s, mtx, H, OpPath::BLOCK).first, "");   // the block before the switch
+        }
+        FamilyRuleScope sw(H);
+        for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP, OpPath::SWEEP}) {
+            const auto v = verdict(s, mtx, H, path);
+            if (nWho == 2) {
+                BOOST_CHECK_EQUAL(v.first, "");
+            } else {
+                BOOST_CHECK_EQUAL(v.first, "bad-bill-discount-own-acceptance");
+                BOOST_CHECK_EQUAL(v.second, path == OpPath::BLOCK ? 100 : 0);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 RULE-A S10 (R5-14; rulea_ban.md, R5-14's row): from the family rules' switch a bill's chain holds at most
+// BILL_ENDORSE_MAX_LINKS (46) links, where the endorse fee floor stops doubling. The 47th link, by ENDORSE or by
+// DISCOUNT, is refused "-chain-full": 100 in a block, 0 on the mempool's paths (STATE: switch-gated). The 46th passes.
+// With the switch never, or configured above the height, the 47th passes as today, its fee paid. Both paths follow the
+// switch: no earlier mempool rule.
+// ---------------------------------------------------------------------------
+namespace {
+struct S10Switch {
+    explicit S10Switch(int nHeight) { UpdateFamilyRuleHeight(nHeight); }
+    ~S10Switch() { UpdateFamilyRuleHeight(Consensus::FAMILY_RULE_HEIGHT_NEVER); }
+};
+
+/** The seller endorses the scene's bill to the stranger, at H, over the next link's index. */
+CMutableTransaction S10Endorse(const Scene& s)
+{
+    BillEndorse e;
+    e.nBillID = BILL_ID;
+    e.endorsement.vchFrom = Pub(s.seller);
+    e.endorsement.vchTo = Pub(s.stranger);
+    e.endorsement.nAtHeight = (uint32_t)H;
+    BOOST_REQUIRE(s.seller.Sign(BillEndorseSigHash(s.bill.billID, e.endorsement.vchFrom, e.endorsement.vchTo,
+                                                   (uint32_t)H, (uint32_t)s.bill.vEndorsement.size()),
+                                e.endorsement.vchSig));
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_BILL_VERSION;
+    mtx.nBillOp = BILL_OP_ENDORSE;
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << e;
+    mtx.vchBillPayload = std::vector<unsigned char>(ss.begin(), ss.end());
+    mtx.vin.push_back(CTxIn(COutPoint(uint256S("0001"), 0)));
+    mtx.vout.push_back(CTxOut(BILL_TITLE_VALUE, BillScriptForPubKey(Pub(s.stranger))));
+    return mtx;
+}
+
+/** The contextual check at H on a path, with the fee the 47th link's floor asks: "OK" or "<reason> <score>". */
+std::string S10Run(const Scene& s, const CMutableTransaction& mtx, OpPath path)
+{
+    const Resolvers r = MakeResolvers(s);
+    CValidationState state;
+    CBill billOut;
+    CHouse houseOut;
+    bool fChanged = false;
+    if (CheckBillOperation(CTransaction(mtx), state, H, BillEndorseFeeFloor(BILL_ENDORSE_MAX_LINKS + 1), r.getBill,
+                           r.haveHash, r.getHouse, r.getProofCoin, r.getBlockHash, billOut, houseOut, fChanged, path))
+        return "OK";
+    int nDoS = 0;
+    state.IsInvalid(nDoS);
+    return state.GetRejectReason() + " " + std::to_string(nDoS);
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(rulea_s10_a_bills_chain_holds_46_links_from_the_family_switch)
+{
+    BOOST_REQUIRE_EQUAL(BILL_ENDORSE_MAX_LINKS, 46u);
+    // Where the fee floor stops doubling: the 46th link's floor is the 47th's.
+    BOOST_CHECK_EQUAL(BillEndorseFeeFloor(BILL_ENDORSE_MAX_LINKS), BillEndorseFeeFloor(BILL_ENDORSE_MAX_LINKS + 1));
+    BOOST_CHECK(BillEndorseFeeFloor(BILL_ENDORSE_MAX_LINKS - 1) < BillEndorseFeeFloor(BILL_ENDORSE_MAX_LINKS));
+    const OpPath vPath[] = {OpPath::BLOCK, OpPath::ATMP, OpPath::SWEEP};
+    for (const size_t nLinks : {BILL_ENDORSE_MAX_LINKS - 1, BILL_ENDORSE_MAX_LINKS}) {
+        Scene s = MakeScene();
+        BillEndorsement pad;
+        pad.vchFrom = Pub(s.drawer);
+        pad.vchTo = Pub(s.seller);
+        pad.nAtHeight = (uint32_t)H - 50;
+        s.bill.vEndorsement.assign(nLinks, pad);   // the chain so far; its next link is number nLinks + 1
+        BillDiscount d;
+        const CMutableTransaction mtxDiscount = MakeDiscount(s, d);
+        const CMutableTransaction mtxEndorse = S10Endorse(s);
+        const bool fFull = nLinks + 1 > BILL_ENDORSE_MAX_LINKS;
+        const std::string strWhat = "link " + std::to_string(nLinks + 1);
+        {
+            S10Switch on(0);   // -familyruleheight=0: on from genesis
+            for (const OpPath path : vPath) {
+                const std::string strScore = path == OpPath::BLOCK ? " 100" : " 0";
+                BOOST_CHECK_EQUAL(S10Run(s, mtxEndorse, path), fFull ? "bad-bill-endorse-chain-full" + strScore : "OK");
+                BOOST_CHECK_EQUAL(S10Run(s, mtxDiscount, path), fFull ? "bad-bill-discount-chain-full" + strScore
+                                                                      : "OK");
+            }
+        }
+        // Today's rule: the switch never, or configured above the height. No cap; the fee floor alone, paid.
+        for (const int nSwitch : {Consensus::FAMILY_RULE_HEIGHT_NEVER, H + 1}) {
+            S10Switch later(nSwitch);
+            for (const OpPath path : vPath) {
+                BOOST_CHECK_MESSAGE(S10Run(s, mtxEndorse, path) == "OK", strWhat << ": ENDORSE refused below the switch");
+                BOOST_CHECK_MESSAGE(S10Run(s, mtxDiscount, path) == "OK", strWhat << ": DISCOUNT refused below the switch");
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// FR-1 RULE-A S5 (gateway docs/freebank/fr1/rulea_ban.md 3.1.5, 3.1.6; BL1-2, BL1-3, BL1-15): the bill arms' stages.
+// Each arm decodes in BYTES, reads the bill and the house (its authorizers' keys) and verifies its authorizer in AUTH,
+// reads status, clock and rates in GUARD, and walks state in WORK, so a check that read the clock, a rate or the
+// house's status before the authorizer now comes after it. Verdicts don't change; a tx failing two checks now reports
+// the first in the new order. One double-failure tx per moved reason, on the block and the mempool path, with both
+// reasons' wallet classes (wallet_tests' rulea_s5_moved_pairs_wallet_classes asserts them). The stage gate asserts
+// every read's stage in the unit tests, so each call also proves its arm reads nothing out of stage.
+// ===========================================================================
+namespace {
+struct S5Verdict {
+    std::string strReason;
+    int nDoS = -1;
+    OpStageCounts counts = {};
+};
+S5Verdict S5RunBill(const Scene& s, const CMutableTransaction& mtx, int nHeight, OpPath path)
+{
+    const Resolvers r = MakeResolvers(s);
+    CValidationState state;
+    CBill billOut;
+    CHouse houseOut;
+    bool fChanged = false;
+    S5Verdict v;
+    const bool fOk = CheckBillOperation(CTransaction(mtx), state, nHeight, 100000, r.getBill, r.haveHash, r.getHouse,
+                                        r.getProofCoin, r.getBlockHash, billOut, houseOut, fChanged, path);
+    v.strReason = fOk ? "" : state.GetRejectReason();
+    state.IsInvalid(v.nDoS);
+    v.counts = OpStageLast();
+    return v;
+}
+const char* S5StageName(OpStage st)
+{
+    static const char* const NAME[] = {"OUTSIDE", "BYTES", "AUTH", "GUARD", "WORK"};
+    return NAME[(int)st];
+}
+/** No index or scan read before AUTH ends. */
+bool S5NoEarlyReads(const OpStageCounts& c)
+{
+    for (const OpStage st : {OpStage::BYTES, OpStage::AUTH})
+        for (const OpReadKind k : {OpReadKind::INDEX, OpReadKind::SCAN})
+            if (c.n[(int)st][(int)k] != 0)
+                return false;
+    return true;
+}
+/** A well-formed signature by a fresh key over another digest: it verifies against no key the arms name. */
+std::vector<unsigned char> S5WrongSig()
+{
+    CKey key;
+    key.MakeNewKey(true);
+    std::vector<unsigned char> vchSig;
+    BOOST_REQUIRE(key.Sign(uint256S("5bad"), vchSig));
+    return vchSig;
+}
+template <typename P>
+void S5SetBill(CMutableTransaction& mtx, const P& p)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << p;
+    mtx.vchBillPayload.assign(ss.begin(), ss.end());
+}
+template <typename P>
+CMutableTransaction S5EditBill(const CMutableTransaction& mtxIn, const std::function<void(P&)>& fnEdit)
+{
+    P p;
+    BOOST_REQUIRE(DecodeBillPayload(mtxIn.vchBillPayload, p));
+    fnEdit(p);
+    CMutableTransaction mtx = mtxIn;
+    S5SetBill(mtx, p);
+    return mtx;
+}
+/** One moved pair: mtxBoth (on sBoth) fails both checks, mtxSecond (on sSecond) only the displaced one. Before S5
+ *  mtxBoth was refused with strDisplaced; now with strFirst, in stageFirst, scoring nFirstDoS in a block and 0 on the
+ *  mempool's path, with no index or scan read before AUTH ends. pszClasses names both reasons' wallet classes. */
+void S5Pair(const std::string& strCase, const char* pszClasses, const Scene& sBoth, const CMutableTransaction& mtxBoth,
+            const Scene& sSecond, const CMutableTransaction& mtxSecond, int nHeight, const std::string& strFirst,
+            OpStage stageFirst, int nFirstDoS, const std::string& strDisplaced)
+{
+    for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP}) {
+        const std::string strPath = path == OpPath::BLOCK ? "block" : "mempool";
+        const std::string strWhat = "S5 " + strCase + " (" + strPath + ")";
+        const S5Verdict v = S5RunBill(sBoth, mtxBoth, nHeight, path);
+        BOOST_CHECK_MESSAGE(v.strReason == strFirst, strWhat + ": refused " + v.strReason + ", want " + strFirst +
+                            " (before S5: " + strDisplaced + "; " + pszClasses + ")");
+        BOOST_CHECK_MESSAGE(v.counts.refusedAt == stageFirst, strWhat + ": refused in " +
+                            S5StageName(v.counts.refusedAt) + ", want " + S5StageName(stageFirst));
+        const int nWant = path == OpPath::BLOCK ? nFirstDoS : 0;
+        BOOST_CHECK_MESSAGE(v.nDoS == nWant, strWhat + ": scores " + std::to_string(v.nDoS) + ", want " +
+                            std::to_string(nWant));
+        BOOST_CHECK_MESSAGE(S5NoEarlyReads(v.counts), strWhat + ": an index or scan read before AUTH ended");
+    }
+    const S5Verdict v2 = S5RunBill(sSecond, mtxSecond, nHeight, OpPath::BLOCK);
+    BOOST_CHECK_MESSAGE(v2.strReason == strDisplaced, "S5 " + strCase + ": the displaced check alone must refuse " +
+                        strDisplaced + ", got " + v2.strReason);
+}
+/** A DISCOUNT at nHeight (its link dated there) with the scene's terms. */
+CMutableTransaction S5Discount(const Scene& s, int nHeight,
+                               const std::function<void(BillDiscount&, CMutableTransaction&)>& fnPre = {})
+{
+    BillDiscount d;
+    return MakeDiscount(s, d, [&](BillDiscount& dd, CMutableTransaction& m) {
+        dd.endorsement.nAtHeight = (uint32_t)nHeight;
+        dd.nBillMaturityHeight = s.bill.nMaturityHeight;
+        dd.nExpiryHeight = (uint32_t)nHeight + 100;
+        if (fnPre)
+            fnPre(dd, m);
+    });
+}
+CMutableTransaction S5BadApprovers(const CMutableTransaction& mtx)
+{
+    return S5EditBill<BillDiscount>(mtx, [](BillDiscount& d) { d.vApproverSig[0] = S5WrongSig(); });
+}
+/** A RECOURSE by payer paying out0 (naming the op-8 house nEscrowHouseID, 0 for none), signed or wrongly signed;
+ *  fnPre edits the payload before it is signed. */
+CMutableTransaction S5Recourse(const Scene& s, const CKey& payer, const CTxOut& out0, uint32_t nEscrowHouseID,
+                               bool fWrongSig, const std::function<void(BillRecourse&)>& fnPre = {})
+{
+    BillRecourse r;
+    r.nBillID = BILL_ID;
+    r.nEscrowHouseID = nEscrowHouseID;
+    r.vchPayerPubKey = Pub(payer);
+    r.vchPrevHolderPubKey = s.bill.vchHolderPubKey;
+    r.nPrevStatus = (uint8_t)s.bill.status;
+    r.amountPrevEscrow = s.bill.amountEscrow;
+    if (fnPre)
+        fnPre(r);
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_BILL_VERSION;
+    mtx.nBillOp = BILL_OP_RECOURSE;
+    mtx.vin.push_back(CTxIn(COutPoint(uint256S("0004"), 0)));
+    mtx.vout.push_back(out0);
+    S5SetBill(mtx, r);
+    if (fWrongSig)
+        r.vchPayerSig = S5WrongSig();
+    else
+        BOOST_REQUIRE(payer.Sign(BillRecourseSigHash(CTransaction(mtx), s.bill.billID), r.vchPayerSig));
+    S5SetBill(mtx, r);
+    return mtx;
+}
+/** The bill op 8 defaulted at the scene's house: the house's custody key holds it, no recourse yet. */
+Scene S5Op8Scene(CKey& keyA)
+{
+    Scene s = MakeRecourseScene(keyA);
+    s.bill.status = BILL_STATUS_DEFAULTED;
+    s.bill.vchHolderPubKey = Pub(s.custody);
+    s.bill.hclaimHouseID = s.house.houseID;
+    s.bill.nHClaimRecourses = 0;
+    return s;
+}
+CMutableTransaction S5Claim(const Scene& s, bool fWrongSig)
+{
+    BillClaim c;
+    c.nBillID = BILL_ID;
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_BILL_VERSION;
+    mtx.nBillOp = BILL_OP_CLAIM;
+    mtx.vin.push_back(CTxIn(COutPoint(uint256S("0003"), 1)));   // the escrow coin
+    mtx.vout.push_back(CTxOut(ESCROW_BOND, BillScriptForPubKey(s.bill.vchHolderPubKey)));
+    S5SetBill(mtx, c);
+    if (fWrongSig)
+        c.vchHolderSig = S5WrongSig();
+    else
+        BOOST_REQUIRE(s.seller.Sign(BillClaimSigHash(CTransaction(mtx), s.bill.billID, false), c.vchHolderSig));
+    S5SetBill(mtx, c);
+    return mtx;
+}
+CMutableTransaction S5HClaim(const Scene& s, bool fWrongSig)
+{
+    BillHClaim h;
+    h.nBillID = BILL_ID;
+    h.nOwnerHouseID = HOUSE_ID;
+    h.amountFace = FACE;
+    h.nBillMaturityHeight = MATURITY;
+    h.nPrevLoanBookFace = s.house.nLoanBookFace;
+    h.nPrevLoanWtMatHi = s.house.nLoanWtMatHi;
+    h.nPrevLoanWtMatLo = s.house.nLoanWtMatLo;
+    h.vApproverIndex.push_back(0);
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_BILL_VERSION;
+    mtx.nBillOp = BILL_OP_HCLAIM;
+    mtx.vin.push_back(CTxIn(COutPoint(uint256S("0003"), 1)));
+    mtx.vout.push_back(CTxOut(ESCROW_BOND, BillScriptForPubKey(Pub(s.custody))));
+    S5SetBill(mtx, h);
+    std::vector<unsigned char> vchSig;
+    if (fWrongSig)
+        vchSig = S5WrongSig();
+    else
+        BOOST_REQUIRE(s.partner.Sign(BillClaimSigHash(CTransaction(mtx), s.bill.billID, true, s.house.houseID),
+                                     vchSig));
+    h.vApproverSig.push_back(vchSig);
+    S5SetBill(mtx, h);
+    return mtx;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(rulea_s5_moved_bill_reasons_follow_the_authorizer)
+{
+    // -- DISCOUNT (BL1-2): the seller and the approvers before the clock, the house's status and the rate.
+    {
+        const Scene s = MakeScene();
+        const int nAt = (int)MATURITY;   // matured (clock time = heights here)
+        const CMutableTransaction mMatured = S5Discount(s, nAt);
+        S5Pair("DISCOUNT approvers before matured", "CURABLE before LASTING: the wallet re-reads the maturity", s,
+               S5BadApprovers(mMatured), s, mMatured, nAt, "bad-bill-discount-approvers", OpStage::AUTH, 100,
+               "bad-bill-discount-matured");
+        S5Pair("DISCOUNT seller-sig before matured", "LASTING before LASTING", s,
+               S5EditBill<BillDiscount>(mMatured, [](BillDiscount& d) { d.vchSellerSig = S5WrongSig(); }), s, mMatured,
+               nAt, "bad-bill-discount-seller-sig", OpStage::AUTH, 100, "bad-bill-discount-matured");
+        const CMutableTransaction mNoHouse = S5Discount(s, nAt, [](BillDiscount& d, CMutableTransaction&) {
+            d.nHouseID = 99; });
+        S5Pair("DISCOUNT no-house before matured", "CURABLE before LASTING: the wallet re-reads the maturity", s,
+               mNoHouse, s, mMatured, nAt, "bad-bill-discount-no-house", OpStage::AUTH, 100,
+               "bad-bill-discount-matured");
+    }
+    {
+        Scene s = MakeScene();
+        s.house.nDeferInvokedHeight = (uint32_t)H - 10;   // derived status: Deferred
+        const CMutableTransaction mStatus = S5Discount(s, H);
+        S5Pair("DISCOUNT approvers before house-status", "CURABLE before CURABLE", s, S5BadApprovers(mStatus), s,
+               mStatus, H, "bad-bill-discount-approvers", OpStage::AUTH, 100, "bad-bill-discount-house-status");
+        Scene sKey = s;
+        sKey.house.vchRedemptionDestPK = Pub(s.stranger);
+        S5Pair("DISCOUNT custody-key before house-status", "LASTING before CURABLE", sKey, S5Discount(sKey, H), s,
+               mStatus, H, "bad-bill-discount-custody-key", OpStage::AUTH, 100, "bad-bill-discount-house-status");
+    }
+    {
+        Scene s = MakeScene();
+        s.bill.nMaturityHeight = (uint32_t)H + Params().GetConsensus().nCollectWindow - GRACE + 1;   // over the cap
+        const CMutableTransaction mTenor = S5Discount(s, H);
+        S5Pair("DISCOUNT approvers before tenor", "CURABLE before CURABLE", s, S5BadApprovers(mTenor), s, mTenor, H,
+               "bad-bill-discount-approvers", OpStage::AUTH, 100, "bad-bill-discount-tenor");
+    }
+    // -- RECOURSE (BL1-3): the payer before the clock, the floor's rate and the op-8 house.
+    {
+        CKey keyA;
+        const Scene s = MakeRecourseScene(keyA);
+        const int nEarly = (int)MATURITY + (int)GRACE, nLate = nEarly + 1;
+        const CTxOut outFace(FACE, BillScriptForPubKey(s.bill.vchHolderPubKey));
+        S5Pair("RECOURSE payer-sig before early", "LASTING before CURABLE", s, S5Recourse(s, keyA, outFace, 0, true), s,
+               S5Recourse(s, keyA, outFace, 0, false), nEarly, "bad-bill-recourse-payer-sig", OpStage::AUTH, 100,
+               "bad-bill-recourse-early");
+        const CTxOut outShort(FACE - 1, outFace.scriptPubKey);
+        S5Pair("RECOURSE payer-sig before payment", "LASTING before CURABLE", s, S5Recourse(s, keyA, outShort, 0, true),
+               s, S5Recourse(s, keyA, outShort, 0, false), nLate, "bad-bill-recourse-payer-sig", OpStage::AUTH, 100,
+               "bad-bill-recourse-payment");
+        Scene sFull = s;
+        sFull.bill.status = BILL_STATUS_DEFAULTED;
+        sFull.bill.amountEscrow = FACE;   // fully bonded: no deficiency
+        S5Pair("RECOURSE payer-sig before no-deficiency", "LASTING before LASTING", sFull,
+               S5Recourse(sFull, keyA, outFace, 0, true), sFull, S5Recourse(sFull, keyA, outFace, 0, false), H,
+               "bad-bill-recourse-payer-sig", OpStage::AUTH, 100, "bad-bill-recourse-no-deficiency");
+    }
+    {
+        CKey keyA;
+        Scene s = S5Op8Scene(keyA);
+        s.house.status = HOUSE_STATUS_INSOLVENT;
+        for (size_t i = 0; i < s.house.vPartner.size(); i++)
+            s.house.vPartner.Edit(i).status = HOUSE_PARTNER_SETTLED;   // CLOSEd
+        const CTxOut outEscrow(FACE - ESCROW_BOND, HouseEscrowScript(s.house.houseID));
+        // In a block the pair scores the signature's 100, where the closed house alone scores 10.
+        S5Pair("RECOURSE payer-sig before house-closed", "LASTING before LASTING", s,
+               S5Recourse(s, s.drawer, outEscrow, HOUSE_ID, true), s,
+               S5Recourse(s, s.drawer, outEscrow, HOUSE_ID, false),
+               H, "bad-bill-recourse-payer-sig", OpStage::AUTH, 100, "bad-bill-recourse-house-closed");
+    }
+    // -- CLAIM: the holder before the clock.
+    {
+        const Scene s = MakeScene();
+        const int nEarly = (int)MATURITY + (int)GRACE;
+        S5Pair("CLAIM sig before early", "LASTING before CURABLE", s, S5Claim(s, true), s, S5Claim(s, false), nEarly,
+               "bad-bill-claim-sig", OpStage::AUTH, 100, "bad-bill-claim-early");
+    }
+    // -- HRETIRE and HCLAIM: the acceptor or the quorum before the house's status and the clock.
+    {
+        Scene s = MakeHeldScene();
+        MakeDeferred(s);
+        S5Pair("HRETIRE sig before house-failed", "LASTING before CURABLE", s,
+               S5EditBill<BillHRetire>(MakeHRetire(s), [](BillHRetire& h) { h.vchAcceptorSig = S5WrongSig(); }), s,
+               MakeHRetire(s), H, "bad-bill-hretire-sig", OpStage::AUTH, 100, "bad-bill-hretire-house-failed");
+        const int nLate = (int)MATURITY + (int)GRACE + 1;
+        S5Pair("HCLAIM approvers before house-failed", "CURABLE before CURABLE", s, S5HClaim(s, true), s,
+               S5HClaim(s, false), nLate, "bad-bill-hclaim-approvers", OpStage::AUTH, 100,
+               "bad-bill-hclaim-house-failed");
+        Scene sOpen = MakeHeldScene();
+        const int nEarly = (int)MATURITY + (int)GRACE;
+        sOpen.house.nLastAttestHeight = (uint32_t)nEarly - 10;
+        S5Pair("HCLAIM approvers before early", "CURABLE before CURABLE", sOpen, S5HClaim(sOpen, true), sOpen,
+               S5HClaim(sOpen, false), nEarly, "bad-bill-hclaim-approvers", OpStage::AUTH, 100,
+               "bad-bill-hclaim-early");
+    }
+    // -- HRETIRE_NOTES and HRETIRE_ESCROW: the acceptor before the house's status.
+    {
+        Scene s = MakeKindScene();
+        MakeDeferred(s);
+        const CMutableTransaction mNotes = MakeHRetireNotes(s, (uint64_t)PRICE);
+        S5Pair("HRETIRE_NOTES sig before house-failed", "LASTING before CURABLE", s,
+               S5EditBill<BillHRetireNotes>(mNotes, [](BillHRetireNotes& h) { h.vchAcceptorSig = S5WrongSig(); }), s,
+               mNotes, H, "bad-bill-hretirenotes-sig", OpStage::AUTH, 100, "bad-bill-hretirenotes-house-failed");
+        const Scene sOpen = MakeKindScene();
+        const CMutableTransaction mEscrow = MakeHRetireEscrow(sOpen, 0);
+        S5Pair("HRETIRE_ESCROW sig before house-not-failed", "LASTING before CURABLE", sOpen,
+               S5EditBill<BillHRetireNotes>(mEscrow, [](BillHRetireNotes& h) { h.vchAcceptorSig = S5WrongSig(); }),
+               sOpen, mEscrow, H, "bad-bill-hretireescrow-sig", OpStage::AUTH, 100,
+               "bad-bill-hretireescrow-house-not-failed");
+    }
+}
+
+// BL1-15: RECOURSE's escrow form (vout[0] into the op-8 house's escrow) at an op-8 house that has recovered (Open
+// again, so the plain form applies) is refused for its stray escrow coin, before the holder-payment test it would also
+// fail (it pays the house, not the holder). Before S5 it was refused as "bad-bill-recourse-payment".
+BOOST_AUTO_TEST_CASE(rulea_s5_bl1_15_escrow_form_recourse_at_a_recovered_house)
+{
+    CKey keyA;
+    const Scene sOpen = S5Op8Scene(keyA);   // Open: the house recovered
+    const CTxOut outEscrow(FACE - ESCROW_BOND, HouseEscrowScript(sOpen.house.houseID));
+    const CMutableTransaction mEscrowForm = S5Recourse(sOpen, sOpen.drawer, outEscrow, HOUSE_ID, false);
+    for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP}) {
+        const S5Verdict v = S5RunBill(sOpen, mEscrowForm, H, path);
+        BOOST_CHECK_EQUAL(v.strReason, "bad-bill-recourse-stray-escrow");
+        BOOST_CHECK_EQUAL(v.nDoS, path == OpPath::BLOCK ? 10 : 0);   // the status flips with no tx (100 after S2b)
+        BOOST_CHECK(v.counts.refusedAt == OpStage::GUARD);
+    }
+    // The same tx at the house while it is Deferred is the escrow form, and connects.
+    Scene sDeferred = sOpen;
+    MakeDeferred(sDeferred);
+    BOOST_CHECK_EQUAL(S5RunBill(sDeferred, mEscrowForm, H, OpPath::BLOCK).strReason, "");
+    // At the recovered house the plain form pays the holder (the custody key); short of the floor it is the payment.
+    const CTxOut outHolder(FACE - ESCROW_BOND, BillScriptForPubKey(sOpen.bill.vchHolderPubKey));
+    BOOST_CHECK_EQUAL(S5RunBill(sOpen, S5Recourse(sOpen, sOpen.drawer, outHolder, HOUSE_ID, false), H,
+                                OpPath::BLOCK).strReason, "");
+    const CTxOut outShort(FACE - ESCROW_BOND - 1, outHolder.scriptPubKey);
+    BOOST_CHECK_EQUAL(S5RunBill(sOpen, S5Recourse(sOpen, sOpen.drawer, outShort, HOUSE_ID, false), H,
+                                OpPath::BLOCK).strReason, "bad-bill-recourse-payment");
+    // An escrow coin after vout[0] is still the plain stray-escrow refusal (100 in a block).
+    CMutableTransaction mLater = S5Recourse(sOpen, sOpen.drawer, outHolder, HOUSE_ID, false);
+    {
+        BillRecourse r;
+        BOOST_REQUIRE(DecodeBillPayload(mLater.vchBillPayload, r));
+        mLater.vout.push_back(outEscrow);   // re-signed over the new output set
+        r.vchPayerSig.clear();
+        S5SetBill(mLater, r);
+        BOOST_REQUIRE(sOpen.drawer.Sign(BillRecourseSigHash(CTransaction(mLater), sOpen.bill.billID), r.vchPayerSig));
+        S5SetBill(mLater, r);
+    }
+    const S5Verdict vLater = S5RunBill(sOpen, mLater, H, OpPath::BLOCK);
+    BOOST_CHECK_EQUAL(vLater.strReason, "bad-bill-recourse-stray-escrow");
+    BOOST_CHECK_EQUAL(vLater.nDoS, 100);
+}
+
+// ===========================================================================
+// RULE-A S5's declared rows, one double-failure tx each (the rows of s5-s4-declared.txt the cases above leave out, and
+// DISCOUNT's whole matrix). Each mutation fails one check alone; a row's tx carries both of its mutations, so it fails
+// both checks: refused now with the row's second reason, in that reason's stage, scoring its literal in a block and 0
+// on the mempool's path; the first mutation alone still refuses with the row's first reason (the reason reported before
+// S5). Rows no tx a node checks can reach are not here (s5-s4-declared.txt names why on each).
+// ===========================================================================
+namespace {
+/** What one run needs besides the tx: no rate to find (no override, an empty units view), the family rules' switch. */
+struct S5Env {
+    bool fNoRate = false;
+    bool fSwitch = false;
+};
+class S5EnvScope
+{
+    const uint64_t m_nRatePrev;
+    CUnitsView m_units{nullptr};
+    std::unique_ptr<ReadViewScope> m_scope;
+    std::unique_ptr<FamilyRuleScope> m_switch;
+
+public:
+    explicit S5EnvScope(const S5Env& env) : m_nRatePrev(g_nHouseRateTestOverride)
+    {
+        if (env.fNoRate) {
+            g_nHouseRateTestOverride = 0;
+            m_scope.reset(new ReadViewScope(&m_units));
+        }
+        if (env.fSwitch)
+            m_switch.reset(new FamilyRuleScope(0));
+    }
+    ~S5EnvScope()
+    {
+        m_switch.reset();
+        m_scope.reset();
+        g_nHouseRateTestOverride = m_nRatePrev;
+    }
+};
+/** One DISCOUNT check failed alone: through the scene, the run height, the payload before signing (with the tx) or
+ *  after it, or the environment. stage and nDoS: where and how the check refuses. */
+struct S5DMut {
+    std::string strReason;
+    std::function<void(Scene&)> fnScene;
+    int nHeight = 0;   // 0: H
+    std::function<void(BillDiscount&, CMutableTransaction&)> fnPre;
+    std::function<void(BillDiscount&)> fnPost;
+    S5Env env;
+    OpStage stage = OpStage::AUTH;
+    int nDoS = 100;
+};
+struct S5DRun {
+    Scene s;
+    CMutableTransaction mtx;
+    int nHeight = H;
+    S5Env env;
+};
+S5DRun S5DBuild(const Scene& base, const std::vector<const S5DMut*>& vMut)
+{
+    S5DRun run;
+    run.s = base;
+    for (const S5DMut* m : vMut) {
+        if (m->fnScene)
+            m->fnScene(run.s);
+        if (m->nHeight != 0)
+            run.nHeight = m->nHeight;
+        run.env.fNoRate |= m->env.fNoRate;
+        run.env.fSwitch |= m->env.fSwitch;
+    }
+    run.mtx = S5Discount(run.s, run.nHeight, [&](BillDiscount& d, CMutableTransaction& mtx) {
+        for (const S5DMut* m : vMut)
+            if (m->fnPre)
+                m->fnPre(d, mtx);
+    });
+    for (const S5DMut* m : vMut)
+        if (m->fnPost)
+            run.mtx = S5EditBill<BillDiscount>(run.mtx, m->fnPost);
+    return run;
+}
+S5Verdict S5DVerdict(const S5DRun& run, OpPath path)
+{
+    S5EnvScope env(run.env);
+    return S5RunBill(run.s, run.mtx, run.nHeight, path);
+}
+/** The row "reason first second" (first: reported before S5; second: reported from S5). */
+void S5DRow(const std::vector<S5DMut>& vMut, const std::string& strFirst, const std::string& strSecond)
+{
+    auto find = [&](const std::string& str) -> const S5DMut* {
+        for (const S5DMut& m : vMut)
+            if (m.strReason == str)
+                return &m;
+        return nullptr;
+    };
+    const S5DMut* pOld = find(strFirst);
+    const S5DMut* pNew = find(strSecond);
+    BOOST_REQUIRE_MESSAGE(pOld && pNew, "no mutation for " + strFirst + " or " + strSecond);
+    const Scene base = MakeScene();
+    const S5DRun both = S5DBuild(base, {pOld, pNew});
+    S5DRun alone = S5DBuild(base, {pOld});
+    alone.env.fSwitch |= pNew->env.fSwitch;   // the displaced check alone, under the row's switch
+    const std::string strRow = "S5 row DISCOUNT " + strFirst + " -> " + strSecond;
+    for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP}) {
+        const std::string strWhat = strRow + (path == OpPath::BLOCK ? " (block)" : " (mempool)");
+        const S5Verdict v = S5DVerdict(both, path);
+        BOOST_CHECK_MESSAGE(v.strReason == strSecond, strWhat + ": refused " + v.strReason + ", want " + strSecond +
+                            " (before S5: " + strFirst + ")");
+        BOOST_CHECK_MESSAGE(v.counts.refusedAt == pNew->stage, strWhat + ": refused in " +
+                            S5StageName(v.counts.refusedAt) + ", want " + S5StageName(pNew->stage));
+        const int nWant = path == OpPath::BLOCK ? pNew->nDoS : 0;
+        BOOST_CHECK_MESSAGE(v.nDoS == nWant, strWhat + ": scores " + std::to_string(v.nDoS) + ", want " +
+                            std::to_string(nWant));
+        BOOST_CHECK_MESSAGE(S5NoEarlyReads(v.counts), strWhat + ": an index or scan read before AUTH ended");
+    }
+    const S5Verdict v2 = S5DVerdict(alone, OpPath::BLOCK);
+    BOOST_CHECK_MESSAGE(v2.strReason == strFirst, strRow + ": the displaced check alone must refuse " + strFirst +
+                        ", got " + v2.strReason);
+}
+std::vector<unsigned char> S5FreshPub()
+{
+    CKey key;
+    key.MakeNewKey(true);
+    return Pub(key);
+}
+} // namespace
+
+// DISCOUNT: every reachable row of the declared matrix (the clock, the tenor, the house's status, the member rule and
+// the rate, each against every check S5 put before it).
+BOOST_AUTO_TEST_CASE(rulea_s5_discount_rows_one_tx_each)
+{
+    const uint32_t nCollect = Params().GetConsensus().nCollectWindow;
+    std::vector<S5DMut> vMut;
+    auto add = [&](S5DMut m) { vMut.push_back(std::move(m)); };
+    // The checks S5 moved later (GUARD, and members-only in WORK).
+    { S5DMut m; m.strReason = "bad-bill-discount-matured"; m.nHeight = (int)MATURITY; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-tenor";
+      m.fnScene = [nCollect](Scene& s) { s.bill.nMaturityHeight = (uint32_t)H + nCollect - GRACE + 1; }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-house-status";
+      m.fnScene = [](Scene& s) { s.house.nDeferInvokedHeight = (uint32_t)H - 10; }; add(m); }   // Deferred
+    { S5DMut m; m.strReason = "bad-house-not-member";   // the seller is no member of a members-only house
+      m.fnScene = [](Scene& s) { s.house.nFlags |= HOUSE_FLAG_MEMBERS_ONLY; }; m.stage = OpStage::WORK; m.nDoS = 10;
+      add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-rate-stale"; m.env.fNoRate = true; m.stage = OpStage::GUARD;
+      m.nDoS = 0; add(m); }
+    // The checks they now follow (AUTH).
+    { S5DMut m; m.strReason = "bad-bill-discount-bill-mismatch";
+      m.fnPre = [](BillDiscount& d, CMutableTransaction&) { d.amountFace = FACE - 1; }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-no-house";
+      m.fnPre = [](BillDiscount& d, CMutableTransaction&) { d.nHouseID = 99; }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-custody-key";
+      m.fnScene = [](Scene& s) { s.house.vchRedemptionDestPK = Pub(s.stranger); }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-own-acceptance";   // the house accepted the bill itself
+      m.fnScene = [](Scene& s) { s.bill.vchAcceptorPubKey = Pub(s.custody); }; m.env.fSwitch = true; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-payment";   // the note leg pays someone else
+      m.fnPre = [](BillDiscount&, CMutableTransaction& mtx) {
+          mtx.vout[1].scriptPubKey = BillScriptForPubKey(S5FreshPub()); }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-seller-side-payment";
+      m.fnPre = [](BillDiscount&, CMutableTransaction& mtx) {
+          mtx.vout.push_back(CTxOut(1000, mtx.vout[1].scriptPubKey)); }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-not-holder";
+      m.fnPre = [](BillDiscount& d, CMutableTransaction&) { d.endorsement.vchFrom = S5FreshPub(); }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-height";   // the link dated a block ahead
+      m.fnPre = [](BillDiscount& d, CMutableTransaction&) { d.endorsement.nAtHeight += 1; }; m.nDoS = 10; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-link-sig";
+      m.fnPost = [](BillDiscount& d) { d.endorsement.vchSig = S5WrongSig(); }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-seller-sig";
+      m.fnPost = [](BillDiscount& d) { d.vchSellerSig = S5WrongSig(); }; add(m); }
+    { S5DMut m; m.strReason = "bad-bill-discount-approvers";
+      m.fnPost = [](BillDiscount& d) { d.vApproverSig[0] = S5WrongSig(); }; add(m); }
+    // Each mutation alone refuses with its own reason.
+    for (const S5DMut& m : vMut) {
+        const std::string strGot = S5DVerdict(S5DBuild(MakeScene(), {&m}), OpPath::BLOCK).strReason;
+        BOOST_CHECK_MESSAGE(strGot == m.strReason, "S5 mutation " + m.strReason + " alone: refused " + strGot);
+    }
+    const std::vector<std::string> vAuthFirst = {
+        "bad-bill-discount-bill-mismatch", "bad-bill-discount-no-house", "bad-bill-discount-custody-key",
+        "bad-bill-discount-payment", "bad-bill-discount-seller-side-payment", "bad-bill-discount-not-holder",
+        "bad-bill-discount-height", "bad-bill-discount-link-sig", "bad-bill-discount-seller-sig",
+        "bad-bill-discount-approvers", "bad-bill-discount-own-acceptance"};
+    for (const char* pszOld : {"bad-bill-discount-matured", "bad-bill-discount-tenor"})
+        for (const std::string& strNew : vAuthFirst)
+            S5DRow(vMut, pszOld, strNew);
+    for (const std::string& strNew : vAuthFirst)
+        if (strNew != "bad-bill-discount-bill-mismatch" && strNew != "bad-bill-discount-no-house")   // need the house
+            S5DRow(vMut, "bad-bill-discount-house-status", strNew);
+    for (const std::string& strNew : vAuthFirst)
+        if (strNew != "bad-bill-discount-bill-mismatch" && strNew != "bad-bill-discount-no-house")
+            S5DRow(vMut, "bad-house-not-member", strNew);
+    S5DRow(vMut, "bad-house-not-member", "bad-bill-discount-rate-stale");
+    for (const char* pszNew : {"bad-bill-discount-not-holder", "bad-bill-discount-height", "bad-bill-discount-link-sig",
+                               "bad-bill-discount-seller-sig", "bad-bill-discount-approvers"})
+        S5DRow(vMut, "bad-bill-discount-rate-stale", pszNew);
+    // The declared rows no DISCOUNT a node checks can reach. "-redeem-only": an ISSUE move to a non-member of a
+    // redeem-only house is "-not-member" (CheckMembersOnlyOutputs says "-redeem-only" for a PASS_ON move only).
+    {
+        S5DMut m;
+        m.strReason = "bad-house-not-member";
+        m.fnScene = [](Scene& s) { s.house.nFlags |= HOUSE_FLAG_MEMBERS_ONLY | HOUSE_FLAG_REDEEM_ONLY; };
+        BOOST_CHECK_EQUAL(S5DVerdict(S5DBuild(MakeScene(), {&m}), OpPath::BLOCK).strReason, "bad-house-not-member");
+    }
+    // "-members-only-script": the members' rule refuses only an output that is not P2PKH, and the shape refuses every
+    // such note output first ("-note-out", in CheckTransaction).
+    {
+        S5DMut m;
+        m.strReason = "p2pk";
+        m.fnPre = [](BillDiscount&, CMutableTransaction& mtx) {
+            mtx.vout[1].scriptPubKey = CScript() << S5FreshPub() << OP_CHECKSIG; };
+        CValidationState state;
+        BOOST_CHECK(!CheckBillTransactionShape(CTransaction(S5DBuild(MakeScene(), {&m}).mtx), state));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-bill-discount-note-out");
+    }
+}
+
+// RECOURSE: the rows rulea_s5_moved_bill_reasons_follow_the_authorizer leaves out.
+BOOST_AUTO_TEST_CASE(rulea_s5_recourse_remaining_rows)
+{
+    {
+        CKey keyA;
+        const Scene s = MakeRecourseScene(keyA);
+        const int nEarly = (int)MATURITY + (int)GRACE, nLate = nEarly + 1;
+        const CTxOut outFace(FACE, BillScriptForPubKey(s.bill.vchHolderPubKey));
+        const CMutableTransaction mGood = S5Recourse(s, keyA, outFace, 0, false);
+        S5Pair("RECOURSE priors before early", "LASTING before CURABLE", s,
+               S5Recourse(s, keyA, outFace, 0, false, [](BillRecourse& r) { r.amountPrevEscrow += 1; }), s, mGood,
+               nEarly, "bad-bill-recourse-priors", OpStage::AUTH, 100, "bad-bill-recourse-early");
+        S5Pair("RECOURSE not-liable before early", "LASTING before CURABLE", s,
+               S5Recourse(s, s.stranger, outFace, 0, false), s, mGood, nEarly, "bad-bill-recourse-not-liable",
+               OpStage::AUTH, 100, "bad-bill-recourse-early");
+        {
+            S5EnvScope noRate([] { S5Env e; e.fNoRate = true; return e; }());
+            S5Pair("RECOURSE payer-sig before no-rate", "LASTING before CURABLE", s,
+                   S5Recourse(s, keyA, outFace, 0, true), s, mGood, nLate, "bad-bill-recourse-payer-sig", OpStage::AUTH,
+                   100, "bad-bill-recourse-no-rate");
+        }
+        const auto rate1 = [](BillRecourse& r) { r.nRateNamed = 1; };   // under the ask
+        S5Pair("RECOURSE payer-sig before rate", "LASTING before CURABLE", s,
+               S5Recourse(s, keyA, outFace, 0, true, rate1), s, S5Recourse(s, keyA, outFace, 0, false, rate1), nLate,
+               "bad-bill-recourse-payer-sig", OpStage::AUTH, 100, "bad-bill-recourse-rate");
+        S5Pair("RECOURSE payer-sig before escrow-house", "LASTING before LASTING", s,
+               S5Recourse(s, keyA, outFace, HOUSE_ID, true), s, S5Recourse(s, keyA, outFace, HOUSE_ID, false), nLate,
+               "bad-bill-recourse-payer-sig", OpStage::AUTH, 100, "bad-bill-recourse-escrow-house");
+        // An escrow-shaped coin after the holder's payment (the stray-escrow scan, 100).
+        const auto strayAfter = [&](bool fWrongSig) {
+            CMutableTransaction m = S5Recourse(s, keyA, outFace, 0, false);
+            BillRecourse r;
+            BOOST_REQUIRE(DecodeBillPayload(m.vchBillPayload, r));
+            m.vout.push_back(CTxOut(1000, HouseEscrowScript(s.house.houseID)));
+            r.vchPayerSig.clear();
+            S5SetBill(m, r);
+            if (fWrongSig)
+                r.vchPayerSig = S5WrongSig();
+            else
+                BOOST_REQUIRE(keyA.Sign(BillRecourseSigHash(CTransaction(m), s.bill.billID), r.vchPayerSig));
+            S5SetBill(m, r);
+            return m;
+        };
+        S5Pair("RECOURSE payer-sig before stray-escrow", "LASTING before CURABLE", s, strayAfter(true), s,
+               strayAfter(false), nLate, "bad-bill-recourse-payer-sig", OpStage::AUTH, 100,
+               "bad-bill-recourse-stray-escrow");
+    }
+    {
+        CKey keyA;
+        const Scene sOpen = S5Op8Scene(keyA);
+        Scene sDeferred = sOpen;
+        MakeDeferred(sDeferred);
+        const CTxOut outShort(FACE - ESCROW_BOND - 1, HouseEscrowScript(sOpen.house.houseID));   // under the floor
+        S5Pair("RECOURSE payer-sig before escrow-payment", "LASTING before CURABLE", sDeferred,
+               S5Recourse(sDeferred, sDeferred.drawer, outShort, HOUSE_ID, true), sDeferred,
+               S5Recourse(sDeferred, sDeferred.drawer, outShort, HOUSE_ID, false), H, "bad-bill-recourse-payer-sig",
+               OpStage::AUTH, 100, "bad-bill-recourse-escrow-payment");
     }
 }
 

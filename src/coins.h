@@ -33,8 +33,10 @@
 //!
 //! BUMP THIS whenever Coin::Serialize or TxInUndoSerializer::Serialize changes,
 //! including a pure append. The byte-length pins in coins_tests
-//! (disk_record_format_pin) fail if you do not. Bumping forces every existing
-//! datadir to -reindex on upgrade; that is the intended cost, not a regression.
+//! (disk_record_format_pin) and the golden table (format_golden_tests) fail if
+//! you do not, and the layout stamp below changes with any record's bytes.
+//! Bumping forces every existing datadir to -reindex on upgrade; that is the
+//! intended cost, not a regression.
 //!
 //! v2: CDiskBlockIndex grew hashLastDeposit (chain.h) - a block-index
 //! entry format change, same positional-append hazard as the records above.
@@ -66,7 +68,34 @@
 //! record v16). A record from before can't be read, and LevelDB's read swallows the throw, so a format-6 datadir
 //! would start with every house unknown; the bump refuses it at load.
 //! No coin or index record changed.
-static const int FREEBANK_DISK_FORMAT_VERSION = 7;
+//!
+//! v8 (gold and USD on FreeBank, D-2026-12-23-3, built in pieces behind NativeTokensOn): the units DB's token record
+//! gains the unit name, decimals, backing form and statement, burn forms and burn minimum, and its burn record the form.
+//! Records from before can't be read. Every gold and USD layout change lands under this one number until a release
+//! ships it; a layout change after that release bumps again. The coin record and the undo record (blocks/rev*.dat) each
+//! gain one byte, nCoinForm, written always and last, after the fIssued block: the reserved coin form, 0 on every coin
+//! (Coin::nCoinForm; it rides this bump, Michael's yes 2026-12-23, so nodes reindex once). The units DB also gains the
+//! house vault records ('e', 'i', 'x'), the USD rate series ('U', 'g', 'J'), and CHouseRate's earlier postings
+//! (D-2026-12-23-9). The token record also gains its frozen units (nFrozenUnits) and its key heights (nIssuerKeyHeight,
+//! nFreezeKeyHeight). The house record is written at v20 (v17: the attested token holdings; v18: the token-choice
+//! counts; v19: the failed house's claim counts; v20: the protest's lapse), whatever the switch, so a datadir written by
+//! this build is refused by a build before it (dev datadirs only: no release wrote v17 to v20). No index record changed. The block index
+//! also gains the layout stamp (below): a new key, no new layout.
+static const int FREEBANK_DISK_FORMAT_VERSION = 8;
+
+//! The layout stamp: the first 8 bytes of the SHA256 of the golden disk table (test/format_golden.inc, its "disk" rows:
+//! every side-DB record kind, the coin, block undo and the block index records, which is what -reindex rebuilds), read
+//! as a big-endian number. format_golden_tests works it out from the table and fails until this matches, so any change
+//! to those records' bytes changes it: a regeneration of the table changes the table and this constant together, and
+//! nothing else. It is kept in the block index beside the format marker and checked with it at start-up: a datadir
+//! with another stamp, or with none, is refused until -reindex (init.cpp). The format number stays for named, released
+//! steps; the stamp catches every layout change, released or not, without anyone having to remember a bump. The wallet
+//! and the transaction payloads are outside it (the golden test pins them on their own terms).
+static const uint64_t FREEBANK_DISK_LAYOUT_STAMP = 0x17aea196ebf8a7cbULL;
+
+//! The one coin form that exists: every coin is created with it. Forms 1-255 are reserved and have no meaning; spending
+//! such a coin is invalid (CheckTxInputs) and a reserve proof refuses it as a tagged coin (VerifyReserveProofs).
+static const uint8_t COIN_FORM_V0 = 0;
 
 /**
  * A UTXO entry.
@@ -161,9 +190,18 @@ public:
     //! FREEZE / UNFREEZE is held in the units DB by outpoint, which wins.
     uint64_t nIssuedFrozen;
 
+    //! The coin's form, a reserved byte (disk format v8): every coin is created with COIN_FORM_V0, and no other form
+    //! has a meaning yet. CheckTxInputs refuses to spend a coin of any other form, before any family's spend logic,
+    //! and VerifyReserveProofs refuses one as a tagged coin; so a later fork that adds a form (the post-quantum one,
+    //! in the qday single-verifier design) opens it only where it means to, with no record change and no reindex.
+    //! Written always and last, in this record and in the undo record (undo.h), so a disconnect restores it. Paths
+    //! that value coins without spending them (the escrow and till walks) don't read it: no coin has another form in
+    //! this release, and the fork must decide what each does with one. No RPC shows it until it has a meaning.
+    uint8_t nCoinForm;
+
     //! construct a Coin from a CTxOut and height/coinbase information.
-    Coin(CTxOut&& outIn, int nHeightIn, bool fCoinBaseIn, bool fBitAssetIn, bool fBitAssetControlIn, const uint256& assetIDIn) : out(std::move(outIn)), fCoinBase(fCoinBaseIn), nHeight(nHeightIn), fBitAsset(fBitAssetIn), fBitAssetControl(fBitAssetControlIn), assetID(assetIDIn), fBill(false), fBillEscrow(false), nBillID(0), fHouseEscrow(false), nHouseID(0), fNote(false), nNoteUnits(0), nDemandHeight(0), fDeposit(false), nDepositPrincipal(0), nDepositRateBps(0), nDepositMaturityHeight(0), nDepositOriginationHeight(0), fPoolEscrow(false), fLpShare(false), nLpUnits(0), fCustody(false), fIssued(false), nIssuedUnits(0), nIssuedFrozen(0) {}
-    Coin(const CTxOut& outIn, int nHeightIn, bool fCoinBaseIn, bool fBitAssetIn, bool fBitAssetControlIn, const uint256& assetIDIn) : out(outIn), fCoinBase(fCoinBaseIn), nHeight(nHeightIn), fBitAsset(fBitAssetIn), fBitAssetControl(fBitAssetControlIn), assetID(assetIDIn), fBill(false), fBillEscrow(false), nBillID(0), fHouseEscrow(false), nHouseID(0), fNote(false), nNoteUnits(0), nDemandHeight(0), fDeposit(false), nDepositPrincipal(0), nDepositRateBps(0), nDepositMaturityHeight(0), nDepositOriginationHeight(0), fPoolEscrow(false), fLpShare(false), nLpUnits(0), fCustody(false), fIssued(false), nIssuedUnits(0), nIssuedFrozen(0) {}
+    Coin(CTxOut&& outIn, int nHeightIn, bool fCoinBaseIn, bool fBitAssetIn, bool fBitAssetControlIn, const uint256& assetIDIn) : out(std::move(outIn)), fCoinBase(fCoinBaseIn), nHeight(nHeightIn), fBitAsset(fBitAssetIn), fBitAssetControl(fBitAssetControlIn), assetID(assetIDIn), fBill(false), fBillEscrow(false), nBillID(0), fHouseEscrow(false), nHouseID(0), fNote(false), nNoteUnits(0), nDemandHeight(0), fDeposit(false), nDepositPrincipal(0), nDepositRateBps(0), nDepositMaturityHeight(0), nDepositOriginationHeight(0), fPoolEscrow(false), fLpShare(false), nLpUnits(0), fCustody(false), fIssued(false), nIssuedUnits(0), nIssuedFrozen(0), nCoinForm(COIN_FORM_V0) {}
+    Coin(const CTxOut& outIn, int nHeightIn, bool fCoinBaseIn, bool fBitAssetIn, bool fBitAssetControlIn, const uint256& assetIDIn) : out(outIn), fCoinBase(fCoinBaseIn), nHeight(nHeightIn), fBitAsset(fBitAssetIn), fBitAssetControl(fBitAssetControlIn), assetID(assetIDIn), fBill(false), fBillEscrow(false), nBillID(0), fHouseEscrow(false), nHouseID(0), fNote(false), nNoteUnits(0), nDemandHeight(0), fDeposit(false), nDepositPrincipal(0), nDepositRateBps(0), nDepositMaturityHeight(0), nDepositOriginationHeight(0), fPoolEscrow(false), fLpShare(false), nLpUnits(0), fCustody(false), fIssued(false), nIssuedUnits(0), nIssuedFrozen(0), nCoinForm(COIN_FORM_V0) {}
 
     void SetBill(bool fEscrowIn, uint32_t nBillIDIn) {
         fBill = !fEscrowIn;
@@ -242,10 +280,11 @@ public:
         fIssued = false;
         nIssuedUnits = 0;
         nIssuedFrozen = 0;
+        nCoinForm = COIN_FORM_V0;
     }
 
     //! empty constructor
-    Coin() : fCoinBase(false), nHeight(0), fBitAsset(false), fBitAssetControl(false), assetID(), fBill(false), fBillEscrow(false), nBillID(0), fHouseEscrow(false), nHouseID(0), fNote(false), nNoteUnits(0), nDemandHeight(0), fDeposit(false), nDepositPrincipal(0), nDepositRateBps(0), nDepositMaturityHeight(0), nDepositOriginationHeight(0), fPoolEscrow(false), fLpShare(false), nLpUnits(0), fCustody(false), fIssued(false), nIssuedUnits(0), nIssuedFrozen(0) { }
+    Coin() : fCoinBase(false), nHeight(0), fBitAsset(false), fBitAssetControl(false), assetID(), fBill(false), fBillEscrow(false), nBillID(0), fHouseEscrow(false), nHouseID(0), fNote(false), nNoteUnits(0), nDemandHeight(0), fDeposit(false), nDepositPrincipal(0), nDepositRateBps(0), nDepositMaturityHeight(0), nDepositOriginationHeight(0), fPoolEscrow(false), fLpShare(false), nLpUnits(0), fCustody(false), fIssued(false), nIssuedUnits(0), nIssuedFrozen(0), nCoinForm(COIN_FORM_V0) { }
 
     bool IsCoinBase() const {
         return fCoinBase;
@@ -267,6 +306,12 @@ public:
     //! guard that keeps asset coins out of an op uses this, never one field.
     bool IsAssetColoured() const {
         return fBitAsset || fBitAssetControl || !assetID.IsNull();
+    }
+
+    //! Any credit tag but a plain note's: pool escrow, LP share, house escrow, bill title or escrow, deposit receipt,
+    //! asset or issued colour, custody. The note-only input guards (settle, repay in kind) refuse a coin with one.
+    bool HasNonNoteCreditTag() const {
+        return fPoolEscrow || fLpShare || fHouseEscrow || fBill || fBillEscrow || fDeposit || IsAssetColoured() || fCustody;
     }
 
     //! A v10 asset coin (units or control), as opposed to an issued-token coin,
@@ -312,6 +357,8 @@ public:
             ::Serialize(s, nIssuedUnits);
             ::Serialize(s, nIssuedFrozen);
         }
+        // v8: the coin form, always, after the fIssued block.
+        ::Serialize(s, nCoinForm);
     }
 
     template<typename Stream>
@@ -352,6 +399,7 @@ public:
             ::Unserialize(s, nIssuedUnits);
             ::Unserialize(s, nIssuedFrozen);
         }
+        ::Unserialize(s, nCoinForm);
     }
 
     bool IsSpent() const {
@@ -588,6 +636,12 @@ private:
 // assetTags: ComputeAssetTags's result for tx (asset.h); empty for a tx that
 // moves no asset. AddCoins only applies it - every colour decision is made there.
 void AddCoins(CCoinsViewCache& cache, const CTransaction& tx, int nHeight, const AssetTags& assetTags = AssetTags(), uint32_t nBillID = 0, uint32_t nHouseID = 0, bool check = false);
+
+//! The coins AddCoins makes of the outputs of tx at vPos (each below tx.vout.size()), with the tags it gives them:
+//! the same per-output code, with no view written and no work for the other outputs.
+std::vector<Coin> TaggedOutputCoins(const CTransaction& tx, const std::vector<uint32_t>& vPos, int nHeight,
+                                    const AssetTags& assetTags = AssetTags(), uint32_t nBillID = 0,
+                                    uint32_t nHouseID = 0);
 
 //! Utility function to find any unspent output with a given txid.
 // This function can be quite expensive because in the event of a transaction

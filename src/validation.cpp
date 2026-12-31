@@ -19,6 +19,7 @@
 #include <checkqueue.h>
 #include <creditbind.h>
 #include <consensus/consensus.h>
+#include <consensus/family_outputs.h>
 #include <consensus_ops.h>
 #include <consensus/merkle.h>
 #include <consensus/params.h>
@@ -36,6 +37,7 @@
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <random.h>
+#include <refusal_ban.h>
 #include <reverse_iterator.h>
 #include <script/script.h>
 #include <script/sigcache.h>
@@ -60,6 +62,7 @@
 #include <txdb.h>
 #include <units.h>
 #include <issued.h>
+#include <damage.h>
 #include <txmempool.h>
 #include <ui_interface.h>
 #include <undo.h>
@@ -78,6 +81,7 @@
 #include <boost/thread.hpp>
 #include <boost/bind/placeholders.hpp>
 #include <validation_credit.h>
+#include <consensus/arith.h>
 
 using namespace boost::placeholders;
 
@@ -280,7 +284,8 @@ public:
     /** ResetBlockFailureFlags for a set of blocks in one index pass. */
     void ResetBlockFailureFlagsBatch(const std::set<CBlockIndex*>& setReset);
 
-    bool ReplayBlocks(const CChainParams& params, CCoinsView* view);
+    /** pfDamaged: set when the replay read a damaged record (the start is refused, -reindex). */
+    bool ReplayBlocks(const CChainParams& params, CCoinsView* view, bool* pfDamaged = nullptr);
     bool RewindBlockIndex(const CChainParams& params);
     bool FinishInterruptedSideDBDisconnect(const CChainParams& params);
     bool LoadGenesisBlock(const CChainParams& chainparams);
@@ -290,6 +295,14 @@ public:
     void UnloadBlockIndex();
 
 private:
+    // The bodies of ConnectBlock, DisconnectTip and ReplayBlocks: each public one is a wrapper that owns the path's
+    // DamageScope and consults it on every exit (damage.h).
+    bool ConnectBlockBody(const CBlock& block, CValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view,
+                          const CChainParams& chainparams, bool fJustCheck, bool fCheckBMM, ConnectTrace* connectTrace,
+                          bool fSideDB);
+    bool DisconnectTipBody(CValidationState& state, const CChainParams& chainparams,
+                           DisconnectedBlockTransactions* disconnectpool);
+    bool ReplayBlocksBody(const CChainParams& params, CCoinsView* view);
     bool ActivateBestChainStep(CValidationState& state, const CChainParams& chainparams, CBlockIndex* pindexMostWork, const std::shared_ptr<const CBlock>& pblock, bool& fInvalidFound, bool& fStopped, ConnectTrace& connectTrace);
     bool ConnectTip(CValidationState& state, const CChainParams& chainparams, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions &disconnectpool, bool fInReorg = false);
 
@@ -312,6 +325,15 @@ BMMCache bmmCache;
 
 BlockMap& mapBlockIndex = g_chainstate.mapBlockIndex;
 CChain& chainActive = g_chainstate.chainActive;
+
+/** fbrules only (declared in fbrules/hooks.h): ConnectBlock as the node runs it for a block it connects, into view. */
+bool ConnectBlockForRules(const CBlock& block, CValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view,
+                          const CChainParams& chainparams)
+{
+    assert(g_pProofsHeaders && g_pProofsL1);   // it writes outside ActivateBestChain: the node never calls it
+    assert(!ClockIndexAttached());   // every clock record it reads comes from the evidence
+    return g_chainstate.ConnectBlock(block, state, pindex, view, chainparams, false, true, nullptr, true);
+}
 CBlockIndex *pindexBestHeader = nullptr;
 CWaitableCriticalSection csBestBlock;
 CConditionVariable cvBlockChange;
@@ -335,6 +357,114 @@ unsigned int GetSpentLegacySigOps(const CTransaction& tx, const CCoinsViewCache&
             n += spk.GetSigOpCount(in.scriptSig);   // the redeem script's, counted accurately
     }
     return n;
+}
+
+namespace {
+
+// A script code's bytes past SCRIPT_CODE_FREE_BYTES
+uint64_t ScriptCodeExcess(size_t nSize)
+{
+    return nSize > SCRIPT_CODE_FREE_BYTES ? nSize - SCRIPT_CODE_FREE_BYTES : 0;
+}
+
+// The redeem script a P2SH spend's scriptSig gives, as CScript::GetSigOpCount(scriptSig) reads it: the last push of a
+// push-only scriptSig; false if it gives none (an op past OP_16, or one that doesn't decode)
+bool P2SHRedeemScript(const CScript& scriptSig, CScript& redeem)
+{
+    CScript::const_iterator pc = scriptSig.begin();
+    std::vector<unsigned char> vData;
+    while (pc < scriptSig.end()) {
+        opcodetype opcode;
+        if (!scriptSig.GetOp(pc, opcode, vData) || opcode > OP_16)
+            return false;
+    }
+    redeem = CScript(vData.begin(), vData.end());
+    return true;
+}
+
+uint64_t SignedBytesUnits(uint64_t nBytes)
+{
+    return (nBytes + SIGNED_BYTES_PER_UNIT - 1) / SIGNED_BYTES_PER_UNIT;
+}
+
+// A script's bytes past its allowance
+uint64_t ScriptBytesPast(size_t nSize, uint64_t nFree)
+{
+    return nSize > nFree ? nSize - nFree : 0;
+}
+
+// The weighed stack ops' units in a script's op counts
+uint64_t StackOpUnits(const ScriptOpCounts& c)
+{
+    return c.nRoll * UNITS_OP_ROLL + c.n3Dup * UNITS_OP_3DUP + c.n2Over * UNITS_OP_2OVER + c.n2Dup * UNITS_OP_2DUP +
+           c.nPick * UNITS_OP_PICK;
+}
+
+} // namespace
+
+uint64_t GetTxCheckUnits(const CTransaction& tx, const CCoinsViewCache& view, int flags, CheckUnitParts* pParts)
+{
+    CheckUnitParts parts;
+    if (!tx.IsCoinBase()) {   // a coinbase's scriptSig never runs
+        uint64_t nDigest = 0;   // LegacySignatureDigestSize, at the first legacy signature operation
+        const auto fnLegacy = [&](const CScript& script) {
+            const ScriptOpCounts c = script.GetOpCounts();
+            const uint64_t nSigOps = c.nSigOps;
+            parts.nLegacySigOps += nSigOps;
+            parts.nHashOps += c.nHashOps;
+            parts.nOpUnits += StackOpUnits(c);
+            if (nSigOps > 0) {
+                if (nDigest == 0)
+                    nDigest = LegacySignatureDigestSize(tx);
+                parts.nSignedBytes += nSigOps * (nDigest + LEGACY_SCRIPT_CODE_PASSES * ScriptCodeExcess(script.size()));
+            }
+        };
+        for (const CTxIn& in : tx.vin) {
+            const CScript& spk = view.AccessCoin(in.prevout).out.scriptPubKey;
+            fnLegacy(in.scriptSig);
+            fnLegacy(spk);
+            parts.nScriptBytes += ScriptBytesPast(in.scriptSig.size(), SCRIPTSIG_FREE_BYTES) +
+                                  ScriptBytesPast(spk.size(), SPENT_SCRIPT_FREE_BYTES);
+            CScript redeem;
+            if (spk.IsPayToScriptHash() && P2SHRedeemScript(in.scriptSig, redeem))
+                fnLegacy(redeem);
+            const uint64_t nWitnessSigOps = CountWitnessSigOps(in.scriptSig, spk, &in.scriptWitness, flags);
+            parts.nWitnessSigOps += nWitnessSigOps;
+            CScript witnessScript;
+            if (GetWitnessV0Script(in.scriptSig, spk, &in.scriptWitness, flags, witnessScript)) {
+                const ScriptOpCounts c = witnessScript.GetOpCounts();
+                parts.nHashOps += c.nHashOps;
+                parts.nOpUnits += StackOpUnits(c);
+                parts.nScriptBytes += ScriptBytesPast(witnessScript.size(), WITNESS_SCRIPT_FREE_BYTES);
+                parts.nSignedBytes += nWitnessSigOps * WITNESS_SCRIPT_CODE_PASSES * ScriptCodeExcess(witnessScript.size());
+            }
+            // Past the per-tx cap already: no need to read the rest unless the parts are wanted (each input's terms
+            // are bounded by its size, so the sum can't wrap)
+            const uint64_t nSoFar = (parts.nLegacySigOps + parts.nWitnessSigOps) * CHECK_UNITS +
+                                    parts.nHashOps * UNITS_HASH_OP + SignedBytesUnits(parts.nSignedBytes) +
+                                    parts.nScriptBytes * UNITS_SCRIPT_BYTE + parts.nOpUnits;
+            if (nSoFar > MAX_TX_CHECK_UNITS && !pParts)
+                return nSoFar;
+        }
+    }
+    parts.nColumn = OpChecks(tx);
+    for (const CTxOut& o : tx.vout) {
+        uint256 id;
+        std::vector<unsigned char> vchSig;
+        if (o.scriptPubKey.IsWithdrawalRefundRequest(id, vchSig))
+            parts.nRefunds++;
+    }
+    if (pParts)
+        *pParts = parts;
+    return (parts.nLegacySigOps + parts.nWitnessSigOps + parts.nColumn + parts.nRefunds * CHECKS_REFUND_REQUEST) *
+               CHECK_UNITS +
+           parts.nHashOps * UNITS_HASH_OP + SignedBytesUnits(parts.nSignedBytes) +
+           parts.nScriptBytes * UNITS_SCRIPT_BYTE + parts.nOpUnits;
+}
+
+std::string FormatCheckUnits(uint64_t nUnits)
+{
+    return strprintf("%u.%03u", nUnits / CHECK_UNITS, nUnits % CHECK_UNITS);
 }
 bool fCheckBlockIndex = false;
 bool fCheckpointsEnabled = DEFAULT_CHECKPOINTS_ENABLED;
@@ -478,6 +608,10 @@ static void ReplayLogSideDBHashes(const char* pszTag, const CBlockIndex* pindex)
 
 int g_nReplayLogByMeaning = 0;
 
+std::atomic<int64_t> g_nLastSideDBCommitMicros{0};
+std::atomic<int64_t> g_nLastSideDBKindsLogMicros{0};
+std::atomic<int64_t> g_nLastCapsLogMicros{0};
+
 std::vector<SideDBHash> HashSideDBs(int nByMeaning)
 {
     const std::pair<std::string, std::string> houseZero = HouseDB::LastIdZeroRecord(), billZero = BillDB::LastIdZeroRecord();
@@ -517,7 +651,7 @@ std::vector<SideDBHash> HashSideDBs(int nByMeaning)
                                             SIDEDB_NS_HOUSE + SIDEDB_NS_POOL + SIDEDB_NS_UNITS;
         SideDBHash d{"sidedb", true, uint256(), 0, "", 0};
         size_t nViews = 0;
-        d.hash = psidedbroot->HashAllRecords(d.nRecords, nullptr, strViews, &nViews);
+        d.hash = HashSharedSideDBRecords(*psidedbroot, d.nRecords, strViews, &nViews);
         v.push_back(d);
     }
     return v;
@@ -606,7 +740,7 @@ static bool BillOverdueAt(const CBill& bill, int nHeight, const Consensus::GramP
 {
     // Clock time from issue (GOLD_B §6): unpaid more than max(overdue, grace) past maturity.
     return nHeight >= 0 && (uint32_t)nHeight >= TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight,
-            (uint64_t)std::max(gp.nBillOverdueBlocks, bill.nGraceBlocks) + 1, nHeight);
+            (uint64_t)std::max(gp.nBillOverdueBlocks, bill.nGraceBlocks) + 1, nHeight).ValueOr(DEADLINE_IF_UNKNOWN);
 }
 
 std::vector<uint32_t> HouseOverdueBills(const CHouse& house, int nHeight)
@@ -838,6 +972,23 @@ static bool IsCurrentForFeeEstimation()
  * status and they change no house record. */
 /** The house and the token Ys a CLAIM names (hash_to_curve of each secret). False if it does not decode. */
 /** The house id a note payload leads with (every note payload's leading field), without decoding it. */
+/** House nID's header in the block so far: its staged record, else the block's new house, else the house DB's header (the
+ *  block's start), the order every full read in ConnectBlock takes. */
+static bool HouseHeaderSoFar(const HouseBlockStage& stage, const BlockNewHouses& houseNew, uint32_t nID,
+                             CHouseHeader& header)
+{
+    CHouse house;
+    if (stage.Get(nID, house)) {
+        header = house;
+        return true;
+    }
+    if (const CHouse* pNew = houseNew.Find(nID)) {
+        header = *pNew;
+        return true;
+    }
+    return phousetree->GetHouseHeader(nID, header);
+}
+
 static bool NotePayloadHouse(const CTransaction& tx, uint32_t& nHouseID)
 {
     if (tx.vchNotePayload.size() < 4)
@@ -862,38 +1013,118 @@ bool TokenClaimYs(const CTransaction& tx, uint32_t& nHouseID, std::set<uint256>&
 }
 
 /** The Ys of each pooled token CLAIM, from its admission (ATMP hashes each secret to the curve once, within its try
- *  budget), so the stale sweep never repeats that work (MP2-5). Under cs_main; the sweep drops what left the pool. */
-static std::map<uint256, std::vector<CPubKey>> g_mapPooledClaimY;
-static const size_t MAX_POOLED_CLAIM_Y_ENTRIES = 100000;
+ *  budget), so the stale sweep never repeats that work (MP2-5). Under cs_main; the sweep drops what left the pool.
+ *  Two generations: at the cap the current one becomes the old one and a new one starts, and a lookup reads both, so
+ *  reaching the cap never empties the cache (a whole clear made the next sweep hash every pooled claim again). */
+static std::map<uint256, std::vector<CPubKey>> g_mapPooledClaimY, g_mapPooledClaimYOld;
+static const size_t MAX_POOLED_CLAIM_Y_ENTRIES = 100000;   // a generation's
+
+static void RotatePooledClaimYs()
+{
+    g_mapPooledClaimYOld.swap(g_mapPooledClaimY);
+    g_mapPooledClaimY.clear();
+}
 
 void RememberPooledClaimYs(const uint256& txid, const std::vector<CPubKey>& vY)
 {
     AssertLockHeld(cs_main);
     if (g_mapPooledClaimY.size() >= MAX_POOLED_CLAIM_Y_ENTRIES)
-        g_mapPooledClaimY.clear();   // a bound: the sweep hashes again what it then misses
+        RotatePooledClaimYs();   // a bound: what leaves both generations is hashed again on a miss
+    g_mapPooledClaimYOld.erase(txid);
     g_mapPooledClaimY[txid] = vY;
 }
 
-/** Tests only (MP5-2): the stale sweep's cache - how many entries, and whether a txid has one. Under cs_main. */
+/** Tests only (MP5-2): the stale sweep's cache - how many entries (both generations), and whether a txid has one.
+ *  Under cs_main. */
 size_t PooledClaimYEntriesForTest()
 {
     AssertLockHeld(cs_main);
-    return g_mapPooledClaimY.size();
+    return g_mapPooledClaimY.size() + g_mapPooledClaimYOld.size();
 }
 bool HasPooledClaimYForTest(const uint256& txid)
 {
     AssertLockHeld(cs_main);
-    return g_mapPooledClaimY.count(txid) > 0;
+    return g_mapPooledClaimY.count(txid) > 0 || g_mapPooledClaimYOld.count(txid) > 0;
 }
+void RotatePooledClaimYsForTest()
+{
+    AssertLockHeld(cs_main);
+    RotatePooledClaimYs();
+}
+
+/** Keyset memo: the keyset records each pooled token POST and CLAIM last passed its keyset-dependent checks against
+ *  (TokenKeysetMemo's hash), from admission or the last sweep, so the sweep runs those checks again only when a record
+ *  changed. Its own map, so a flood of POSTs can't rotate the claims' Ys out; two generations as the Ys (a miss runs
+ *  the checks, from the signature and DLEQ caches as before). Under cs_main; the sweep drops what left the pool. */
+static std::map<uint256, uint256> g_mapPooledKeysets, g_mapPooledKeysetsOld;
+static const size_t MAX_POOLED_KEYSET_ENTRIES = 100000;   // a generation's
+static std::atomic<uint64_t> g_nStaleSweepKeysetChecks{0};   // tests: pooled ops whose keyset checks the sweep ran
+
+static void RotatePooledKeysets()
+{
+    g_mapPooledKeysetsOld.swap(g_mapPooledKeysets);
+    g_mapPooledKeysets.clear();
+}
+
+void RememberPooledKeysets(const uint256& txid, const uint256& hashKeysets)
+{
+    AssertLockHeld(cs_main);
+    if (g_mapPooledKeysets.size() >= MAX_POOLED_KEYSET_ENTRIES)
+        RotatePooledKeysets();   // a bound: what leaves both generations has its checks run again
+    g_mapPooledKeysetsOld.erase(txid);
+    g_mapPooledKeysets[txid] = hashKeysets;
+}
+
+/** The memo the sweep passes a pooled token op's check: hashPassed from the map (null: none) */
+static TokenKeysetMemo PooledKeysets(const uint256& txid)
+{
+    TokenKeysetMemo memo;
+    for (const auto* pmap : {&g_mapPooledKeysets, &g_mapPooledKeysetsOld}) {
+        auto it = pmap->find(txid);
+        if (it != pmap->end()) {
+            memo.hashPassed = it->second;
+            break;
+        }
+    }
+    return memo;
+}
+
+/** After a pooled op passed the sweep's check: the records its keyset checks ran against, if they ran */
+static void PooledKeysetsPassed(const uint256& txid, const TokenKeysetMemo& memo)
+{
+    if (memo.hashRead.IsNull() || memo.Seen())
+        return;   // an op that reads no keyset, or the checks skipped
+    g_nStaleSweepKeysetChecks++;
+    RememberPooledKeysets(txid, memo.hashRead);
+}
+
+size_t PooledKeysetEntriesForTest()
+{
+    AssertLockHeld(cs_main);
+    return g_mapPooledKeysets.size() + g_mapPooledKeysetsOld.size();
+}
+bool HasPooledKeysetsForTest(const uint256& txid)
+{
+    AssertLockHeld(cs_main);
+    return g_mapPooledKeysets.count(txid) > 0 || g_mapPooledKeysetsOld.count(txid) > 0;
+}
+void RotatePooledKeysetsForTest()
+{
+    AssertLockHeld(cs_main);
+    RotatePooledKeysets();
+}
+uint64_t StaleSweepKeysetChecksForTest() { return g_nStaleSweepKeysetChecks.load(); }
 
 /** A pooled CLAIM's Ys: from admission, or hashed again (after a restart, mempool.dat's reload goes through ATMP and
  *  fills the map, so a miss is rare) */
 static bool PooledClaimYs(const CTransaction& tx, std::vector<CPubKey>& vY)
 {
-    auto it = g_mapPooledClaimY.find(tx.GetHash());
-    if (it != g_mapPooledClaimY.end()) {
-        vY = it->second;
-        return true;
+    for (const auto* pmap : {&g_mapPooledClaimY, &g_mapPooledClaimYOld}) {
+        auto it = pmap->find(tx.GetHash());
+        if (it != pmap->end()) {
+            vY = it->second;
+            return true;
+        }
     }
     NoteTokenClaim claim;
     if (!DecodeNotePayload(tx.vchNotePayload, claim))
@@ -933,10 +1164,10 @@ bool TokenClaimConflictsMempool(const CTransaction& tx)
 TokenView ConfirmedTokenView()
 {
     TokenView v;
-    v.fnGetKeyset = [](uint32_t h, uint64_t id, CTokenKeyset& r) { return phousetree->GetTokenKeyset(h, id, r); };
-    v.fnGetIssued = [](uint32_t h, const std::vector<unsigned char>& b, CTokenMark& r) { return phousetree->GetTokenIssued(h, b, r); };
-    v.fnGetSpent = [](uint32_t h, const uint256& y, CTokenMark& r) { return phousetree->GetTokenSpent(h, y, r); };
-    v.fnGetClaim = [](uint32_t h, const uint256& y, CTokenClaim& r) { return phousetree->GetTokenClaim(h, y, r); };
+    v.fnGetKeyset = [](uint32_t h, uint64_t id, CTokenKeyset& r) { OpRead(OpReadKind::KEY, "fnGetKeyset"); return phousetree->GetTokenKeyset(h, id, r); };
+    v.fnGetIssued = [](uint32_t h, const std::vector<unsigned char>& b, CTokenMark& r) { OpRead(OpReadKind::INDEX, "fnGetIssued"); return phousetree->GetTokenIssued(h, b, r); };
+    v.fnGetSpent = [](uint32_t h, const uint256& y, CTokenMark& r) { OpRead(OpReadKind::INDEX, "fnGetSpent"); return phousetree->GetTokenSpent(h, y, r); };
+    v.fnGetClaim = [](uint32_t h, const uint256& y, CTokenClaim& r) { OpRead(OpReadKind::INDEX, "fnGetClaim"); return phousetree->GetTokenClaim(h, y, r); };
     return v;
 }
 
@@ -982,7 +1213,7 @@ bool GetHouseSlotSet(const CTransaction& mtx, std::vector<uint32_t>& vHouse)
  *  - bill ops 7 to 11 (they take the owner house's slot), and a RECOURSE that names a house (it pays that house's
  *    escrow, or the holder at a live house);
  *  - DEFER, CLOSE, and RECLAIM at an insolvent house (the partners' residual settle).
- * Every other house-slot op (TOPUP, ATTEST, CHARTER, EXIT, WINDDOWN, RELEASE, a RECLAIM at a house that isn't
+ * Every other house-slot op (TOPUP, ATTEST, CHARTER, VAULT, EXIT, WINDDOWN, RELEASE, a RECLAIM at a house that isn't
  * insolvent, a MINT, a DISCOUNT, a settle round, a discharge the house didn't authorise, ...) and every status reader is
  * non-protective. (ESCROW_MERGE takes no slot, D-2026-12-02-1.) Payload read for a discharge (the house's
  * authorisation) and a RECOURSE (whether it names a house); house status for a RECLAIM only. */
@@ -1002,8 +1233,8 @@ bool IsHouseSlotProtective(const CTransaction& mtx, int nHeight)
             DepositDischarge d;
             return DecodeDepositPayload(mtx.vchDepositPayload, d) && !d.vchHousePubKey.empty();
         }
-        NoteRedeem r;
-        return DecodeNotePayload(mtx.vchNotePayload, r) && r.fPreAuthDischarge == 1 && !r.vchHolderPubKey.empty();
+        NoteRedeem r;   // either discharge form (the second restates token choices, draft 4 A)
+        return DecodeNotePayload(mtx.vchNotePayload, r) && r.fPreAuthDischarge != 0 && !r.vchHolderPubKey.empty();
     }
     case OpProtect::RECOURSE_NAMES_HOUSE:
         // A RECOURSE naming the op-8 house pays its escrow (or the holder at a live house).
@@ -1022,7 +1253,7 @@ bool IsHouseSlotProtective(const CTransaction& mtx, int nHeight)
 /** The house an op takes NO slot on but whose effective status decides it: a note DEMAND (its mode is keyed on
  * Deferred / Open-Stressed / Insolvent), a deposit DEMAND (the same) and a pool CREATE (needs effective Open). Any slot
  * op on that house can move the status (an ATTEST lifts a clause, a PROTEST with no cure left makes it Insolvent, a
- * DISCHARGE ends a deferral), so at connect a reader reads the house as of the block's start (HouseAtBlockStart): its
+ * DISCHARGE ends a deferral), so at connect a reader reads the house as of the block's start (ReadHouse): its
  * place in a block doesn't matter, and in the pool it conflicts with no pooled op (HouseStateKeysConflict). Rate and
  * member ops and the token ops other than COLLECT read the CONFIRMED record at connect, so they are not here. Every
  * HouseEffectiveStatus read in Check*Operation must be a slot op, one of these three, or a read of the confirmed
@@ -1053,12 +1284,496 @@ bool HouseStateKeysConflict(const HouseStateKeys& a, const HouseStateKeys& b)
         if (fnHas(b.vSlot, n))
             return true;   // both take one house's slot: one house change per block
     // A status reader (note/deposit DEMAND, pool CREATE) conflicts with nothing. Readers are order-free at consensus
-    // (they read the house as of the block's start, HouseAtBlockStart), so a reader and a slot op share a block in
+    // (they read the house as of the block's start, ReadHouse), so a reader and a slot op share a block in
     // either order; a reader arm here would let an outbidding house op keep a holder's DEMAND (which starts the protest
     // clock) out, or evict it. A pooled DEMAND a confirmed status change makes invalid is dropped at the next tip
     // (EvictStaleHouseNoteOps). Readers aren't in the protective list either: they hold no slot, so there is nothing to
     // protect.
     return false;
+}
+
+uint64_t TxWalkUnits(const CTransaction& tx, int nHeight, const std::function<bool(uint32_t, CHouse&)>& fnHouseAtStart)
+{
+    // The ops whose checks walk a house's stored pledges or escrow lists (validation_house.cpp CLOSE and the
+    // insolvent RECLAIM: HouseTxSpendsEveryLiveEscrow; WINDDOWN from the switch: both lists, the same way, and every
+    // stored pledge for its partners' shares; a tail RECLAIM: the other partners' pledges; MaterializeInsolvency's
+    // seven callers), and ESCROW_MERGE's add (a pledge MERGE's: its partner's pledge coins and its tranche fold).
+    // Each names its house first in its payload (BYTE0 slot ops; ESCROW_MERGE's nHouseID leads).
+    enum class Kind { NONE, CLOSE, WINDDOWN, RECLAIM, SNAPSHOT, MERGE } kind = Kind::NONE;
+    if (tx.nVersion == TRANSACTION_HOUSE_VERSION) {
+        if (tx.nHouseOp == HOUSE_OP_CLOSE)
+            kind = Kind::CLOSE;
+        else if (tx.nHouseOp == HOUSE_OP_WINDDOWN)
+            kind = Kind::WINDDOWN;
+        else if (tx.nHouseOp == HOUSE_OP_RECLAIM)
+            kind = Kind::RECLAIM;
+        else if (tx.nHouseOp == HOUSE_OP_ESCROW_MERGE)
+            kind = Kind::MERGE;
+    } else if (tx.nVersion == TRANSACTION_NOTE_VERSION) {
+        if (tx.nNoteOp == NOTE_OP_CLAIM || tx.nNoteOp == NOTE_OP_SWAP_CLAIM || tx.nNoteOp == NOTE_OP_TOKEN_COLLECT ||
+                tx.nNoteOp == NOTE_OP_CLAIM_COLLECT)
+            kind = Kind::SNAPSHOT;
+    } else if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION) {
+        if (tx.nDepositOp == DEPOSIT_OP_CLAIM)
+            kind = Kind::SNAPSHOT;
+    }
+    if (kind == Kind::NONE)
+        return 0;
+    const std::vector<unsigned char>& vchPayload = OpPayload(tx);
+    if (vchPayload.size() < 4)
+        return 0;   // its check refuses it
+    if (kind == Kind::MERGE) {
+        // The entry it adds to a list a later walk in the block may cover. A pledge MERGE (from the family rules'
+        // switch: CheckHousePledgeMerge) adds none, but reads the coin of each of its partner's block-start pledge
+        // outpoints (at most MAX_HOUSE_PLEDGE_OUTPOINTS; the partner is found from its inputs, so the most is charged)
+        // and folds the partner's tranches in one pass over the house's block-start tranches.
+        if (vchPayload.size() < 5 || vchPayload[4] != HOUSE_ESCROW_LIST_PLEDGE)
+            return 1;
+        CHouse house;
+        if (!fnHouseAtStart(ReadLE32(vchPayload.data()), house))
+            return 1;   // its check refuses it: no block-start record
+        const uint64_t nTranches = house.vEscrowTranche.size();
+        return 1 + MAX_HOUSE_PLEDGE_OUTPOINTS * PLEDGE_COIN_READ_UNITS +
+               (nTranches + 1 + TRANCHES_A_UNIT - 1) / TRANCHES_A_UNIT;
+    }
+    CHouse house;
+    if (!fnHouseAtStart(ReadLE32(vchPayload.data()), house))
+        return 0;   // its check refuses it
+    const bool fInsolvent = HouseEffectiveStatus(house, nHeight) == HOUSE_STATUS_INSOLVENT;
+    uint64_t nPledges = 0;
+    for (const HousePartner& p : house.vPartner)
+        nPledges += p.vOutPledge.size();
+    const uint64_t nLists =
+        house.EscrowListCount(HOUSE_ESCROW_LIST_CHANGE) + house.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE);
+    uint64_t n = 0;
+    // CLOSE, WINDDOWN and the partners' residual settle (an insolvent house's RECLAIM): every stored pledge and both
+    // lists, and an entry the block may add. A tail partner's RECLAIM: every partner's stored pledges (the other
+    // partners' outpoints it may not spend, and its own), and one.
+    if (kind == Kind::CLOSE || kind == Kind::WINDDOWN || (kind == Kind::RECLAIM && fInsolvent))
+        n += nPledges + nLists + 1;
+    else if (kind == Kind::RECLAIM)
+        n += nPledges + 1;
+    // The first waterfall op at a house with no snapshot takes it: the pledges twice, both lists, and the 90-day rate
+    // window's 91 day reads, and an entry the block may add. Charged to every such op the block holds (one a house:
+    // each takes its slot). WINDDOWN takes none.
+    if (kind != Kind::WINDDOWN && fInsolvent && house.status != HOUSE_STATUS_INSOLVENT)
+        n += 2 * nPledges + nLists + 91 + 1;
+    return n;
+}
+
+static_assert(HOUSE_PARTNERS_PLEDGE_BYTES == sizeof(uint256) + sizeof(uint32_t), "a pledge outpoint: txid, index");
+static_assert(HOUSE_PARTNERS_TRANCHE_BYTES == sizeof(uint32_t) + sizeof(CAmount) + sizeof(uint32_t),
+              "a tranche: nPartner, amount, nStartHeight");
+static_assert(HOUSE_PARTNERS_PART_BYTES == sizeof(uint32_t) + sizeof(CAmount), "a merged coin's part: nHeight, amount");
+static_assert(MAX_HOUSE_PLEDGE_OUTPOINTS < 253 && MAX_HOUSE_PLEDGE_PARTS < 253, "a partner's counts take one byte each");
+static_assert(HOUSE_PARTNERS_PARTNER_BYTES ==
+                  1 + CPubKey::COMPRESSED_PUBLIC_KEY_SIZE   // vchPubKey (REGISTER and ADMIT take compressed keys)
+                  + sizeof(CAmount) + 1                     // amountPledge, vOutPledge's count
+                  + sizeof(char) + sizeof(uint32_t)         // status, nTailUnlockHeight
+                  + sizeof(CAmount) + sizeof(CAmount)       // amountInsolventPledge, the par amount
+                  + HOUSE_PARTNERS_PLEDGE_BYTES             // outMerged
+                  + sizeof(CAmount) + 1,                    // amountMergedFounding, vMergedPart's count
+              "a partner's own fields, its par amount and its merged coin");
+
+uint64_t HousePartnersBytes(const CHouse& house)
+{
+    uint64_t n = HOUSE_PARTNERS_HEAD_BYTES + house.vPartner.size() * HOUSE_PARTNERS_PARTNER_BYTES +
+                 house.vEscrowTranche.size() * HOUSE_PARTNERS_TRANCHE_BYTES;
+    for (const HousePartner& p : house.vPartner)
+        n += p.vOutPledge.size() * HOUSE_PARTNERS_PLEDGE_BYTES + p.vMergedPart.size() * HOUSE_PARTNERS_PART_BYTES;
+    return n;
+}
+
+uint64_t HousePartnersWriteUnits(const CHouse* pHouseAtStart)
+{
+    const uint64_t nKiB = pHouseAtStart ? (HousePartnersBytes(*pHouseAtStart) + 1023) / 1024 : 0;
+    return HOUSE_PARTNERS_WRITE_UNITS * std::max<uint64_t>(nKiB, 1);
+}
+
+uint64_t HousePartnersReadUnits(const CHouse* pHouseAtStart)
+{
+    if (!pHouseAtStart)
+        return 0;
+    return HOUSE_PARTNERS_READ_UNITS * std::max<uint64_t>((HousePartnersBytes(*pHouseAtStart) + 1023) / 1024, 1);
+}
+
+uint32_t PartnersRewrittenByTx(const CTransaction& tx, bool& fSnapshot)
+{
+    fSnapshot = false;
+    bool fRewrites = false;
+    if (tx.nVersion == TRANSACTION_HOUSE_VERSION) {
+        switch (tx.nHouseOp) {
+        case HOUSE_OP_TOPUP: case HOUSE_OP_ADMIT: case HOUSE_OP_EXIT: case HOUSE_OP_WINDDOWN: case HOUSE_OP_CLOSE:
+        case HOUSE_OP_RECLAIM:
+            fRewrites = true;
+            break;
+        case HOUSE_OP_ESCROW_MERGE:   // a pledge MERGE: its partner's pledge coins and the tranche fold
+            fRewrites = tx.vchHousePayload.size() >= 5 && tx.vchHousePayload[4] == HOUSE_ESCROW_LIST_PLEDGE;
+            break;
+        }
+    } else if (tx.nVersion == TRANSACTION_NOTE_VERSION) {
+        fSnapshot = tx.nNoteOp == NOTE_OP_CLAIM || tx.nNoteOp == NOTE_OP_SWAP_CLAIM ||
+                    tx.nNoteOp == NOTE_OP_TOKEN_COLLECT || tx.nNoteOp == NOTE_OP_CLAIM_COLLECT;
+    } else if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION) {
+        fSnapshot = tx.nDepositOp == DEPOSIT_OP_CLAIM;
+    }
+    if (!fRewrites && !fSnapshot)
+        return 0;
+    const std::vector<unsigned char>& vchPayload = OpPayload(tx);
+    return vchPayload.size() >= 4 ? ReadLE32(vchPayload.data()) : 0;
+}
+
+std::vector<uint32_t> HousesNamedByTx(const CTransaction& tx)
+{
+    const HouseStateKeys k = GetHouseStateKeys(tx);
+    std::vector<uint32_t> v = k.vSlot;
+    if (k.nStatusReader != 0)
+        v.push_back(k.nStatusReader);
+    if (tx.nVersion == TRANSACTION_HOUSE_VERSION && tx.nHouseOp != HOUSE_OP_REGISTER &&
+            tx.nHouseOp != HOUSE_OP_REGISTER_MO) {
+        const std::vector<unsigned char>& vchPayload = OpPayload(tx);
+        if (vchPayload.size() >= 4)
+            v.push_back(ReadLE32(vchPayload.data()));
+    }
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    if (!v.empty() && v.front() == 0)
+        v.erase(v.begin());
+    return v;
+}
+
+uint32_t PartnersReadByTx(const CTransaction& tx)
+{
+    const bool fReads = (tx.nVersion == TRANSACTION_NOTE_VERSION &&
+                         (tx.nNoteOp == NOTE_OP_CLAIM_REGISTER || tx.nNoteOp == NOTE_OP_TOKEN_KEYSET)) ||
+                        (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_CLAIM_REGISTER);
+    if (!fReads)
+        return 0;
+    const std::vector<unsigned char>& vchPayload = OpPayload(tx);
+    return vchPayload.size() >= 4 ? ReadLE32(vchPayload.data()) : 0;
+}
+
+std::vector<uint32_t> HeaderWritesByTx(const CTransaction& tx)
+{
+    std::vector<uint32_t> v;
+    if (!GetHouseSlotSet(tx, v) && (GetOpRule(tx).apply & APPLY_HOUSE_SET)) {
+        const std::vector<unsigned char>& vchPayload = OpPayload(tx);
+        if (vchPayload.size() >= 4)
+            v.push_back(ReadLE32(vchPayload.data()));
+    }
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    if (!v.empty() && v.front() == 0)
+        v.erase(v.begin());
+    return v;
+}
+
+std::vector<uint256> TokensRewrittenByTx(const CTransaction& tx)
+{
+    std::vector<uint256> v;
+    if (tx.nVersion != TRANSACTION_TOKEN_VERSION || tx.vchIssuedPayload.size() < 32)
+        return v;
+    const uint256 tokenID(std::vector<unsigned char>(tx.vchIssuedPayload.begin(), tx.vchIssuedPayload.begin() + 32));
+    switch (tx.nIssuedOp) {
+    case ISSUED_OP_MINT: case ISSUED_OP_BURN: case ISSUED_OP_BURN_V2: case ISSUED_OP_FREEZE: case ISSUED_OP_UNFREEZE:
+    case ISSUED_OP_ROTATE_ISSUER: case ISSUED_OP_ROTATE_FREEZE:
+        v.push_back(tokenID);
+        break;
+    case ISSUED_OP_POOL_ADD: case ISSUED_OP_POOL_REMOVE:
+        v.push_back(LpTokenID(tokenID));
+        break;
+    }
+    return v;
+}
+
+uint64_t NewHousePartnersUnits(const CTransaction& tx)
+{
+    if (tx.nVersion != TRANSACTION_HOUSE_VERSION || !IsHouseRegisterOp(tx.nHouseOp))
+        return 0;
+    HouseRegister reg;
+    uint8_t nFlags = 0;
+    if (!DecodeHouseRegisterAny(tx, reg, nFlags))
+        return 0;
+    const uint64_t nBytes = HOUSE_PARTNERS_HEAD_BYTES + reg.vPartnerPubKey.size() *
+        (HOUSE_PARTNERS_PARTNER_BYTES + HOUSE_PARTNERS_PLEDGE_BYTES + HOUSE_PARTNERS_TRANCHE_BYTES);
+    return (nBytes + WALK_WRITE_BYTES_A_UNIT - 1) / WALK_WRITE_BYTES_A_UNIT;
+}
+
+uint64_t BillRecordBytes(const CBill& bill)
+{
+    return ::GetSerializeSize(bill, SER_DISK, CLIENT_VERSION);   // as BillDB stores it (CDBWrapper's stream)
+}
+
+uint64_t BillRecordUnits(const CBill* pBillAtStart)
+{
+    if (!pBillAtStart)
+        return 0;
+    return (BILL_READ_UNITS + BILL_WRITE_UNITS) * std::max<uint64_t>((BillRecordBytes(*pBillAtStart) + 1023) / 1024, 1);
+}
+
+uint64_t BillIssueRecordBytes(const BillIssue& issue)
+{
+    CBill bill;   // the record the ISSUE writes, as far as its size goes
+    bill.vchEncryptedBody = issue.vchEncryptedBody;
+    bill.vchDrawerPubKey = issue.vchDrawerPubKey;
+    bill.vchAcceptorPubKey = issue.vchAcceptorPubKey;
+    bill.vchHolderPubKey = issue.vchHolderPubKey;
+    bill.nRefHouseID = issue.nRefHouseID;
+    return BillRecordBytes(bill);
+}
+
+uint64_t BillIssueWriteUnits(const CTransaction& tx)
+{
+    if (tx.nVersion != TRANSACTION_BILL_VERSION || GetOpRule(tx).idKeys != OpIdKeys::BILL_ISSUE)
+        return 0;
+    BillIssue issue;
+    if (!DecodeBillPayload(tx.vchBillPayload, issue))
+        return 0;
+    return BILL_WRITE_UNITS * std::max<uint64_t>((BillIssueRecordBytes(issue) + 1023) / 1024, 1);
+}
+
+uint32_t BillReadByTx(const CTransaction& tx)
+{
+    if (tx.nVersion != TRANSACTION_BILL_VERSION || GetOpRule(tx).idKeys != OpIdKeys::BILL_ID)
+        return 0;
+    const std::vector<unsigned char>& vchPayload = OpPayload(tx);
+    return vchPayload.size() >= 4 ? ReadLE32(vchPayload.data()) : 0;
+}
+
+uint64_t SettleHouseUnits(const CTransaction& tx)
+{
+    std::vector<uint32_t> vHouse;   // bounded by the payload: 4 bytes an id
+    if (tx.nVersion != TRANSACTION_SETTLE_VERSION || !SettleSlotHouses(tx, vHouse))
+        return 0;
+    return (uint64_t)vHouse.size() * SETTLE_HOUSE_UNITS;
+}
+
+uint64_t ClockSearchUnits(const CTransaction& tx, int nHeight)
+{
+    if (tx.nVersion != TRANSACTION_NOTE_VERSION || tx.nNoteOp != NOTE_OP_SWAP_PROTEST ||
+            !Params().GetConsensus().FamilyRulesOn(nHeight))
+        return 0;
+    return CLOCK_SEARCH_MAX_READS * CLOCK_SEARCH_READ_UNITS;
+}
+
+uint64_t TxKiBWalkUnits(const OpRule& rule, const CTransaction& tx)
+{
+    if (rule.nKiBWalkUnits == 0)
+        return 0;
+    const uint64_t nWeight = (uint64_t)GetTransactionWeight(tx);   // at most the block's: no overflow
+    return ((uint64_t)rule.nKiBWalkUnits * nWeight + 4 * 1024 - 1) / (4 * 1024);
+}
+
+uint64_t EscrowCoinSpendUnits(const CTransaction& tx, int nHeight,
+                              const std::function<bool(uint32_t, CHouse&)>& fnHouseAtStart)
+{
+    if (!OpMaySpendHouseEscrow(GetOpRule(tx), nHeight))
+        return 0;
+    const std::vector<unsigned char>& vchPayload = OpPayload(tx);
+    CHouse house;
+    if (vchPayload.size() < 4 || !fnHouseAtStart(ReadLE32(vchPayload.data()), house))
+        return 0;   // its check refuses it
+    std::set<COutPoint> setPledge;   // at most MAX_HOUSE_PARTNERS * (MAX_HOUSE_PLEDGE_OUTPOINTS + 1)
+    uint64_t nStored = 0;
+    for (const HousePartner& p : house.vPartner) {
+        setPledge.insert(p.vOutPledge.begin(), p.vOutPledge.end());
+        nStored += p.vOutPledge.size();
+        if (!p.outMerged.IsNull())
+            setPledge.insert(p.outMerged);
+    }
+    uint64_t n = 0;   // inputs fit a block, pledges a record: no wrap
+    for (const CTxIn& in : tx.vin)
+        if (!setPledge.count(in.prevout))
+            n += ESCROW_LIST_COIN_UNITS;
+    const bool fWalks = tx.nVersion == TRANSACTION_HOUSE_VERSION &&
+        (tx.nHouseOp == HOUSE_OP_CLOSE || tx.nHouseOp == HOUSE_OP_WINDDOWN ||
+         (tx.nHouseOp == HOUSE_OP_RECLAIM && HouseEffectiveStatus(house, nHeight) == HOUSE_STATUS_INSOLVENT));
+    if (fWalks) {
+        const uint64_t nListed =
+            house.EscrowListCount(HOUSE_ESCROW_LIST_CHANGE) + house.EscrowListCount(HOUSE_ESCROW_LIST_RESERVE);
+        n += nStored * ESCROW_PLEDGE_COIN_UNITS + nListed * ESCROW_LIST_WALK_UNITS;
+    }
+    return n;
+}
+
+uint64_t IssuedFrozenUnits(const CTransaction& tx, const std::function<bool(const COutPoint&)>& fnFrozen)
+{
+    if (!HasIssuedAnnex(tx.nVersion) || !IssuedAnnexAllowed(tx))
+        return 0;
+    uint64_t n = 0;   // at most the inputs' count times the units: no wrap
+    for (const CTxIn& in : tx.vin)
+        if (fnFrozen(in.prevout))
+            n += FROZEN_ERASE_UNITS;
+    return n;
+}
+
+BlockWalkMeter::BlockWalkMeter(int nHeightIn, std::function<bool(uint32_t, CHouse&)> fnHouseAtStartIn,
+                               std::function<uint64_t(uint32_t)> fnEntriesIn,
+                               std::function<bool(uint32_t, CBill&)> fnBillAtStartIn, bool fUnitsIn,
+                               std::function<bool(const COutPoint&)> fnFrozenAtStartIn)
+    : nHeight(nHeightIn), fnHouseAtStart(std::move(fnHouseAtStartIn)), fnEntries(std::move(fnEntriesIn)),
+      fnBillAtStart(std::move(fnBillAtStartIn)), fUnits(fUnitsIn), fnFrozenAtStart(std::move(fnFrozenAtStartIn))
+{
+}
+
+uint64_t BlockWalkMeter::Entries(uint32_t nHouseID) const
+{
+    auto it = mapEntries.find(nHouseID);
+    if (it == mapEntries.end())
+        it = mapEntries.emplace(nHouseID, fnEntries(nHouseID)).first;
+    return it->second;
+}
+
+/** The shortfall ledger's writers: a SWAP_PAY (a shortfall joins its house's ledger) and a SWAP_CLAIM (one leaves
+ *  it) each rewrite the ledger of the house that leads their payload (their BYTE0 slot). */
+static bool RewritesShortfallLedger(const CTransaction& tx)
+{
+    return tx.nVersion == TRANSACTION_NOTE_VERSION && (tx.nNoteOp == NOTE_OP_SWAP_PAY || tx.nNoteOp == NOTE_OP_SWAP_CLAIM);
+}
+
+static uint64_t SaturatingAdd(uint64_t a, uint64_t b)
+{
+    return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+}
+
+static uint64_t LedgerUnits(uint64_t nEntries)
+{
+    return nEntries / SHORTFALL_LEDGER_ENTRIES_A_UNIT + (nEntries % SHORTFALL_LEDGER_ENTRIES_A_UNIT != 0 ? 1 : 0);
+}
+static_assert(SHORTFALL_LEDGER_BLOCK_READ_UNITS ==
+                  (SHORTFALL_LEDGER_MAX_ENTRIES * SHORTFALL_LEDGER_ENTRY_BYTES + 1023) / 1024,
+              "one block read of the largest ledger, one unit a KiB");
+// A house's ledger as the block's first transaction naming the house reads it (E entries at the block's start), and as
+// each rewrite does: none stored, nothing to read
+static uint64_t LedgerReadUnits(uint64_t nEntries)
+{
+    return nEntries == 0 ? 0 : SHORTFALL_LEDGER_BLOCK_READ_UNITS + SHORTFALL_LEDGER_READ_UNITS * LedgerUnits(nEntries);
+}
+static uint64_t LedgerWriteUnits(uint64_t nEntries)
+{
+    return SaturatingAdd(nEntries == 0 ? 0 : SHORTFALL_LEDGER_BLOCK_READ_UNITS,
+                         SHORTFALL_LEDGER_WRITE_UNITS * LedgerUnits(SaturatingAdd(nEntries, 1)));
+}
+// The block's store of a house's ledger (E entries at the block's start, E + 1 at most after it), once a house a block
+static uint64_t LedgerStoreUnits(uint64_t nEntries)
+{
+    return SHORTFALL_LEDGER_STORE_UNITS * LedgerUnits(SaturatingAdd(nEntries, 1));
+}
+
+uint64_t BlockWalkMeter::Units(const CTransaction& tx, Pending& pending) const
+{
+    const std::vector<uint32_t> vHouse = HousesNamedByTx(tx);
+    bool fSnapshot = false;
+    const uint32_t nPartners = PartnersRewrittenByTx(tx, fSnapshot);
+    bool fPartners = nPartners != 0 && !setPartners.count(nPartners) && !pending.setPartners.count(nPartners);
+    std::vector<uint32_t> vRead = vHouse;   // the houses whose partner record tx's checks may read
+    const uint32_t nRead = PartnersReadByTx(tx);
+    if (nRead != 0 && !std::binary_search(vHouse.begin(), vHouse.end(), nRead))
+        vRead.push_back(nRead);
+    const uint32_t nBill = BillReadByTx(tx);
+    const bool fBill = nBill != 0 && !setBills.count(nBill) && !pending.setBills.count(nBill);
+    // The house whose ledger tx may rewrite (its leading house), and whether the block stores that ledger first here
+    bool fLedger = false;
+    uint32_t nLedger = 0;
+    if (RewritesShortfallLedger(tx)) {
+        const std::vector<unsigned char>& vchPayload = OpPayload(tx);
+        if (vchPayload.size() >= 4) {
+            fLedger = true;
+            nLedger = ReadLE32(vchPayload.data());
+        }
+    }
+    const bool fStore = fLedger && !setLedgers.count(nLedger) && !pending.setLedgers.count(nLedger);
+    // The houses whose header group tx's commit may write that the block hasn't charged yet
+    std::vector<uint32_t> vHeader;
+    for (const uint32_t nHouseID : HeaderWritesByTx(tx))
+        if (!setHeaders.count(nHouseID) && !pending.setHeaders.count(nHouseID))
+            vHeader.push_back(nHouseID);
+    // The tokens whose record tx's commit may rewrite that the block hasn't charged yet
+    std::vector<uint256> vToken;
+    for (const uint256& tokenID : TokensRewrittenByTx(tx))
+        if (!setTokens.count(tokenID) && !pending.setTokens.count(tokenID))
+            vToken.push_back(tokenID);
+    uint64_t n = 0;
+    if (fUnits) {
+        n = TxWalkUnits(tx, nHeight, fnHouseAtStart);
+        for (const uint32_t nHouseID : vHouse)
+            if (!setNamed.count(nHouseID) && !pending.setNamed.count(nHouseID))
+                n = SaturatingAdd(n, LedgerReadUnits(Entries(nHouseID)));
+        for (const uint32_t nHouseID : vRead)
+            if (!setPartnersRead.count(nHouseID) && !pending.setPartnersRead.count(nHouseID)) {
+                CHouse house;
+                n = SaturatingAdd(n, HousePartnersReadUnits(fnHouseAtStart(nHouseID, house) ? &house : nullptr));
+            }
+        if (fLedger) {
+            const uint64_t nEntries = Entries(nLedger);
+            n = SaturatingAdd(n, LedgerWriteUnits(nEntries));   // each rewrite
+            if (fStore)
+                n = SaturatingAdd(n, LedgerStoreUnits(nEntries));   // the block's store, once a house
+        }
+        if (fPartners) {
+            // A snapshot op rewrites the record only where it takes the snapshot (TxWalkUnits' condition)
+            CHouse house;
+            const bool fAtStart = fnHouseAtStart(nPartners, house);
+            if (fSnapshot)
+                fPartners = fAtStart && HouseEffectiveStatus(house, nHeight) == HOUSE_STATUS_INSOLVENT &&
+                            house.status != HOUSE_STATUS_INSOLVENT;
+            if (fPartners)
+                n = SaturatingAdd(n, HousePartnersWriteUnits(fAtStart ? &house : nullptr));
+        }
+        if (fBill) {
+            CBill bill;
+            n = SaturatingAdd(n, BillRecordUnits(fnBillAtStart(nBill, bill) ? &bill : nullptr));
+        }
+        n = SaturatingAdd(n, BillIssueWriteUnits(tx));
+        const OpRule& rule = GetOpRule(tx);
+        n = SaturatingAdd(n, (uint64_t)rule.nBaseWalkUnits);   // the op's fixed part (its row's base)
+        if (rule.nTrancheWalkUnits != 0) {
+            // Its checks walk its house's tranches; a block holds one op a house slot, and only slot ops add tranches,
+            // so the walk covers the block-start tranches at most
+            std::vector<uint32_t> vSlot;
+            CHouse house;
+            if (GetHouseSlotSet(tx, vSlot) && vSlot.size() == 1 && fnHouseAtStart(vSlot[0], house))
+                n = SaturatingAdd(n, (uint64_t)rule.nTrancheWalkUnits * house.vEscrowTranche.size());
+        }
+        n = SaturatingAdd(n, TxKiBWalkUnits(rule, tx));                            // what the tx carries
+        n = SaturatingAdd(n, EscrowCoinSpendUnits(tx, nHeight, fnHouseAtStart));   // escrow coins spent and walked
+        n = SaturatingAdd(n, SettleHouseUnits(tx));                                // a settlement's houses
+        n = SaturatingAdd(n, ClockSearchUnits(tx, nHeight));                       // a swap protest's search
+        n = SaturatingAdd(n, HOUSE_HEADER_WRITE_UNITS * vHeader.size());           // header groups written
+        if (rule.apply & APPLY_HOUSE_NEW) {
+            n = SaturatingAdd(n, HOUSE_HEADER_WRITE_UNITS);                        // a REGISTER's new house
+            n = SaturatingAdd(n, NewHousePartnersUnits(tx));                       // and its new partner record
+        }
+        n = SaturatingAdd(n, ISSUED_TOKEN_WRITE_UNITS * vToken.size());            // token records written
+        if (fnFrozenAtStart)
+            n = SaturatingAdd(n, IssuedFrozenUnits(tx, fnFrozenAtStart));          // frozen records the spends erase
+    }
+    pending.setNamed.insert(vHouse.begin(), vHouse.end());
+    pending.setPartnersRead.insert(vRead.begin(), vRead.end());
+    if (fPartners)
+        pending.setPartners.insert(nPartners);
+    if (fStore)
+        pending.setLedgers.insert(nLedger);
+    pending.setHeaders.insert(vHeader.begin(), vHeader.end());
+    pending.setTokens.insert(vToken.begin(), vToken.end());
+    if (fBill)
+        pending.setBills.insert(nBill);
+    return n;
+}
+
+uint64_t BlockWalkMeter::Add(const CTransaction& tx)
+{
+    Pending pendingTx;
+    const uint64_t n = Units(tx, pendingTx);
+    setNamed.insert(pendingTx.setNamed.begin(), pendingTx.setNamed.end());
+    setPartnersRead.insert(pendingTx.setPartnersRead.begin(), pendingTx.setPartnersRead.end());
+    setPartners.insert(pendingTx.setPartners.begin(), pendingTx.setPartners.end());
+    setLedgers.insert(pendingTx.setLedgers.begin(), pendingTx.setLedgers.end());
+    setHeaders.insert(pendingTx.setHeaders.begin(), pendingTx.setHeaders.end());
+    setTokens.insert(pendingTx.setTokens.begin(), pendingTx.setTokens.end());
+    setBills.insert(pendingTx.setBills.begin(), pendingTx.setBills.end());
+    nTotal = SaturatingAdd(nTotal, n);
+    return n;
 }
 
 static thread_local bool g_fFbSigCacheScope = false;
@@ -1067,8 +1782,12 @@ FbSigCacheScope::FbSigCacheScope() : fPrev(g_fFbSigCacheScope) { g_fFbSigCacheSc
 FbSigCacheScope::~FbSigCacheScope() { g_fFbSigCacheScope = fPrev; }
 bool FbSigCacheScopeOpen() { return g_fFbSigCacheScope; }
 
+static std::atomic<uint64_t> g_nFbVerifyStrictCalls{0};
+uint64_t FbVerifyStrictCalls() { return g_nFbVerifyStrictCalls.load(std::memory_order_relaxed); }
+
 bool FbVerifyStrict(const CPubKey& pubkey, const uint256& hash, const std::vector<unsigned char>& vchSig)
 {
+    g_nFbVerifyStrictCalls.fetch_add(1, std::memory_order_relaxed);
     if (!g_fFbSigCacheScope)
         return pubkey.VerifyStrict(hash, vchSig);   // block validation: the plain check, untouched
     // VerifyStrict = strict DER && low S && Verify. The two encoding checks are cheap and always run; only the
@@ -1087,11 +1806,27 @@ bool FbVerifyStrict(const CPubKey& pubkey, const uint256& hash, const std::vecto
  * fresh nLockTime is a new txid, so without a cache each re-send would cost every node the whole curve work again.
  * Inside an FbSigCacheScope (ATMP and the mempool sweeps only) a DLEQ that verified is remembered, keyed by a hash of
  * (A, B_, C_, e, s), as FbVerifyStrict remembers ECDSA; a re-send then costs its hash-to-curve only. Outside a scope
- * (ConnectBlock, TestBlockValidity) it is the plain check. Bounded: the set is cleared when it reaches its cap, never
- * grown past it. */
+ * (ConnectBlock, TestBlockValidity) it is the plain check. Bounded, in two generations: at the cap the current set
+ * becomes the old one and a new one starts, and a lookup reads both, so reaching the cap never empties the cache (a
+ * whole clear made the next sweep verify every pooled claim's DLEQs for real, up to ~39 s under cs_main). */
 static CCriticalSection cs_fbDleqCache;
 static std::set<uint256> g_setFbDleqOk GUARDED_BY(cs_fbDleqCache);
-static const size_t FB_DLEQ_CACHE_MAX = 200000;   // ~ 13 MB of uint256 tree nodes at most
+static std::set<uint256> g_setFbDleqOkOld GUARDED_BY(cs_fbDleqCache);
+static const size_t FB_DLEQ_CACHE_MAX = 200000;   // a generation's: ~13 MB of uint256 tree nodes, ~26 MB for both
+static std::atomic<uint64_t> g_nFbDleqVerified{0};   // DLEQs verified for real inside a scope (tests)
+
+static void RotateFbDleqCache() EXCLUSIVE_LOCKS_REQUIRED(cs_fbDleqCache)
+{
+    g_setFbDleqOkOld.swap(g_setFbDleqOk);
+    g_setFbDleqOk.clear();
+}
+
+void RotateFbDleqCacheForTest()
+{
+    LOCK(cs_fbDleqCache);
+    RotateFbDleqCache();
+}
+uint64_t FbDleqVerifiedForTest() { return g_nFbDleqVerified.load(); }
 
 bool FbVerifyDLEQ(const CPubKey& A, const CPubKey& B_, const CPubKey& C_, const CashuScalar& e, const CashuScalar& s)
 {
@@ -1104,14 +1839,15 @@ bool FbVerifyDLEQ(const CPubKey& A, const CPubKey& B_, const CPubKey& C_, const 
     const uint256 key = hw.GetHash();
     {
         LOCK(cs_fbDleqCache);
-        if (g_setFbDleqOk.count(key))
+        if (g_setFbDleqOk.count(key) || g_setFbDleqOkOld.count(key))
             return true;
     }
+    g_nFbDleqVerified++;
     if (!CashuVerifyDLEQ(A, B_, C_, e, s))
         return false;
     LOCK(cs_fbDleqCache);
     if (g_setFbDleqOk.size() >= FB_DLEQ_CACHE_MAX)
-        g_setFbDleqOk.clear();
+        RotateFbDleqCache();
     g_setFbDleqOk.insert(key);
     return true;
 }
@@ -1122,7 +1858,7 @@ bool FbVerifyDLEQ(const CPubKey& A, const CPubKey& B_, const CPubKey& C_, const 
 bool IsHouseRatePostTx(const CTransaction& mtx)
 {
     return mtx.nVersion == TRANSACTION_HOUSE_VERSION && mtx.nHouseOp == HOUSE_OP_RATE &&
-           mtx.vchHousePayload.size() >= 5 && mtx.vchHousePayload[4] == HOUSE_RATE_POST;
+           mtx.vchHousePayload.size() >= 5 && IsHouseRatePostKind(mtx.vchHousePayload[4]);
 }
 
 bool HouseRateOpOf(const CTransaction& mtx, uint32_t& nHouseID, bool& fSetKey)
@@ -1169,17 +1905,44 @@ static bool SpendsPooledOrDescendant(const std::set<uint256>& setInPrevouts, CTx
     return false;
 }
 
+/** The holders of one id guard (a bill id, a swap lock, a token slot) a protective incomer displaces, free: tx's row is
+ *  protective (protect != NO: at an id guard every conditional value counts, since the op protects its own bill, lock or
+ *  token), and every holder is pooled, of tx's version, a row that yields (fIdGuardYields), and not spent by tx or its
+ *  descendants (SpendsPooledOrDescendant). Adds them to setGuardYield and returns true; false = first-seen, and the
+ *  caller refuses with its own reason. They leave only after the incomer survives the trim (fnEvictDisplaced). */
+static bool IdGuardYield(const CTransaction& tx, const std::vector<uint256>& vHolders, CTxMemPool& pool,
+                         std::set<uint256>& setGuardYield)
+{
+    AssertLockHeld(pool.cs);
+    if (GetOpRule(tx).protect == OpProtect::NO || vHolders.empty())
+        return false;
+    std::set<uint256> setInPrevouts;
+    for (const CTxIn& in : tx.vin)
+        setInPrevouts.insert(in.prevout.hash);
+    for (const uint256& h : vHolders) {
+        const CTransactionRef ph = pool.get(h);
+        const CTxMemPool::txiter itH = pool.mapTx.find(h);
+        if (!ph || itH == pool.mapTx.end() || ph->nVersion != tx.nVersion || !GetOpRule(*ph).fIdGuardYields ||
+                SpendsPooledOrDescendant(setInPrevouts, pool, itH))
+            return false;
+    }
+    setGuardYield.insert(vHolders.begin(), vHolders.end());
+    return true;
+}
+
 /** The confirmed-chain resolvers the mempool-side checks pass (ATMP's family sections, the stale
  * sweep, CheckTokenOperationAtTip), written once: a coin unspent at the tip (parent-state semantics, so a pooled spend of a
  * reserve or escrow coin does not invalidate an op that can ride the same block), and the active chain's block hash at
  * a height up to the tip (the reserve-proof recency challenge). ConnectBlock keeps its own block-relative resolvers. */
 bool TipCoin(const COutPoint& out, Coin& coin)
 {
+    OpReadCoin(out, "TipCoin");
     return pcoinsTip->GetCoin(out, coin) && !coin.IsSpent();
 }
 
 static bool TipBlockHash(uint32_t nH, uint256& hash)
 {
+    OpRead(OpReadKind::INDEX, "TipBlockHash");
     if ((int64_t)nH > (int64_t)chainActive.Height())
         return false;
     const CBlockIndex* p = chainActive[(int)nH];
@@ -1204,28 +1967,46 @@ static void SortEvictionsByTxid(TxEvictions& vEvict)
 }
 
 /** Drop pooled rate POSTs that no longer apply at the tip - a restore whose SETKEY a reorg disconnected, a key the
- *  partners replaced, a rise the clock or a block has made invalid - and SETKEY or charter ops a newer one made stale.
+ *  partners replaced, a rise the clock or a block has made invalid - and SETKEY, charter or vault ops a newer one made
+ *  stale.
  *  A stale POST still holds its house's rate slot by fee, so left in the pool it could refuse a re-added rate op (and
  *  with it that tx's in-pool children) during the very reorg that made it stale. The check reads the units DB only,
  *  never coins, so it is safe before a reorg's re-adds. */
+/** A sweep's re-check of a pooled tx read a damaged record: the verdict is void, so the tx stays (logged once). */
+static void NoteSweepKeptOnDamage(const char* pszSweep, const CTransaction& tx)
+{
+    static std::atomic<bool> fLogged{false};
+    if (!fLogged.exchange(true))
+        LogPrintf("%s: a damaged record was read re-checking pooled tx %s; kept it\n", pszSweep, tx.GetHash().ToString());
+}
+
+static std::atomic<uint64_t> g_nRateSweepVisits{0};   // pooled ops EvictStaleRatePosts looked at (tests)
+uint64_t RateSweepVisitsForTest() { return g_nRateSweepVisits.load(); }
+
 static void EvictStaleRatePosts()
 {
     AssertLockHeld(cs_main);
     FbSigCacheScope fbSigCacheScope;   // the POST's rate-key signature comes from the cache (FbVerifyStrict)
+    OpMemoScope memoScope;             // one sweep: the clock reads' memo
     std::vector<std::pair<CTransactionRef, std::string>> vEvict;
     {
         LOCK(mempool.cs);
         const int nNextHeight = chainActive.Height() + 1;
-        for (CTxMemPool::txiter mi = mempool.mapTx.begin(); mi != mempool.mapTx.end(); mi++) {
+        // Only the pooled rate ops and CHARTER, VAULT and SWAP_DONE ops, by index: the two tests below pass no other op
+        for (const CTxMemPool::txiter mi : mempool.RateAndStampedOps()) {
+            g_nRateSweepVisits++;
+            DamageScope scope(DamagePath::Sweep);   // one pooled tx's re-check
             std::string strReject;
-            // A SETKEY or charter op a newer one made stale, too.
-            if (HouseRateOpCountStale(mi->GetTx(), strReject)) {
-                vEvict.emplace_back(mi->GetSharedTx(), strReject);
+            // A SETKEY, charter or vault op a newer one made stale, too.
+            const bool fEvict = HouseRateOpCountStale(mi->GetTx(), strReject) ||
+                                (IsHouseRatePostTx(mi->GetTx()) &&
+                                 !HouseRatePostStillValid(mi->GetTx(), nNextHeight, strReject));
+            TestDamagePoint("sweep", nNextHeight);
+            if (scope.Damaged()) {
+                NoteSweepKeptOnDamage(__func__, mi->GetTx());
                 continue;
             }
-            if (!IsHouseRatePostTx(mi->GetTx()))
-                continue;
-            if (!HouseRatePostStillValid(mi->GetTx(), nNextHeight, strReject))
+            if (fEvict)
                 vEvict.emplace_back(mi->GetSharedTx(), strReject);
         }
     }
@@ -1238,6 +2019,11 @@ static void EvictStaleRatePosts()
     }
 }
 
+namespace {
+std::atomic<uint64_t> g_nStaleSweepCoinReads{0};   // the coins EvictStaleHouseNoteOps reads (unit tests)
+} // namespace
+uint64_t StaleSweepCoinReadsForTest() { return g_nStaleSweepCoinReads.load(); }
+
 static void EvictStaleHouseNoteOps()
 {
     AssertLockHeld(cs_main);
@@ -1246,25 +2032,32 @@ static void EvictStaleHouseNoteOps()
     // only the cheap encoding checks and anything the chain can change (records, priors, status, approver sets: a
     // different key is a different cache entry) are evaluated again.
     FbSigCacheScope fbSigCacheScope;
+    OpMemoScope memoScope;   // one sweep: the clock reads' memo
 
     std::vector<std::pair<CTransactionRef, std::string>> vEvict;
     {
         LOCK(mempool.cs);
-        for (auto it = g_mapPooledClaimY.begin(); it != g_mapPooledClaimY.end(); )   // what left the pool
-            it = mempool.exists(it->first) ? std::next(it) : g_mapPooledClaimY.erase(it);
+        for (auto* pmap : {&g_mapPooledClaimY, &g_mapPooledClaimYOld}) {   // what left the pool
+            for (auto it = pmap->begin(); it != pmap->end(); )
+                it = mempool.exists(it->first) ? std::next(it) : pmap->erase(it);
+        }
+        for (auto* pmap : {&g_mapPooledKeysets, &g_mapPooledKeysetsOld}) {
+            for (auto it = pmap->begin(); it != pmap->end(); )
+                it = mempool.exists(it->first) ? std::next(it) : pmap->erase(it);
+        }
         const int nNextHeight = chainActive.Height() + 1;
         CCoinsViewMemPool viewMempool(pcoinsTip.get(), mempool);
 
-        auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
-        auto fnHaveHouseHash = [](const uint256& hash) { return phousetree->HaveHouseHash(hash); };
-        auto fnHaveClassID = [](const std::string& strClassID) { return phousetree->HaveClassID(strClassID); };
+        auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
+        auto fnHaveHouseHash = [](const uint256& hash) { OpRead(OpReadKind::INDEX, "fnHaveHouseHash"); return phousetree->HaveHouseHash(hash); };
+        auto fnHaveClassID = [](const std::string& strClassID) { OpRead(OpReadKind::INDEX, "fnHaveClassID"); return phousetree->HaveClassID(strClassID); };
         // Bill resolvers, CONFIRMED-state exactly as at ATMP (validation.cpp's
         // v11 admission block). A bill op binds the record as it stands in
         // BillDB; bill ops cannot chain in the mempool at all - unconfirmed
         // bill coins carry dense id 0 and a spend dies bad-bill-input-id-mismatch
         // (CheckTxInputs) - so there is no unconfirmed layer to model.
-        auto fnGetBill = [](uint32_t nID, CBill& bill) { return pbilltree->GetBill(nID, bill); };
-        auto fnHaveBillHash = [](const uint256& hash) { return pbilltree->HaveBillHash(hash); };
+        auto fnGetBill = [](uint32_t nID, CBill& bill) { OpRead(OpReadKind::KEY, "fnGetBill"); return pbilltree->GetBill(nID, bill); };
+        auto fnHaveBillHash = [](const uint256& hash) { OpRead(OpReadKind::INDEX, "fnHaveBillHash"); return pbilltree->HaveBillHash(hash); };
         // Attestation proofs and escrow read CONFIRMED state (parent-state
         // semantics: a mempool spend of a reserve coin does not invalidate an
         // attestation - both can ride the same block).
@@ -1273,10 +2066,12 @@ static void EvictStaleHouseNoteOps()
         // Note units may come from an unconfirmed parent (transfers chain in
         // the mempool), so unit accounting uses the mempool view.
         auto fnGetCoin = [&](const COutPoint& out, Coin& coin) {
+            OpReadCoin(out, "fnGetCoin");
+            g_nStaleSweepCoinReads++;
             return viewMempool.GetCoin(out, coin) && !coin.IsSpent();
         };
 
-        auto fnGetPool = [](uint32_t nID, CPool& pool) { return ppooltree->GetPool(nID, pool); };
+        auto fnGetPool = [](uint32_t nID, CPool& pool) { OpRead(OpReadKind::INDEX, "fnGetPool"); return ppooltree->GetPool(nID, pool); };
 
         // The coins ConnectIssuedTx reads, and the live pooled MINTs per token for the room check after the scan
         CCoinsViewCache viewIssuedStale(&viewMempool);
@@ -1301,6 +2096,7 @@ static void EvictStaleHouseNoteOps()
             if (!OpFamilySwept(mtx.nVersion))   // the families are the op table's
                 continue;
 
+            DamageScope scope(DamagePath::Sweep);   // this tx's re-check, consulted below before its verdict is used
             CValidationState stateStale;
             bool fStale = false;
 
@@ -1322,53 +2118,88 @@ static void EvictStaleHouseNoteOps()
                 bool fHouseChanged = false;
                 if (!CheckBillOperation(mtx, stateStale, nNextHeight, mi->GetFee(), fnGetBill,
                         fnHaveBillHash, fnGetHouse, fnGetProofCoin, fnGetBlockHash,
-                        billResult, houseResult, fHouseChanged, true))
+                        billResult, houseResult, fHouseChanged, OpPath::SWEEP))
                     fStale = true;
             } else if (fHouseTx && IsHouseMemberOp(mtx.nHouseOp)) {
                 // A member op's priors are against the confirmed records, which the block just changed
-                auto fnGetMember = [](uint32_t nID, const uint160& key, CHouseMember& rec) { return phousetree->GetHouseMember(nID, key, rec); };
-                auto fnGetCount = [](uint32_t nID) { return phousetree->GetHouseMemberCount(nID); };
+                auto fnGetMember = [](uint32_t nID, const uint160& key, CHouseMember& rec) { OpRead(OpReadKind::INDEX, "fnGetMember"); return phousetree->GetHouseMember(nID, key, rec); };
+                auto fnGetCount = [](uint32_t nID) { OpRead(OpReadKind::INDEX, "fnGetCount"); return phousetree->GetHouseMemberCount(nID); };
                 HouseMemberEffects eff;
-                if (!CheckHouseMemberOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnGetMember, fnGetCount, eff))
+                if (!CheckHouseMemberOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnGetMember, fnGetCount, eff, OpPath::SWEEP))
                     fStale = true;
             } else if (fHouseTx) {
                 CHouse houseResult;
                 if (!CheckHouseOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnHaveHouseHash,
-                        fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, true))
+                        fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, OpPath::SWEEP))
                     fStale = true;
             } else if (fNoteTx) {
-                uint64_t nNoteUnitsIn = 0;
-                for (const CTxIn& in : mtx.vin) {
-                    Coin coin;
-                    if (fnGetCoin(in.prevout, coin) && coin.fNote)
-                        nNoteUnitsIn += coin.nNoteUnits;
-                }
                 CHouse houseResult;
                 bool fHouseChanged = false;
                 if (mtx.nNoteOp == NOTE_OP_TOKEN_CLAIM) {
                     // Every record check again (window, keyset, issued, spent, claimed, the confirmed total: a reorg
-                    // can change any of them, MP1-9), with the Ys from admission and without the state-free proofs
-                    // (MP2-5)
+                    // can change any of them, MP1-9), with the Ys from admission. The state-free checks (the points,
+                    // the holder's signature) are skipped (MP2-5); the DLEQs run again, as their keys come from the
+                    // keyset records, but only if a record changed since they last passed (keyset memo)
                     std::vector<CPubKey> vY;
                     TokenEffects eff;
+                    TokenKeysetMemo keysets = PooledKeysets(mtx.GetHash());
                     if (!PooledClaimYs(mtx, vY) ||
                             !CheckTokenOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, ConfirmedTokenView(),
-                                                 eff, houseResult, fHouseChanged, false, &vY, /*fSkipStateFree=*/true))
+                                                 eff, houseResult, fHouseChanged, OpPath::SWEEP, &vY, &keysets))
                         fStale = true;
+                    else
+                        PooledKeysetsPassed(mtx.GetHash(), keysets);
                 } else if (IsTokenClaimOp(mtx.nNoteOp)) {
-                    // A POST's or KEYSET's points and signature were checked at admission and can't change with the
-                    // chain: only the house, its status and the keyset records are read again (MP2-5)
+                    // A KEYSET's and a POST's curve points were checked at admission and can't change with the chain
+                    // (MP2-5). The house, its status and the keyset records are read again, and a POST's posting
+                    // signature and amounts' keys are checked again: they come from the keyset record, and a reorg can
+                    // put another record under the same id; only if the record changed since they last passed
+                    // (keyset memo)
                     TokenEffects eff;
+                    TokenKeysetMemo keysets = PooledKeysets(mtx.GetHash());
                     if (!CheckTokenOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, ConfirmedTokenView(),
-                            eff, houseResult, fHouseChanged, false, nullptr, /*fSkipStateFree=*/true))
+                            eff, houseResult, fHouseChanged, OpPath::SWEEP, nullptr, &keysets))
                         fStale = true;
-                } else if (!CheckNoteOperation(mtx, stateStale, nNextHeight, nNoteUnitsIn, fnGetHouse,
-                        fnGetCoin, fnGetProofCoin, fnGetBlockHash, houseResult, fHouseChanged, true))
-                    fStale = true;
+                    else
+                        PooledKeysetsPassed(mtx.GetHash(), keysets);
+                } else if (mtx.nNoteOp == NOTE_OP_CLAIM_REGISTER) {
+                    // A failed-house claim registration: the switch, the house's status and claim window and the
+                    // confirmed count again; its signature, over its own bytes, was checked at admission and isn't
+                    // hashed again.
+                    TokenEffects eff;
+                    if (!CheckFailedClaimRegister(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, eff, OpPath::SWEEP,
+                                                  /*fSkipStateFree=*/true))
+                        fStale = true;
+                } else if (mtx.nNoteOp == NOTE_OP_CLAIM_COLLECT) {
+                    // A failed-house COLLECT: every check again (the block may have moved the house, a reorg the
+                    // records). On the mempool path, so a snapshot it takes comes from the admission cache, not
+                    // re-materialized uncached at each tip.
+                    TokenEffects eff;
+                    if (!CheckFailedClaimCollect(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, ConfirmedFailedClaim,
+                                                 eff, houseResult, fHouseChanged, OpPath::SWEEP))
+                        fStale = true;
+                } else {
+                    // The note units in, which only CheckNoteOperation takes: the claim arms above don't read them.
+                    uint64_t nNoteUnitsIn = 0;
+                    for (const CTxIn& in : mtx.vin) {
+                        Coin coin;
+                        if (fnGetCoin(in.prevout, coin) && coin.fNote)
+                            nNoteUnitsIn += coin.nNoteUnits;
+                    }
+                    if (!CheckNoteOperation(mtx, stateStale, nNextHeight, nNoteUnitsIn, fnGetHouse,
+                            fnGetCoin, fnGetProofCoin, fnGetBlockHash, houseResult, fHouseChanged, OpPath::SWEEP))
+                        fStale = true;
+                }
             } else if (fDepositTx) {
                 CHouse houseResult;
                 bool fHouseChanged = false;
-                if (!CheckDepositOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, houseResult, fHouseChanged))
+                if (mtx.nDepositOp == DEPOSIT_OP_CLAIM_REGISTER) {
+                    // A failed-house claim registration, as the note form above (its signature isn't hashed again).
+                    TokenEffects eff;
+                    if (!CheckFailedClaimRegister(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, eff, OpPath::SWEEP,
+                                                  /*fSkipStateFree=*/true))
+                        fStale = true;
+                } else if (!CheckDepositOperation(mtx, stateStale, nNextHeight, fnGetHouse, fnGetCoin, houseResult, fHouseChanged, OpPath::SWEEP))
                     fStale = true;
             } else if (fSettleTx) {
                 // A settle's validity hangs on TWO non-input house records:
@@ -1378,7 +2209,7 @@ static void EvictStaleHouseNoteOps()
                 // contextual check at height+1.
                 // (A NET round hangs on every participant's record.)
                 std::vector<CHouse> vSettleHouses;
-                if (!CheckSettleTx(mtx, stateStale, nNextHeight, fnGetHouse, vSettleHouses, true))
+                if (!CheckSettleTx(mtx, stateStale, nNextHeight, fnGetHouse, vSettleHouses, OpPath::SWEEP))
                     fStale = true;
             } else if (fPoolTx) { // a connected pool op moved the priors every
                      // pooled loser bound; a governance op can close the house
@@ -1387,7 +2218,7 @@ static void EvictStaleHouseNoteOps()
                 CHouse houseResult;
                 bool fHouseChanged = false, fPoolRetired = false;
                 if (!CheckPoolOperation(mtx, stateStale, nNextHeight, fnGetPool, fnGetHouse,
-                        poolResult, houseResult, fHouseChanged, fPoolRetired))
+                        poolResult, houseResult, fHouseChanged, fPoolRetired, OpPath::SWEEP))
                     fStale = true;
             }
 
@@ -1395,11 +2226,17 @@ static void EvictStaleHouseNoteOps()
             // checks above runs. A block from another producer or a reorg can leave pooled ones that no longer connect,
             // with no input conflict (a MINT whose room a confirmed MINT took, a second POOL_CREATE, a frozen flow a
             // FREEZE changed), and each would cost a template eviction. Re-run it at tip+1 on a fresh units view, as
-            // ATMP does at admission.
-            if (!fStale && (fTokenTx || (fHouseTx && mtx.nHouseOp == HOUSE_OP_CHARTER))) {
+            // ATMP does at admission. A VAULT's too (D-2026-12-23-3).
+            const bool fHouseUnitsOp = fHouseTx && (mtx.nHouseOp == HOUSE_OP_CHARTER || mtx.nHouseOp == HOUSE_OP_VAULT);
+            if (!fStale && (fTokenTx || fHouseUnitsOp)) {
                 CUnitsView unitsStale(punitsdb.get());
-                if (!ConnectIssuedTx(mtx, viewIssuedStale, unitsStale, nNextHeight, stateStale))
+                if (!ConnectIssuedTx(mtx, viewIssuedStale, unitsStale, nNextHeight, stateStale, OpPath::SWEEP))
                     fStale = true;
+            }
+            TestDamagePoint("sweep", nNextHeight);
+            if (scope.Damaged()) {
+                NoteSweepKeptOnDamage(__func__, mtx);
+                continue;
             }
             if (!fStale && fTokenTx && mtx.nIssuedOp == ISSUED_OP_MINT) {
                 IssuedMint mint;
@@ -1417,7 +2254,9 @@ static void EvictStaleHouseNoteOps()
         for (auto& p : mapMints) {
             CIssuedToken token;
             CUnitsView unitsRoom(punitsdb.get());
-            if (!unitsRoom.Get(IssuedTokenKey(p.first), token))
+            DamageScope scope(DamagePath::Sweep);   // a damaged token record keeps every MINT of the token
+            const bool fHaveToken = unitsRoom.Get(IssuedTokenKey(p.first), token);
+            if (scope.Damaged() || !fHaveToken)
                 continue;
             uint64_t nRoom = (uint64_t)MAX_MONEY - std::min<uint64_t>(token.nSupply, MAX_MONEY);
             std::sort(p.second.begin(), p.second.end());   // entry time, then txid
@@ -1443,6 +2282,72 @@ static void EvictStaleHouseNoteOps()
         // TransactionRemovedFromMempool, which would leave the owning wallet's
         // fInMempool stale.
         mempool.removeRecursive(*e.first, MemPoolRemovalReason::EXPIRY);
+    }
+}
+
+/** The family refactor's rules decided from a tx's bytes and the height alone: the headline table (v10 geneses,
+ *  IsAssetHeadlineClearOfTable), the withdrawal objects' address strings (TxWithdrawalAddressesCanonical, a tx of any
+ *  version, the coinbase too) and the stray-output rule (CheckFamilyOutputs, v11 to v18). Always true below the
+ *  switch (FamilyRulesOn). The callers score a refusal: 0 in the mempool, where a peer a block behind or ahead relays a
+ *  tx valid in its own view, and 100 in a block.
+ *  pvFamilyOut (ConnectBlock only): the stray-output rule's tag half is left to the caller, who runs
+ *  CheckFamilyOutputCoins on these outputs as soon as UpdateCoins has written the tx's coins, so the block path reads
+ *  AddCoins' own tags instead of tagging each tx a second time. Empty below the switch. */
+static bool CheckSwitchByteRules(const CTransaction& tx, int nHeight, std::string& strReject,
+                                 std::vector<uint32_t>* pvFamilyOut = nullptr)
+{
+    if (pvFamilyOut)
+        pvFamilyOut->clear();
+    if (!FamilyRulesOn(nHeight))
+        return true;
+    if (tx.nVersion == TRANSACTION_BITASSET_CREATE_VERSION && !IsAssetHeadlineClearOfTable(tx.headline)) {
+        strReject = "bad-asset-genesis-headline-table";
+        return false;
+    }
+    if (!TxWithdrawalAddressesCanonical(tx, strReject))
+        return false;
+    if (pvFamilyOut)
+        return CheckFamilyOutputBytes(tx, *pvFamilyOut, strReject);
+    return CheckFamilyOutputs(tx, strReject);
+}
+
+/** Whether the pool may hold a tx admitted under the rules below the switch. Guarded by cs_main. */
+static bool g_fPoolMayHoldPreSwitch = true;
+
+/** The crossing of the byte-only switch rules, beside EvictStaleHouseNoteOps (which carries the contextual ones across,
+ *  by re-running each swept family's check at tip+1). Below the switch it only notes that the pool now holds txs
+ *  admitted under the old rules. At the first tip with FamilyRulesOn(tip+1) after that (a reorg back below the switch
+ *  and up again included, and a reorg that jumps from below to well above in one step) it evicts every pooled tx, of
+ *  any version, that fails CheckSwitchByteRules or the OP_TRUE scriptSig rule (FamilyOpTrueScriptSigsEmpty), with its
+ *  descendants. It reads each entry's verdict at the switch,
+ *  which ATMP recorded at admission (CTxMemPoolEntry::FailsAtFamilySwitch): one bit per entry, where re-running the
+ *  rules would cost a tag pass per family tx over a full pool. A tx admitted at or above the switch passed them there.
+ *  Txs re-added from disconnected blocks, and mempool.dat at startup, go through ATMP at the new tip, so they meet the
+ *  rules there. Not static: the cost test calls it. */
+void EvictAtFamilySwitch()
+{
+    AssertLockHeld(cs_main);
+    if (!FamilyRulesOn(chainActive.Height() + 1)) {
+        g_fPoolMayHoldPreSwitch = true;
+        return;
+    }
+    if (!g_fPoolMayHoldPreSwitch)
+        return;
+    std::vector<std::pair<CTransactionRef, std::string>> vEvict;
+    {
+        LOCK(mempool.cs);
+        for (CTxMemPool::txiter mi = mempool.mapTx.begin(); mi != mempool.mapTx.end(); mi++) {
+            if (mi->FailsAtFamilySwitch())
+                vEvict.emplace_back(mi->GetSharedTx(), "fails-family-rules-at-switch");
+        }
+    }
+    g_fPoolMayHoldPreSwitch = false;
+    SortEvictionsByTxid(vEvict);
+    for (const auto& e : vEvict) {
+        LogPrintf("%s: evicting %s at the family rules' switch (%s)\n", __func__, e.first->GetHash().ToString(), e.second);
+        if (g_fReplayLog)
+            ReplayLogLine(strprintf("FBEVICT sweep=%s txid=%s reason=%s", __func__, e.first->GetHash().ToString(), e.second));
+        mempool.removeRecursive(*e.first, MemPoolRemovalReason::EXPIRY);   // EXPIRY: the wallet must see it
     }
 }
 
@@ -1698,6 +2603,7 @@ void UpdateMempoolForReorg(DisconnectedBlockTransactions &disconnectpool, bool f
     // approver sets, attestation priors) - re-validate against the post-reorg
     // branch and drop whatever no longer connects.
     EvictStaleHouseNoteOps();
+    EvictAtFamilySwitch();   // the reorg may have carried the chain across the family rules' switch, either way
     EvictStaleRatePosts();
     // The reorg may have carried the chain back across nWithdrawalGuardHeight.
     EvictUnpayableWithdrawals();
@@ -1787,47 +2693,104 @@ static bool MempoolRejectLog(const char* fmt, const Args&... args)
     return false;
 }
 
+/** A signature checker that counts the signature checks that pass (RULE-A's SCRIPT stage, gateway
+ *  docs/freebank/fr1/rulea_ban.md 3.1.4). CheckSig sits above the signature cache's VerifySignature, so a cache hit
+ *  counts as a pass; a witness program's implied CHECKSIG, or its witness script's, reaches it too. */
+class CountingSignatureChecker : public CachingTransactionSignatureChecker
+{
+public:
+    mutable unsigned int nPassed = 0;
+    CountingSignatureChecker(const CTransaction* ptx, unsigned int nIn, const CAmount& amount, bool fStore,
+                             PrecomputedTransactionData& txdata, bool fCreditBinding)
+        : CachingTransactionSignatureChecker(ptx, nIn, amount, fStore, txdata, fCreditBinding) {}
+    bool CheckSig(const std::vector<unsigned char>& vchSig, const std::vector<unsigned char>& vchPubKey,
+                  const CScript& scriptCode, SigVersion sigversion) const override
+    {
+        const bool fOk = CachingTransactionSignatureChecker::CheckSig(vchSig, vchPubKey, scriptCode, sigversion);
+        if (fOk)
+            nPassed++;
+        return fOk;
+    }
+};
+
 /** The fee floor proves nothing (CheckTxInputs reads input values; the full script checks are CheckInputs', after
  *  every FreeBank check), so a probe could name anyone's coin. After the floor and before any FreeBank contextual
- *  check, verify the script of input nIn now. It is scored as CheckInputs
- *  scores a failure (mandatory flags: DoS 100; standard-only: non-standard, no ban; a stripped witness: corruption
- *  possible, no ban), and the signature cache keeps the result for the full check later. */
+ *  check, verify the script of input nIn now, counting the signature checks that pass (nSigsPassed). A failure is
+ *  scored as CheckInputs scores it (mandatory flags: DoS 100; standard-only: non-standard, no ban), and, as ATMP's late
+ *  path does, a tx sent without a witness that spends a witness program is marked corruption possible (only its
+ *  witness may be missing). The signature cache keeps the result for the full check later. */
 static bool CheckInputScriptEarly(const CTransaction& tx, unsigned int nIn, const CCoinsViewCache& view, unsigned int flags,
-                                  PrecomputedTransactionData& txdata, CValidationState& state)
+                                  PrecomputedTransactionData& txdata, CValidationState& state, unsigned int& nSigsPassed)
 {
+    nSigsPassed = 0;
     const Coin& coin = view.AccessCoin(tx.vin[nIn].prevout);
     if (coin.IsSpent())
         return true;   // CheckTxInputs refused it already; nothing to verify here
-    CScriptCheck check(coin.out, tx, nIn, flags, true, &txdata);
-    if (check())
+    const CTxIn& in = tx.vin[nIn];
+    const CountingSignatureChecker checker(&tx, nIn, coin.out.nValue, true, txdata, (flags & SCRIPT_VERIFY_CREDIT_BINDING) != 0);
+    ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
+    if (VerifyScript(in.scriptSig, coin.out.scriptPubKey, &in.scriptWitness, flags, checker, &serror)) {
+        nSigsPassed = checker.nPassed;
         return true;
-    if (!tx.HasWitness() && SpendsWitnessProgram(tx, view))   // only the witness may be missing: the tx may be fine
-        return state.DoS(0, false, REJECT_NONSTANDARD, strprintf("early-input-witness-missing (input %u)", nIn), true);
+    }
+    bool fPolicyOnly = false;
     if (flags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) {   // the CheckInputs re-run, the credit binding kept
         const unsigned int flagsMandatory = flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS;
         CScriptCheck check2(coin.out, tx, nIn, flagsMandatory | (flags & SCRIPT_VERIFY_CREDIT_BINDING), true, &txdata);
-        bool fPolicyOnly = check2();
+        fPolicyOnly = check2();
         if (!fPolicyOnly && (flags & SCRIPT_VERIFY_CREDIT_BINDING) && IsCreditBindingVersion(tx.nVersion)) {
             CScriptCheck check3(coin.out, tx, nIn, flagsMandatory, true, &txdata);
             fPolicyOnly = check3();
         }
-        if (fPolicyOnly)
-            return state.Invalid(false, REJECT_NONSTANDARD, strprintf("non-mandatory-script-verify-flag (%s)", ScriptErrorString(check.GetScriptError())));
     }
-    return state.DoS(100, false, REJECT_INVALID, strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(check.GetScriptError())));
+    if (fPolicyOnly)
+        state.Invalid(false, REJECT_NONSTANDARD, strprintf("non-mandatory-script-verify-flag (%s)", ScriptErrorString(serror)));
+    else
+        state.DoS(100, false, REJECT_INVALID, strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(serror)));
+    if (!tx.HasWitness() && SpendsWitnessProgram(tx, view))   // only the witness may be missing: the tx may be fine
+        state.SetCorruptionPossible();
+    return false;
 }
 
-/** Does input nIn's coin carry a signature? A sig op, or P2SH / a witness program. The families' OP_TRUE
- *  custody scripts carry none (their spends are restricted by tags), so they are skipped. */
-static bool InputCarriesSignature(const CTransaction& tx, unsigned int nIn, const CCoinsViewCache& view)
+/** Input nIn's sigop count, read from the scripts that will run, not by running them (rulea_ban.md 3.1.4): the legacy
+ *  part (a P2SH coin's redeem script, the scriptSig's last push, or else the scriptPubKey, counted accurately) plus the
+ *  witness part (CountWitnessSigOps at the standard flags, which sees through a P2SH wrapper). Above 0, the input is a
+ *  candidate for the one early script run. The family OP_TRUE custody scripts, P2SH(OP_TRUE) and hash loops count 0. */
+static unsigned int EarlyInputSigOps(const CTransaction& tx, unsigned int nIn, const CCoinsViewCache& view)
 {
     const Coin& coin = view.AccessCoin(tx.vin[nIn].prevout);
     if (coin.IsSpent())
-        return false;
+        return 0;
     const CScript& spk = coin.out.scriptPubKey;
-    int nWitVer = 0;
-    std::vector<unsigned char> vWitProg;
-    return spk.IsPayToScriptHash() || spk.IsWitnessProgram(nWitVer, vWitProg) || spk.GetSigOpCount(false) > 0;
+    const CTxIn& in = tx.vin[nIn];
+    const unsigned int nLegacy = spk.IsPayToScriptHash() ? spk.GetSigOpCount(in.scriptSig) : spk.GetSigOpCount(true);
+    return nLegacy + (unsigned int)CountWitnessSigOps(in.scriptSig, spk, &in.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS);
+}
+
+/** A house REGISTER's identity, checked in ATMP before the fee floors and any script (rulea_ban.md 3.1.4), so a
+ *  REGISTER naming a taken identity runs no script: the declared house id and class id in the tip's house tree (the
+ *  checker's own function, CheckHouseRegisterIdentity), then the pool's identity index (one lookup, never a scan that
+ *  decodes every pooled REGISTER: a pooled REGISTER has no dense id yet, so two collide on the declared house id or
+ *  class id). Each refuses with its reason at 0. Bytes and three index reads. A declaration that doesn't decode is
+ *  left to the checker. The checker repeats the first two for the block path. */
+static bool CheckHouseRegisterIdentityEarly(const CTransaction& tx, const CTxMemPool& pool, CValidationState& state)
+{
+    HouseRegister reg;
+    uint8_t nFlags = 0;
+    if (!DecodeHouseRegisterAny(tx, reg, nFlags))
+        return true;
+    {
+        const MempoolRefusalScoresZero scoreZero(state, OpPath::ATMP);   // the tip's identities: no ban
+        auto fnHaveHouseHash = [](const uint256& hash) { OpRead(OpReadKind::INDEX, "fnHaveHouseHash"); return phousetree->HaveHouseHash(hash); };
+        auto fnHaveClassID = [](const std::string& strClassID) { OpRead(OpReadKind::INDEX, "fnHaveClassID"); return phousetree->HaveClassID(strClassID); };
+        if (!CheckHouseRegisterIdentity(reg, nFlags, state, fnHaveHouseHash, fnHaveClassID))
+            return false;
+    }
+    std::vector<uint256> vIdKeys;
+    PooledIdentityKeys(tx, vIdKeys);
+    if (pool.HaveIdentityKey(vIdKeys))
+        return state.DoS(0, false, REJECT_DUPLICATE, "house-op-in-mempool");
+    return true;
 }
 
 static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool& pool, CValidationState& state, const CTransactionRef& ptx,
@@ -1842,6 +2805,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
     // pool keeps the claim: a claim refused after its checks (fee, chain limits, RBF, scripts, the trim) leaves nothing
     // (MP5-2).
     std::vector<CPubKey> vClaimYPooled;
+    uint256 hashKeysetsPooled;   // a token POST's or CLAIM's keyset records, the same way (keyset memo)
     LOCK(pool.cs); // mempool "read lock" (held through GetMainSignals().TransactionAddedToMempool())
     // FreeBank payload signatures checked here go into the signature cache, so the sweep after each block
     // finds them there instead of verifying every pooled op's signatures again (FbVerifyStrict).
@@ -2169,14 +3133,19 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
 
         CAmount nFees = 0;
         CUnitsView unitsMempool(punitsdb.get());
-        UnitsCheckScope unitsScope(&unitsMempool);   // issuing checks count gold against the tip
+        ReadViewScope readViewScope(&unitsMempool);   // issuing checks count gold against the tip (readview.h)
         if (!Consensus::CheckTxInputs(tx, state, view, GetSpendHeight(view), nFees)) {
             return MempoolRejectLog("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
         }
+        // From the family rules' switch, a family OP_TRUE input's scriptSig is empty. Score 0, as every switch rule's
+        // in the mempool: a peer one block behind the switch is honest. Below a set switch the verdict goes into the
+        // entry's bit for the crossing arm (FailsAtFamilySwitch, with the byte rules', below).
+        if (FamilyRulesOn(GetSpendHeight(view)) && !FamilyOpTrueScriptSigsEmpty(tx, view))
+            return state.DoS(0, false, REJECT_INVALID, "bad-txns-optrue-scriptsig");
 
-        // The bounds that read only the view, before any script runs, for every version (MP2-12): a REGISTER's early
-        // check runs every input, and one legacy CHECKSIG re-serialises the whole tx, so the size and sigop bounds
-        // must come first. CVE-2025-46598: bounds on the legacy-sighash work one unconfirmed transaction can cost us,
+        // The bounds that read only the view, before any script runs, for every version (MP2-12): an input's script
+        // runs early, and one legacy CHECKSIG re-serialises the whole tx, so the size and sigop bounds must come
+        // first. CVE-2025-46598: bounds on the legacy-sighash work one unconfirmed transaction can cost us,
         // whatever its version. Upstream relies on standardness, which this chain leaves off (FreeBank's operations
         // use their own versions and scripts). Legacy sighash re-serialises the transaction for every signature
         // check, so the cost is sigops x size: at most MAX_TX_LEGACY_SIGOPS signature operations in the scripts it
@@ -2187,6 +3156,13 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         if (nLegacySigOps > MAX_TX_LEGACY_SIGOPS)
             return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-nonstandard-too-many-sigops", false,
                 strprintf("%u legacy sigops", nLegacySigOps));
+        // Block cost, part 3: no block takes a tx of more than MAX_TX_CHECK_UNITS (GetTxCheckUnits, counted before any
+        // check runs), so neither does the pool; the template charges each entry's count, beside UNITS_WALK for each
+        // walk unit the block's meter charges it, against MAX_BLOCK_CHECK_UNITS.
+        const uint64_t nCheckUnits = GetTxCheckUnits(tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
+        if (nCheckUnits > MAX_TX_CHECK_UNITS)
+            return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-too-many-sigchecks", false,
+                strprintf("%s signature checks", FormatCheckUnits(nCheckUnits)));
         // Check for non-standard pay-to-script-hash in inputs
         if (fRequireStandard && !AreInputsStandard(tx, view))
             return state.Invalid(false, REJECT_NONSTANDARD, "bad-txns-nonstandard-inputs");
@@ -2203,7 +3179,13 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-too-many-sigops", false,
                 strprintf("%d", nSigOpsCost));
 
-        size_t nPinnedPayouts = 0;   // a CLOSE's or residual settle's outputs consensus pins (the dust rule, MP1-13)
+        // A REGISTER's identity, right after the bounds: before the fee floors and any script. Outside the floors'
+        // !bypass_limits branch, so a reorg's re-add still meets the pool's identity index.
+        if (tx.nVersion == TRANSACTION_HOUSE_VERSION && IsHouseRegisterOp(tx.nHouseOp) &&
+                !CheckHouseRegisterIdentityEarly(tx, pool, state))
+            return MempoolRejectLog("%s: CheckHouseRegisterIdentityEarly: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+
+        size_t nPinnedPayouts = 0;   // a CLOSE's, residual settle's, WINDDOWN's, claim COLLECT's or TOKEN_COLLECT's outputs consensus pins (the dust rule)
         bool fCarriesRefundRequest = false;   // a plain tx's refund request: fee floors and one signed input first (MP2-1)
         for (const CTxOut& o : tx.vout) {
             uint256 idRefund;
@@ -2232,24 +3214,35 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             if (nModFeesEarly < ::minRelayTxFee.GetFee(nSizeEarly))
                 return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "min relay fee not met");
 
-            // One signature-bearing input's script, the first, before any
-            // FreeBank work: a probe on a coin its sender doesn't own is refused here (DoS 100 on a mandatory-flag
-            // failure), and every probe needs a fresh signature (the credit binding covers the payload). One input,
-            // not all: valid scripts plus a bad payload would waste every input's verify at DoS 0. A house REGISTER
-            // verifies EVERY input (the pledges) before its partner signatures, which then keep their score (a
-            // 64-partner probe needs 64 owned pledges, re-signed per probe).
+            // RULE-A's SCRIPT stage (rulea_ban.md 3.1.4): one input's script, the candidate's, before any FreeBank
+            // work. The candidate is the first input whose scripts carry a sigop, counted from the scripts, not run.
+            // A probe on a coin its sender doesn't own is refused here (DoS 100 on a mandatory-flag failure), and
+            // every probe needs a fresh signature (the credit binding covers the payload). One input, not all: valid
+            // scripts plus a bad payload would waste every input's verify at DoS 0; the rest run at CheckInputs,
+            // after the late policy exits, as every tx's inputs do (Core's order). An op its spent coins authorize
+            // (a SCRIPT row: a house REGISTER among them, whose partner keys name themselves) needs its candidate's
+            // run to pass a signature check, so it can't be sent from coins no key guards (OP_TRUE, P2SH(OP_TRUE), a
+            // hash loop) or from a script that passes with no signature; with no candidate it runs no script. The
+            // other ops' cost is bounded by their checker's stages, so the run alone satisfies them.
             unsigned int nEarlyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
             if (!chainparams.RequireStandard())
                 nEarlyFlags = gArgs.GetArg("-promiscuousmempoolflags", nEarlyFlags);
             PrecomputedTransactionData txdataEarly(tx);
-            const bool fAllInputs = tx.nVersion == TRANSACTION_HOUSE_VERSION && IsHouseRegisterOp(tx.nHouseOp);
+            unsigned int nSigsPassed = 0;
             for (unsigned int i = 0; i < tx.vin.size(); i++) {
-                if (!fAllInputs && !InputCarriesSignature(tx, i, view))
+                if (EarlyInputSigOps(tx, i, view) == 0)
                     continue;
-                if (!CheckInputScriptEarly(tx, i, view, nEarlyFlags, txdataEarly, state))
+                if (!CheckInputScriptEarly(tx, i, view, nEarlyFlags, txdataEarly, state, nSigsPassed))
                     return false;
-                if (!fAllInputs)
-                    break;
+                break;
+            }
+            if (nSigsPassed == 0 && GetOpRule(tx).auth == OpAuth::SCRIPT) {
+                state.DoS(0, false, REJECT_NONSTANDARD, "early-input-no-signature");
+                // A P2WSH or P2SH-P2WSH input's sigops are counted from its witness script, so a stripped witness
+                // leaves no candidate: the honest witnessed copy must not be remembered as rejected.
+                if (!tx.HasWitness() && SpendsWitnessProgram(tx, view))
+                    state.SetCorruptionPossible();
+                return false;
             }
         }
 
@@ -2305,7 +3298,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // or MINT already in the pool isn't seen; the block template checks the pool's transactions in order.
         {
             CUnitsView unitsCheck(punitsdb.get());
-            if (!ConnectIssuedTx(tx, view, unitsCheck, GetSpendHeight(view), state, /*fMempool=*/true))
+            if (!ConnectIssuedTx(tx, view, unitsCheck, GetSpendHeight(view), state, OpPath::ATMP))
                 return MempoolRejectLog("%s: ConnectIssuedTx: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             // ConnectIssuedTx counts this MINT against the confirmed supply only, so MINTs of one token that each fit
             // but not together would all be pooled, and every template would fail (eleven of them empty a block, and
@@ -2368,8 +3361,12 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         if (!(tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_TOKEN_POST)) {
             std::vector<uint256> vSlotKeys;
             TokenSlotKeys(tx, vSlotKeys);
-            // -tokenslotguard=0 (regtest only) lets a second one in, so a gate can show the template skip it
-            if (!vSlotKeys.empty() && gArgs.GetBoolArg("-tokenslotguard", true) && pool.HaveIdentityKey(vSlotKeys))
+            // -tokenslotguard=0 (regtest only) lets a second one in, so a gate can show the template skip it. A
+            // protective op (ROTATE_FREEZE) is never refused because an op that yields the slot (the issuer's MINT,
+            // FREEZE, UNFREEZE) holds it: the holder yields, after the trim (IdGuardYield). Any other holder keeps
+            // first-seen.
+            if (!vSlotKeys.empty() && gArgs.GetBoolArg("-tokenslotguard", true) && pool.HaveIdentityKey(vSlotKeys) &&
+                    !IdGuardYield(tx, pool.IdentityKeyHolders(vSlotKeys), pool, setGuardYield))
                 return state.DoS(0, false, REJECT_DUPLICATE, "token-slot-pending", false,
                                  "a pooled transaction already takes this token's slot (the issuer's mint or freeze, an "
                                  "issued or spent mark, or a keyset); try again after the next block");
@@ -2444,24 +3441,33 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             return true;
         };
 
+        // The checkers' confirmed-coin resolver (reserve proofs, escrow and pot coins: outpoints a payload names):
+        // TipCoin, recording each outpoint pcoinsTip hadn't cached, so a refused tx's reads leave the cache as Core
+        // uncaches a refused tx's inputs (AcceptToMemoryPoolWithTime).
+        auto fnTipCoinUncached = [&coins_to_uncache](const COutPoint& out, Coin& coin) {
+            if (!pcoinsTip->HaveCoinInCache(out))
+                coins_to_uncache.push_back(out);
+            return TipCoin(out, coin);
+        };
+
         // Contextual bill checks - keeps invalid bill operations out of the
         // mempool so the BMM block assembler never templates them
         if (tx.nVersion == TRANSACTION_BILL_VERSION) {
-            auto fnGetBill = [](uint32_t nID, CBill& bill) { return pbilltree->GetBill(nID, bill); };
-            auto fnHaveBillHash = [](const uint256& hash) { return pbilltree->HaveBillHash(hash); };
-            auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
+            auto fnGetBill = [](uint32_t nID, CBill& bill) { OpRead(OpReadKind::KEY, "fnGetBill"); return pbilltree->GetBill(nID, bill); };
+            auto fnHaveBillHash = [](const uint256& hash) { OpRead(OpReadKind::INDEX, "fnHaveBillHash"); return pbilltree->HaveBillHash(hash); };
+            auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
             // A DISCOUNT mints, so it carries the reserve proof. As at the
             // note MINT, the confirmed-state resolver IS the parent state the
             // proof needs: a mempool spend of a proven reserve coin must not
             // evict the discount, since the discount does not spend that coin
             // and both can still ride the next block.
-            auto fnGetProofCoin = TipCoin;
+            auto fnGetProofCoin = fnTipCoinUncached;
             auto fnGetBlockHash = TipBlockHash;
             CBill billResult;
             CHouse houseResult;
             bool fHouseChanged = false;
             if (!CheckBillOperation(tx, state, GetSpendHeight(view), nFees, fnGetBill, fnHaveBillHash,
-                    fnGetHouse, fnGetProofCoin, fnGetBlockHash, billResult, houseResult, fHouseChanged, true))
+                    fnGetHouse, fnGetProofCoin, fnGetBlockHash, billResult, houseResult, fHouseChanged, OpPath::ATMP))
                 return MempoolRejectLog("%s: CheckBillOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             // PER-BILL EXCLUSIVITY: at most ONE pooled v11 op per bill. Runs
@@ -2531,31 +3537,12 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             std::vector<uint256> vIdKeys;
             PooledIdentityKeys(tx, vIdKeys);
             if (pool.HaveIdentityKey(vIdKeys)) {
-                // A protective bill op - the drawee's RETIRE, the holder's CLAIM, and
-                // their house-held forms - is never refused because a non-protective op (ENDORSE, DISCOUNT) of the
-                // same bill holds the guard: the holder yields, after the trim. Any other holder keeps first-seen.
-                const uint8_t op = tx.nBillOp;
-                const bool fProtective = op == BILL_OP_RETIRE || op == BILL_OP_CLAIM || op == BILL_OP_HRETIRE ||
-                                         op == BILL_OP_HCLAIM || op == BILL_OP_HRETIRE_NOTES ||
-                                         op == BILL_OP_HRETIRE_ESCROW || op == BILL_OP_HCLAIM_ESCROW;
-                const std::vector<uint256> vHolders = fProtective ? pool.IdentityKeyHolders(vIdKeys) : std::vector<uint256>();
-                bool fYield = !vHolders.empty();
-                std::set<uint256> setInPrevouts;
-                for (const CTxIn& in : tx.vin)
-                    setInPrevouts.insert(in.prevout.hash);
-                for (const uint256& h : vHolders) {
-                    const CTransactionRef ph = pool.get(h);
-                    CTxMemPool::txiter itH = pool.mapTx.find(h);
-                    if (!ph || itH == pool.mapTx.end() || ph->nVersion != TRANSACTION_BILL_VERSION ||
-                            (ph->nBillOp != BILL_OP_ENDORSE && ph->nBillOp != BILL_OP_DISCOUNT) ||
-                            SpendsPooledOrDescendant(setInPrevouts, pool, itH)) {
-                        fYield = false;
-                        break;
-                    }
-                }
-                if (!fYield)
+                // A protective bill op (the op table's protect: the drawee's RETIRE, the holder's CLAIM, a RECOURSE,
+                // and the house-held forms) is never refused because an op that yields the bill id (ENDORSE,
+                // DISCOUNT) holds the guard: the holder yields, after the trim (IdGuardYield). Any other holder keeps
+                // first-seen.
+                if (!IdGuardYield(tx, pool.IdentityKeyHolders(vIdKeys), pool, setGuardYield))
                     return state.DoS(0, false, REJECT_DUPLICATE, "bill-op-in-mempool");
-                setGuardYield.insert(vHolders.begin(), vHolders.end());
             }
         }
 
@@ -2578,9 +3565,9 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                                      strprintf("%u houses, at most %u relayed", (unsigned)net.vHouseID.size(),
                                                (unsigned)MAX_SETTLE_NET_HOUSES_POLICY));
             }
-            auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
+            auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
             std::vector<CHouse> vSettleHouses;
-            if (!CheckSettleTx(tx, state, GetSpendHeight(view), fnGetHouse, vSettleHouses, true))
+            if (!CheckSettleTx(tx, state, GetSpendHeight(view), fnGetHouse, vSettleHouses, OpPath::ATMP))
                 return MempoolRejectLog("%s: CheckSettleOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             HouseStateKeys keysOurs;
             for (const CHouse& h : vSettleHouses)
@@ -2600,11 +3587,11 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // pooled member op per house (consensus: one per house per block, which keeps the priors exact). They never
         // conflict with house, note or deposit ops (a member op must not keep a holder's exit out).
         if (tx.nVersion == TRANSACTION_HOUSE_VERSION && IsHouseMemberOp(tx.nHouseOp)) {
-            auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
-            auto fnGetMember = [](uint32_t nID, const uint160& key, CHouseMember& rec) { return phousetree->GetHouseMember(nID, key, rec); };
-            auto fnGetCount = [](uint32_t nID) { return phousetree->GetHouseMemberCount(nID); };
+            auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
+            auto fnGetMember = [](uint32_t nID, const uint160& key, CHouseMember& rec) { OpRead(OpReadKind::INDEX, "fnGetMember"); return phousetree->GetHouseMember(nID, key, rec); };
+            auto fnGetCount = [](uint32_t nID) { OpRead(OpReadKind::INDEX, "fnGetCount"); return phousetree->GetHouseMemberCount(nID); };
             HouseMemberEffects eff;
-            if (!CheckHouseMemberOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnGetMember, fnGetCount, eff, true))
+            if (!CheckHouseMemberOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnGetMember, fnGetCount, eff, OpPath::ATMP))
                 return MempoolRejectLog("%s: CheckHouseMemberOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             uint32_t nHouseIDNewLE = 0;
             nHouseIDNewLE = ReadLE32(tx.vchHousePayload.data());   // shape: the payload decoded, so >= 4 bytes
@@ -2620,13 +3607,13 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // incoming SETKEY evicts a pooled POST free (fnRatePostYields, via fnSlotYields), an incoming POST is refused
         // while a SETKEY is pooled; the same kind goes by fee priority.
         else if (tx.nVersion == TRANSACTION_HOUSE_VERSION && IsHouseRateOp(tx.nHouseOp)) {
-            auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
-            auto fnHaveHouseHash = [](const uint256& hash) { return phousetree->HaveHouseHash(hash); };
-            auto fnHaveClassID = [](const std::string& strClassID) { return phousetree->HaveClassID(strClassID); };
-            auto fnGetProofCoin = TipCoin;
-            auto fnGetBlockHash = [](uint32_t, uint256&) { return false; };   // a rate op reads no past block
+            auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
+            auto fnHaveHouseHash = [](const uint256& hash) { OpRead(OpReadKind::INDEX, "fnHaveHouseHash"); return phousetree->HaveHouseHash(hash); };
+            auto fnHaveClassID = [](const std::string& strClassID) { OpRead(OpReadKind::INDEX, "fnHaveClassID"); return phousetree->HaveClassID(strClassID); };
+            auto fnGetProofCoin = fnTipCoinUncached;
+            auto fnGetBlockHash = [](uint32_t, uint256&) { OpRead(OpReadKind::INDEX, "fnGetBlockHash"); return false; };   // a rate op reads no past block
             CHouse houseResult;
-            if (!CheckHouseOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, true))
+            if (!CheckHouseOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, OpPath::ATMP))
                 return MempoolRejectLog("%s: CheckHouseOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             // -rateopguard=0 (regtest only) lets a second one in, so a gate can show the block rule refuse it
             const bool fGuard = gArgs.GetBoolArg("-rateopguard", true);
@@ -2650,34 +3637,25 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // together and invalidate our own BMM template. The universal guard
         // below keeps one per house slot.
         else if (tx.nVersion == TRANSACTION_HOUSE_VERSION) {
-            auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
-            auto fnHaveHouseHash = [](const uint256& hash) { return phousetree->HaveHouseHash(hash); };
-            auto fnHaveClassID = [](const std::string& strClassID) { return phousetree->HaveClassID(strClassID); };
+            auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
+            auto fnHaveHouseHash = [](const uint256& hash) { OpRead(OpReadKind::INDEX, "fnHaveHouseHash"); return phousetree->HaveHouseHash(hash); };
+            auto fnHaveClassID = [](const std::string& strClassID) { OpRead(OpReadKind::INDEX, "fnHaveClassID"); return phousetree->HaveClassID(strClassID); };
             // ATTEST reserve proofs are checked against the CONFIRMED chain
             // state (pcoinsTip, parent-state semantics) - NOT the ATMP view,
             // whose backend is a dummy once inputs are cached, and NOT the
             // mempool, so a pending spend of a reserve coin cannot make the
             // attestation and the spend mutually exclusive in a template.
-            auto fnGetProofCoin = TipCoin;
+            auto fnGetProofCoin = fnTipCoinUncached;
             auto fnGetBlockHash = TipBlockHash;
             CHouse houseResult;
-            if (!CheckHouseOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, true,
+            if (!CheckHouseOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, OpPath::ATMP,
                                      &nPinnedPayouts))
                 return MempoolRejectLog("%s: CheckHouseOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             // An incoming house op's slot conflicts - every pooled op that takes its house's slot (house, note,
             // deposit, pool RETIRE, bill and settle ops) - are the universal guard's, below (HouseStateKeysConflict:
-            // one list, so no family copy can drift); a status reader is no conflict. Only REGISTER x REGISTER is
-            // decided here: a pooled REGISTER has no dense id yet, so two collide on
-            // the declared house id or class id, and only then are pooled REGISTERs decoded.
-            if (IsHouseRegisterOp(tx.nHouseOp)) {
-                // One lookup in the pool's identity index (the declared house id and the class id), never a scan that
-                // decodes every pooled REGISTER.
-                std::vector<uint256> vIdKeys;
-                PooledIdentityKeys(tx, vIdKeys);
-                if (pool.HaveIdentityKey(vIdKeys))
-                    return state.DoS(0, false, REJECT_DUPLICATE, "house-op-in-mempool");
-            }
+            // one list, so no family copy can drift); a status reader is no conflict. REGISTER x REGISTER was decided
+            // before the fee floors (CheckHouseRegisterIdentityEarly).
         }
 
         // Contextual note checks. A note MINT/REDEEM changes house state, so -
@@ -2692,11 +3670,11 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                 if (coin.fNote)
                     nNoteUnitsIn += coin.nNoteUnits;
             }
-            auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
+            auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
             // CLAIM escrow/pot lookups resolve against the CONFIRMED chain
             // (escrow coins cannot chain unconfirmed - the one-op-per-house
             // guard blocks a second same-house claim while one is pending).
-            auto fnGetCoin = TipCoin;
+            auto fnGetCoin = fnTipCoinUncached;
             // Reserve-proof recency challenge resolves against the active chain
             // (the MINT liveness gate reuses the ATTEST proof primitive).
             auto fnGetBlockHash = TipBlockHash;
@@ -2717,31 +3695,36 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                 if (!NoteSwapOpHashLock(tx, hashMine))
                     return state.DoS(100, false, REJECT_INVALID, "bad-note-swap-payload");
                 if (pool.HaveSwapLock(hashMine)) {
-                    // A protective swap op (the holder's PROTEST, the house's PAY, a
-                    // failed house's CLAIM) is never refused because the lock is held by an EXPIRE, which only fixes
-                    // the bid: the EXPIRE yields, after the trim. Any other holder keeps first-seen.
-                    const bool fProtective = tx.nNoteOp == NOTE_OP_SWAP_PROTEST || tx.nNoteOp == NOTE_OP_SWAP_PAY ||
-                                             tx.nNoteOp == NOTE_OP_SWAP_CLAIM;
-                    const std::vector<uint256> vHolders = fProtective ? pool.SwapLockHolders(hashMine) : std::vector<uint256>();
-                    bool fYield = !vHolders.empty();
-                    std::set<uint256> setInPrevouts;
-                    for (const CTxIn& in : tx.vin)
-                        setInPrevouts.insert(in.prevout.hash);
-                    for (const uint256& h : vHolders) {
-                        const CTransactionRef ph = pool.get(h);
-                        CTxMemPool::txiter itH = pool.mapTx.find(h);
-                        if (!ph || itH == pool.mapTx.end() || ph->nVersion != TRANSACTION_NOTE_VERSION ||
-                                ph->nNoteOp != NOTE_OP_SWAP_EXPIRE || SpendsPooledOrDescendant(setInPrevouts, pool, itH)) {
-                            fYield = false;
-                            break;
-                        }
-                    }
-                    if (!fYield)
+                    // A protective swap op (the op table's protect: the holder's PROTEST, the house's PAY, a failed
+                    // house's CLAIM) is never refused because the lock is held by an EXPIRE, which only fixes the bid:
+                    // the EXPIRE yields, after the trim (IdGuardYield). Any other holder keeps first-seen.
+                    if (!IdGuardYield(tx, pool.SwapLockHolders(hashMine), pool, setGuardYield))
                         return state.DoS(0, false, REJECT_DUPLICATE, "swap-op-pending");
-                    setGuardYield.insert(vHolders.begin(), vHolders.end());
                 }
             }
-            if (IsTokenClaimOp(tx.nNoteOp)) {
+            if (tx.nNoteOp == NOTE_OP_CLAIM_REGISTER) {
+                // A failed-house claim registration (D-2026-12-24-4) takes no house slot; two pooled ones can't share
+                // a burned coin (the inputs conflict). Its notes may come from a pooled parent, so they resolve on the
+                // mempool view; the house is the confirmed one, as in a block.
+                auto fnInputCoin = [&](const COutPoint& out, Coin& coin) {
+                    OpReadCoin(out, "fnInputCoin");
+                    const Coin& c = view.AccessCoin(out);
+                    if (c.IsSpent())
+                        return false;
+                    coin = c;
+                    return true;
+                };
+                TokenEffects eff;   // the mempool records nothing
+                if (!CheckFailedClaimRegister(tx, state, GetSpendHeight(view), fnGetHouse, fnInputCoin, eff, OpPath::ATMP, false))
+                    return MempoolRejectLog("%s: CheckFailedClaimRegister: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+            } else if (tx.nNoteOp == NOTE_OP_CLAIM_COLLECT) {
+                // A failed-house COLLECT (D-2026-12-24-4): a slot op on the confirmed house and escrow, reading the
+                // confirmed claim records, as in a block. It reports the outputs it pins for the dust rule below.
+                TokenEffects eff;   // the mempool records nothing
+                if (!CheckFailedClaimCollect(tx, state, GetSpendHeight(view), fnGetHouse, fnGetCoin, ConfirmedFailedClaim,
+                        eff, houseResult, fHouseChanged, OpPath::ATMP, &nPinnedPayouts))
+                    return MempoolRejectLog("%s: CheckFailedClaimCollect: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+            } else if (IsTokenClaimOp(tx.nNoteOp)) {
                 // A token CLAIM takes no house slot, so two pooled claims must not share a token (Y): the
                 // second would make a block that holds both invalid. Checked before the claim's contextual checks;
                 // the incomer's own TokenClaimYs is curve work (one hash-to-curve per entry, bounded by its size), and
@@ -2761,10 +3744,10 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                     const int nClaimHeight = GetSpendHeight(view);
                     if (!fnGetHouse(claimIn.nHouseID, houseClaim))
                         return state.DoS(0, false, REJECT_INVALID, "bad-note-unknown-house");
-                    const uint32_t nClaimE = HouseInsolventSince(houseClaim, nClaimHeight);
-                    if (nClaimE == 0)
+                    const HouseClock clockClaim = DeriveHouseClock(houseClaim, nClaimHeight);
+                    if (clockClaim.E().ValueOr(DEADLINE_IF_UNKNOWN) == 0)
                         return state.DoS(0, false, REJECT_INVALID, "bad-token-claim-not-insolvent");
-                    if ((uint32_t)nClaimHeight >= ClockDeadlineHeight(nClaimE, Params().GetConsensus().nTokenClaimWindow, nClaimHeight))
+                    if (!HouseTokenClaimOpen(clockClaim).ValueOr(true))
                         return state.DoS(0, false, REJECT_INVALID, "bad-token-claim-window-closed");
                     if (claimIn.vEntry.size() > MAX_TOKEN_CLAIM_ENTRIES_RELAY)   // 32 entries relayed
                         return state.DoS(0, false, REJECT_NONSTANDARD, "token-claim-too-many-entries", false,
@@ -2789,20 +3772,25 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                         return state.DoS(0, false, REJECT_DUPLICATE, "token-claim-pending");
                 }
                 TokenEffects eff;   // the mempool records nothing
+                TokenKeysetMemo keysets;
                 if (!CheckTokenOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnGetCoin, ConfirmedTokenView(),
-                        eff, houseResult, fHouseChanged, true, vClaimY.empty() ? nullptr : &vClaimY))
+                        eff, houseResult, fHouseChanged, OpPath::ATMP, vClaimY.empty() ? nullptr : &vClaimY, &keysets,
+                        &nPinnedPayouts))
                     return MempoolRejectLog("%s: CheckTokenOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
                 vClaimYPooled = std::move(vClaimY);   // remembered once the pool keeps the claim (MP5-2)
+                hashKeysetsPooled = keysets.hashRead;
                 // The token slots for a POST, after its posting signature (the keys are payload work).
                 if (tx.nNoteOp == NOTE_OP_TOKEN_POST) {
                     std::vector<uint256> vSlotKeys;
                     TokenSlotKeys(tx, vSlotKeys);
-                    if (!vSlotKeys.empty() && gArgs.GetBoolArg("-tokenslotguard", true) && pool.HaveIdentityKey(vSlotKeys))
+                    // A POST isn't protective, so it stays first-seen; it goes through the guards' one path.
+                    if (!vSlotKeys.empty() && gArgs.GetBoolArg("-tokenslotguard", true) && pool.HaveIdentityKey(vSlotKeys) &&
+                            !IdGuardYield(tx, pool.IdentityKeyHolders(vSlotKeys), pool, setGuardYield))
                         return state.DoS(0, false, REJECT_DUPLICATE, "token-slot-pending", false,
                                          "a pooled transaction already takes this token's slot (an issued or spent "
                                          "mark); try again after the next block");
                 }
-            } else if (!CheckNoteOperation(tx, state, GetSpendHeight(view), nNoteUnitsIn, fnGetHouse, fnGetCoin, fnGetCoin, fnGetBlockHash, houseResult, fHouseChanged, true))
+            } else if (!CheckNoteOperation(tx, state, GetSpendHeight(view), nNoteUnitsIn, fnGetHouse, fnGetCoin, fnGetCoin, fnGetBlockHash, houseResult, fHouseChanged, OpPath::ATMP))
                 return MempoolRejectLog("%s: CheckNoteOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             // A note op that changes its house (fHouseChanged: the GetHouseSlotIDs note list, the consensus one-op
@@ -2817,11 +3805,25 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // BMM template at the one-op rule), and one cannot co-reside with a
         // governance or note-mint op for that house. TRANSFER changes nothing.
         if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION) {
-            auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
-            auto fnGetCoin = TipCoin;
+            auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
+            auto fnGetCoin = fnTipCoinUncached;
             CHouse houseResult;
             bool fHouseChanged = false;
-            if (!CheckDepositOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnGetCoin, houseResult, fHouseChanged, true))
+            if (tx.nDepositOp == DEPOSIT_OP_CLAIM_REGISTER) {
+                // A failed-house claim registration (D-2026-12-24-4): no house slot, the confirmed house, the receipt
+                // on the mempool view (as the note form).
+                auto fnInputCoin = [&](const COutPoint& out, Coin& coin) {
+                    OpReadCoin(out, "fnInputCoin");
+                    const Coin& c = view.AccessCoin(out);
+                    if (c.IsSpent())
+                        return false;
+                    coin = c;
+                    return true;
+                };
+                TokenEffects eff;   // the mempool records nothing
+                if (!CheckFailedClaimRegister(tx, state, GetSpendHeight(view), fnGetHouse, fnInputCoin, eff, OpPath::ATMP, false))
+                    return MempoolRejectLog("%s: CheckFailedClaimRegister: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+            } else if (!CheckDepositOperation(tx, state, GetSpendHeight(view), fnGetHouse, fnGetCoin, houseResult, fHouseChanged, OpPath::ATMP))
                 return MempoolRejectLog("%s: CheckDepositOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             // An ORIGINATE / WITHDRAW / CLAIM / PROTEST / DISCHARGE (house-changing) meets every pooled op taking its
@@ -2837,13 +3839,13 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // below (HouseStateKeysConflict); a CREATE (status-dependent, as a
         // DEMAND) conflicts with no house op.
         if (tx.nVersion == TRANSACTION_POOL_VERSION) {
-            auto fnGetPool = [](uint32_t nID, CPool& pool) { return ppooltree->GetPool(nID, pool); };
-            auto fnGetHouse = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
+            auto fnGetPool = [](uint32_t nID, CPool& pool) { OpRead(OpReadKind::INDEX, "fnGetPool"); return ppooltree->GetPool(nID, pool); };
+            auto fnGetHouse = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
             CPool poolResult;
             CHouse houseResult;
             bool fHouseChanged = false, fPoolRetired = false;
             if (!CheckPoolOperation(tx, state, GetSpendHeight(view), fnGetPool, fnGetHouse,
-                    poolResult, houseResult, fHouseChanged, fPoolRetired, true))
+                    poolResult, houseResult, fHouseChanged, fPoolRetired, OpPath::ATMP))
                 return MempoolRejectLog("%s: CheckPoolOperation: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
             const uint32_t nPoolTouched = poolResult.nPoolID;
@@ -2940,8 +3942,9 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
 
         // (AreInputsStandard, IsWitnessStandard and the sigop and weight bounds run before the early script check)
 
-        // A check above read a past clock record that is missing (damaged units DB): refuse, without a ban.
-        if (g_fClockRecordMissing)
+        // A check above read a damaged record (a past clock record missing...): refuse, without a ban, before inserting.
+        TestDamagePoint("mempool", chainActive.Height() + 1);
+        if (DamageScope::PeekDamaged())
             return state.DoS(0, false, REJECT_INVALID, "bad-clock-record-missing");
 
         // nModifiedFees includes any fee deltas from PrioritiseTransaction
@@ -2970,6 +3973,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
 
         CTxMemPoolEntry entry(ptx, nFees, nAcceptTime, chainActive.Height(),
                               fSpendsCoinbase, fRefund, id, nSigOpsCost, lp);
+        entry.SetLegacySigOps(nLegacySigOps);
+        entry.SetCheckUnits(nCheckUnits);
         unsigned int nSize = entry.GetTxSize();
 
         CAmount mempoolRejectFee = pool.GetMinFee(MaxMempoolBytes()).GetFee(nSize);
@@ -2988,6 +3993,26 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             std::string strReason;
             if (fRequireStandard && !AreFreeBankOutputsStandard(tx, strReason, nPinnedPayouts))
                 return state.DoS(0, false, REJECT_NONSTANDARD, strReason);
+        }
+        // The family rules decided from the bytes (the stray-output rule), from the switch. Consensus, so not under
+        // fRequireStandard, and reached with bypass_limits too (a reorg's re-adds meet it). After every checker and the
+        // fee floors, as the tag step above: a probe pays its own op's checks before it can reach the tag pass. Score 0,
+        // as every switch rule's in the mempool.
+        {
+            std::string strReason;
+            const int nSpendHeight = GetSpendHeight(view);
+            if (!CheckSwitchByteRules(tx, nSpendHeight, strReason))
+                return state.DoS(0, false, REJECT_INVALID, strReason);
+            // Below a set switch, the verdict at it, for the crossing arm: one bit per entry, so the crossing reads
+            // the pool's bits instead of re-running the rules over a full pool (a tag pass per family tx). The OP_TRUE
+            // scriptSig rule's verdict too, for a tx of any version: it reads only the tx and the scripts its outpoints
+            // fix, so its answer below the switch is its answer at it.
+            const int nSwitch = chainparams.GetConsensus().nFamilyRuleHeight;
+            if (!FamilyRulesOn(nSpendHeight) && nSwitch != Consensus::FAMILY_RULE_HEIGHT_NEVER) {
+                std::string strAtSwitch;
+                entry.SetFailsAtFamilySwitch(!CheckSwitchByteRules(tx, nSwitch, strAtSwitch) ||
+                                             !FamilyOpTrueScriptSigsEmpty(tx, view));
+            }
         }
 
         if (nAbsurdFee && nFees > nAbsurdFee)
@@ -3294,6 +4319,30 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // - the transaction is not dependent on any other transactions in the mempool
         bool validForFeeEstimation = !fReplacementTransaction && !bypass_limits && IsCurrentForFeeEstimation() && pool.HasNoInputsOf(tx);
 
+        // The trim leaves room for the ops this incomer displaces: they leave after it (fnEvictDisplaced below), so a
+        // trim to the plain limit would take unrelated txs to make room for bytes that are about to go. Their memory as
+        // the pool counts it (CTxMemPool::EntriesUsage), each with its descendants, counted once; the input conflicts
+        // have already left. Nothing is removed and put back. If the trim takes the incomer anyway, nothing is
+        // evicted; if it takes part of a displaced set first, the pool stays over its limit by at most those bytes
+        // until the next admission's trim.
+        std::set<uint256> setSlotPaid;   // the fee-priority slot conflicts (paid for by the BIP125 checks)
+        for (const uint256& hashSlot : setConflicts) {
+            if (!setInputConflicts.count(hashSlot))
+                setSlotPaid.insert(hashSlot);
+        }
+        size_t nDisplacedUsage = 0;
+        {
+            CTxMemPool::setEntries setDisplaced;
+            for (const std::set<uint256>* pSet : {&setRatePostYield, &setGuardYield, &setSlotPaid}) {
+                for (const uint256& hashOut : *pSet) {
+                    const CTxMemPool::txiter itOut = pool.mapTx.find(hashOut);
+                    if (itOut != pool.mapTx.end())
+                        pool.CalculateDescendants(itOut, setDisplaced);
+                }
+            }
+            nDisplacedUsage = pool.EntriesUsage(setDisplaced);
+        }
+
         // Store transaction in memory
         pool.addUnchecked(hash, entry, setAncestors, validForFeeEstimation);
         if (fMovesAsset)
@@ -3301,7 +4350,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
 
         // trim mempool and check if tx was trimmed
         if (!bypass_limits) {
-            LimitMempoolSize(pool, MaxMempoolBytes(), gArgs.GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY) * 60 * 60);
+            LimitMempoolSize(pool, (size_t)MaxMempoolBytes() + nDisplacedUsage,
+                             gArgs.GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY) * 60 * 60);
             if (!pool.exists(hash)) {
                 // S1X-60: the MERGEs it freed come back, parents first, as they stood (no fee floor or trim: they
                 // were pooled a moment ago, and the pool is back under its limit)
@@ -3318,6 +4368,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // The claim is in the pool and survived the trim: only now do its Ys go to the stale sweep's cache (MP5-2)
         if (!vClaimYPooled.empty())
             RememberPooledClaimYs(hash, vClaimYPooled);
+        if (!hashKeysetsPooled.IsNull())
+            RememberPooledKeysets(hash, hashKeysetsPooled);
 
         // THE DISPLACED OPS LEAVE NOW, and only now - the incomer is in the pool and survived the trim, so a refused
         // incomer (by any check above, the min fee, or the trim itself) evicts nothing. Three kinds: the
@@ -3342,11 +4394,6 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                 pool.removeRecursive(*refOut, reason);
             }
         };
-        std::set<uint256> setSlotPaid;
-        for (const uint256& hashSlot : setConflicts) {
-            if (!setInputConflicts.count(hashSlot))
-                setSlotPaid.insert(hashSlot);
-        }
         fnEvictDisplaced(setRatePostYield, MemPoolRemovalReason::EXPIRY, "H1 rate POST yield");
         fnEvictDisplaced(setGuardYield, MemPoolRemovalReason::EXPIRY, "Stage 0 G guard yield");
         fnEvictDisplaced(setSlotPaid, MemPoolRemovalReason::REPLACED, "house-slot fee priority");
@@ -3362,23 +4409,71 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
     return true;
 }
 
+/** state, rescored to nScore: the same code, reason, corruption flag and debug message. A fresh state, since DoS only
+ *  adds to the score. */
+static CValidationState Rescored(const CValidationState& state, int nScore)
+{
+    CValidationState rescored;
+    rescored.DoS(nScore, false, state.GetRejectCode(), state.GetRejectReason(), state.CorruptionPossible(),
+                 state.GetDebugMessage());
+    return rescored;
+}
+
+void ScoreRefusal(CValidationState& state, OpPath path)
+{
+    int nDoS = 0;
+    if (!state.IsInvalid(nDoS))
+        return;   // valid, or state.Error: can't tell, never a ban
+    bool fKnown = false;
+    const BanClass c = RefusalBanClass(state.GetRejectReason(), fKnown);
+    int nScore = nDoS;
+    if (path == OpPath::BLOCK) {
+        // The block rule: every refusal of a block scores 100, the block's own chain decides, but for the lists
+        switch (fKnown ? c : BanClass::BYTES) {   // an unlisted reason: 100 (R1 keeps them to the tests)
+        case BanClass::L1:     nScore = 10; break;   // a definite L1 answer; hedges a wrong answer from our enforcer
+        case BanClass::CORE10: nScore = 10; break;   // Core's score for a parent we don't have
+        case BanClass::ZERO:   nScore = 0;  break;   // the closed list: an L1 reorg reverses it, a relay, our own check
+        case BanClass::NODE:                         // can't tell goes out as state.Error or a damaged read's abort
+            if (IsNoClockReason(state.GetRejectReason())) {
+                nScore = 100;                        // height <= 1: no node has a clock yet (3.2.4)
+                break;
+            }
+            assert(!g_fCheckStages);                 // (R4), never reaching here; a release never bans on its damage
+            nScore = 0;
+            break;
+        default:               nScore = 100;         // BYTES, STATE, HELD
+        }
+    } else if (fKnown && c != BanClass::BYTES && c != BanClass::HELD) {
+        nScore = 0;   // the mempool and the sweep only lower. STATE includes every switch-gated reason, and the class
+                      // wins over a stray StateIndependent flag (the check forbids one; this is the release backstop)
+    }
+    if (nScore != nDoS)
+        state = Rescored(state, nScore);
+}
+
 /** (try to) add transaction to memory pool with a specified acceptance time **/
 static bool AcceptToMemoryPoolWithTime(const CChainParams& chainparams, CTxMemPool& pool, CValidationState &state, const CTransactionRef &tx,
                         bool* pfMissingInputs, int64_t nAcceptTime, std::list<CTransactionRef>* plTxnReplaced,
                         bool bypass_limits, const CAmount nAbsurdFee)
 {
     std::vector<COutPoint> coins_to_uncache;
-    g_fClockRecordMissing = false;
     bool fMissingInputsLocal = false;   // -replaylog: tells missing inputs apart when the caller passed no flag (an output only)
     if (g_fReplayLog && !pfMissingInputs)
         pfMissingInputs = &fMissingInputsLocal;
-    bool res = AcceptToMemoryPoolWorker(chainparams, pool, state, tx, pfMissingInputs, nAcceptTime, plTxnReplaced, bypass_limits, nAbsurdFee, coins_to_uncache);
-    if (!res && g_fClockRecordMissing) {
-        // Whatever a check concluded from a missing past clock record is void: refuse without a ban.
-        state = CValidationState();
-        state.DoS(0, false, REJECT_INVALID, "bad-clock-record-missing");
+    bool res;
+    {
+        // The mempool's owner of damaged reads: whatever a check concluded from a damaged record is void; refuse
+        // without a ban (the worker's own check refuses before inserting).
+        DamageScope scope(DamagePath::Mempool);
+        res = AcceptToMemoryPoolWorker(chainparams, pool, state, tx, pfMissingInputs, nAcceptTime, plTxnReplaced, bypass_limits, nAbsurdFee, coins_to_uncache);
+        if (scope.Damaged() && !res) {
+            state = CValidationState();
+            state.DoS(0, false, REJECT_INVALID, "bad-clock-record-missing");
+        }
     }
-    g_fClockRecordMissing = false;
+    // The score a peer gets for this refusal, from its reason's class (every caller: P2P, RPC, the wallet's resend,
+    // orphans).
+    ScoreRefusal(state, OpPath::ATMP);
     if (g_fReplayLog)
         ReplayLogVerdict(*tx, "mempool", res, state, pfMissingInputs && *pfMissingInputs);
     if (!res) {
@@ -3685,6 +4780,12 @@ void CChainState::InvalidBlockFound(CBlockIndex *pindex, const CValidationState 
             RecordOrphanedL1Mark(pindex);   // failed only while its L1 block is off the L1's main chain (CR2-3)
         else
             pindex->nStatus &= ~BLOCK_FAILED_ORPHAN_L1;   // really invalid now (CR1-11)
+        // Failed only by one of our own self-checks: a child's header scores 0, and reconsiderblock brings it back
+        // once the check passes. The one place the bit is set; any other reason clears it.
+        if (IsSelfCheckReason(state.GetRejectReason()))
+            pindex->nStatus |= BLOCK_FAILED_SELF;
+        else
+            pindex->nStatus &= ~BLOCK_FAILED_SELF;
         g_failed_blocks.insert(pindex);
         setDirtyBlockIndex.insert(pindex);
         setBlockIndexCandidates.erase(pindex);
@@ -3755,30 +4856,6 @@ bool UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txund
  * locked till); the plain form mutates no house record.
  */
 /** A bill's reference house's failure height, if it has failed (its windows then end there); else 0. */
-/** The block-start read rule (a check that reads state another tx in the same block could write reads it as of the
- *  block's start): the house record as of the block's start, for the checks that read a house's status without
- *  taking its slot - a note or deposit DEMAND, a pool CREATE, SWAP_PAY's insolvency check, a bill's reference house.
- *  ConnectBlock opens a HouseAtBlockStartScope over the house DB (written only at the block's end); elsewhere the
- *  caller's getter is already that (ATMP reads the confirmed DB, unit tests pass their own records). */
-static thread_local const std::function<bool(uint32_t, CHouse&)>* g_pfnHouseAtBlockStart = nullptr;
-class HouseAtBlockStartScope
-{
-public:
-    explicit HouseAtBlockStartScope(const std::function<bool(uint32_t, CHouse&)>* pfn) : pPrev(g_pfnHouseAtBlockStart)
-    {
-        g_pfnHouseAtBlockStart = pfn;
-    }
-    ~HouseAtBlockStartScope() { g_pfnHouseAtBlockStart = pPrev; }
-    HouseAtBlockStartScope(const HouseAtBlockStartScope&) = delete;
-    HouseAtBlockStartScope& operator=(const HouseAtBlockStartScope&) = delete;
-private:
-    const std::function<bool(uint32_t, CHouse&)>* pPrev;
-};
-bool HouseAtBlockStart(uint32_t nID, CHouse& house, const std::function<bool(uint32_t, CHouse&)>& fnGetHouse)
-{
-    return g_pfnHouseAtBlockStart ? (*g_pfnHouseAtBlockStart)(nID, house) : fnGetHouse(nID, house);
-}
-
 void TokenSlotKeys(const CTransaction& tx, std::vector<uint256>& vKeys)
 {
     // The token slots (CheckBlockCreditSlots), shared by the block rule and the mempool identity index (so a template
@@ -3788,17 +4865,21 @@ void TokenSlotKeys(const CTransaction& tx, std::vector<uint256>& vKeys)
     // MINT's cap reads supply at the block's start (issued_connect.cpp), so a same-block BURN can't change a MINT's
     // verdict. Domain-tagged hashes. Which ops have which keys is the op table's.
     const OpTokenKeys kind = GetOpRule(tx).tokenKeys;
-    if (kind == OpTokenKeys::ISSUER_MINT || kind == OpTokenKeys::ISSUER_FREEZE) {
+    if (kind == OpTokenKeys::ISSUER_MINT || kind == OpTokenKeys::ISSUER_FREEZE || kind == OpTokenKeys::ISSUER_ROTATE) {
         uint256 tokenID;
         bool fOk = false;
         if (kind == OpTokenKeys::ISSUER_MINT) {
             IssuedMint m;
             if ((fOk = DecodeIssuedPayload(tx.vchIssuedPayload, m)))
                 tokenID = m.tokenID;
-        } else {
+        } else if (kind == OpTokenKeys::ISSUER_FREEZE) {
             IssuedFreeze f;
             if ((fOk = DecodeIssuedPayload(tx.vchIssuedPayload, f)))
                 tokenID = f.tokenID;
+        } else {
+            // A key rotation (D-2026-12-23-4): the issuer's slot, so the new key signs from the next block.
+            tokenID = IssuedRotateOpToken(tx);
+            fOk = !tokenID.IsNull();
         }
         if (fOk) {
             CHashWriter hw(SER_GETHASH, 0);
@@ -4135,6 +5216,30 @@ bool AbortNode(CValidationState& state, const std::string& strMessage, const std
 
 } // namespace
 
+static const std::string DAMAGE_ABORT_PREFIX = "Damaged database record: ";
+
+std::string DamageAdvice()
+{
+    return DAMAGE_ABORT_PREFIX + DamageScope::CurrentWhat() + "; restart with -reindex";
+}
+
+bool DamageAbort(CValidationState& state)
+{
+    // The first abort stops the node; a later one (an outer path consulting after an inner one aborted) only says so.
+    static std::atomic<bool> fAborted{false};
+    const std::string strMessage = DamageAdvice();
+    if (!fAborted.exchange(true))
+        return AbortNode(state, strMessage);
+    SetMiscWarning(strMessage);
+    LogPrintf("%s\n", strMessage);
+    return state.Error(strMessage);
+}
+
+bool IsDamageAbort(const CValidationState& state)
+{
+    return state.IsError() && state.GetRejectReason().compare(0, DAMAGE_ABORT_PREFIX.size(), DAMAGE_ABORT_PREFIX) == 0;
+}
+
 /**
  * Restore the UTXO in a Coin at a given COutPoint
  * @param undo The Coin to be restored.
@@ -4185,15 +5290,17 @@ static bool RestoreSideDBsOneBlock(const CBlockIndex* pindex, const char* pszCal
         SideDBViewMarkerKeys({fSidechainIndex ? psidechaintree.get() : nullptr, pbilltree.get(), phousetree.get(),
                               ppooltree.get()}, punitsdb.get());
     std::string strUndoError;
-    // GS-C3 part 2: the restore re-derives the unspent-withdrawal index from each withdrawal row it restores
-    const std::string strSidechainNS = fSidechainIndex ?
-        psidechaintree->Namespace().substr(psidedbroot->Namespace().size()) : std::string();
+    // Never restore on a damaged read: stop the node (each caller consults its own scope too).
+    TestDamagePoint("disconnect", pindex->nHeight);
+    if (DamageScope::PeekDamaged()) {
+        CValidationState stateDamage;
+        return DamageAbort(stateDamage);
+    }
     bool fRestored = false;
     try {
         TestThrowPoint("disconnect-sidedb-throw", pindex->nHeight);
         fRestored = RestoreSideDBBlockUndo(*psidedbroot, pindex->GetBlockHash(), pindex->pprev->GetBlockHash(),
-                                           strUndoError, nullptr, &vMarkers,
-                                           fSidechainIndex ? &strSidechainNS : nullptr);
+                                           strUndoError, nullptr, &vMarkers);
     } catch (const dbwrapper_error& e) {
         // CR1-7: a read or the restore's write threw (a disk error, or a record LevelDB finds corrupt). The restore
         // is one batch, applied whole or not at all: stop, as a failed restore below does, without the throw
@@ -4251,7 +5358,12 @@ DisconnectResult CChainState::DisconnectBlock(const CBlock& block, const CBlockI
     bool fSideUndo = false;
     if (fSideDB) {
         uint256 hashSideBest;
-        const bool fHaveMarker = GetSharedSideDBMarker(*psidedbroot, hashSideBest) && !hashSideBest.IsNull();
+        const ReadResult rMarker = GetSharedSideDBMarkerRecord(*psidedbroot, hashSideBest);
+        if (rMarker == ReadResult::Unreadable) {   // recorded: never read as "the side DBs are elsewhere"
+            error("DisconnectBlock(): the side DB marker doesn't decode");
+            return DISCONNECT_FAILED;
+        }
+        const bool fHaveMarker = rMarker == ReadResult::Found && !hashSideBest.IsNull();
         fSideUndo = fHaveMarker && hashSideBest == pindex->GetBlockHash();
         if (!fSideUndo)
             LogPrintf("DisconnectBlock(): the side DBs are at block %s, not %s: their undo skipped\n",
@@ -4550,7 +5662,7 @@ bool L1BlockBelowDepositStart(const uint256& hashMainBlock)
 }
 
 L1Answer CheckDepositWithL1(const SidechainDeposit& d, const uint256& hashBlockMain, CAmount& nCredit,
-                            std::string& strWhy)
+                            std::string& strWhy, L1BlockEventsMemo* pMemo)
 {
     nCredit = 0;
     // Our list's positions (GetMainchainBlockHeight is off by one, the same for both), read under one lock (PB1-11):
@@ -4575,11 +5687,25 @@ L1Answer CheckDepositWithL1(const SidechainDeposit& d, const uint256& hashBlockM
         return L1Answer::NO;
     }
 
-    L1PegEvents events;
-    if (GetL1Oracle().EventsInWindow(d.hashMainchainBlock, d.hashMainchainBlock, events) != L1Answer::YES) {
+    // One read per L1 block for the whole block's records when the caller keeps a memo, with the deposit events
+    // found by outpoint
+    L1PegEvents eventsOwn;
+    const L1PegEvents* pEvents = &eventsOwn;
+    const std::map<COutPoint, size_t>* pDepositByOutpoint = nullptr;
+    L1Answer answerEvents;
+    if (pMemo) {
+        const L1BlockEventsMemo::Answer& a = pMemo->Get(d.hashMainchainBlock);
+        answerEvents = a.answer;
+        pEvents = &a.events;
+        pDepositByOutpoint = &a.mapDepositByOutpoint;
+    } else {
+        answerEvents = GetL1Oracle().EventsInWindow(d.hashMainchainBlock, d.hashMainchainBlock, eventsOwn);
+    }
+    if (answerEvents != L1Answer::YES) {
         strWhy = strprintf("the L1 cannot answer for block %s yet", d.hashMainchainBlock.ToString());
         return L1Answer::UNKNOWN;
     }
+    const L1PegEvents& events = *pEvents;
 
     if (d.nBurnIndex >= d.dtx.vout.size()) {
         strWhy = "its treasury output index is out of range";
@@ -4590,9 +5716,21 @@ L1Answer CheckDepositWithL1(const SidechainDeposit& d, const uint256& hashBlockM
     // A deposit if the enforcer lists this outpoint as one, whatever its
     // address says (a deposit to the address "D" is a deposit, not a return)
     const COutPoint outpoint(d.dtx.GetHash(), d.nBurnIndex);
-    for (const L1DepositEvent& ev : events.vDeposit) {
-        if (ev.outpoint != outpoint)
-            continue;
+    const L1DepositEvent* pEv = nullptr;   // the first event of this outpoint
+    if (pDepositByOutpoint) {
+        const auto it = pDepositByOutpoint->find(outpoint);
+        if (it != pDepositByOutpoint->end())
+            pEv = &events.vDeposit[it->second];
+    } else {
+        for (const L1DepositEvent& ev : events.vDeposit) {
+            if (ev.outpoint == outpoint) {
+                pEv = &ev;
+                break;
+            }
+        }
+    }
+    if (pEv) {
+        const L1DepositEvent& ev = *pEv;
         // The address the eCash transaction itself carries, read as the
         // enforcer reads it: the enforcer's word alone would let a wrong or
         // hostile enforcer redirect a deposit on the node that trusted it. In
@@ -4734,7 +5872,16 @@ L1Answer GetBundleOutcomeOnL1(const SidechainWithdrawalBundle& bundle, const CBl
  *    and not Failed. A failed bundle's withdrawals go back to their owners, so it is never handed over again;
  *  - asked at most every 6 eCash blocks, so a bundle the enforcer dropped is sent again.
  *  Changes no consensus rule. */
+static void MaybeReproposeWithdrawalBundleBody();
+
 void MaybeReproposeWithdrawalBundle()
+{
+    DamageScope scope(DamagePath::Display);   // a damaged read skips this round's re-send
+    MaybeReproposeWithdrawalBundleBody();
+    scope.LogIfDamaged(__func__);
+}
+
+static void MaybeReproposeWithdrawalBundleBody()
 {
     static const int RESEND_L1_BLOCKS = 6;
     static uint256 hashTracked;
@@ -4750,6 +5897,8 @@ void MaybeReproposeWithdrawalBundle()
         LOCK(cs_main);
         if (!psidechaintree->GetLastWithdrawalBundleHash(hashBundle) || hashBundle.IsNull() ||
                 !psidechaintree->GetWithdrawalBundle(hashBundle, bundle) || bundle.status != WITHDRAWAL_BUNDLE_CREATED)
+            return;
+        if (DamageScope::PeekDamaged())
             return;
         pindexTip = chainActive.Tip();
     }
@@ -4785,8 +5934,23 @@ void MaybeReproposeWithdrawalBundle()
 }
 
 /** A crash replay's id lookups (OpReplayTagID): the DBs already hold the block's effects. */
-static bool ReplayBillIDByHash(const uint256& hash, uint32_t& nID) { return pbilltree->GetBillIDByHash(hash, nID); }
-static bool ReplayHouseIDByHash(const uint256& hash, uint32_t& nID) { return phousetree->GetHouseIDByHash(hash, nID); }
+// A crash replay runs only with the side DBs at or past the replayed block, and a block's 'H'/'E' entry is erased only by
+// undoing that block: so an entry the block registered is never absent on an intact DB. Absent is damage, as an
+// unreadable one is (recorded by the read); never the coin tagged 0 (untagged escrow is anyone-can-spend).
+static bool ReplayBillIDByHash(const uint256& hash, uint32_t& nID)
+{
+    if (pbilltree->GetBillIDByHash(hash, nID))
+        return true;
+    DamageScope::Record("a bill hash index entry a replayed block registered, missing");
+    return false;
+}
+static bool ReplayHouseIDByHash(const uint256& hash, uint32_t& nID)
+{
+    if (phousetree->GetHouseIDByHash(hash, nID))
+        return true;
+    DamageScope::Record("a house hash index entry a replayed block registered, missing");
+    return false;
+}
 
 /** The block whose side-DB undo records a connect of pindex erases (-sidedbundodepth blocks down), or nullptr. */
 static const uint256* SideDBUndoPruneTarget(const CBlockIndex* pindex, uint256& hashPrune)
@@ -4847,7 +6011,24 @@ static bool ProofCoinAtParent(const CCoinsViewCache& view, BlockSpentIndex& spen
     return false;
 }
 
+/** The block path's owner of damaged reads (TemplateCheck under fJustCheck). The body stops before any write on a damaged
+ *  read (its checks before the undo write and before the side-DB commit); this catches every other exit: whatever the
+ *  body concluded from a damaged record, a refusal or a plain error, becomes the one abort, so the block is never marked
+ *  invalid and the node never runs on stalled. */
 bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
+                  CCoinsViewCache& view, const CChainParams& chainparams, bool fJustCheck, bool fCheckBMM, ConnectTrace* connectTrace,
+                  bool fSideDB)
+{
+    DamageScope scope(fJustCheck ? DamagePath::TemplateCheck : DamagePath::Block);
+    const bool fOk = ConnectBlockBody(block, state, pindex, view, chainparams, fJustCheck, fCheckBMM, connectTrace, fSideDB);
+    if (scope.Damaged() && !IsDamageAbort(state)) {
+        state = CValidationState();
+        return DamageAbort(state);
+    }
+    return fOk;
+}
+
+bool CChainState::ConnectBlockBody(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
                   CCoinsViewCache& view, const CChainParams& chainparams, bool fJustCheck, bool fCheckBMM, ConnectTrace* connectTrace,
                   bool fSideDB)
 {
@@ -4938,7 +6119,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
     // duplicate transactions descending from the known pairs either.
     // If we're on the known chain at height greater than where BIP34 activated, we can save the db accesses needed for the BIP30 check.
     assert(pindex->pprev);
-    CBlockIndex *pindexBIP34height = pindex->pprev->GetAncestor(chainparams.GetConsensus().BIP34Height);
+    CBlockIndex *pindexBIP34height = g_pProofsHeaders && chainparams.GetConsensus().BIP34Hash.IsNull() ? nullptr : pindex->pprev->GetAncestor(chainparams.GetConsensus().BIP34Height);   // fbrules: same result, no walk
     //Only continue to enforce if we're below BIP34 activation height or the block hash at that height doesn't correspond.
     fEnforceBIP30 = fEnforceBIP30 && (!pindexBIP34height || !(pindexBIP34height->GetBlockHash() == chainparams.GetConsensus().BIP34Hash));
 
@@ -4975,11 +6156,18 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
     txdata.reserve(block.vtx.size()); // Required so that pointers to individual PrecomputedTransactionData don't get invalidated
 
     CCheckQueueControl<CScriptCheck> control(fScriptChecks && nScriptCheckThreads ? &scriptcheckqueue : nullptr);
+    // With no script threads (-par=1) CheckInputs runs each tx's scripts inline. The first failure is kept here and
+    // returned where control.Wait() returns the threads' failure, with the same reason and score, so the later txs'
+    // checks run in the same order at every -par. Once one has failed, later scripts are skipped, as the queue skips them.
+    CValidationState stateInlineScripts;
 
     std::vector<int> prevheights;
     CAmount nFees = 0;
     int nInputs = 0;
     int64_t nSigOpsCost = 0;
+    const bool fFamilyRules = FamilyRulesOn(pindex->nHeight);
+    unsigned int nBlockLegacySigOps = 0;   // from the switch: the block's legacy signature operations so far
+    uint64_t nBlockCheckUnits = 0;         // from the switch: the block's signature checks so far (GetTxCheckUnits)
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
     CAmount nDepositPayout = 0;
     // Coinbase outputs already claimed as a deposit or refund payout. vout[0]
@@ -4987,22 +6175,34 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
     // its output, so one output can't settle both a refund and a deposit
     // payout (the maker keeping the other), and no payout can be vout[0].
     std::set<size_t> setClaimedPayouts{0};
+    CoinbasePayoutIndex payoutIndex(block.vtx[0]->vout);   // the claims below, without a coinbase scan each
     CAmount nRefundPayout = 0;
     std::multimap<std::pair<CScript, CAmount>, uint256> mapRefundOutputs;
     std::vector<SidechainWithdrawal> vRefundedWithdrawal;
     std::set<uint256> setRefundWithdrawalID;
     std::vector<BitAsset> vAsset;
 
-    std::vector<CBill> vBillNew;                // bills issued in this block
+    BlockNewBills billNew;                      // bills issued in this block
     std::map<uint32_t, CBill> mapBillUpdate;    // pre-existing bills mutated in this block
     uint32_t nBillIDNext = 0;                   // lazily seeded from BillDB
-    std::vector<CHouse> vHouseNew;              // houses registered in this block
+    BlockNewHouses houseNew;                    // houses registered in this block
     HouseMemberEffects memberEffects;           // member records this block writes (one op per house)
     TokenEffects tokenEffects;                  // token claim records this block writes, and claim totals
     std::set<uint32_t> setMemberOpHouse;
     std::set<uint32_t> setRateOpHouse;          // D-2026-11-11-3: houses with a rate op (POST or SETKEY) in this block
     HouseBlockStage stageHouse;                 // pre-existing houses changed in this block (HR1-1's class guard:
                                                 // every write goes through Stage, every read through Get)
+    // A house's header in the block so far (the checks that read no partner): the overlay of every full read here
+    const std::function<bool(uint32_t, CHouseHeader&)> fnHouseHeaderSoFar = [&](uint32_t nID, CHouseHeader& header) {
+        OpRead(OpReadKind::KEY, "fnGetHouse");
+        const bool fFound = HouseHeaderSoFar(stageHouse, houseNew, nID, header);
+        CheckHouseHeaderRead(nID, fFound, header, [&](CHouse& house) {
+            if (stageHouse.Get(nID, house)) return true;
+            if (const CHouse* pNew = houseNew.Find(nID)) { house = *pNew; return true; }
+            return phousetree->GetHouse(nID, house);
+        }, "the block so far");
+        return fFound;
+    };
     // D-2026-12-02-1: the houses whose one-op-per-block slot an op of this block took. Apart from stageHouse
     // since ESCROW_MERGE takes no slot: it stages its list change there (later ops read it) without taking the slot.
     std::set<uint32_t> setHouseSlotTaken;
@@ -5044,17 +6244,28 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
     // unitsView; it is written with the marker at the end, or dropped (fJustCheck, a replay).
     // The FB6CAPS log line (a test gate reads it), regtest only.
     const bool fRegtestCapsLog = Params().NetworkIDString() == CBaseChainParams::REGTEST && !fJustCheck;
+    int64_t nCapsLogMicros = 0;   // the block's FB6CAPS lines, all told (g_nLastCapsLogMicros)
     CUnitsView unitsView(punitsdb.get());
     // Block-start reads: W and M (the swap totals) are read as of the block's start - the units DB, which this block
     // writes only at its end - so a non-slot writer (SWAP_DONE, SWAP_PAY) can't change a slot-taking reader by its
     // place in the block. (A replay never runs the house checks: units are written after houses, so a units replay is a
     // house replay.)
     CUnitsView unitsBlockStart(punitsdb.get());
-    UnitsCheckScope unitsScope(&unitsView, &unitsBlockStart);   // issuing checks count gold against the block so far
+    // The block-start read rule (a check that reads state another tx in the same block could write reads it as of the
+    // block's start): for the checks that read a house's status without taking its slot - a note or deposit DEMAND, a
+    // pool CREATE, SWAP_PAY's insolvency check, a bill's reference house - the house DB.
     const std::function<bool(uint32_t, CHouse&)> fnHouseAtBlockStart = [](uint32_t nID, CHouse& house) {
         return phousetree->GetHouse(nID, house);   // the house DB: this block's changes are staged until its end
     };
-    HouseAtBlockStartScope houseStartScope(&fnHouseAtBlockStart);   // the block-start read rule
+    const std::function<bool(uint32_t, CHouseHeader&)> fnHouseHeaderAtBlockStart = [](uint32_t nID, CHouseHeader& h) {
+        const bool fFound = phousetree->GetHouseHeader(nID, h);
+        CheckHouseHeaderRead(nID, fFound, h, [nID](CHouse& house) { return phousetree->GetHouse(nID, house); },
+                             "the block's start");
+        return fFound;
+    };
+    // The views every check of this block reads (readview.h): issuing checks count gold against the block so far.
+    ReadViewScope readViewScope(&unitsView, &unitsBlockStart, &fnHouseAtBlockStart, &fnHouseHeaderAtBlockStart);
+    ShortfallLedgerBlockScope ledgerBlockScope;   // each house's block-start shortfall ledger, decoded once a block
     // The side DBs save this block as their best block with its effects (synced); the block index saves hourly. Write
     // the index first (the periodic write, early), so that after a hard stop the markers always name a block the node
     // knows. Otherwise VerifyDB's reconnect at startup (check level 4) and every block reconnected from disk would find
@@ -5128,10 +6339,70 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         return false;
 
     BlockSpentIndex spentInBlock(block);   // HR1-12: the proof-coin resolvers' index of this block's spends
+    // The clock reads' memo lives for the tx loop: no clock record changes before AdvanceChainClock, after it.
+    OpMemoScope memoScope;
+    // From the family rules' switch, the per-block budget of walk units (block cost), each tx charged from the house
+    // records as the block found them before its checks run. A replay runs no house check (and the house DB already
+    // holds this block), so it charges nothing.
+    const bool fWalkBudget = FamilyRulesOn(pindex->nHeight) && !fSideDBReplay;
+    // The houses the block's transactions name are a superset of every block-start ledger read (the read guard,
+    // ShortfallLedgerChargedScope): from the switch, with the units; under -checkstages (regtest, the unit tests) at
+    // every height too, the houses alone (payload bytes: no read, no unit).
+    const bool fWalkNames = fWalkBudget || (g_fCheckStages && !fSideDBReplay);
+    BlockWalkMeter walkMeter(pindex->nHeight, fnHouseAtBlockStart,
+                             [&unitsBlockStart](uint32_t nID) { return ShortfallLedgerEntries(unitsBlockStart, nID); },
+                             [](uint32_t nID, CBill& bill) {
+                                 return pbilltree->GetBill(nID, bill);   // the bill DB: staged until the block's end
+                             },
+                             fWalkBudget,
+                             [&unitsBlockStart](const COutPoint& out) {   // the frozen-units records at the block's start
+                                 uint64_t nFrozen = 0;
+                                 return unitsBlockStart.Get(IssuedFrozenKey(out.hash, out.n), nFrozen);
+                             });
+    ShortfallLedgerChargedScope ledgerCharged(fWalkNames ? &walkMeter.Named() : nullptr);
+    // And every house record read from here (HouseDB::GetHouse, the partner record with it) is of a house the block's
+    // walk units charged (HousePartnersReadUnits): the house record read guard, the meter's own reads aside.
+    HousePartnersChargedScope housesCharged(fWalkNames ? &walkMeter.PartnersRead() : nullptr);
+    // And every bill record read (BillDB::GetBill) is of a bill the walk units charged (BillReadByTx's).
+    BillsChargedScope billsCharged(fWalkNames ? &walkMeter.BillsCharged() : nullptr);
     for (unsigned int i = 0; i < block.vtx.size(); i++)
     {
         const CTransaction &tx = *(block.vtx[i]);
         g_nReplayLogTx = (int)i;
+
+        SetHouseReadGuardContext(GetOpRule(tx).pszName);
+        if (fWalkNames && !tx.IsCoinBase()) {
+            const uint64_t nBefore = walkMeter.Total();
+            uint64_t nWalkUnits = 0;
+            {
+                HousePartnersChargedScope meterReads(nullptr);   // the meter reads the records it charges
+                BillsChargedScope meterBills(nullptr);
+                nWalkUnits = walkMeter.Add(tx);
+            }
+            if (fWalkBudget && walkMeter.Total() > MAX_BLOCK_WALK_UNITS)
+                return state.DoS(100, error("ConnectBlock(): %s takes the block past %u walk units (%u, then %u)",
+                                            tx.GetHash().ToString(), MAX_BLOCK_WALK_UNITS, nBefore, nWalkUnits),
+                                 REJECT_INVALID, "bad-blk-walk-units");
+        }
+
+        // From the family rules' switch (block cost, part 3), the signature checks tx can make (GetTxCheckUnits, in
+        // units), counted before any of them runs (its refund requests' below are its first): at most
+        // MAX_TX_CHECK_UNITS, and the block's, with UNITS_WALK for each of its walk units so far (the meter's total,
+        // tx's own included; none in a replay, which charges no walk units), at most MAX_BLOCK_CHECK_UNITS.
+        if (fFamilyRules) {
+            const uint64_t nCheckUnits = GetTxCheckUnits(tx, view, flags);
+            if (nCheckUnits > MAX_TX_CHECK_UNITS)
+                return state.DoS(100, error("ConnectBlock(): %s makes %s signature checks", tx.GetHash().ToString(),
+                                            FormatCheckUnits(nCheckUnits)), REJECT_INVALID, "bad-txns-sigchecks");
+            nBlockCheckUnits += nCheckUnits;
+            const uint64_t nWalkCheckUnits = UNITS_WALK * walkMeter.Total();
+            if (nBlockCheckUnits + nWalkCheckUnits > MAX_BLOCK_CHECK_UNITS)
+                return state.DoS(100, error("ConnectBlock(): the block's signature checks pass %u at %s (%s, of which "
+                                            "its walk units %s)", MAX_BLOCK_SIG_CHECKS, tx.GetHash().ToString(),
+                                            FormatCheckUnits(nBlockCheckUnits + nWalkCheckUnits),
+                                            FormatCheckUnits(nWalkCheckUnits)),
+                                 REJECT_INVALID, "bad-blk-sigchecks");
+        }
 
         nInputs += tx.vin.size();
 
@@ -5186,6 +6457,24 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             if (!Consensus::CheckTxInputs(tx, state, view, pindex->nHeight, txfee)) {
                 return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             }
+            // From the family rules' switch, a family OP_TRUE input's scriptSig is empty (FamilyOpTrueScriptSigsEmpty)
+            if (FamilyRulesOn(pindex->nHeight) && !FamilyOpTrueScriptSigsEmpty(tx, view))
+                return state.DoS(100, error("%s: %s: bad-txns-optrue-scriptsig", __func__, tx.GetHash().ToString()),
+                                 REJECT_INVALID, "bad-txns-optrue-scriptsig");
+            // From the family rules' switch, the per-block budgets of legacy signature operations, before any script
+            // runs: each tx's (counted as the pool counts it: its scriptSigs, the scripts it spends, their P2SH redeem
+            // scripts) at most MAX_TX_LEGACY_SIGOPS, and the block's at most MAX_BLOCK_LEGACY_SIGOPS.
+            if (fFamilyRules) {
+                const unsigned int nLegacySigOps = GetSpentLegacySigOps(tx, view);
+                if (nLegacySigOps > MAX_TX_LEGACY_SIGOPS)
+                    return state.DoS(100, error("ConnectBlock(): %s runs %u legacy sigops", tx.GetHash().ToString(),
+                                                nLegacySigOps), REJECT_INVALID, "bad-txns-legacy-sigops");
+                nBlockLegacySigOps += nLegacySigOps;
+                if (nBlockLegacySigOps > MAX_BLOCK_LEGACY_SIGOPS)
+                    return state.DoS(100, error("ConnectBlock(): the block's legacy sigops pass %u at %s",
+                                                MAX_BLOCK_LEGACY_SIGOPS, tx.GetHash().ToString()),
+                                     REJECT_INVALID, "bad-blk-legacy-sigops");
+            }
             nFees += txfee;
             nTxFeeBill = txfee;
             if (!MoneyRange(nFees)) {
@@ -5234,11 +6523,11 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                 // unowed record (dust at or below the fee, an address that does
                 // not decode, the return marker "D") is recorded but paid to no
                 // one; counting it would let the block maker take it. A negative
-                // record still lowers the limit.
+                // record still lowers the limit. Signed range, no std::abs: abs(INT64_MIN) is undefined.
                 CTxOut outOwed;
                 const bool fOwed = GetDepositPayoutOutput(*deposit, outOwed);
                 const CAmount nCount = fOwed ? deposit->amtUserPayout : std::min<CAmount>(deposit->amtUserPayout, 0);
-                if (!MoneyRange(std::abs(nCount)) || !MoneyRange(std::abs(nDepositPayout + nCount)))
+                if (!MoneyRangeSigned(nCount) || !MoneyRangeSigned(nDepositPayout + nCount))
                     return state.DoS(100, error("%s: deposit payouts out of range", __func__),
                                      REJECT_INVALID, "bad-deposit-amount-range");
                 nDepositPayout += nCount;
@@ -5266,6 +6555,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             std::set<COutPoint> setDepositOutpoints;
 
             // Check deposit payout amounts & find coinbase output
+            L1BlockEventsMemo l1Events;
             for (const SidechainDeposit& d : vDeposit) {
                 // Once per L1 outpoint, against the DB (the chain up to pprev)
                 // and this block, so no block can repeat a deposit and a payout
@@ -5279,7 +6569,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                 // The record is what the L1 recorded
                 std::string strWhy;
                 CAmount nCredit = 0;
-                const L1Answer answer = CheckDepositWithL1(d, block.hashMainchainBlock, nCredit, strWhy);
+                const L1Answer answer = CheckDepositWithL1(d, block.hashMainchainBlock, nCredit, strWhy, &l1Events);
                 if (answer == L1Answer::UNKNOWN)
                     return state.Error(strprintf("%s: %s: deposit %s: %s", L1_UNKNOWN, __func__, d.dtx.GetHash().ToString(), strWhy));
                 if (answer == L1Answer::NO)
@@ -5301,8 +6591,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                     continue;
 
                 // Now check coinbase outputs
-                if (!ClaimDepositPayoutOutput(required, block.vtx[0]->vout,
-                                              setClaimedPayouts)) {
+                if (!payoutIndex.Claim(required, setClaimedPayouts)) {
                     return state.DoS(90, error("%s: sidechain deposit missing output:\n%s", __func__, d.ToString()), REJECT_INVALID, "invalid-deposit-missing-output");
                 }
             }
@@ -5322,10 +6611,18 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         {
             std::vector<CScriptCheck> vChecks;
             bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
-            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : nullptr))
-                return error("ConnectBlock(): CheckInputs on %s failed with %s",
-                    tx.GetHash().ToString(), FormatStateMessage(state));
-            control.Add(vChecks);
+            if (nScriptCheckThreads) {
+                if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, fCacheResults, txdata[i], &vChecks))
+                    return error("ConnectBlock(): CheckInputs on %s failed with %s",
+                        tx.GetHash().ToString(), FormatStateMessage(state));
+                control.Add(vChecks);
+            } else if (stateInlineScripts.IsValid()) {
+                CValidationState stateTx;
+                if (!CheckInputs(tx, stateTx, view, fScriptChecks, flags, fCacheResults, fCacheResults, txdata[i], nullptr)) {
+                    error("ConnectBlock(): CheckInputs on %s failed with %s", tx.GetHash().ToString(), FormatStateMessage(stateTx));
+                    stateInlineScripts = stateTx;
+                }
+            }
         }
 
         // New asset: its identity is its txid; CheckTransaction has
@@ -5362,24 +6659,22 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         }
         else if (tx.nVersion == TRANSACTION_BILL_VERSION) {
             auto fnGetBill = [&](uint32_t nID, CBill& bill) {
+                OpRead(OpReadKind::KEY, "fnGetBill");
                 std::map<uint32_t, CBill>::const_iterator it = mapBillUpdate.find(nID);
                 if (it != mapBillUpdate.end()) {
                     bill = it->second;
                     return true;
                 }
-                for (const CBill& b : vBillNew) {
-                    if (b.nBillID == nID) {
-                        bill = b;
-                        return true;
-                    }
+                if (const CBill* pNew = billNew.Find(nID)) {
+                    bill = *pNew;
+                    return true;
                 }
                 return pbilltree->GetBill(nID, bill);
             };
             auto fnHaveBillHash = [&](const uint256& hash) {
-                for (const CBill& b : vBillNew) {
-                    if (b.billID == hash)
-                        return true;
-                }
+                OpRead(OpReadKind::INDEX, "fnHaveBillHash");
+                if (billNew.HaveHash(hash))
+                    return true;
                 return pbilltree->HaveBillHash(hash);
             };
             // DISCOUNT, the house retires and claims and RECOURSE's escrow form
@@ -5388,9 +6683,9 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             // bill section runs first in this loop, so its staged update is
             // what a later same-house op collides with.
             auto fnGetHouseForBill = [&](uint32_t nID, CHouse& house) {
+                OpRead(OpReadKind::KEY, "fnGetHouse");
                 if (stageHouse.Get(nID, house)) return true;
-                for (const CHouse& h : vHouseNew)
-                    if (h.nHouseID == nID) { house = h; return true; }
+                if (const CHouse* pNew = houseNew.Find(nID)) { house = *pNew; return true; }
                 return phousetree->GetHouse(nID, house);
             };
             // The DISCOUNT reserve proof resolves against PARENT-CHAIN state,
@@ -5400,9 +6695,11 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             // the block, so no feerate ordering can turn a valid template
             // invalid.
             auto fnGetProofCoinForBill = [&](const COutPoint& out, Coin& coin) {
+                OpReadCoin(out, "fnGetProofCoin");
                 return ProofCoinAtParent(view, spentInBlock, blockundo, out, i, coin);   // HR1-12
             };
             auto fnGetBlockHashForBill = [&](uint32_t nH, uint256& hash) {
+                OpRead(OpReadKind::INDEX, "fnGetBlockHash");
                 if ((int64_t)nH >= (int64_t)pindex->nHeight)
                     return false;
                 const CBlockIndex* pAsOf = pindex->GetAncestor((int)nH);
@@ -5416,8 +6713,8 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             CHouse houseResultBill;
             bool fHouseChangedBill = false;
             if (!CheckBillOperation(tx, state, pindex->nHeight, nTxFeeBill, fnGetBill, fnHaveBillHash,
-                    fnGetHouseForBill, fnGetProofCoinForBill, fnGetBlockHashForBill,
-                    billResult, houseResultBill, fHouseChangedBill))
+                    fnGetHouseForBill, fnHouseHeaderSoFar, fnGetProofCoinForBill, fnGetBlockHashForBill,
+                    billResult, houseResultBill, fHouseChangedBill, OpPath::BLOCK))
                 return error("ConnectBlock(): CheckBillOperation on %s failed with %s",
                     tx.GetHash().ToString(), FormatStateMessage(state));
 
@@ -5426,10 +6723,9 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             // op-8 house, so it is counted here like ops 10/11; the plain form changes none (the pool holds one that
             // names a house to the slot anyway: stricter, never looser).
             if (fHouseChangedBill) {
-                for (const CHouse& h : vHouseNew)
-                    if (h.nHouseID == houseResultBill.nHouseID)
-                        return state.DoS(100, error("ConnectBlock(): bill op on house %u registered this block",
-                            houseResultBill.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
+                if (houseNew.Find(houseResultBill.nHouseID))
+                    return state.DoS(100, error("ConnectBlock(): bill op on house %u registered this block",
+                        houseResultBill.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
                 if (!setHouseSlotTaken.insert(houseResultBill.nHouseID).second)
                     return state.DoS(100, error("ConnectBlock(): second house-state change for house %u this block",
                         houseResultBill.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
@@ -5444,19 +6740,11 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                     nBillIDNext = nIDLast + 1;
                 }
                 billResult.nBillID = nBillIDNext++;
-                vBillNew.push_back(billResult);
+                billNew.Add(billResult);
                 if (GetOpRule(tx).fTagLive)
                     nNewBillID = billResult.nBillID;
             } else {
-                bool fPendingNew = false;
-                for (CBill& b : vBillNew) {
-                    if (b.nBillID == billResult.nBillID) {
-                        b = billResult;
-                        fPendingNew = true;
-                        break;
-                    }
-                }
-                if (!fPendingNew)
+                if (!billNew.Replace(billResult))   // an op on a bill this block issued replaces it there
                     mapBillUpdate[billResult.nBillID] = billResult;
             }
         }
@@ -5474,28 +6762,25 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         }
         else if (tx.nVersion == TRANSACTION_HOUSE_VERSION) {
             auto fnGetHouse = [&](uint32_t nID, CHouse& house) {
+                OpRead(OpReadKind::KEY, "fnGetHouse");
                 if (stageHouse.Get(nID, house))
                     return true;
-                for (const CHouse& h : vHouseNew) {
-                    if (h.nHouseID == nID) {
-                        house = h;
-                        return true;
-                    }
+                if (const CHouse* pNew = houseNew.Find(nID)) {
+                    house = *pNew;
+                    return true;
                 }
                 return phousetree->GetHouse(nID, house);
             };
             auto fnHaveHouseHash = [&](const uint256& hash) {
-                for (const CHouse& h : vHouseNew) {
-                    if (h.houseID == hash)
-                        return true;
-                }
+                OpRead(OpReadKind::INDEX, "fnHaveHouseHash");
+                if (houseNew.HaveHash(hash))
+                    return true;
                 return phousetree->HaveHouseHash(hash);
             };
             auto fnHaveClassID = [&](const std::string& strClassID) {
-                for (const CHouse& h : vHouseNew) {
-                    if (h.strClassID == strClassID)
-                        return true;
-                }
+                OpRead(OpReadKind::INDEX, "fnHaveClassID");
+                if (houseNew.HaveClass(strClassID))
+                    return true;
                 return phousetree->HaveClassID(strClassID);
             };
 
@@ -5506,9 +6791,11 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             // feerate-ordering can invalidate a template) while any coin
             // already spent BEFORE this block stays a hard failure.
             auto fnGetProofCoin = [&](const COutPoint& out, Coin& coin) {
+                OpReadCoin(out, "fnGetProofCoin");
                 return ProofCoinAtParent(view, spentInBlock, blockundo, out, i, coin);   // HR1-12
             };
             auto fnGetBlockHash = [&](uint32_t nH, uint256& hash) {
+                OpRead(OpReadKind::INDEX, "fnGetBlockHash");
                 if ((int64_t)nH >= (int64_t)pindex->nHeight)
                     return false;
                 const CBlockIndex* pAsOf = pindex->GetAncestor((int)nH);
@@ -5522,11 +6809,11 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                 // A member-list op: checked against the CONFIRMED house and member records only, so
                 // its place in the block does not matter; one per house per block keeps its priors exact. Its
                 // records are written with the block's house effects.
-                auto fnGetHouseDB = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
-                auto fnGetMember = [](uint32_t nID, const uint160& key, CHouseMember& rec) { return phousetree->GetHouseMember(nID, key, rec); };
-                auto fnGetCount = [](uint32_t nID) { return phousetree->GetHouseMemberCount(nID); };
+                auto fnGetHouseDB = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
+                auto fnGetMember = [](uint32_t nID, const uint160& key, CHouseMember& rec) { OpRead(OpReadKind::INDEX, "fnGetMember"); return phousetree->GetHouseMember(nID, key, rec); };
+                auto fnGetCount = [](uint32_t nID) { OpRead(OpReadKind::INDEX, "fnGetCount"); return phousetree->GetHouseMemberCount(nID); };
                 HouseMemberEffects eff;
-                if (!CheckHouseMemberOperation(tx, state, pindex->nHeight, fnGetHouseDB, fnGetMember, fnGetCount, eff))
+                if (!CheckHouseMemberOperation(tx, state, pindex->nHeight, fnGetHouseDB, fnGetMember, fnGetCount, eff, OpPath::BLOCK))
                     return error("ConnectBlock(): CheckHouseMemberOperation on %s failed with %s",
                         tx.GetHash().ToString(), FormatStateMessage(state));
                 for (const auto& kv : eff.mapCount) {
@@ -5543,9 +6830,9 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                 // not the house slot. Checked against the CONFIRMED house record (status as HouseEffectiveStatus(parent
                 // record, h); SETKEY's approvers), so no same-block op changes whether it is valid
                 // and its place in the block doesn't matter. Nothing is staged; the key and rate are ConnectIssuedTx's.
-                auto fnGetHouseDB = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
+                auto fnGetHouseDB = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
                 CHouse houseResult;
-                if (!CheckHouseOperation(tx, state, pindex->nHeight, fnGetHouseDB, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult))
+                if (!CheckHouseOperation(tx, state, pindex->nHeight, fnGetHouseDB, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, OpPath::BLOCK))
                     return error("ConnectBlock(): CheckHouseOperation on %s failed with %s",
                         tx.GetHash().ToString(), FormatStateMessage(state));
                 if (!setRateOpHouse.insert(houseResult.nHouseID).second)
@@ -5553,7 +6840,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                         REJECT_INVALID, "bad-house-rate-multiple-ops");
             } else {
                 CHouse houseResult;
-                if (!CheckHouseOperation(tx, state, pindex->nHeight, fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult))
+                if (!CheckHouseOperation(tx, state, pindex->nHeight, fnGetHouse, fnHaveHouseHash, fnHaveClassID, fnGetProofCoin, fnGetBlockHash, houseResult, OpPath::BLOCK))
                     return error("ConnectBlock(): CheckHouseOperation on %s failed with %s",
                         tx.GetHash().ToString(), FormatStateMessage(state));
 
@@ -5564,20 +6851,23 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                         nHouseIDNext = nIDLast + 1;
                     }
                     houseResult.nHouseID = nHouseIDNext++;
-                    vHouseNew.push_back(houseResult);
+                    houseNew.Add(houseResult);
                     if (GetOpRule(tx).fTagLive)
                         nNewHouseID = houseResult.nHouseID;
                 } else {
                     // One op per house per block: a second mutation of a house
                     // already staged (registered or updated this block) is invalid
-                    for (const CHouse& h : vHouseNew) {
-                        if (h.nHouseID == houseResult.nHouseID)
-                            return state.DoS(100, error("ConnectBlock(): second house op in block for house %u",
-                                houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
-                    }
+                    if (houseNew.Find(houseResult.nHouseID))
+                        return state.DoS(100, error("ConnectBlock(): second house op in block for house %u",
+                            houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
                     // D-2026-12-02-1: ESCROW_MERGE takes no slot (its op table row): it commutes with every op
                     // in the block (value-neutral, its inputs are its own, and no rule reads a list's size, order or
-                    // count in a way one merge changes), so it neither needs nor blocks the slot.
+                    // count in a way one merge changes), so it neither needs nor blocks the slot. The pledge MERGE
+                    // too: its verdict and its tranche fold read the block-start record, and two of one partner share
+                    // an input. One slot op reads what it changes, TOPUP's cap on the partner's pledge outpoints; a
+                    // merge only lowers that count, so an op valid on the block-start record stays valid in either
+                    // order, and a TOPUP over the cap at the block's start is valid only after a same-block merge,
+                    // like a spend of a same-block output.
                     if (GetOpRule(tx).slot != OpSlot::NONE && !setHouseSlotTaken.insert(houseResult.nHouseID).second)
                         return state.DoS(100, error("ConnectBlock(): second house op in block for house %u",
                             houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
@@ -5609,9 +6899,9 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                     nNoteUnitsIn += coin.nNoteUnits;
             }
             auto fnGetHouse = [&](uint32_t nID, CHouse& house) {
+                OpRead(OpReadKind::KEY, "fnGetHouse");
                 if (stageHouse.Get(nID, house)) return true;
-                for (const CHouse& h : vHouseNew)
-                    if (h.nHouseID == nID) { house = h; return true; }
+                if (const CHouse* pNew = houseNew.Find(nID)) { house = *pNew; return true; }
                 return phousetree->GetHouse(nID, house);
             };
 
@@ -5619,6 +6909,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             // one-op-per-house rule means no other tx in this block can have
             // touched this house's escrow before us.
             auto fnGetCoin = [&](const COutPoint& out, Coin& coin) {
+                OpReadCoin(out, "fnGetCoin");
                 const Coin& c = view.AccessCoin(out);
                 if (c.IsSpent())
                     return false;
@@ -5633,11 +6924,13 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             // spend cannot invalidate it, so no feerate ordering can turn a valid
             // template invalid.
             auto fnGetProofCoin = [&](const COutPoint& out, Coin& coin) {
+                OpReadCoin(out, "fnGetProofCoin");
                 return ProofCoinAtParent(view, spentInBlock, blockundo, out, i, coin);   // HR1-12
             };
             // Reserve-proof recency challenge resolves against the block being
             // connected (as the HOUSE_OP_ATTEST as-of resolver does).
             auto fnGetBlockHash = [&](uint32_t nH, uint256& hash) {
+                OpRead(OpReadKind::INDEX, "fnGetBlockHash");
                 if ((int64_t)nH >= (int64_t)pindex->nHeight)
                     return false;
                 const CBlockIndex* pAsOf = pindex->GetAncestor((int)nH);
@@ -5648,44 +6941,66 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             };
             CHouse houseResult;
             bool fHouseChanged = false;
-            if (IsTokenClaimOp(tx.nNoteOp)) {
+            if (tx.nNoteOp == NOTE_OP_CLAIM_REGISTER) {
+                // A failed-house claim registration (D-2026-12-24-4) takes no house slot, so its place in the block
+                // must not matter: it reads the CONFIRMED house and count, writes a record under its own key (a burned
+                // outpoint), and its count is added to the house at the block's end (tokenEffects).
+                auto fnGetHouseConfirmed = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
+                if (!CheckFailedClaimRegister(tx, state, pindex->nHeight, fnGetHouseConfirmed, fnGetCoin, tokenEffects,
+                        OpPath::BLOCK, false))
+                    return error("ConnectBlock(): CheckFailedClaimRegister on %s failed with %s",
+                        tx.GetHash().ToString(), FormatStateMessage(state));
+            } else if (tx.nNoteOp == NOTE_OP_CLAIM_COLLECT) {
+                // A failed-house COLLECT takes the house's slot and reads the block's house, but only the CONFIRMED
+                // claim records, so a registration in this block reads as unknown wherever it sits. The paid records
+                // go to tokenEffects under their confirmed keys, which no registration in the block can write.
+                if (!CheckFailedClaimCollect(tx, state, pindex->nHeight, fnGetHouse, fnGetCoin, ConfirmedFailedClaim,
+                        tokenEffects, houseResult, fHouseChanged, OpPath::BLOCK))
+                    return error("ConnectBlock(): CheckFailedClaimCollect on %s failed with %s",
+                        tx.GetHash().ToString(), FormatStateMessage(state));
+            } else if (IsTokenClaimOp(tx.nNoteOp)) {
                 // Token claim ops. KEYSET, POST and CLAIM take no house slot, so their place in the block
                 // must not matter: they read the CONFIRMED house (insolvency and E are pure functions of height; no op
                 // in a block moves them) and confirmed keysets; POSTs and CLAIMs also see this block's earlier records,
                 // so a record written twice keeps its first writer and a token claimed twice in one block is refused
                 // (the mempool never holds two claims of one token). COLLECT takes the slot and reads the block's house.
-                auto fnGetHouseConfirmed = [](uint32_t nID, CHouse& house) { return phousetree->GetHouse(nID, house); };
+                auto fnGetHouseConfirmed = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
                 TokenView tokenView = ConfirmedTokenView();
                 tokenView.fnGetClaim = [&](uint32_t h, const uint256& y, CTokenClaim& r) {
+                    OpRead(OpReadKind::INDEX, "fnGetClaim");
                     auto it = tokenEffects.mapClaim.find(std::make_pair(h, y));
                     if (it != tokenEffects.mapClaim.end()) { r = it->second; return true; }
                     return phousetree->GetTokenClaim(h, y, r);
                 };
                 tokenView.fnGetIssued = [&](uint32_t h, const std::vector<unsigned char>& b, CTokenMark& r) {
+                    OpRead(OpReadKind::INDEX, "fnGetIssued");
                     auto it = tokenEffects.mapIssued.find(std::make_pair(h, b));
                     if (it != tokenEffects.mapIssued.end()) { r = it->second; return true; }
                     return phousetree->GetTokenIssued(h, b, r);
                 };
                 tokenView.fnGetSpent = [&](uint32_t h, const uint256& y, CTokenMark& r) {
+                    OpRead(OpReadKind::INDEX, "fnGetSpent");
                     auto it = tokenEffects.mapSpent.find(std::make_pair(h, y));
                     if (it != tokenEffects.mapSpent.end()) { r = it->second; return true; }
                     return phousetree->GetTokenSpent(h, y, r);
                 };
+                const bool fCollect = tx.nNoteOp == NOTE_OP_TOKEN_COLLECT;
                 if (!CheckTokenOperation(tx, state, pindex->nHeight,
-                        tx.nNoteOp == NOTE_OP_TOKEN_COLLECT ? std::function<bool(uint32_t, CHouse&)>(fnGetHouse)
-                                                            : std::function<bool(uint32_t, CHouse&)>(fnGetHouseConfirmed),
-                        fnGetCoin, tokenView, tokenEffects, houseResult, fHouseChanged))
+                        fCollect ? std::function<bool(uint32_t, CHouse&)>(fnGetHouse)
+                                 : std::function<bool(uint32_t, CHouse&)>(fnGetHouseConfirmed),
+                        fCollect ? fnHouseHeaderSoFar : fnHouseHeaderAtBlockStart,
+                        fnGetCoin, tokenView, tokenEffects, houseResult, fHouseChanged, OpPath::BLOCK))
                     return error("ConnectBlock(): CheckTokenOperation on %s failed with %s",
                         tx.GetHash().ToString(), FormatStateMessage(state));
-            } else if (!CheckNoteOperation(tx, state, pindex->nHeight, nNoteUnitsIn, fnGetHouse, fnGetCoin, fnGetProofCoin, fnGetBlockHash, houseResult, fHouseChanged))
+            } else if (!CheckNoteOperation(tx, state, pindex->nHeight, nNoteUnitsIn, fnGetHouse, fnHouseHeaderSoFar, fnGetCoin,
+                    fnGetProofCoin, fnGetBlockHash, houseResult, fHouseChanged, OpPath::BLOCK))
                 return error("ConnectBlock(): CheckNoteOperation on %s failed with %s",
                     tx.GetHash().ToString(), FormatStateMessage(state));
 
             if (fHouseChanged) {
-                for (const CHouse& h : vHouseNew)
-                    if (h.nHouseID == houseResult.nHouseID)
-                        return state.DoS(100, error("ConnectBlock(): note op on house %u registered this block",
-                            houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
+                if (houseNew.Find(houseResult.nHouseID))
+                    return state.DoS(100, error("ConnectBlock(): note op on house %u registered this block",
+                        houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
                 if (!setHouseSlotTaken.insert(houseResult.nHouseID).second)
                     return state.DoS(100, error("ConnectBlock(): second house-state change for house %u this block",
                         houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
@@ -5701,12 +7016,13 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // view (WITHDRAW/CLAIM read the receipt being spent, which is in the view).
         if (!fSideDBReplay && tx.nVersion == TRANSACTION_DEPOSIT_VERSION) {
             auto fnGetHouse = [&](uint32_t nID, CHouse& house) {
+                OpRead(OpReadKind::KEY, "fnGetHouse");
                 if (stageHouse.Get(nID, house)) return true;
-                for (const CHouse& h : vHouseNew)
-                    if (h.nHouseID == nID) { house = h; return true; }
+                if (const CHouse* pNew = houseNew.Find(nID)) { house = *pNew; return true; }
                 return phousetree->GetHouse(nID, house);
             };
             auto fnGetCoin = [&](const COutPoint& out, Coin& coin) {
+                OpReadCoin(out, "fnGetCoin");
                 const Coin& c = view.AccessCoin(out);
                 if (c.IsSpent())
                     return false;
@@ -5715,15 +7031,22 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             };
             CHouse houseResult;
             bool fHouseChanged = false;
-            if (!CheckDepositOperation(tx, state, pindex->nHeight, fnGetHouse, fnGetCoin, houseResult, fHouseChanged))
+            if (tx.nDepositOp == DEPOSIT_OP_CLAIM_REGISTER) {
+                // A failed-house claim registration (D-2026-12-24-4): no house slot, as the note form.
+                auto fnGetHouseConfirmed = [](uint32_t nID, CHouse& house) { OpRead(OpReadKind::KEY, "fnGetHouse"); return phousetree->GetHouse(nID, house); };
+                if (!CheckFailedClaimRegister(tx, state, pindex->nHeight, fnGetHouseConfirmed, fnGetCoin, tokenEffects,
+                        OpPath::BLOCK, false))
+                    return error("ConnectBlock(): CheckFailedClaimRegister on %s failed with %s",
+                        tx.GetHash().ToString(), FormatStateMessage(state));
+            } else if (!CheckDepositOperation(tx, state, pindex->nHeight, fnGetHouse, fnHouseHeaderSoFar, fnGetCoin, houseResult,
+                    fHouseChanged, OpPath::BLOCK))
                 return error("ConnectBlock(): CheckDepositOperation on %s failed with %s",
                     tx.GetHash().ToString(), FormatStateMessage(state));
 
             if (fHouseChanged) {
-                for (const CHouse& h : vHouseNew)
-                    if (h.nHouseID == houseResult.nHouseID)
-                        return state.DoS(100, error("ConnectBlock(): deposit op on house %u registered this block",
-                            houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
+                if (houseNew.Find(houseResult.nHouseID))
+                    return state.DoS(100, error("ConnectBlock(): deposit op on house %u registered this block",
+                        houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
                 if (!setHouseSlotTaken.insert(houseResult.nHouseID).second)
                     return state.DoS(100, error("ConnectBlock(): second house-state change for house %u this block",
                         houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
@@ -5736,28 +7059,29 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // pool per block (the anti-sandwich rule): the payload priors alone
         // would not, since fnGetPool reads this block's own updates first. CREATE is
         // house-status-dependent but house-state-neutral: it reads the house
-        // as of the block's start (HouseAtBlockStart) and takes NO house slot,
+        // as of the block's start (ReadHouse at BlockStart) and takes NO house slot,
         // as a DEMAND.
         if (tx.nVersion == TRANSACTION_POOL_VERSION) {
             // A replay skips every pool op: the startup roll-forward has already brought every side DB to the
             // block.
             if (!fSideDBReplay) {
                 auto fnGetPool = [&](uint32_t nID, CPool& pool) {
+                    OpRead(OpReadKind::INDEX, "fnGetPool");
                     std::map<uint32_t, CPool>::const_iterator it = mapPoolUpdate.find(nID);
                     if (it != mapPoolUpdate.end()) { pool = it->second; return true; }
                     return ppooltree->GetPool(nID, pool);
                 };
                 auto fnGetHouse = [&](uint32_t nID, CHouse& house) {
+                    OpRead(OpReadKind::KEY, "fnGetHouse");
                     if (stageHouse.Get(nID, house)) return true;
-                    for (const CHouse& h : vHouseNew)
-                        if (h.nHouseID == nID) { house = h; return true; }
+                    if (const CHouse* pNew = houseNew.Find(nID)) { house = *pNew; return true; }
                     return phousetree->GetHouse(nID, house);
                 };
                 CPool poolResult;
                 CHouse houseResult;
                 bool fHouseChanged = false, fPoolRetired = false;
                 if (!CheckPoolOperation(tx, state, pindex->nHeight, fnGetPool, fnGetHouse,
-                        poolResult, houseResult, fHouseChanged, fPoolRetired))
+                        poolResult, houseResult, fHouseChanged, fPoolRetired, OpPath::BLOCK))
                     return error("ConnectBlock(): CheckPoolOperation on %s failed with %s",
                         tx.GetHash().ToString(), FormatStateMessage(state));
 
@@ -5775,10 +7099,9 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                     // on the other.
                     vPoolRemove.push_back(poolResult.nPoolID);
                     if (fHouseChanged) {
-                        for (const CHouse& h : vHouseNew)
-                            if (h.nHouseID == houseResult.nHouseID)
-                                return state.DoS(100, error("ConnectBlock(): pool retire on house %u registered this block",
-                                    houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
+                        if (houseNew.Find(houseResult.nHouseID))
+                            return state.DoS(100, error("ConnectBlock(): pool retire on house %u registered this block",
+                                houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
                         if (!setHouseSlotTaken.insert(houseResult.nHouseID).second)
                             return state.DoS(100, error("ConnectBlock(): second house-state change for house %u this block",
                                 houseResult.nHouseID), REJECT_INVALID, "bad-house-multiple-ops");
@@ -5801,33 +7124,33 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         if (tx.nVersion == TRANSACTION_SETTLE_VERSION) {
             if (!fSideDBReplay) {
                 auto fnGetHouse = [&](uint32_t nID, CHouse& house) {
+                    OpRead(OpReadKind::KEY, "fnGetHouse");
                     if (stageHouse.Get(nID, house)) return true;
-                    for (const CHouse& h : vHouseNew)
-                        if (h.nHouseID == nID) { house = h; return true; }
+                    if (const CHouse* pNew = houseNew.Find(nID)) { house = *pNew; return true; }
                     return phousetree->GetHouse(nID, house);
                 };
                 std::vector<CHouse> vSettleHouses;
-                if (!CheckSettleTx(tx, state, pindex->nHeight, fnGetHouse, vSettleHouses))
+                if (!CheckSettleTx(tx, state, pindex->nHeight, fnGetHouse, vSettleHouses, OpPath::BLOCK))
                     return error("ConnectBlock(): CheckSettleOperation on %s failed with %s",
                         tx.GetHash().ToString(), FormatStateMessage(state));
 
                 // Every slot (both houses of an exchange, every house of a NET round), checked against BOTH
                 // staging structures. A house
                 // registered this block cannot settle (its record is in
-                // vHouseNew, not the DB the payload priors were signed
+                // the block's new houses, not the DB the payload priors were signed
                 // against); a house already changed this block cannot settle
                 // again. Note the fnGetHouse closure reads staged-first, but
                 // the slot check right here rejects any house whose slot an op
                 // of this block took before the closure's answer could matter.
-                // (A same-block ESCROW_MERGE stages only its list change,
-                // which no settle reads, so the fields a settle reads are the
-                // parent's.)
+                // (A same-block ESCROW_MERGE stages only its list change, or a
+                // pledge MERGE its partner's pledge list, parts and tranche
+                // fold, none of which a settle reads, so the fields a settle
+                // reads are the parent's.)
                 for (const CHouse& hSettle : vSettleHouses) {
                     const uint32_t nID = hSettle.nHouseID;
-                    for (const CHouse& h : vHouseNew)
-                        if (h.nHouseID == nID)
-                            return state.DoS(100, error("ConnectBlock(): settle on house %u registered this block",
-                                nID), REJECT_INVALID, "bad-house-multiple-ops");
+                    if (houseNew.Find(nID))
+                        return state.DoS(100, error("ConnectBlock(): settle on house %u registered this block",
+                            nID), REJECT_INVALID, "bad-house-multiple-ops");
                     if (setHouseSlotTaken.count(nID))
                         return state.DoS(100, error("ConnectBlock(): second house-state change for house %u this block",
                             nID), REJECT_INVALID, "bad-house-multiple-ops");
@@ -5844,12 +7167,13 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // keys, token and effects). Before UpdateCoins, while the inputs are still in the view; skipped with the rest
         // of the units sections when this block's units effects are already in the DB.
         if (!fSideDBReplay && !tx.IsCoinBase() &&
-                !ConnectIssuedTx(tx, view, unitsView, pindex->nHeight, state))
+                !ConnectIssuedTx(tx, view, unitsView, pindex->nHeight, state, OpPath::BLOCK))
             return error("ConnectBlock(): ConnectIssuedTx on %s failed with %s", tx.GetHash().ToString(),
                          FormatStateMessage(state));
         // Regtest only, a log line (FB6CAPS): each issuing op's cap inputs and results as it connects, after its
         // effects, so a test gate checks every op exactly instead of the tip's figures.
         if (fRegtestCapsLog && !tx.IsCoinBase()) {
+            const int64_t nTimeCapsLog = GetTimeMicros();
             const bool fMint = tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_MINT;
             const bool fDiscount = tx.nVersion == TRANSACTION_BILL_VERSION && tx.nBillOp == BILL_OP_DISCOUNT;
             const bool fOriginate = tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_ORIGINATE;
@@ -5881,7 +7205,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                     amountTill = 0;
                     for (const AttestProof& pr : vProofs) {
                         const Coin& c = view.AccessCoin(pr.outpoint);
-                        amountTill += c.IsSpent() ? 0 : c.out.nValue;
+                        amountTill += (c.IsSpent() || c.fIssued) ? 0 : c.out.nValue;   // a token coin's carrier isn't till
                     }
                 }
                 if (fFound) {
@@ -5898,6 +7222,17 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                               HouseCapsLogFields(houseCaps, pindex->nHeight, amountTill));
                 }
             }
+            nCapsLogMicros += GetTimeMicros() - nTimeCapsLog;
+        }
+        // The family rules decided from the bytes (the stray-output rule), from the switch: after the tx's contextual
+        // checks, before its coins are updated, so both paths reach it in the same order and give the same reason. The
+        // stray-output rule's tag half reads the coins UpdateCoins writes, below (vFamilyOut: the outputs it checks).
+        std::vector<uint32_t> vFamilyOut;
+        {
+            std::string strReject;
+            if (!CheckSwitchByteRules(tx, pindex->nHeight, strReject, &vFamilyOut))
+                return state.DoS(100, error("ConnectBlock(): %s: %s", tx.GetHash().ToString(), strReject),
+                                 REJECT_INVALID, strReject);
         }
         // The queued-demand index - the queued note coins this tx spends leave it (the coins they become join
         // it after the coins update below).
@@ -5912,13 +7247,32 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // Asset colour is computed inside UpdateCoins from the spent coins;
         // the wallet reads colour from the UTXO set, so nothing about assets
         // is threaded to it through the connect trace.
-        if (!UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), pindex->nHeight, nullptr, nNewBillID, nNewHouseID))
+        if (!UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), pindex->nHeight, nullptr, nNewBillID, nNewHouseID)) {
+            // The tx's coins weren't written, so the tag half can't read them. It belongs before this check (the rule's
+            // place, above), so its refusal still comes first: decided here by its own tag pass, as the mempool does.
+            std::string strReject;
+            if (!vFamilyOut.empty() && !CheckFamilyOutputs(tx, strReject))
+                return state.DoS(100, error("ConnectBlock(): %s: %s", tx.GetHash().ToString(), strReject),
+                                 REJECT_INVALID, strReject);
             return state.DoS(100, error("ConnectBlock(): %s breaks an asset rule after validation", tx.GetHash().ToString()),
                              REJECT_INVALID, "bad-txns-asset-colour");
+        }
+        // The stray-output rule's tag half, on the tags AddCoins has just written for this tx. Nothing between the
+        // rule's place and here refuses a tx or reads its new coins, so the verdict and the reason are the rule's at
+        // its place. A damaged read in between (the demanded-note queue's) makes a refusal the one abort, as for any
+        // check.
+        if (!vFamilyOut.empty()) {
+            std::string strReject;
+            if (!CheckFamilyOutputCoins(tx, vFamilyOut, view, strReject))
+                return state.DoS(100, error("ConnectBlock(): %s: %s", tx.GetHash().ToString(), strReject),
+                                 REJECT_INVALID, strReject);
+        }
         if (!fSideDBReplay)
             UnitsQueueCreate(unitsView, tx, view);
     }
+    memoScope.Close();
     g_nReplayLogTx = -1;
+    SetHouseReadGuardContext("the block's house writes");
     int64_t nTime3 = GetTimeMicros(); nTimeConnect += nTime3 - nTime2;
     LogPrint(BCLog::BENCH, "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs (%.2fms/blk)]\n", (unsigned)block.vtx.size(), MILLI * (nTime3 - nTime2), MILLI * (nTime3 - nTime2) / block.vtx.size(), nInputs <= 1 ? 0 : MILLI * (nTime3 - nTime2) / (nInputs-1), nTimeConnect * MICRO, nTimeConnect * MILLI / nBlocksTotal);
 
@@ -5946,7 +7300,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         int nOut = std::distance(range.first, range.second);
         int nFound = 0;
         const CTxOut required(it->first.second, it->first.first);
-        while (nFound < nOut && ClaimDepositPayoutOutput(required, block.vtx[0]->vout, setClaimedPayouts))
+        while (nFound < nOut && payoutIndex.Claim(required, setClaimedPayouts))
             nFound++;
 
         if (nFound != nOut)
@@ -5969,12 +7323,15 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
 
     if (!control.Wait())
         return state.DoS(100, error("%s: CheckQueue failed", __func__), REJECT_INVALID, "block-validation-failed");
+    if (!stateInlineScripts.IsValid())
+        return state.DoS(100, false, REJECT_INVALID, "block-validation-failed", false, stateInlineScripts.GetRejectReason());
     int64_t nTime4 = GetTimeMicros(); nTimeVerify += nTime4 - nTime2;
     LogPrint(BCLog::BENCH, "    - Verify %u txins: %.2fms (%.3fms/txin) [%.2fs (%.2fms/blk)]\n", nInputs - 1, MILLI * (nTime4 - nTime2), nInputs <= 1 ? 0 : MILLI * (nTime4 - nTime2) / (nInputs-1), nTimeVerify * MICRO, nTimeVerify * MILLI / nBlocksTotal);
 
-    // A check read a past clock record that is missing: the node's data is damaged, so stop rather than judge.
-    if (g_fClockRecordMissing)
-        return AbortNode(state, "A clock record this block's checks need is missing (damaged units database); restart with -reindex");
+    // A check read a damaged record (a past clock record missing...): stop rather than judge, before anything is written.
+    TestDamagePoint("connect-pertx", pindex->nHeight);
+    if (DamageScope::PeekDamaged())
+        return DamageAbort(state);
 
     if (fJustCheck)
         return true;
@@ -6027,12 +7384,20 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // MaybeReproposeWithdrawalBundle sends: never during IBD, only a buried bundle, only after asking the L1.
         SidechainWithdrawalBundle withdrawalBundleLatest;
         uint256 hashLatestWithdrawalBundle;
-        psidechaintree->GetLastWithdrawalBundleHash(hashLatestWithdrawalBundle);
+        const bool fLatestPointer = psidechaintree->GetLastWithdrawalBundleHash(hashLatestWithdrawalBundle);
         if (!psidechaintree->GetWithdrawalBundle(hashLatestWithdrawalBundle, withdrawalBundleLatest)) {
+            // A set pointer whose bundle row is absent is damage: the pointer and the row are written together and
+            // undone together. No pointer, or a null one, is "no bundle yet" (an unreadable pointer or row is recorded
+            // by the read).
+            if (fLatestPointer && !hashLatestWithdrawalBundle.IsNull())
+                DamageScope::Record("the pending withdrawal bundle the last-bundle pointer names, missing");
             // Normal until the first withdrawal bundle exists, so only with -debug=coindb:
             // printed for every block it would read like an error to new users.
             LogPrint(BCLog::COINDB, "%s: Failed to get latest withdrawal bundle from ldb: %s!\n", __func__, hashLatestWithdrawalBundle.ToString());
         }
+        // Check (1b): no refusal in this section (the bundle commit, the marks) is computed on a damaged read
+        if (DamageScope::PeekDamaged())
+            return DamageAbort(state);
 
         // Check version commit in coinbase
         bool fVersionCommitFound = false;
@@ -6163,6 +7528,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             std::set<uint256> setPendingM6id;
             bool fHavePending = false;
             std::set<std::pair<uint256, uint256>> setSeen;
+            L1BlockEventsMemo l1Events;
             for (const CTxOut& txout : block.vtx[0]->vout) {
                 CSidechainTreeDB::Shortfall sf;
                 if (!ParseUnexpectedPayoutCommit(txout.scriptPubKey, sf.m6id, sf.hashL1Block, sf.amount))
@@ -6215,8 +7581,9 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                         return state.DoS(0, error("%s: unexpected payout %s in an L1 block above this block's",
                                                   __func__, sf.m6id.ToString()),
                                          REJECT_INVALID, "bad-shortfall-l1-order");
-                    L1PegEvents events;
-                    const L1Answer answer = GetL1Oracle().EventsInWindow(sf.hashL1Block, sf.hashL1Block, events);
+                    const L1BlockEventsMemo::Answer& l1Answer = l1Events.Get(sf.hashL1Block);
+                    const L1Answer answer = l1Answer.answer;
+                    const L1PegEvents& events = l1Answer.events;
                     if (answer == L1Answer::UNKNOWN)
                         return state.Error(strprintf("%s: %s: unexpected payout %s: the L1 cannot answer yet",
                                                      L1_UNKNOWN, __func__, sf.m6id.ToString()));
@@ -6244,6 +7611,10 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // Collect & verify sidechain objects
         std::vector<std::pair<uint256, const SidechainObj *> > vSidechainObjects;
         unsigned int nDepositIndexInBlock = 0;   // a deposit record's place among the block's deposit records
+        // D-2026-12-30-1: the refunds waiting at the parent (counted to DEPOSIT_REFUND_WAITING_COUNTED, read at the block's
+        // first deposit), and the refunds this block has queued so far
+        bool fWaitingRefundsRead = false;
+        uint64_t nWaitingRefunds = 0, nRefundsInBlock = 0;
         auto FreeSidechainObjects = [&vSidechainObjects]() {
             for (size_t i = 0; i < vSidechainObjects.size(); i++)
                 delete vSidechainObjects[i].second;
@@ -6417,8 +7788,14 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                 // D-2026-11-19-1: a deposit FreeBank doesn't credit becomes a withdrawal row paid to an L1
                 // script (MakeDepositRefund), written with the block's other rows; DisconnectBlock erases the same row.
                 if (obj->sidechainop == DB_SIDECHAIN_DEPOSIT_OP) {
+                    if (!fWaitingRefundsRead) {
+                        nWaitingRefunds = psidechaintree->CountWaitingRefunds(DEPOSIT_REFUND_WAITING_COUNTED);
+                        fWaitingRefundsRead = true;
+                    }
                     SidechainWithdrawal refund;
-                    if (MakeDepositRefund(*(const SidechainDeposit *) obj, pindex->nHeight, nDepositIndexInBlock, refund)) {
+                    if (MakeDepositRefund(*(const SidechainDeposit *) obj, pindex->nHeight, nDepositIndexInBlock,
+                                          nWaitingRefunds + nRefundsInBlock, refund)) {
+                        nRefundsInBlock++;
                         SidechainWithdrawal *pRefund = new SidechainWithdrawal(refund);
                         LogPrintf("%s: deposit %s is not credited on FreeBank: refund row %s to %s\n", __func__,
                                   id.ToString(), pRefund->GetID().ToString(), pRefund->strDestination);
@@ -6457,10 +7834,10 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
                                  REJECT_INVALID, "bad-bundle-invalid");
             }
 
-            if (hashWithdrawalBundle.IsNull()) {
+            if (hashWithdrawalBundle.IsNull() || SelfCheckFaultForTest("bad-bundle-hash-null")) {
                 FreeSidechainObjects();
-                return state.DoS(0, error("%s: withdrawal bundle hash null after VerifyWithdrawalBundles", __func__),
-                                 REJECT_INVALID, "bad-bundle-invalid");
+                return RefuseSelfCheck(state, "bad-bundle-hash-null",
+                                       "ConnectBlock: withdrawal bundle hash null after VerifyWithdrawalBundles");
             }
 
             // The updated status of withdrawals in the Withdrawal Bundle
@@ -6476,8 +7853,9 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // Refactor 2: staged into the block's batch, committed with every other side DB's writes below. The objects
         // are serialized into the batch here, so they can be freed.
         const bool fWritten = !pbatchSide ||
-                              psidechaintree->StageBlockEffects(*pbatchSide, vWithdrawalUpdate, vBundleMark,
-                                                                vSidechainObjects, vShortfall, vPaidL1);
+                              psidechaintree->StageBlockEffects(*pbatchSide, pindex->GetBlockHash(), block.hashPrevBlock,
+                                                                vWithdrawalUpdate, vBundleMark, vSidechainObjects,
+                                                                vShortfall, vPaidL1);
         FreeSidechainObjects();
         if (!fWritten)
             return state.Error(strprintf("%s: Failed to stage the block's sidechain effects!\n", __func__));
@@ -6510,43 +7888,143 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
     // bound: node errors, not refusals). So a block that fails a check moves no side-DB marker, and a crash leaves the
     // side DBs at the parent or at this block, all of them.
     if (pbatchSide) {
-        std::vector<CBill> vBillWrite = vBillNew;
+        std::vector<CBill> vBillWrite = billNew.Records();
         for (const std::pair<const uint32_t, CBill>& p : mapBillUpdate)
             vBillWrite.push_back(p.second);
         const uint32_t nLastBillID = nBillIDNext - 1;
 
-        // The token claims' totals (claims take no house slot), added to the house as the block left it.
+        // The token claims' totals (claims take no house slot), added to the house as the block left it: its staged
+        // record, else its header alone (the totals are header fields: the block writes only the house's 'D').
+        CHouse houseWhole;
+        CHouseHeader houseHeader;
+        bool fWhole = false;
+        auto fnHouseAsLeft = [&](uint32_t nID) -> CHouseHeader* {
+            fWhole = stageHouse.Get(nID, houseWhole);
+            if (fWhole)
+                return &houseWhole;
+            if (stageHouse.GetHeader(nID, houseHeader))
+                return &houseHeader;
+            const bool fFound = phousetree->GetHouseHeader(nID, houseHeader);
+            CheckHouseHeaderRead(nID, fFound, houseHeader, [nID](CHouse& house) {
+                return phousetree->GetHouse(nID, house);
+            }, "the block's claim totals");
+            return fFound ? &houseHeader : nullptr;
+        };
+        auto fnStageAsLeft = [&]() {   // built on the staged record or header: never trips
+            return fWhole ? stageHouse.Stage(houseWhole, uint256(), state)
+                          : stageHouse.StageHeader(houseHeader, uint256(), state);
+        };
         for (const auto& kv : tokenEffects.mapClaimTotals) {
-            CHouse h;
-            if (!stageHouse.Get(kv.first, h) && !phousetree->GetHouse(kv.first, h))
+            CHouseHeader* ph = fnHouseAsLeft(kv.first);
+            if (!ph)
                 return state.Error("Token claim totals for an unknown house!");
-            if (h.nTokenClaimed > TOKEN_CLAIM_FLUSH_MAX - kv.second.first)   // unreachable: see token.h
+            if (ph->nTokenClaimed > TOKEN_CLAIM_FLUSH_MAX - kv.second.first)   // unreachable: see token.h
                 return state.Error("Token claim totals overflow!");
-            h.nTokenClaimed += kv.second.first;
-            h.nTokenClaims += kv.second.second;
-            if (!stageHouse.Stage(h, uint256(), state))   // built on the staged record: never trips
+            ph->nTokenClaimed += kv.second.first;
+            ph->nTokenClaims += kv.second.second;
+            if (!fnStageAsLeft())
                 return false;
         }
-        std::vector<CHouse> vHouseWrite = vHouseNew;
+        // The failed house's registered note and deposit claims (no house slot either; D-2026-12-24-4), counted the
+        // same way.
+        for (const auto& kv : tokenEffects.mapFailedClaimTotals) {
+            CHouseHeader* ph = fnHouseAsLeft(kv.first);
+            if (!ph)
+                return state.Error("Failed-house claim counts for an unknown house!");
+            if (ph->nFailedClaimRegs > std::numeric_limits<uint32_t>::max() - kv.second)   // unreachable: see token.h
+                return state.Error("Failed-house claim counts overflow!");
+            ph->nFailedClaimRegs += kv.second;
+            if (!fnStageAsLeft())
+                return false;
+        }
+        const std::vector<CHouseHeader> vHouseHeaderWrite = stageHouse.HeaderRecords();
+        // Under -checkstages, each existing house whose header group the block writes is one whose write the walk units
+        // charged (or, below the switch, named): their list of writers is complete. A new house's is its REGISTER's.
+        if (g_fCheckStages && fWalkNames) {
+            std::vector<uint32_t> vHeaderWritten;
+            for (const CHouseHeader& h : vHouseHeaderWrite)
+                vHeaderWritten.push_back(h.nHouseID);
+            for (const CHouse& h : stageHouse.Records())
+                vHeaderWritten.push_back(h.nHouseID);
+            for (const uint32_t nHouseID : vHeaderWritten) {
+                if (walkMeter.HeadersCharged().count(nHouseID))
+                    continue;
+                const std::string strMsg = strprintf("block cost: block %s writes house %u's header group, whose write "
+                                                     "its walk units didn't charge", block.GetHash().ToString(),
+                                                     nHouseID);
+                LogPrintf("%s\n", strMsg);
+                fprintf(stderr, "%s\n", strMsg.c_str());
+                assert(!"a house header group write the block's walk units didn't charge (-checkstages)");
+            }
+        }
+        std::vector<CHouse> vHouseWrite = houseNew.Records();
         // No episode-end record ('N') is written: the block's undo record keeps each house record's before-image,
         // nEpisodeEndHeight included.
-        for (const std::pair<const uint32_t, CHouse>& p : stageHouse)
-            vHouseWrite.push_back(p.second);
+        for (const CHouse& h : stageHouse.Records()) {   // with the block's list changes, as HouseDB writes them
+            // Under -checkstages, each partner record the block rewrites is one the walk units charged (or, below the
+            // switch, named): their list of rewriting ops is complete.
+            if (g_fCheckStages && fWalkNames && !walkMeter.PartnersCharged().count(h.nHouseID) &&
+                    (!h.pPartnersRead || *h.pPartnersRead != SerializeHousePartners(h))) {
+                const std::string strMsg = strprintf("block cost: block %s rewrites house %u's partner record, which "
+                                                     "its walk units didn't charge", block.GetHash().ToString(),
+                                                     h.nHouseID);
+                LogPrintf("%s\n", strMsg);
+                fprintf(stderr, "%s\n", strMsg.c_str());
+                assert(!"a partner record rewrite the block's walk units didn't charge (-checkstages)");
+            }
+            vHouseWrite.push_back(h);
+        }
         const uint32_t nLastHouseID = nHouseIDNext - 1;
 
         // The chain clock steps to this block: by its median time past (one forward-dated L1 header can't move it;
         // moving it takes most of the last 11 blocks), made monotone, the active time capped per step.
+        TestDamagePoint("connect-writephase", pindex->nHeight);
         AdvanceChainClock(unitsView, (uint32_t)pindex->nHeight, pindex->GetMedianTimePast(),
                           chainparams.GetConsensus().GramAt(pindex->nHeight));
         std::map<UnitsKey, UnitsSlot> mapUnitsChange, mapUnitsBefore;
         unitsView.GetChanges(mapUnitsChange, mapUnitsBefore);
+        // Under -checkstages, each shortfall ledger the block writes is one whose store the walk units charged (or,
+        // below the switch, named): SWAP_PAY and SWAP_CLAIM are its only writers.
+        if (g_fCheckStages && fWalkNames) {
+            for (const std::pair<const UnitsKey, UnitsSlot>& p : mapUnitsChange) {
+                const std::vector<unsigned char>& k = p.first.v;
+                if (k.size() != 5 || k[0] != UNITS_SHORTFALL)
+                    continue;
+                const uint32_t nLedger = ((uint32_t)k[1] << 24) | ((uint32_t)k[2] << 16) | ((uint32_t)k[3] << 8) | k[4];
+                if (walkMeter.LedgersStored().count(nLedger))
+                    continue;
+                const std::string strMsg = strprintf("block cost: block %s writes house %u's shortfall ledger, whose "
+                                                     "store its walk units didn't charge", block.GetHash().ToString(),
+                                                     nLedger);
+                LogPrintf("%s\n", strMsg);
+                fprintf(stderr, "%s\n", strMsg.c_str());
+                assert(!"a shortfall ledger write the block's walk units didn't charge (-checkstages)");
+            }
+            // ... and each existing token whose record the block rewrites is one whose write the walk units charged
+            std::set<UnitsKey> setTokenKeys;
+            for (const uint256& tokenID : walkMeter.TokensCharged())
+                setTokenKeys.insert(IssuedTokenKey(tokenID));
+            for (const std::pair<const UnitsKey, UnitsSlot>& p : mapUnitsChange) {
+                if (p.first.v.empty() || p.first.v[0] != UNITS_ISSUED_TOKEN || setTokenKeys.count(p.first))
+                    continue;
+                const auto itBefore = mapUnitsBefore.find(p.first);
+                if (itBefore == mapUnitsBefore.end() || !itBefore->second)
+                    continue;   // a new token: its creation's weight pays
+                const std::string strMsg = strprintf("block cost: block %s rewrites a token record (%s), whose write its "
+                                                     "walk units didn't charge", block.GetHash().ToString(),
+                                                     HexStr(p.first.v));
+                LogPrintf("%s\n", strMsg);
+                fprintf(stderr, "%s\n", strMsg.c_str());
+                assert(!"a token record write the block's walk units didn't charge (-checkstages)");
+            }
+        }
 
         std::vector<CPool> vPoolWrite;
         for (const std::pair<const uint32_t, CPool>& p : mapPoolUpdate)
             vPoolWrite.push_back(p.second);
 
         SideDBBlockRedo redo;
-        if (!phousetree->BlockEffectsWrites(vHouseWrite, vHouseNew.size() ? &nLastHouseID : nullptr,
+        if (!phousetree->BlockEffectsWrites(vHouseWrite, vHouseHeaderWrite, houseNew.size() ? &nLastHouseID : nullptr,
                                             memberEffects.empty() ? nullptr : &memberEffects,
                                             tokenEffects.empty() ? nullptr : &tokenEffects, redo.house))
             return AbortNode(state, "A house partner record's kept bytes differ from the database's (RF-6 regtest check)");
@@ -6558,7 +8036,7 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // commit: one undo record of them all, every view's marker and the shared one, the prune. A crash leaves the
         // side DBs at the parent or at this block, all of them.
         pbilltree->StageBlockEffects(*pbatchSide, vBillWrite, std::vector<uint32_t>(),
-                                     vBillNew.size() ? &nLastBillID : nullptr);
+                                     billNew.size() ? &nLastBillID : nullptr);
         if (!StageSideDBWrites(*pbatchSide, *phousetree, redo.house, "house"))
             return state.Error("Failed to stage the house writes!");
         if (!punitsdb->StageBlockChanges(*pbatchSide, redo.units, pindex->GetBlockHash()))
@@ -6566,8 +8044,16 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         if (!StageSideDBWrites(*pbatchSide, *ppooltree, redo.pool, "pool"))
             return state.Error("Failed to stage the pool writes!");
         TestCrashPoint("connect-before-sidedb", pindex->nHeight);
+        // The write phase read a damaged record (the chain clock...): nothing of the block is committed, so the side DBs'
+        // marker stays on the parent.
+        if (DamageScope::PeekDamaged())
+            return DamageAbort(state);
         const bool fSidechainMarker = fSideDB && fSidechainIndex;   // as before: no sidechain marker without its index
+        // -checkstages checks each key the commit writes against the side DB's record kinds (g_fnSideDBBatchCheck),
+        // and from the switch the batch's bytes against the bytes column's bound for the block's walk units and weight
+        const SideDBBatchBoundScope batchBound(fWalkBudget, walkMeter.Total(), (uint64_t)GetBlockWeight(block));
         bool fSideCommitted = false;
+        const int64_t nTimeSideCommit = GetTimeMicros();
         try {
             TestThrowPoint("connect-sidedb-throw", pindex->nHeight);
             fSideCommitted = CommitSharedSideDBBatch(*pbatchSide, *psidedbroot,
@@ -6588,6 +8074,8 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         }
         if (!fSideCommitted)
             return state.Error("Failed to write the side DBs!");
+        g_nLastSideDBCommitMicros = GetTimeMicros() - nTimeSideCommit;
+        LogPrint(BCLog::BENCH, "    - Side DB commit: %.2fms\n", MILLI * g_nLastSideDBCommitMicros);
         TestCrashPoint("connect-after-sidedb", pindex->nHeight);
         for (const char* pszAlias : TEST_CRASH_POINTS_CONNECT_ALIASES)
             TestCrashPoint(pszAlias, pindex->nHeight);
@@ -6595,7 +8083,10 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
         // Regtest only (testing's coverage check, refactor step 3c (d)): the record kinds each side DB wrote for this
         // block, read back from the block's undo records (the first byte of each key; bookkeeping keys are never in
         // them). "?" if a record can't be read.
+        g_nLastSideDBKindsLogMicros = 0;
+        g_nLastCapsLogMicros = nCapsLogMicros;
         if (fRegtestCapsLog) {
+            const int64_t nTimeKindsLog = GetTimeMicros();
             const uint256 hashBlock = pindex->GetBlockHash();
             const auto fnKinds = [](bool fRead, const SideDBBlockUndo& undo) {
                 if (!fRead)
@@ -6625,6 +8116,8 @@ bool CChainState::ConnectBlock(const CBlock& block, CValidationState& state, CBl
             LogPrintf("FBWRITES height=%d block=%s house=%s bill=%s units=%s pool=%s\n", pindex->nHeight,
                       hashBlock.ToString(), fnKinds(fRead, undoHouse), fnKinds(fRead, undoBill),
                       fnKinds(fRead, undoUnits), fnKinds(fRead, undoPool));
+            g_nLastSideDBKindsLogMicros = GetTimeMicros() - nTimeKindsLog;
+            LogPrint(BCLog::BENCH, "    - Side DB write kinds log (regtest): %.2fms\n", MILLI * g_nLastSideDBKindsLogMicros);
         }
 
     }
@@ -6822,6 +8315,19 @@ void static UpdateTip(const CBlockIndex *pindexNew, const CChainParams& chainPar
   */
 bool CChainState::DisconnectTip(CValidationState& state, const CChainParams& chainparams, DisconnectedBlockTransactions *disconnectpool)
 {
+    // The disconnect's owner of damaged reads: the body stops before its flush, and every other exit (a failed
+    // DisconnectBlock included) becomes the abort.
+    DamageScope scope(DamagePath::Disconnect);
+    const bool fOk = DisconnectTipBody(state, chainparams, disconnectpool);
+    if (scope.Damaged() && !IsDamageAbort(state)) {
+        state = CValidationState();
+        return DamageAbort(state);
+    }
+    return fOk;
+}
+
+bool CChainState::DisconnectTipBody(CValidationState& state, const CChainParams& chainparams, DisconnectedBlockTransactions *disconnectpool)
+{
     CBlockIndex *pindexDelete = chainActive.Tip();
     assert(pindexDelete);
     // Read block from disk.
@@ -6836,6 +8342,8 @@ bool CChainState::DisconnectTip(CValidationState& state, const CChainParams& cha
         assert(view.GetBestBlock() == pindexDelete->GetBlockHash());
         if (DisconnectBlock(block, pindexDelete, view) != DISCONNECT_OK)
             return error("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString());
+        if (DamageScope::PeekDamaged())
+            return DamageAbort(state);
         bool flushed = view.Flush();
         assert(flushed);
         if (g_fReplayLog)
@@ -6942,8 +8450,14 @@ void NoteSideDBsAheadOfCoins()
 bool CChainState::ConnectTip(CValidationState& state, const CChainParams& chainparams, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions &disconnectpool, bool fInReorg)
 {
     assert(pindexNew->pprev == chainActive.Tip());
-    if (!RollBackSideDBsLeftAhead(pindexNew))   // CR1-6
-        return state.Error("Failed to roll the side DBs back to the tip");
+    {
+        DamageScope scopeRollBack(DamagePath::Disconnect);   // its restore stops on a damaged read too
+        const bool fRolledBack = RollBackSideDBsLeftAhead(pindexNew);   // CR1-6
+        if (scopeRollBack.Damaged())
+            return DamageAbort(state);
+        if (!fRolledBack)
+            return state.Error("Failed to roll the side DBs back to the tip");
+    }
     // Read block from disk.
     int64_t nTime1 = GetTimeMicros();
     std::shared_ptr<const CBlock> pthisBlock;
@@ -6962,14 +8476,11 @@ bool CChainState::ConnectTip(CValidationState& state, const CChainParams& chainp
     LogPrint(BCLog::BENCH, "  - Load block from disk: %.2fms [%.2fs]\n", (nTime2 - nTime1) * MILLI, nTimeReadFromDisk * MICRO);
     {
         CCoinsViewCache view(pcoinsTip.get());
-        g_fClockRecordMissing = false;
+        // A verdict reached on a damaged record is void: ConnectBlock aborts (state.Error), never a refusal to mark.
         bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, chainparams, false, true, &connectTrace);
-        if (!rv && g_fClockRecordMissing) {
-            // A verdict reached on a missing past clock record is void: never mark the block invalid; stop.
-            g_fClockRecordMissing = false;
-            return AbortNode(state, "A clock record this block's checks need is missing (damaged units database); restart with -reindex");
-        }
-        g_fClockRecordMissing = false;
+        // The score the relaying peer gets (BlockChecked), from the reason's class on the block path; marks read the
+        // reason, never the score
+        ScoreRefusal(state, OpPath::BLOCK);
         if (g_fReplayLog) {
             if (rv) {
                 for (const CTransactionRef& ptx : blockConnecting.vtx)
@@ -7015,8 +8526,11 @@ bool CChainState::ConnectTip(CValidationState& state, const CChainParams& chainp
     // HR2-4: the connect that brings the tip to the side DBs' block ends the catch-up (one marker read per connect, only
     // while it lasts)
     if (g_fSideDBsAheadOfCoins) {
+        // Display: a damaged marker leaves the catch-up on (the pledge cache stays off; verdicts are the same)
+        DamageScope scopeMarker(DamagePath::Display);
         uint256 hashSide;
-        if (GetSharedSideDBMarker(*psidedbroot, hashSide) && hashSide == pindexNew->GetBlockHash()) {
+        const bool fAtBlock = GetSharedSideDBMarker(*psidedbroot, hashSide) && hashSide == pindexNew->GetBlockHash();
+        if (!scopeMarker.Damaged() && fAtBlock) {
             g_fSideDBsAheadOfCoins = false;
             LogPrintf("The tip reached the side DBs' block %s: the house pledge cache is back on (HR2-4)\n",
                       hashSide.ToString());
@@ -7035,6 +8549,7 @@ bool CChainState::ConnectTip(CValidationState& state, const CChainParams& chainp
     // on every path out of ActivateBestChainStep that disconnected a block.
     if (!fInReorg) {
         EvictStaleHouseNoteOps();
+        EvictAtFamilySwitch();   // the block may have brought the tip to the family rules' switch
         EvictStaleRatePosts();   // a block can stale a POST too (its restore's window, a newer post)
         // The same height-only staleness for withdrawals at nWithdrawalGuardHeight:
         // an admission from below that height that the guard rejects at the new tip.
@@ -7153,9 +8668,8 @@ static bool SideDBUndoReachable(const CBlockIndex* pindexTip, const CBlockIndex*
         for (const CBlockIndex* p = pindexTip; p && p != pindexFork && p->nHeight > 0; p = p->pprev) {
             if (pMarker->nHeight < p->nHeight || pMarker->GetAncestor(p->nHeight) != p)
                 continue;   // this DB doesn't hold p's effects: its undo of p is skipped
-            std::string strRecord;
-            if (d.second->ReadSerialized(SideDBUndoRecordKey(p->GetBlockHash()), strRecord))
-                continue;
+            if (HaveSideDBUndoRecord(*d.second, p->GetBlockHash()))
+                continue;   // its chunk 0 is there (a chunk missing past it is damage, refused at the restore)
             // Past the depth a missing record is pruning; inside it, damage (or a depth raised since the record was
             // pruned at a smaller one). Refused up front either way: nothing has been disconnected.
             const int nBelow = pindexTip->nHeight - p->nHeight;
@@ -7492,6 +9006,7 @@ bool CChainState::InvalidateBlock(CValidationState& state, const CChainParams& c
 
     // Mark the block itself as invalid.
     pindex->nStatus |= BLOCK_FAILED_VALID;
+    pindex->nStatus &= ~BLOCK_FAILED_SELF;   // invalidated for another reason than a self-check of ours
     if (fForOrphanedL1) {
         // CR2-4: the reason is saved with the mark by this function's closing flush. Set later (only in memory), a
         // crash before the next flush left a plain FAILED_VALID on disk that no L1 flip-back would ever clear.
@@ -7547,7 +9062,7 @@ bool CChainState::ResetBlockFailureFlags(CBlockIndex *pindex) {
     BlockMap::iterator it = mapBlockIndex.begin();
     while (it != mapBlockIndex.end()) {
         if (!it->second->IsValid() && it->second->GetAncestor(nHeight) == pindex) {
-            it->second->nStatus &= ~(BLOCK_FAILED_MASK | BLOCK_FAILED_ORPHAN_L1);
+            it->second->nStatus &= ~(BLOCK_FAILED_MASK | BLOCK_FAILED_ORPHAN_L1 | BLOCK_FAILED_SELF);
             setDirtyBlockIndex.insert(it->second);
             if (it->second->IsValid(BLOCK_VALID_TRANSACTIONS) && it->second->nChainTx && setBlockIndexCandidates.value_comp()(chainActive.Tip(), it->second)) {
                 setBlockIndexCandidates.insert(it->second);
@@ -7566,7 +9081,7 @@ bool CChainState::ResetBlockFailureFlags(CBlockIndex *pindex) {
     // trips AcceptBlockHeader's assert(BLOCK_FAILED_VALID).
     while (pindex != nullptr) {
         if (pindex->nStatus & BLOCK_FAILED_MASK) {
-            pindex->nStatus &= ~(BLOCK_FAILED_MASK | BLOCK_FAILED_ORPHAN_L1);
+            pindex->nStatus &= ~(BLOCK_FAILED_MASK | BLOCK_FAILED_ORPHAN_L1 | BLOCK_FAILED_SELF);
             setDirtyBlockIndex.insert(pindex);
             g_failed_blocks.erase(pindex);
         }
@@ -7585,6 +9100,7 @@ void CChainState::MarkSideBlockFailed(CBlockIndex *pindex)
     // own parent check (bad-prevblk), and a flood of marked copies there would
     // make AcceptBlockHeader's walk over g_failed_blocks expensive.
     pindex->nStatus |= BLOCK_FAILED_VALID;
+    pindex->nStatus &= ~BLOCK_FAILED_SELF;   // a bit an older release left on the block is no self-check of this one
     setDirtyBlockIndex.insert(pindex);
     setBlockIndexCandidates.erase(pindex);
 }
@@ -7623,7 +9139,7 @@ void CChainState::ResetBlockFailureFlagsBatch(const std::set<CBlockIndex*>& setR
         CBlockIndex* pindexWalk = it->second;
         if (!pindexWalk->IsValid()) {
             if (IsUnderReset(pindexWalk)) {
-                pindexWalk->nStatus &= ~(BLOCK_FAILED_MASK | BLOCK_FAILED_ORPHAN_L1);
+                pindexWalk->nStatus &= ~(BLOCK_FAILED_MASK | BLOCK_FAILED_ORPHAN_L1 | BLOCK_FAILED_SELF);
                 setDirtyBlockIndex.insert(pindexWalk);
                 if (pindexWalk->IsValid(BLOCK_VALID_TRANSACTIONS) && pindexWalk->nChainTx &&
                         setBlockIndexCandidates.value_comp()(chainActive.Tip(), pindexWalk)) {
@@ -7932,17 +9448,15 @@ std::atomic<int> g_nImportL1WaitTries{60};
 
 static void QueueMainchainOrphans(const std::vector<uint256>& vOrphan);
 
-/** Are this block's sidechain effects already in the sidechain DB
- *  (its marker at the block or a descendant: a replay after an unclean stop)? */
-static bool SidechainDBHasBlock(const CBlockIndex* pindex)
+/** Does the sidechain DB stand exactly at pindex's parent, so AcceptBlock's pre-check replicates the bundle on the state
+ *  this block builds on? A marker at or past pindex is a crash replay (its effects are in the DB already). A marker
+ *  anywhere else (a sibling branch left ahead by an unclean stop, a block missing from the index, no marker) is
+ *  ConnectBlock's to decide, after ConnectTip's roll-back: it runs the same check at connect. */
+static bool SidechainDBAtParent(const CBlockIndex* pindex)
 {
     uint256 hashSidechainBest;
-    if (!psidechaintree || !psidechaintree->GetBestBlock(hashSidechainBest) || hashSidechainBest.IsNull())
-        return false;
-    BlockMap::iterator it = mapBlockIndex.find(hashSidechainBest);
-    if (it == mapBlockIndex.end())
-        return false;
-    return it->second->nHeight >= pindex->nHeight && it->second->GetAncestor(pindex->nHeight) == pindex;
+    return psidechaintree && pindex->pprev && psidechaintree->GetBestBlock(hashSidechainBest) &&
+           hashSidechainBest == pindex->pprev->GetBlockHash();
 }
 
 /** Consensus: a block's time is the header time of the L1 block that carries
@@ -7990,6 +9504,16 @@ bool LaterRuleOn(int64_t nSwitchTime, int nHeight)
     AssertLockHeld(cs_main);
     const CBlockIndex* pprev = nHeight >= 1 ? chainActive[nHeight - 1] : nullptr;
     return pprev != nullptr && pprev->GetMedianTimePast() >= nSwitchTime;
+}
+
+bool NativeTokensOn(int nHeight)
+{
+    return Params().GetConsensus().NativeTokensOn(nHeight);
+}
+
+bool FamilyRulesOn(int nHeight)
+{
+    return Params().GetConsensus().FamilyRulesOn(nHeight);
 }
 
 bool CheckBlockBMMHeader(const CBlock& block, CValidationState& state, uint256& hashMainPrev)
@@ -8452,6 +9976,9 @@ CScript GenerateBlockVersionCommit(const int32_t nVersion)
     return scriptPubKey;
 }
 
+static std::atomic<uint64_t> g_nRefundRecoverCalls{0};
+uint64_t WithdrawalRefundRecoverCalls() { return g_nRefundRecoverCalls.load(std::memory_order_relaxed); }
+
 bool VerifyWithdrawalRefundRequest(const uint256& id, const std::vector<unsigned char>& vchSig, SidechainWithdrawal& withdrawal, bool fRequireUnspent)
 {
     if (id.IsNull()) {
@@ -8471,6 +9998,7 @@ bool VerifyWithdrawalRefundRequest(const uint256& id, const std::vector<unsigned
 
     // Recover the public key that signed the refund request
     CPubKey pubkey;
+    g_nRefundRecoverCalls.fetch_add(1, std::memory_order_relaxed);
     if (!pubkey.RecoverCompact(ss.GetHash(), vchSig)) {
         LogPrint(BCLog::MEMPOOLREJ, "%s: Failed to recover pubkey!\n", __func__);
         return false;
@@ -8504,16 +10032,16 @@ bool VerifyWithdrawalRefundRequest(const uint256& id, const std::vector<unsigned
  *  in ConnectBlock().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
-static bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& state, const CChainParams& params, const CBlockIndex* pindexPrev, int64_t nAdjustedTime)
+bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& state, const CChainParams& params, const CBlockIndex* pindexPrev, int64_t nAdjustedTime)
 {
     assert(pindexPrev != nullptr);
     const int nHeight = pindexPrev->nHeight + 1;
     const Consensus::Params& consensusParams = params.GetConsensus();
 
     // A dormant chain (fChainDormant) has no block after genesis
+    // (can't tell: our release's switch, not the block; no block after genesis is valid until a release switches it on)
     if (consensusParams.fChainDormant)
-        return state.DoS(0, false, REJECT_INVALID, "chain-dormant", false,
-                         "this network is dormant: no block after genesis is valid until a release switches it on");
+        return state.Error("chain-dormant");
 
     // Check against checkpoints
     if (fCheckpointsEnabled) {
@@ -8530,8 +10058,9 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationSta
         return state.Invalid(false, REJECT_INVALID, "time-too-old", "block's timestamp is too early");
 
     // Check timestamp
+    // (can't tell: our own clock, not the block; never marked, since a header's checks mark nothing)
     if (block.GetBlockTime() > nAdjustedTime + MAX_FUTURE_BLOCK_TIME)
-        return state.Invalid(false, REJECT_INVALID, "time-too-new", "block timestamp too far in the future");
+        return state.Error("time-too-new");
 
     // Reject outdated version blocks when 95% (75% on testnet) of the network has upgraded:
     // check for version 2, 3 and 4 upgrades
@@ -8550,7 +10079,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationSta
  *  in ConnectBlock().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
-static bool ContextualCheckBlock(const CBlock& block, CValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
+bool ContextualCheckBlock(const CBlock& block, CValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
     const int nHeight = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
 
@@ -8649,6 +10178,21 @@ static bool ContextualCheckBlock(const CBlock& block, CValidationState& state, c
     return true;
 }
 
+/** A header on a failed parent, by the kind of the failure (FailedKind; status bits only, before any per-tx work). A
+ *  parent failed only for an orphaned L1 anchor comes from a peer that hasn't seen the L1 reorg (CR1-11), and one failed
+ *  only by our own self-check is our bug: both refused at 0, and the reorg or reconsiderblock brings the header back.
+ *  Any other: 100. */
+static bool RefuseFailedParent(CValidationState& state, BlockFailKind kind)
+{
+    if (kind == BlockFailKind::ORPHAN_L1)
+        return state.DoS(0, error("AcceptBlockHeader: prev block failed for an orphaned L1 anchor"), REJECT_INVALID,
+                         "bad-prevblk-l1-orphaned");
+    if (kind == BlockFailKind::SELF)
+        return state.DoS(0, error("AcceptBlockHeader: prev block failed only a self-check of ours"), REJECT_INVALID,
+                         "bad-prevblk-selfcheck");
+    return state.DoS(100, error("AcceptBlockHeader: prev block invalid"), REJECT_INVALID, "bad-prevblk");
+}
+
 bool CChainState::AcceptBlockHeader(const CBlockHeader& block, CValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex)
 {
     AssertLockHeld(cs_main);
@@ -8678,17 +10222,15 @@ bool CChainState::AcceptBlockHeader(const CBlockHeader& block, CValidationState&
         if (mi == mapBlockIndex.end())
             return state.DoS(10, error("%s: prev block not found", __func__), 0, "prev-blk-not-found");
         pindexPrev = (*mi).second;
-        if (pindexPrev->nStatus & BLOCK_FAILED_MASK)   // CR1-11: no score on a parent failed only for an orphaned anchor
-            return state.DoS(FailedOnlyForOrphanedL1(pindexPrev) ? 0 : 100, error("%s: prev block invalid", __func__),
-                             REJECT_INVALID, "bad-prevblk");
+        if (pindexPrev->nStatus & BLOCK_FAILED_MASK)   // the parent, or the failed ancestor its FAILED_CHILD comes from
+            return RefuseFailedParent(state, FailedKind(pindexPrev));
 
         // A dormant chain (fChainDormant) has no block after genesis.
         // Refused here, before any L1 call; ContextualCheckBlockHeader holds
         // the rule for every other path. No score: a peer on a switched-on
         // release is ahead of us, not hostile.
         if (chainparams.GetConsensus().fChainDormant)
-            return state.DoS(0, false, REJECT_INVALID, "chain-dormant", false,
-                             "this network is dormant: no block after genesis is valid until a release switches it on");
+            return state.Error("chain-dormant");   // can't tell: our release's switch, not the block
 
         // The L1-order rule, header half (ContextualCheckBlock has the
         // rest): a header anchored in its parent's own L1 block is invalid -
@@ -8782,10 +10324,9 @@ bool CChainState::AcceptBlockHeader(const CBlockHeader& block, CValidationState&
                         setDirtyBlockIndex.insert(invalid_walk);
                         invalid_walk = invalid_walk->pprev;
                     }
-                    // CR1-11: no score when failedit was failed only for an orphaned anchor (a header accepted on it
-                    // before HandleMainchainReorg marked it, then a child of that header)
-                    return state.DoS((failedit->nStatus & BLOCK_FAILED_ORPHAN_L1) ? 0 : 100,
-                                     error("%s: prev block invalid", __func__), REJECT_INVALID, "bad-prevblk");
+                    // failedit's own bits decide (a header accepted on it before it was marked, then a child of
+                    // that header)
+                    return RefuseFailedParent(state, FailedKind(failedit));
                 }
             }
         }
@@ -8848,6 +10389,7 @@ bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, CValidatio
         for (const CBlockHeader& header : headers) {
             CBlockIndex *pindex = nullptr; // Use a temp pindex instead of ppindex to avoid a const_cast
             if (!g_chainstate.AcceptBlockHeader(header, state, chainparams, &pindex)) {
+                ScoreRefusal(state, OpPath::BLOCK);   // the score the peer gets for this header
                 if (first_invalid) *first_invalid = header;
                 return false;
             }
@@ -8929,6 +10471,7 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, CVali
         !ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindex->pprev)) {
         if (state.IsInvalid() && !state.CorruptionPossible()) {
             pindex->nStatus |= BLOCK_FAILED_VALID;
+            pindex->nStatus &= ~BLOCK_FAILED_SELF;   // CheckBlock and ContextualCheckBlock run no self-check
             if (state.GetRejectReason() == L1_OFF_MAIN_CHAIN)
                 RecordOrphanedL1Mark(pindex);   // an import's verdict: an L1 flip-back clears it (CR2-3)
             setDirtyBlockIndex.insert(pindex);
@@ -8940,11 +10483,13 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, CVali
 
     bool fNewTip = (chainActive.Tip() == pindex->pprev);
     bool fVerifyWithdrawalBundleAcceptBlock = gArgs.GetBoolArg("-verifywithdrawalbundleacceptblock", DEFAULT_VERIFY_WITHDRAWAL_BUNDLE_ACCEPT_BLOCK);
-    // Not for a block whose sidechain effects are already in the DB (a replay
-    // after an unclean stop, see ConnectBlock): its bundle's withdrawals are
-    // in the bundle already, and the check would refuse the block for good
-    // ("Invalid withdrawal - spent").
-    if (fVerifyWithdrawalBundleAcceptBlock && fNewTip && !fInitialBlockDownload && !SidechainDBHasBlock(pindex)) {
+    // Only on the state the block builds on (SidechainDBAtParent): not for a block whose sidechain effects are already
+    // in the DB (a replay after an unclean stop: its bundle's withdrawals are in the bundle already, and the check would
+    // refuse the block for good, "Invalid withdrawal - spent"), nor against side DBs standing on another branch.
+    if (fVerifyWithdrawalBundleAcceptBlock && fNewTip && !fInitialBlockDownload) {
+        // The block path owns this check's reads: a damaged one aborts the node before the mark, so the block is
+        // neither marked nor written and no peer is scored (BlockChecked sees an error).
+        DamageScope scope(DamagePath::Block);
         // Note that here we call VerifyWithdrawalBundles with fReplicate set so that we
         // replicate the Withdrawal Bundle on our own and verify that it matches the Withdrawal Bundle in
         // this new block if there are any.
@@ -8952,11 +10497,18 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, CVali
         std::vector<SidechainWithdrawal> vWithdrawal;
         uint256 hashWithdrawalBundle;
         uint256 hashWithdrawalBundleID;
-        if (!VerifyWithdrawalBundles(strFail, pindex->nHeight, block.vtx, vWithdrawal, hashWithdrawalBundle, hashWithdrawalBundleID, true /* fReplicate */)) {
+        bool fOk = true;
+        if (SidechainDBAtParent(pindex))   // the marker read is inside the scope: an unreadable one aborts too
+            fOk = VerifyWithdrawalBundles(strFail, pindex->nHeight, block.vtx, vWithdrawal, hashWithdrawalBundle,
+                                          hashWithdrawalBundleID, true /* fReplicate */);
+        if (scope.Damaged())
+            return DamageAbort(state);
+        if (!fOk) {
             // CR1-15: a definite answer (our DB only, no L1 question), so the block is invalid and marked, as
             // ConnectBlock calls the same failure (bad-bundle-invalid, no score); not a state.Error that leaves it
             // unmarked to be fetched again from every peer.
             pindex->nStatus |= BLOCK_FAILED_VALID;
+            pindex->nStatus &= ~BLOCK_FAILED_SELF;
             setDirtyBlockIndex.insert(pindex);
             return state.DoS(0, error("%s: invalid withdrawal bundle: %s", __func__, strFail), REJECT_INVALID,
                              "bad-bundle-invalid");
@@ -9026,6 +10578,7 @@ bool ProcessNewBlock(const CChainParams& chainparams, const std::shared_ptr<cons
             ret = g_chainstate.AcceptBlock(pblock, state, chainparams, &pindex, fForceProcessing, nullptr, fNewBlock);
         }
         if (!ret) {
+            ScoreRefusal(state, OpPath::BLOCK);   // the score the peer gets (BlockChecked, pstateRefused)
             GetMainSignals().BlockChecked(*pblock, state);
             if (pstateRefused)
                 *pstateRefused = state;
@@ -9593,7 +11146,20 @@ bool CChainState::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& i
     return true;
 }
 
-bool CChainState::ReplayBlocks(const CChainParams& params, CCoinsView* view)
+bool CChainState::ReplayBlocks(const CChainParams& params, CCoinsView* view, bool* pfDamaged)
+{
+    // The replay's owner of damaged reads: the body stops before its flush; on any exit, damage refuses the start.
+    DamageScope scope(DamagePath::Replay);
+    const bool fOk = ReplayBlocksBody(params, view);
+    const bool fDamaged = scope.Damaged();
+    if (pfDamaged)
+        *pfDamaged = fDamaged;
+    if (fDamaged)
+        return error("ReplayBlocks(): %s", DamageAdvice());
+    return fOk;
+}
+
+bool CChainState::ReplayBlocksBody(const CChainParams& params, CCoinsView* view)
 {
     LOCK(cs_main);
 
@@ -9659,16 +11225,19 @@ bool CChainState::ReplayBlocks(const CChainParams& params, CCoinsView* view)
         if (!RollforwardBlock(pindex, cache, params)) return false;
         if (g_fReplayLog)
             ReplayLogSideDBHashes("roll", pindex);
+        TestDamagePoint("replay", nHeight);
     }
 
+    if (DamageScope::PeekDamaged())   // nothing is flushed on a damaged read
+        return false;
     cache.SetBestBlock(pindexNew->GetBlockHash());
     cache.Flush();
     uiInterface.ShowProgress("", 100, false);
     return true;
 }
 
-bool ReplayBlocks(const CChainParams& params, CCoinsView* view) {
-    return g_chainstate.ReplayBlocks(params, view);
+bool ReplayBlocks(const CChainParams& params, CCoinsView* view, bool* pfDamaged) {
+    return g_chainstate.ReplayBlocks(params, view, pfDamaged);
 }
 
 bool CChainState::RewindBlockIndex(const CChainParams& params)
@@ -9901,8 +11470,12 @@ bool LoadBlockIndex(const CChainParams& chainparams)
     // needs_init is false - because the rev*.dat this run is producing ARE
     // current-format, and without the stamp the startup gate would abort a
     // resumable reindex and demand yet another one.
-    if (needs_init || fReindex)
+    if (needs_init || fReindex) {
+        // The layout stamp first: only a fresh datadir or a full -reindex writes it (init.cpp's gate), and a format
+        // marker without one is refused there as an older build's
+        pblocktree->WriteDiskLayoutStamp(nDiskLayoutStamp);
         pblocktree->WriteDiskFormatVersion(nDiskFormatVersion);
+    }
 
     return true;
 }
@@ -10868,12 +12441,21 @@ bool IsDepositRefund(const SidechainWithdrawal& w)
  *    transaction's single other output - exactly one output that is neither the treasury output nor an OP_RETURN;
  *    else no refund. Stored as MainchainRefundCarrier and paid by WithdrawalPayoutScript, neither of which
  *    depends on the L1 family the node probed, so every node writes and pays the same row.
- *  - Created only if a bundle would pay it (WithdrawalPayoutRefused), after DEPOSIT_REFUND_MAINCHAIN_FEE,
- *    which goes to the eCash miners as the row's mainchainFee.
+ *  - Its fee is DepositRefundFee(nWaiting) (D-2026-12-30-1), nWaiting being the refunds waiting when it is queued:
+ *    those in the unspent index at the parent, counted to DEPOSIT_REFUND_WAITING_COUNTED, and the block's earlier
+ *    refunds. It goes to the eCash miners as the row's mainchainFee. Created only if a bundle would pay the row after
+ *    that fee (WithdrawalPayoutRefused): a deposit too small to pay it and leave a payable amount gets no row.
  *  - strRefundDestination is the sentinel "refund:<height>:<index>": no refund request can match it, and
  *    its text orders refunds first in, first out. The index must stay below 10^6 for that text order.
  *  - hashBlindTx is a tagged hash of the L1 outpoint, so the row's id never meets a user withdrawal's. */
-bool MakeDepositRefund(const SidechainDeposit& d, int nHeight, unsigned int nIndex, SidechainWithdrawal& refund)
+CAmount DepositRefundFee(uint64_t nWaiting)
+{
+    return DEPOSIT_REFUND_MAINCHAIN_FEE
+        << std::min<uint64_t>(nWaiting / DEPOSIT_REFUND_FEE_STEP, DEPOSIT_REFUND_FEE_MAX_DOUBLINGS);
+}
+
+bool MakeDepositRefund(const SidechainDeposit& d, int nHeight, unsigned int nIndex, uint64_t nWaiting,
+                       SidechainWithdrawal& refund)
 {
     if (d.strDest == SIDECHAIN_WITHDRAWAL_BUNDLE_RETURN_DEST && d.amtUserPayout <= 0)
         return false;   // a bundle's change return
@@ -10886,7 +12468,7 @@ bool MakeDepositRefund(const SidechainDeposit& d, int nHeight, unsigned int nInd
     SidechainWithdrawal w;
     w.nSidechain = THIS_SIDECHAIN;
     w.amount = d.amtUserPayout;
-    w.mainchainFee = DEPOSIT_REFUND_MAINCHAIN_FEE;
+    w.mainchainFee = DepositRefundFee(nWaiting);
     w.status = WITHDRAWAL_UNSPENT;
     w.strRefundDestination = strprintf("%s%010d:%06u", DEPOSIT_REFUND_TAG, nHeight, nIndex);
     CHashWriter ss(SER_GETHASH, 0);
@@ -10939,21 +12521,13 @@ uint32_t WithdrawalBundleLockTime(const uint256& hashPrevBundle)
     return hashPrevBundle.IsNull() ? 0 : (uint32_t)(hashPrevBundle.GetUint64(0) % 500000000);
 }
 
-/** The order a bundle takes rows in (consensus: replication runs it too). User withdrawals first, by mainchain fee
- *  (SortWithdrawalByFee); then deposit refunds, first in first out by their sentinel's text (FreeBank height,
- *  then place in the block). The cap (MAX_REFUNDS_PER_BUNDLE, refunds actually added) is applied
- *  where the bundle is filled. */
-void OrderWithdrawalsForBundle(std::vector<SidechainWithdrawal>& vWithdrawal)
-{
-    SortWithdrawalByFee(vWithdrawal);
-    std::stable_partition(vWithdrawal.begin(), vWithdrawal.end(),
-                          [](const SidechainWithdrawal& w) { return !IsDepositRefund(w); });
-    const auto itFirstRefund = std::find_if(vWithdrawal.begin(), vWithdrawal.end(),
-                                            [](const SidechainWithdrawal& w) { return IsDepositRefund(w); });
-    std::sort(itFirstRefund, vWithdrawal.end(), [](const SidechainWithdrawal& a, const SidechainWithdrawal& b) {
-        return a.strRefundDestination < b.strRefundDestination;
-    });
-}
+/** The largest standard output script a bundle can pay: bare 3-of-3 multisig with uncompressed keys. */
+static const size_t LARGEST_STANDARD_SCRIPT_BYTES = 1 + 3 * (1 + 65) + 2;
+// D-2026-12-30-1's reserved places always fit: the bundle's fixed part (under 200 bytes) and RESERVED_REFUND_PLACES
+// outputs of the largest standard script (value, length, script)
+static_assert(CORE_WITNESS_SCALE_FACTOR * (200 + RESERVED_REFUND_PLACES * (8 + 3 + LARGEST_STANDARD_SCRIPT_BYTES)) <=
+                  MAX_WITHDRAWAL_BUNDLE_WEIGHT,
+              "the reserved refund places must fit in a bundle");
 
 bool CreateWithdrawalBundleTx(int nHeight, CTransactionRef& withdrawalBundleTx, CTransactionRef& withdrawalBundleDataTx, bool fReplicationCheck, bool fCheckUnique, int nL1TracksBundle)
 {
@@ -10998,37 +12572,53 @@ bool CreateWithdrawalBundleTx(int nHeight, CTransactionRef& withdrawalBundleTx, 
         }
     }
 
-    // The unspent withdrawals, from their index (GS-C3 part 2): the same rows, in the same id order, as walking every
-    // row ever written and keeping the unspent ones (GetWithdrawals + SelectUnspentWithdrawal), which grew with every
-    // settled row, under cs_main, at each bundle block and each quiet template
-    std::vector<SidechainWithdrawal> vWithdrawal = psidechaintree->GetUnspentWithdrawals();
-    if (vWithdrawal.empty()) {
-        LogPrintf("%s: No withdrawals(s) to create bundle!\n", __func__);
+    // The rows come from the unspent index by class (sidechain.h), each stream in its order and read only as far as the
+    // fill takes it. The poison-row guard (from nWithdrawalGuardHeight) is the index's refused class, never read: a
+    // row whose payout the mainchain would refuse (undecodable destination, non-standard script, dust) would
+    // otherwise fail every bundle, and so block every peg-out until refunded. Below the guard (regtest tests only),
+    // every unspent row is read, the refused ones among the user withdrawals by fee.
+    const bool fGuard = WithdrawalGuardActive(nHeight, Params().GetConsensus().nWithdrawalGuardHeight);
+    if (!fGuard && Params().NetworkIDString() != CBaseChainParams::REGTEST) {
+        LogPrintf("%s: ERROR: below the withdrawal guard height off regtest\n", __func__);
         return false;
     }
+    std::vector<SidechainWithdrawal> vRefundAll, vUserAll;
+    if (!fGuard) {
+        for (const SidechainWithdrawal& w : psidechaintree->GetUnspentWithdrawals())
+            (IsDepositRefund(w) ? vRefundAll : vUserAll).push_back(w);
+        SortWithdrawalByFee(vUserAll);
+        std::sort(vRefundAll.begin(), vRefundAll.end(), [](const SidechainWithdrawal& a, const SidechainWithdrawal& b) {
+            return a.strRefundDestination < b.strRefundDestination;
+        });
+    }
+    // A source of one class's rows in its order (refunds first in, first out; user withdrawals by mainchain fee, then
+    // id), from the nSkip'th, until fn returns false
+    typedef std::function<bool(const SidechainWithdrawal&)> RowFn;
+    typedef std::function<void(unsigned char, size_t, const RowFn&)> RowSource;
+    const auto fnVectorSource = [](const std::vector<SidechainWithdrawal>& vRefund,
+                                   const std::vector<SidechainWithdrawal>& vUser) -> RowSource {
+        return [&vRefund, &vUser](unsigned char nClass, size_t nSkip, const RowFn& fn) {
+            const std::vector<SidechainWithdrawal>& v = nClass == UNSPENT_CLASS_REFUND ? vRefund : vUser;
+            for (size_t i = nSkip; i < v.size(); i++)
+                if (!fn(v[i]))
+                    return;
+        };
+    };
+    const RowSource fnIndexSource = [](unsigned char nClass, size_t nSkip, const RowFn& fn) {
+        psidechaintree->ForEachUnspentWithdrawal(nClass, fn, nSkip);
+    };
 
-    // Poison-row guard (from nWithdrawalGuardHeight): leave out any row whose
-    // payout the mainchain would refuse (undecodable destination, non-standard
-    // script, dust). Without the guard such a row makes this function fail on
-    // every attempt - it sorts in, and a bundle without it fails replication -
-    // so one row would block every peg-out until refunded. The same skip runs
-    // in replication (fReplicationCheck=true), so builders and validators
-    // agree; a node without it would reject such a bundle, hence the height.
-    // Decode = the bundle's own (WithdrawalPayoutScript).
-    if (WithdrawalGuardActive(nHeight, Params().GetConsensus().nWithdrawalGuardHeight)) {
-        vWithdrawal.erase(std::remove_if(vWithdrawal.begin(), vWithdrawal.end(), WithdrawalPayoutRefused), vWithdrawal.end());
-        if (vWithdrawal.empty()) {
-            LogPrintf("%s: No payable withdrawal(s) to create bundle!\n", __func__);
+    if (!fReplicationCheck) {   // a template: keys counted, at most nMinWithdrawal, no rows read
+        uint64_t nPayable = vRefundAll.size() + vUserAll.size();
+        if (fGuard) {
+            nPayable = psidechaintree->CountUnspentWithdrawalKeys(UNSPENT_CLASS_REFUND, nMinWithdrawal);
+            if (nPayable < nMinWithdrawal)
+                nPayable += psidechaintree->CountUnspentWithdrawalKeys(UNSPENT_CLASS_USER, nMinWithdrawal - nPayable);
+        }
+        if (nPayable == 0 || nPayable < nMinWithdrawal) {
+            LogPrintf("%s: Not enough Withdrawal(s) to create Withdrawal Bundle\n", __func__);
             return false;
         }
-    }
-
-    // Sort Withdrawals by mainchain fee amount; deposit refunds after them (OrderWithdrawalsForBundle)
-    OrderWithdrawalsForBundle(vWithdrawal);
-
-    if (!fReplicationCheck && vWithdrawal.size() < nMinWithdrawal) {
-        LogPrintf("%s: Not enough Withdrawal(s) to create Withdrawal Bundle\n", __func__);
-        return false;
     }
 
     // Withdrawal Bundle database object for psidechaintree (sidechain only)
@@ -11058,40 +12648,71 @@ bool CreateWithdrawalBundleTx(int nHeight, CTransactionRef& withdrawalBundleTx, 
     wjtx.nLockTime = WithdrawalBundleLockTime(hashLatestWithdrawalBundle);   // follows the previous bundle
     wjtx.vin.resize(1); // Dummy vin for serialization...
     wjtx.vin[0].scriptSig = CScript() << OP_0;
-    unsigned int nRefundsAdded = 0;
-    for (const SidechainWithdrawal& withdrawal : vWithdrawal) {
-        // Refunds come last, so once the cap is reached nothing after it goes in
-        const bool fRefund = IsDepositRefund(withdrawal);
-        if (fRefund && nRefundsAdded >= MAX_REFUNDS_PER_BUNDLE)
-            break;
-
-        CAmount amountWithdrawal = withdrawal.amount - withdrawal.mainchainFee;
-
-        amountMainchainFees += withdrawal.mainchainFee;
-
-        // Output to mainchain keyID
-        // CONSENSUS-FROZEN: stored destinations include carrier strings
-        // (mainchainaddress.h) that rely on this exact decode; do not change it.
-        // A deposit refund row reads any family (WithdrawalPayoutScript).
-        wjtx.vout.push_back(CTxOut(amountWithdrawal, WithdrawalPayoutScript(withdrawal)));
-
-        // Add Withdrawal objid to Withdrawal Bundle obj
-        withdrawalBundle.vWithdrawalID.push_back(withdrawal.GetID());
-
-        // Make sure we have room for more outputs
-        if (GetTransactionWeight(wjtx) > MAX_WITHDRAWAL_BUNDLE_WEIGHT) {
-            // If we went over size, undo this output and stop
-            withdrawalBundle.vWithdrawalID.pop_back();
-            wjtx.vout.pop_back();
-
-            // Also remove added fees
-            amountMainchainFees -= withdrawal.mainchainFee;
-
-            break;
+    // D-2026-12-30-1: up to RESERVED_REFUND_PLACES refunds first; then user withdrawals, to the first that doesn't fit;
+    // then more refunds, to the first that doesn't fit. Outputs in that order. Each source stops at the first row that
+    // doesn't fit, so the rows read are at most those bundled and one more for each of the last two.
+    struct BundleFill {
+        CMutableTransaction tx;
+        std::vector<uint256> vID;
+        CAmount nFees = 0;
+    };
+    const auto fnFill = [&wjtx](const RowSource& source) -> BundleFill {
+        BundleFill f;
+        f.tx = wjtx;
+        bool fFull = false;
+        const RowFn fnAdd = [&](const SidechainWithdrawal& withdrawal) {
+            // CONSENSUS-FROZEN: stored destinations include carrier strings
+            // (mainchainaddress.h) that rely on this exact decode; do not change it.
+            // A deposit refund row reads any family (WithdrawalPayoutScript).
+            f.tx.vout.push_back(CTxOut(withdrawal.amount - withdrawal.mainchainFee, WithdrawalPayoutScript(withdrawal)));
+            if (GetTransactionWeight(f.tx) > MAX_WITHDRAWAL_BUNDLE_WEIGHT) {   // over: undo this output and stop
+                f.tx.vout.pop_back();
+                fFull = true;
+                return false;
+            }
+            f.nFees += withdrawal.mainchainFee;
+            f.vID.push_back(withdrawal.GetID());
+            return true;
+        };
+        size_t nReserved = 0;
+        source(UNSPENT_CLASS_REFUND, 0, [&](const SidechainWithdrawal& w) {
+            return fnAdd(w) && ++nReserved < RESERVED_REFUND_PLACES;
+        });
+        const bool fMoreRefunds = !fFull && nReserved == RESERVED_REFUND_PLACES;
+        if (!fFull)
+            source(UNSPENT_CLASS_USER, 0, fnAdd);
+        if (fMoreRefunds)
+            source(UNSPENT_CLASS_REFUND, RESERVED_REFUND_PLACES, fnAdd);
+        return f;
+    };
+    const BundleFill fill = fnFill(fGuard ? fnIndexSource : fnVectorSource(vRefundAll, vUserAll));
+    if (fGuard && g_fCheckStages && !DamageScope::PeekDamaged()) {
+        // The bounded fill against a reference (regtest, the unit tests): every row read, those a bundle would refuse
+        // left out, each class fully sorted, the same three steps
+        std::vector<SidechainWithdrawal> vRefundRef, vUserRef;
+        for (const SidechainWithdrawal& w : psidechaintree->GetWithdrawals(THIS_SIDECHAIN))
+            if (w.status == WITHDRAWAL_UNSPENT && !WithdrawalPayoutRefused(w))
+                (IsDepositRefund(w) ? vRefundRef : vUserRef).push_back(w);
+        SortWithdrawalByFee(vUserRef);
+        std::sort(vRefundRef.begin(), vRefundRef.end(), [](const SidechainWithdrawal& a, const SidechainWithdrawal& b) {
+            return a.strRefundDestination < b.strRefundDestination;
+        });
+        const BundleFill ref = fnFill(fnVectorSource(vRefundRef, vUserRef));
+        if (CTransaction(ref.tx) != CTransaction(fill.tx) || ref.vID != fill.vID || ref.nFees != fill.nFees) {
+            LogPrintf("%s: the bundle from the unspent index (%u rows) differs from the reference (%u rows) "
+                      "(-checkstages)\n", __func__, fill.vID.size(), ref.vID.size());
+            assert(!"the bundle from the unspent index differs from the reference (-checkstages)");
         }
-        if (fRefund)
-            nRefundsAdded++;
     }
+    if (DamageScope::PeekDamaged())   // a damaged index read: no bundle from it
+        return false;
+    if (fill.vID.empty()) {
+        LogPrintf("%s: No payable withdrawal(s) to create bundle!\n", __func__);
+        return false;
+    }
+    wjtx = fill.tx;
+    withdrawalBundle.vWithdrawalID = fill.vID;
+    amountMainchainFees = fill.nFees;
 
     // Update mainchain fee encoding output.
     if (fCUSF)
@@ -11514,6 +13135,7 @@ static void StampPeerIfAnchorStillOff(std::atomic<int64_t>* pnPeerMs, const std:
 
 bool CheckMainchainConnection()
 {
+    if (g_pProofsL1) return true;   // fbrules only: the eCash list is the program's, answered through its asks
     if (IsFresh(g_nL1AnsweredMs))
         return true;
 
@@ -12132,17 +13754,25 @@ static void RecordOrphanedL1Mark(CBlockIndex* pindex)
     nOrphanedL1MarkChanges++;
 }
 
-bool FailedOnlyForOrphanedL1(const CBlockIndex* pindex)
+BlockFailKind FailedKind(const CBlockIndex* pindex)
 {
     AssertLockHeld(cs_main);
     // A FAILED_CHILD mark comes from the nearest FAILED_VALID ancestor.
     for (const CBlockIndex* p = pindex; p != nullptr; p = p->pprev) {
-        if (p->nStatus & BLOCK_FAILED_VALID)
-            return (p->nStatus & BLOCK_FAILED_ORPHAN_L1) != 0;
+        if (p->nStatus & BLOCK_FAILED_VALID) {
+            if (p->nStatus & BLOCK_FAILED_ORPHAN_L1)
+                return BlockFailKind::ORPHAN_L1;
+            return (p->nStatus & BLOCK_FAILED_SELF) ? BlockFailKind::SELF : BlockFailKind::PLAIN;
+        }
         if (!(p->nStatus & BLOCK_FAILED_CHILD))
-            return false;
+            return BlockFailKind::NONE;
     }
-    return false;
+    return BlockFailKind::NONE;
+}
+
+bool FailedOnlyForOrphanedL1(const CBlockIndex* pindex)
+{
+    return FailedKind(pindex) == BlockFailKind::ORPHAN_L1;
 }
 
 bool ReconsiderSideBlocksOfReturnedL1Blocks()

@@ -21,6 +21,7 @@
 #include <consensus/params.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>
 #include <core_io.h>
 #include <cuckoocache.h>
 #include <hash.h>
@@ -78,10 +79,10 @@
 
 bool CheckSettleOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                           const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                          CHouse& houseAOut, CHouse& houseBOut, bool fMempool = false);
+                          CHouse& houseAOut, CHouse& houseBOut, OpPath path);
 bool CheckSettleNetOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                              const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                             std::vector<CHouse>& vHousesOut, bool fMempool = false);
+                             std::vector<CHouse>& vHousesOut, OpPath path);
 /** The settlement band of a set of houses (GOLD_B.md §3) - the lowest bid and the highest ask in effect.
  *  D-2026-11-11-2: false with fTooWide when the highest ask is more than SETTLE_MAX_BAND_BPS over the lowest
  *  bid - a house whose rate is out of line (a sock puppet, a stale post) makes the round invalid instead of moving it. */
@@ -93,7 +94,7 @@ static bool SettleBandForChecks(const std::vector<uint32_t>& vHouseID, int nHeig
     fTooWide = false;
     for (const uint32_t nID : vHouseID) {
         uint64_t nBid = 0, nAsk = 0;
-        if (!HouseRateForChecks(nID, nHeight, nBid, nAsk) || nBid == 0)
+        if (!HouseRateForChecks(ReadView::SoFar, nID, nHeight, nBid, nAsk) || nBid == 0)
             return false;
         nLo = nLo == 0 ? nBid : std::min(nLo, nBid);
         nHi = std::max(nHi, nAsk);
@@ -123,13 +124,19 @@ static bool SettleBandForChecks(const std::vector<uint32_t>& vHouseID, int nHeig
  * GoldParEligible). */
 bool CheckSettleOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                           const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                          CHouse& houseAOut, CHouse& houseBOut, bool fMempool)
+                          CHouse& houseAOut, CHouse& houseBOut, OpPath path)
 {
+    const bool fMempool = (path != OpPath::BLOCK);   // the mempool's paths (ATMP, the sweep)
+    // RULE-A's stages (consensus_ops.h): the two records and the four signatures in AUTH (Authorized()), then the
+    // eligibility, which walks each house's live shortfalls (WORK), the band, the cadence and the priors.
+    OpStages stages(tx, path);
     if (tx.nSettleOp != SETTLE_OP_EXCHANGE)
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-op");
     SettleExchange x;
     if (!DecodeSettlePayload(tx.vchSettlePayload, x))
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-payload");
+
+    stages.Enter(OpStage::AUTH);
 
     // (8) Both houses exist and are par-eligible (GoldParEligible):
     // effective-Open, and the attested till - counted only while the last
@@ -140,7 +147,7 @@ bool CheckSettleOperation(const CTransaction& tx, CValidationState& state, int n
     CHouse houseA, houseB;
     if (!fnGetHouse(x.nHouseA, houseA) || !fnGetHouse(x.nHouseB, houseB))
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-unknown-house");
-    // The approvers first, before any capital or state read (GoldParEligible reads the capital): (13) four
+    // The approvers first, before any state read (GoldParEligible reads the till, not the capital walk): (13) four
     // signatures over ONE shared digest - atomic mutual consent:
     // both houses' M-of-N approver quorums (corporate consent) and both
     // presentment-key holders (coin authority; their P2PKH scriptSigs bind the
@@ -149,24 +156,30 @@ bool CheckSettleOperation(const CTransaction& tx, CValidationState& state, int n
     if (!VerifyHouseApprovers(houseA, x.vApproverIndexA, x.vApproverSigA,
             sighash, houseA.nThresholdM, state, "bad-settle-approver"))
         return false;
+    stages.Authorized();
     if (!VerifyHouseApprovers(houseB, x.vApproverIndexB, x.vApproverSigB,
             sighash, houseB.nThresholdM, state, "bad-settle-approver"))
         return false;
+    stages.Authorized();
     if (!FbVerifyStrict(CPubKey(x.vchPresentKeyOfANotes), sighash, x.vchPresentSigOfANotes) ||
             !FbVerifyStrict(CPubKey(x.vchPresentKeyOfBNotes), sighash, x.vchPresentSigOfBNotes))
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-presenter-sig-invalid");
+    stages.Authorized();
 
+    stages.Enter(OpStage::WORK);   // GoldParEligible walks the live shortfalls (HouseOwedOutsideNotesMg)
     if (!GoldParEligible(houseA, nHeight) || !GoldParEligible(houseB, nHeight))
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-house-ineligible");
-    // A residual (mode 1) is sECX between the lower bid and the higher ask of the two houses (GOLD_B.md §3). A rate
-    // posted after signing can move the band: no ban. The 5% band holds for a 1:1 swap (mode 0) too (D-2026-11-11-2,
-    // "a settlement (exchange op 1 and netting op 4)") - it moves value whenever the two houses' rates differ.
+    // A residual (mode 1) is sECX between the lower bid and the higher ask of the two houses (GOLD_B.md §3); from the
+    // family rules' switch, to the whole sat (SettleResidualInBand's fWide). A rate posted after signing can move the
+    // band: no ban. The 5% band holds for a 1:1 swap (mode 0) too (D-2026-11-11-2, "a settlement (exchange op 1 and
+    // netting op 4)") - it moves value whenever the two houses' rates differ.
     {
         uint64_t nLo = 0, nHi = 0;
         bool fTooWide = false;
         if (!SettleBandForChecks({x.nHouseA, x.nHouseB}, nHeight, nLo, nHi, fTooWide))
             return state.DoS(0, false, REJECT_INVALID, fTooWide ? "bad-settle-band-too-wide" : "bad-settle-no-rate");
-        if (x.nMode == 1 && !SettleResidualInBand(x.nUnitsANotes, x.nUnitsBNotes, x.nMode, x.amountResidual, nLo, nHi))
+        if (x.nMode == 1 && !SettleResidualInBand(x.nUnitsANotes, x.nUnitsBNotes, x.nMode, x.amountResidual, nLo, nHi,
+                                                  FamilyRulesOn(nHeight)))
             return state.DoS(0, false, REJECT_INVALID, "bad-settle-band");
     }
 
@@ -230,8 +243,13 @@ bool CheckSettleOperation(const CTransaction& tx, CValidationState& state, int n
  * parallel to the payload's vHouseID, for the caller to stage. The slots are the caller's (ConnectBlock / ATMP). */
 bool CheckSettleNetOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                              const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                             std::vector<CHouse>& vHousesOut, bool fMempool)
+                             std::vector<CHouse>& vHousesOut, OpPath path)
 {
+    const bool fMempool = (path != OpPath::BLOCK);   // the mempool's paths (ATMP, the sweep)
+    // RULE-A's stages (consensus_ops.h): the round's records and every signature in AUTH, one key read a named house
+    // (AllowAuthKeys, after the shape check bounds the count), then the band (GUARD) and the per-house eligibility,
+    // which walks each house's live shortfalls (WORK).
+    OpStages stages(tx, path);
     vHousesOut.clear();
     if (tx.nSettleOp != SETTLE_OP_NET)
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-op");
@@ -245,8 +263,11 @@ bool CheckSettleNetOperation(const CTransaction& tx, CValidationState& state, in
             n.vApproverSig.size() != n.vHouseID.size() || n.vPresentKey.size() != n.vHouseID.size() ||
             n.vPresentSig.size() != n.vHouseID.size())
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-net-shape");
+    stages.AllowAuthKeys(n.vHouseID.size());
     if (nHeight < 0)
         return state.DoS(100, false, REJECT_INVALID, "bad-settle-net-not-attested");
+
+    stages.Enter(OpStage::AUTH);
 
     // Each house's record, then every quorum and presenter signature, before the rate, eligibility and prior reads
     // (about 45 reads a house), so a round with forged signatures costs one record read a house.
@@ -265,14 +286,17 @@ bool CheckSettleNetOperation(const CTransaction& tx, CValidationState& state, in
             if (!VerifyHouseApprovers(vHouse[i], n.vApproverIndex[i], n.vApproverSig[i],
                     sighash, vHouse[i].nThresholdM, state, "bad-settle-approver"))
                 return false;
+            stages.Authorized();
             if (!n.vPresentKey[i].empty() &&
                     !FbVerifyStrict(CPubKey(n.vPresentKey[i]), sighash, n.vPresentSig[i]))
                 return state.DoS(100, false, REJECT_INVALID, "bad-settle-presenter-sig-invalid");
         }
     }
 
+    stages.Enter(OpStage::GUARD);
+
     // Each net creditor's receipt is sECX between the lowest bid and the highest ask of the round's houses, times its
-    // net (mg) (GOLD_B.md §3).
+    // net (mg) (GOLD_B.md §3); from the family rules' switch, to the whole sat (SettleResidualInBand's fWide).
     {
         uint64_t nLo = 0, nHi = 0;
         bool fTooWide = false;
@@ -283,10 +307,12 @@ bool CheckSettleNetOperation(const CTransaction& tx, CValidationState& state, in
         if (!SettleNetPositions(n, vNet, vBurn))
             return state.DoS(100, false, REJECT_INVALID, "bad-settle-units-range");
         for (size_t i = 0; i < vNet.size() && i < n.vReceive.size(); i++)
-            if (vNet[i] > 0 && !SettleResidualInBand((uint64_t)vNet[i], 0, 1, n.vReceive[i], nLo, nHi))
+            if (vNet[i] > 0 && !SettleResidualInBand((uint64_t)vNet[i], 0, 1, n.vReceive[i], nLo, nHi,
+                                                     FamilyRulesOn(nHeight)))
                 return state.DoS(0, false, REJECT_INVALID, "bad-settle-band");
     }
 
+    stages.Enter(OpStage::WORK);   // GoldParEligible walks the live shortfalls (HouseOwedOutsideNotesMg)
     for (size_t i = 0; i < n.vHouseID.size(); i++) {
         CHouse& h = vHouse[i];
         // Par-eligible, as for the exchange (effectively Open with its gold till at the floor).
@@ -329,14 +355,14 @@ bool CheckSettleNetOperation(const CTransaction& tx, CValidationState& state, in
 /** Either settle op: the mutated house records, for the slot-staging callers. */
 bool CheckSettleTx(const CTransaction& tx, CValidationState& state, int nHeight,
                           const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                          std::vector<CHouse>& vHousesOut, bool fMempool)
+                          std::vector<CHouse>& vHousesOut, OpPath path)
 {
-    const MempoolRefusalScoresZero scoreZero(state, fMempool);   // no ban on the mempool path
+    const MempoolRefusalScoresZero scoreZero(state, path);   // no ban on the mempool's paths
     vHousesOut.clear();
     if (tx.nSettleOp == SETTLE_OP_NET)
-        return CheckSettleNetOperation(tx, state, nHeight, fnGetHouse, vHousesOut, fMempool);
+        return CheckSettleNetOperation(tx, state, nHeight, fnGetHouse, vHousesOut, path);
     CHouse houseA, houseB;
-    if (!CheckSettleOperation(tx, state, nHeight, fnGetHouse, houseA, houseB, fMempool))
+    if (!CheckSettleOperation(tx, state, nHeight, fnGetHouse, houseA, houseB, path))
         return false;
     vHousesOut = {houseA, houseB};
     return true;

@@ -74,6 +74,7 @@ struct CNodeStateStats {
     int nSyncHeight;
     int nCommonHeight;
     std::vector<int> vHeightInFlight;
+    int nUnconnectingHeaders;   // the peer's unconnecting announcements since its last good headers batch
 };
 
 /** Get statistics from node state */
@@ -100,19 +101,21 @@ PeerTipEvidence GetPeerTipEvidence(CConnman& connman, int64_t nRecentSeconds);
 enum class BMMBehind {
     NO,     //!< at the tip as far as this node can tell
     IBD,    //!< in initial block download (RPC -10)
-    PEER,   //!< a peer has, or claims, a better chain (RPC -40, no time box)
+    PEER,   //!< a peer has, or claims, a better chain (RPC -40; bounded by the caller's per-tip budget)
     HEADER, //!< a better header that no peer vouches for, within its time box (RPC -40)
 };
 
 /** The "behind" judgement for get_block_template. Pure, unit-tested.
  *  fIBD: IsInitialBlockDownload() (import and reindex are refused before this).
  *  fHeaderBoxOpen: a better, not-failed header than the tip is known and its time box is open.
- *  A peer's announced better block refuses with no time box. A starting height alone refuses
- *  only while that peer is new (nRecentStartingHeight), so a peer that lies about its height
- *  cannot stop bidding for good. In IBD the answer is IBD unless the node has peers and none
- *  of them has or claims anything above the tip: the whole network stalled for longer than
+ *  A peer's announced better block refuses with no time box of its own. A starting height alone
+ *  refuses only while that peer is new (nRecentStartingHeight), so a peer that lies about its
+ *  height cannot stop bidding for good. In IBD the answer is IBD unless the node has peers and
+ *  none of them has or claims anything above the tip: the whole network stalled for longer than
  *  -maxtipage, and refusing then would stop every engine node that restarted, so no side
- *  block could ever be made again. */
+ *  block could ever be made again. The caller (rpc/misc.cpp BMMBehindVerdict) bounds every
+ *  refusal but IBD with no peers by one budget per tip: a tip that has stood still for it gets
+ *  a bid. */
 BMMBehind JudgeBMMBehind(bool fIBD, const PeerTipEvidence& evidence, bool fHeaderBoxOpen);
 /** True if a block between pindex and the active chain (pindex included) is marked failed. cs_main held. */
 bool BranchHasFailedBlock(const CBlockIndex* pindex);

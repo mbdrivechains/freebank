@@ -22,6 +22,7 @@
 #include <note.h>
 #include <token.h>
 #include <cashu.h>
+#include <support/cleanse.h>
 #include <txdb.h>
 #include <undo.h>
 
@@ -33,12 +34,15 @@
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
 #include <creditbind.h>
+#include <damage.h>
 #include <fs.h>
 #include <wallet/init.h>
 #include <key.h>
 #include <keystore.h>
 #include <mainchainaddress.h>
 #include <validation.h>
+#include <consensus_ops.h>      // GetOpRule, the escrow column
+#include <validation_credit.h>  // ApplyEscrowLists
 #include <net.h>
 #include <policy/corepolicy.h>
 #include <policy/fees.h>
@@ -286,11 +290,11 @@ static bool WalletHouseRate(uint32_t nHouseID, bool fAsk30, uint64_t& nRate, std
     // house-alone discharge pays at least the bid recorded at the demand (consensus BoundDischargeRate).
     const int nNext = chainActive.Height() + 1;
     uint64_t nBid = 0, nAsk = 0;
-    const bool fHave = fAsk30 ? (nAnchor > 0 ? HouseRateMaxAtForChecks(nHouseID, nAnchor, nAskDays, nBid, nAsk)
-                                             : HouseRateMaxForChecks(nHouseID, nNext, nAskDays, nBid, nAsk))
-                              : HouseRateForChecks(nHouseID, nNext, nBid, nAsk);
+    const bool fHave = fAsk30 ? (nAnchor > 0 ? HouseRateMaxAtForChecks(ReadView::SoFar, nHouseID, nAnchor, nAskDays, nBid, nAsk).ValueOr(false)
+                                             : HouseRateMaxForChecks(ReadView::SoFar, nHouseID, nNext, nAskDays, nBid, nAsk))
+                              : HouseRateForChecks(ReadView::SoFar, nHouseID, nNext, nBid, nAsk);
     if (!fAsk30 && nDemandHeight != 0)
-        nBid = std::max(nBid, DemandBidForChecks(nHouseID, nDemandHeight));
+        nBid = std::max(nBid, DemandBidForChecks(ReadView::SoFar, nHouseID, nDemandHeight));
     nRate = fAsk30 ? nAsk : nBid;
     if (!fHave || nRate == 0) {
         strFail = strprintf("House %u has no rate in effect yet (it posts one with HOUSE_OP_RATE)", nHouseID);
@@ -339,7 +343,7 @@ static bool WalletSettleRate(const std::vector<uint32_t>& vHouseID, uint64_t& nR
     uint32_t nLoHouse = 0, nHiHouse = 0;
     for (const uint32_t nID : vHouseID) {
         uint64_t nBid = 0, nAsk = 0;
-        if (!HouseRateForChecks(nID, nNext, nBid, nAsk) || nBid == 0) {
+        if (!HouseRateForChecks(ReadView::SoFar, nID, nNext, nBid, nAsk) || nBid == 0) {
             strFail = strprintf("House %u has no rate in effect yet (it posts one with HOUSE_OP_RATE)", nID);
             return false;
         }
@@ -388,7 +392,8 @@ static bool WalletClaimSnapshot(const CHouse& house, uint64_t& nSatsPerGram, uin
         // The 90 days end at the failure E (consensus MaterializeInsolvency).
         const int nNext = chainActive.Height() + 1;
         const uint32_t nE = HouseInsolventSince(house, nNext);
-        HouseRateMaxAtForChecks(house.nHouseID, nE ? (int)nE : nNext, 90, nSatsPerGram, nAskUnused);
+        if (!HouseRateMaxAtForChecks(ReadView::SoFar, house.nHouseID, nE ? (int)nE : nNext, 90, nSatsPerGram, nAskUnused).ValueOr(false))
+            nSatsPerGram = 0;   // no rate, or a missing clock record (a false read leaves the price 0 either way)
     }
     if (nSatsPerGram == 0) {
         strFail = "The house never posted a rate - its claims can't be valued (the snapshot uses its 90-day highest bid)!";
@@ -414,8 +419,9 @@ static uint64_t WalletSnapshotUnits(const CHouse& house)
     const int nNext = chainActive.Height() + 1;
     const uint32_t nE = HouseInsolventSince(house, nNext);
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nNext);
-    const unsigned __int128 n = (unsigned __int128)house.nMintedUnits + HousePendingSwapUnitsForChecks(house.nHouseID) +
-                                HouseLiveShortfallMgForChecks(house.nHouseID, ClockAtHeight(nE ? (int)nE : nNext),
+    const unsigned __int128 n = (unsigned __int128)house.nMintedUnits + HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID) +
+                                HouseLiveShortfallMgForChecks(ReadView::BlockStart, house.nHouseID, ClockAtHeight(nE ? (int)nE : nNext)
+                                        .ValueOr(CLOCK_IF_UNKNOWN),
                                                               (int64_t)gp.nShortfallLapseSecs / 600);
     return (uint64_t)std::min<unsigned __int128>(n, (unsigned __int128)MAX_MONEY);
 }
@@ -1203,6 +1209,89 @@ bool CWallet::LoadToWallet(const CWalletTx& wtxIn)
     return true;
 }
 
+/** A token pool op of ours may be built on another wallet's pending pool op (PoolCustodyTip follows the custody pair
+ *  along the mempool). If a confirmed op then takes a custody coin from under that parent, our op shares no input with
+ *  it, and the parent isn't in this wallet to be marked conflicted and pass it on to its spenders, so nothing would
+ *  ever free the coins our op spends. The op keeps the chain it was built on (RecordPoolCustodyChain), and a confirmed
+ *  pool op that spends a custody coin of that chain, while being neither the op nor one it builds on, conflicts it. */
+void RecordPoolCustodyChain(CWallet* pwallet, const uint256& txid, const COutPoint& outBase, const std::vector<uint256>& vChain)
+{
+    AssertLockHeld(pwallet->cs_wallet);
+    // Our own pending ops need no record: each is in mapWallet, so a block op that takes its custody input marks it
+    // conflicted and, through mapTxSpends, every spender of its outputs (ours chained on it) too.
+    bool fForeign = false;
+    for (const uint256& h : vChain)
+        fForeign = fForeign || !pwallet->mapWallet.count(h);
+    std::map<uint256, CWalletTx>::iterator it = pwallet->mapWallet.find(txid);
+    if (!fForeign || it == pwallet->mapWallet.end())
+        return;
+    std::string strChain = outBase.hash.GetHex() + ":" + std::to_string(outBase.n);
+    for (const uint256& h : vChain)
+        strChain += "," + h.GetHex();
+    it->second.mapValue[POOL_CUSTODY_CHAIN_KEY] = strChain;
+    CWalletDB(pwallet->GetDBHandle()).WriteTx(it->second);
+}
+
+/** The custody coins a recorded chain needs (the confirmed one it starts from, then each pending op's token custody
+ *  output) and the ops it builds on. False on a malformed record. */
+static bool DecodePoolCustodyChain(const std::string& str, std::vector<COutPoint>& vCoin, std::set<uint256>& setChain)
+{
+    vCoin.clear();
+    setChain.clear();
+    size_t nPos = 0;
+    while (nPos <= str.size()) {
+        size_t nEnd = str.find(',', nPos);
+        if (nEnd == std::string::npos)
+            nEnd = str.size();
+        const std::string strPart = str.substr(nPos, nEnd - nPos);
+        if (strPart.size() < 64 || !IsHex(strPart.substr(0, 64)))
+            return false;
+        const uint256 h = uint256S(strPart.substr(0, 64));
+        if (vCoin.empty()) {   // the confirmed custody coin: "<txid>:<n>"
+            int32_t n = 0;
+            if (strPart.size() < 66 || strPart[64] != ':' || !ParseInt32(strPart.substr(65), &n) || n < 0)
+                return false;
+            vCoin.push_back(COutPoint(h, (uint32_t)n));
+        } else {
+            if (strPart.size() != 64)
+                return false;
+            vCoin.push_back(COutPoint(h, 0));   // a pool op's token custody output is its vout 0
+            setChain.insert(h);
+        }
+        nPos = nEnd + 1;
+    }
+    return !vCoin.empty();
+}
+
+/** The wallet's unconfirmed token pool ops that the confirmed tx conflicts through a recorded custody chain. Consensus
+ *  lets only a pool's ADD, REMOVE or SWAP spend its custody pair, the token coin at vin[0] (tx_verify's custody guard),
+ *  so no other tx can take one. cs_main and cs_wallet held. */
+static std::vector<uint256> PoolCustodyConflicts(const CWallet& wallet, const CTransaction& tx)
+{
+    std::vector<uint256> vOut;
+    if (tx.nVersion != TRANSACTION_TOKEN_VERSION || !IsIssuedPoolOp(tx.nIssuedOp) || tx.nIssuedOp == ISSUED_OP_POOL_CREATE ||
+            tx.vin.empty())
+        return vOut;
+    const COutPoint& outTaken = tx.vin[0].prevout;
+    const uint256 hashTx = tx.GetHash();
+    std::vector<COutPoint> vCoin;
+    std::set<uint256> setChain;
+    for (const std::pair<const uint256, CWalletTx>& item : wallet.mapWallet) {
+        const CWalletTx& wtx = item.second;
+        if (wtx.tx->nVersion != TRANSACTION_TOKEN_VERSION || !IsIssuedPoolOp(wtx.tx->nIssuedOp) || item.first == hashTx)
+            continue;
+        const mapValue_t::const_iterator itChain = wtx.mapValue.find(POOL_CUSTODY_CHAIN_KEY);
+        if (itChain == wtx.mapValue.end() || !DecodePoolCustodyChain(itChain->second, vCoin, setChain))
+            continue;
+        if (setChain.count(hashTx) || std::find(vCoin.begin(), vCoin.end(), outTaken) == vCoin.end())
+            continue;   // tx is one of the ops this one builds on, or takes no coin its chain needs
+        if (wtx.GetDepthInMainChain() > 0)
+            continue;   // confirmed: its chain confirmed with it, so no valid block can take a coin of it
+        vOut.push_back(item.first);
+    }
+    return vOut;
+}
+
 /**
  * Add a transaction to the wallet, or update it.  pIndex and posInBlock should
  * be set when the transaction was known to be included in a block.  When
@@ -1232,6 +1321,14 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const CBlockI
                     }
                     range.first++;
                 }
+            }
+            // A pool op of ours built on another wallet's pending pool op shares no input with a block op that takes a
+            // custody coin from under that parent (PoolCustodyConflicts)
+            for (const uint256& hashConflict : PoolCustodyConflicts(*this, tx)) {
+                LogPrintf("Transaction %s (in block %s) takes custody coin %s:%i of the token pool chain wallet transaction "
+                          "%s was built on: conflicted\n", tx.GetHash().ToString(), pIndex->GetBlockHash().ToString(),
+                          tx.vin[0].prevout.hash.ToString(), tx.vin[0].prevout.n, hashConflict.ToString());
+                MarkConflicted(pIndex->GetBlockHash(), hashConflict);
             }
         }
 
@@ -1321,7 +1418,7 @@ bool CWallet::AbandonTransaction(const uint256& hashTx)
             walletdb.WriteTx(wtx);
             NotifyTransactionChanged(this, wtx.GetHash(), CT_UPDATED);
             // Iterate over all its outputs, and mark transactions in the wallet that spend them abandoned too
-            TxSpends::const_iterator iter = mapTxSpends.lower_bound(COutPoint(hashTx, 0));
+            TxSpends::const_iterator iter = mapTxSpends.lower_bound(COutPoint(now, 0));   // now, not hashTx: every generation (Core #13652)
             while (iter != mapTxSpends.end() && iter->first.hash == now) {
                 if (!done.count(iter->second)) {
                     todo.insert(iter->second);
@@ -1421,25 +1518,173 @@ void CWallet::SyncTransaction(const CTransactionRef& ptx, const CBlockIndex *pin
     }
 }
 
-void CWallet::TransactionAddedToMempool(const CTransactionRef& ptx) {
-    LOCK2(cs_main, cs_wallet);
-    SyncTransaction(ptx);
+/** The wallet's own entries (the validation interface's, and the rescan) run outside any RPC: each owns its reads
+ *  (damage.h). The wallet's helpers read a damaged record as "not refused" / "not passed", so this only logs. */
+static void NoteWalletDamage(DamageScope& scope, const char* pszWhere)
+{
+    scope.LogIfDamaged(pszWhere);
+}
 
-    auto it = mapWallet.find(ptx->GetHash());
-    if (it != mapWallet.end()) {
-        it->second.fInMempool = true;
+void CWallet::TransactionAddedToMempool(const CTransactionRef& ptx) {
+    DamageScope scope(DamagePath::Wallet);
+    {
+        LOCK2(cs_main, cs_wallet);
+        SyncTransaction(ptx);
+
+        auto it = mapWallet.find(ptx->GetHash());
+        if (it != mapWallet.end()) {
+            it->second.fInMempool = true;
+        }
     }
+    NoteWalletDamage(scope, __func__);
+}
+
+static bool WalletTokenDischargeRefusedReads(const CTransaction& tx, int nNext, std::string& strWhy);
+
+/** Draft 4 B (D-2026-12-23-3): will the next block refuse tx, a discharge that delivers gold or USD tokens, for good? A
+ *  delivery past its demand's token window (token-late: the clock only moves on), or a token input a FREEZE has frozen
+ *  since (token-frozen; an UNFREEZE could clear it, but the house pays sooner by rebuilding). The mempool's stale sweep
+ *  evicts such a discharge. strWhy: which. */
+static bool WalletTokenDischargeRefused(const CTransaction& tx, int nNext, std::string& strWhy)
+{
+    // Its own scope: a damaged read is not "token-late", so the discharge isn't abandoned (it is retried later).
+    DamageScope scope(DamagePath::Wallet);
+    const bool fRefused = WalletTokenDischargeRefusedReads(tx, nNext, strWhy);
+    if (scope.Damaged()) {
+        NoteWalletDamage(scope, __func__);
+        return false;
+    }
+    return fRefused;
+}
+
+static bool WalletTokenDischargeRefusedReads(const CTransaction& tx, int nNext, std::string& strWhy)
+{
+    AssertLockHeld(cs_main);
+    if (tx.vIssuedOut.empty())
+        return false;
+    const auto fnGetCoin = [](const COutPoint& out, Coin& c) { return pcoinsTip->GetCoin(out, c); };
+    // Each delivering entry's payout output, choice and demand height, read from its custody coin as consensus reads
+    // it (validation_note.cpp, validation_deposit.cpp).
+    struct Entry { uint32_t nOut; const DemandTokenChoice* pChoice; uint32_t nDemandHeight; };
+    std::vector<Entry> vEntry;
+    uint32_t nHouseID = 0;
+    NoteRedeem redeem;
+    DepositDischarge dc;
+    if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_REDEEM) {
+        if (!DecodeNotePayload(tx.vchNotePayload, redeem) || redeem.fPreAuthDischarge != NOTE_DISCHARGE_CHOICE ||
+                redeem.vDischargeChoice.size() != redeem.vDischarge.size())
+            return false;
+        nHouseID = redeem.nHouseID;
+        std::map<uint256, uint32_t> mapDemandHeight;   // a custody coin's demand id: its demand's height
+        for (const CTxIn& in : tx.vin) {
+            Coin coin;
+            uint256 id;
+            if (fnGetCoin(in.prevout, coin) && coin.fNote && NoteCustodyDemandId(coin.out.scriptPubKey, id))
+                mapDemandHeight[id] = NoteDemandHeightOf(coin.nDemandHeight);
+        }
+        for (size_t k = 0; k < redeem.vDischarge.size(); k++) {
+            const auto it = mapDemandHeight.find(redeem.vDischarge[k].demandId);
+            const uint32_t nOut = (uint32_t)NoteDischargePayoutVout(k, redeem.fBrassage != 0);
+            if (it != mapDemandHeight.end() && FindIssuedOut(tx, nOut))
+                vEntry.push_back(Entry{nOut, &redeem.vDischargeChoice[k], it->second});
+        }
+    } else if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DISCHARGE) {
+        if (!DecodeDepositPayload(tx.vchDepositPayload, dc) || dc.vChoice.size() != dc.vEntries.size() ||
+                dc.vEntries.size() > tx.vin.size())
+            return false;
+        nHouseID = dc.nHouseID;
+        for (size_t i = 0; i < dc.vEntries.size(); i++) {
+            Coin coin;
+            const uint32_t nOut = (uint32_t)DepositDischargePayoutVout(i, dc.fBrassage != 0);
+            if (fnGetCoin(tx.vin[i].prevout, coin) && coin.fDeposit && FindIssuedOut(tx, nOut))
+                vEntry.push_back(Entry{nOut, &dc.vChoice[i], NoteDemandHeightOf(coin.nDemandHeight)});
+        }
+    } else {
+        return false;
+    }
+    for (const Entry& e : vEntry) {
+        uint64_t nMg = 0;
+        std::string strReject;
+        if (!DischargeTokenValueForChecks(tx, e.nOut, nHouseID, *e.pChoice, e.nDemandHeight, nNext, nMg, strReject) &&
+                strReject == "token-late") {
+            strWhy = strReject;
+            return true;
+        }
+    }
+    if (!vEntry.empty() && !DischargeTokenInputsUnfrozenForChecks(tx, fnGetCoin)) {
+        strWhy = "token-frozen";
+        return true;
+    }
+    return false;
+}
+
+/** Draft 4 B (D-2026-12-23-3): abandon wtx, a discharge this wallet built that delivers tokens, once the next block
+ *  refuses it for good (WalletTokenDischargeRefused) and neither it nor an in-wallet descendant is pooled or confirmed:
+ *  its token and funding coins are spendable again, and the house's next discharge pays the entry in sECX. */
+static void AbandonRefusedTokenDischarge(CWallet* pwallet, const CWalletTx& wtx)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(pwallet->cs_wallet);
+    if (!wtx.fFromMe || wtx.isAbandoned() || wtx.tx->vIssuedOut.empty() || wtx.GetDepthInMainChain() != 0 ||
+            wtx.InMempool() || mempool.exists(wtx.GetHash()))
+        return;
+    std::string strWhy;
+    if (!WalletTokenDischargeRefused(*wtx.tx, chainActive.Height() + 1, strWhy))
+        return;
+    // AbandonTransaction's walk: it and every in-wallet descendant, none pooled or confirmed (it asserts so; a
+    // descendant's own eviction notice may still be queued). Rare, so a scan of the wallet per generation.
+    std::set<uint256> setTodo = {wtx.GetHash()}, setDone;
+    while (!setTodo.empty()) {
+        const uint256 hash = *setTodo.begin();
+        setTodo.erase(setTodo.begin());
+        setDone.insert(hash);
+        const auto it = pwallet->mapWallet.find(hash);
+        if (it == pwallet->mapWallet.end())
+            continue;
+        if (it->second.GetDepthInMainChain() > 0 || it->second.InMempool() || mempool.exists(hash))
+            return;
+        for (const std::pair<const uint256, CWalletTx>& item : pwallet->mapWallet) {
+            if (setDone.count(item.first))
+                continue;
+            for (const CTxIn& in : item.second.tx->vin) {
+                if (in.prevout.hash == hash) {
+                    setTodo.insert(item.first);
+                    break;
+                }
+            }
+        }
+    }
+    if (pwallet->AbandonTransaction(wtx.GetHash()))
+        LogPrintf("%s: abandoned token discharge %s (%s at block %d): its coins are spendable again, and the house's next "
+                  "discharge pays the entry in sECX\n", __func__, wtx.GetHash().ToString(), strWhy,
+                  chainActive.Height() + 1);
 }
 
 void CWallet::TransactionRemovedFromMempool(const CTransactionRef &ptx) {
-    LOCK(cs_wallet);
-    auto it = mapWallet.find(ptx->GetHash());
-    if (it != mapWallet.end()) {
+    {
+        LOCK(cs_wallet);
+        auto it = mapWallet.find(ptx->GetHash());
+        if (it == mapWallet.end())
+            return;
         it->second.fInMempool = false;
     }
+    // Draft 4 B: the stale sweep evicts a token discharge the next block refuses for good; abandon it (the house rebuilds
+    // paying sECX) rather than leave its coins spent.
+    if (ptx->vIssuedOut.empty())
+        return;
+    LOCK2(cs_main, cs_wallet);
+    auto it = mapWallet.find(ptx->GetHash());
+    if (it != mapWallet.end())
+        AbandonRefusedTokenDischarge(this, it->second);
 }
 
 void CWallet::BlockConnected(const std::map<uint256, BitAssetTransactionData>& mapAssetData, const std::shared_ptr<const CBlock>& pblock, const CBlockIndex *pindex, const std::vector<CTransactionRef>& vtxConflicted) {
+    DamageScope scope(DamagePath::Wallet);
+    BlockConnectedReads(mapAssetData, pblock, pindex, vtxConflicted);
+    NoteWalletDamage(scope, __func__);
+}
+
+void CWallet::BlockConnectedReads(const std::map<uint256, BitAssetTransactionData>& mapAssetData, const std::shared_ptr<const CBlock>& pblock, const CBlockIndex *pindex, const std::vector<CTransactionRef>& vtxConflicted) {
     LOCK2(cs_main, cs_wallet);
     // TODO: Temporarily ensure that mempool removals are notified before
     // connected transactions.  This shouldn't matter, but the abandoned
@@ -1457,18 +1702,136 @@ void CWallet::BlockConnected(const std::map<uint256, BitAssetTransactionData>& m
         SyncTransaction(pblock->vtx[i], pindex, i);
         TransactionRemovedFromMempool(pblock->vtx[i]);
     }
+    // Only once caught up: notifications are queued, and behind the tip a demand or a discharge in a block not yet
+    // processed here looks unconfirmed. The tip's own notification follows and runs these.
+    if (pindex == chainActive.Tip()) {
+        AbandonUnconfirmableDemands();
+        // Draft 4 B: a token discharge the next block refuses for good that is in no mempool (a restart, a resend
+        // refused): abandoned as the stale sweep's eviction abandons one (TransactionRemovedFromMempool).
+        std::vector<uint256> vDischarge;
+        for (const std::pair<const uint256, CWalletTx>& item : mapWallet) {
+            const CTransaction& tx = *item.second.tx;
+            if (!tx.vIssuedOut.empty() && item.second.fFromMe && !item.second.isAbandoned() &&
+                    ((tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_REDEEM) ||
+                     (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DISCHARGE)))
+                vDischarge.push_back(item.first);
+        }
+        for (const uint256& hash : vDischarge) {
+            const auto it = mapWallet.find(hash);
+            if (it != mapWallet.end())
+                AbandonRefusedTokenDischarge(this, it->second);
+        }
+    }
 
     m_last_block_processed = pindex;
 }
 
-void CWallet::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock) {
-    LOCK2(cs_main, cs_wallet);
+/** Why demand tx (a note or deposit DEMAND) can never confirm from block nNext on, or "" if it may, as consensus's refusal:
+ *  "...-expired", past its window (D-2026-12-23-9); or "...-choice-token" / "...-choice-young", a token its choice names
+ *  left the house's charter or came back to it young (draft 4 A), which no one can cure within any demand's window (a
+ *  re-added entry is young for 30 days). Not "no-usd-rate": the house can post a USD bid again. */
+static std::string DemandUnconfirmableReason(const CTransaction& tx, int nNext)
+{
+    uint32_t nHouse = 0, nBid = 0;
+    DemandTokenChoice choice;
+    std::string strPrefix;
+    if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_DEMAND) {
+        NoteDemand d;
+        if (!DecodeNotePayload(tx.vchNotePayload, d))
+            return "";
+        nHouse = d.nHouseID;
+        nBid = d.nBidHeight;
+        if (NoteDemandModeHasChoice(d.fPreAuth))
+            choice = d.choice;
+        strPrefix = "bad-note-demand-";
+    } else if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DEMAND) {
+        DepositDemand d;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, d))
+            return "";
+        nHouse = d.nHouseID;
+        nBid = d.nBidHeight;
+        choice = d.choice;
+        strPrefix = "bad-deposit-demand-";
+    } else {
+        return "";
+    }
+    if (DemandBidWindowPassed(nBid, nNext))
+        return strPrefix + "expired";
+    std::string strReject;
+    if (choice.IsSet() && NativeTokensOn(nNext) && !DemandChoiceAllowedForChecks(ReadView::BlockStart, nHouse, choice, nNext, strReject) &&
+            (strReject == "token" || strReject == "young"))
+        return strPrefix + "choice-" + strReject;
+    return "";
+}
 
-    for (const CTransactionRef& ptx : pblock->vtx) {
-        SyncTransaction(ptx);
+void CWallet::AbandonUnconfirmableDemands()
+{
+    // A demand in no block of the active chain that consensus would refuse at the next block for a reason no one can cure
+    // (DemandUnconfirmableReason: past its window, D-2026-12-23-9, or a token its choice names gone from the charter or
+    // young again, draft 4 A) is a lasting refusal: abandon it, and the notes or the receipt it spends are spendable
+    // again. That covers a demand a reorg took out of a block onto a chain where it can't confirm. If a block holding it
+    // comes back, AddToWallet takes it back. Left alone while it or any in-wallet descendant is pooled or confirmed
+    // (AbandonTransaction asserts none is; the stale sweep evicts such a demand before its block's notification, so this
+    // is a lag at most), for the resend's refusal list or the next block.
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs_wallet);
+    const int nNext = chainActive.Height() + 1;
+    std::vector<std::pair<uint256, std::string>> vDead;
+    for (const std::pair<const uint256, CWalletTx>& item : mapWallet) {
+        const CWalletTx& wtx = item.second;
+        const CTransaction& tx = *wtx.tx;
+        if (!((tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_DEMAND) ||
+              (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DEMAND)))
+            continue;
+        if (wtx.isAbandoned() || wtx.GetDepthInMainChain() != 0)
+            continue;
+        const std::string strReason = DemandUnconfirmableReason(tx, nNext);
+        if (strReason.empty())
+            continue;
+        // It and every in-wallet descendant: none pooled or confirmed (AbandonTransaction's walk)
+        bool fBusy = false;
+        std::set<uint256> setTodo = {item.first}, setDone;
+        while (!setTodo.empty() && !fBusy) {
+            const uint256 hash = *setTodo.begin();
+            setTodo.erase(setTodo.begin());
+            setDone.insert(hash);
+            const auto it = mapWallet.find(hash);
+            if (it == mapWallet.end())
+                continue;
+            if (it->second.GetDepthInMainChain() > 0 || it->second.InMempool() || mempool.exists(hash)) {
+                fBusy = true;
+                break;
+            }
+            for (auto iter = mapTxSpends.lower_bound(COutPoint(hash, 0)); iter != mapTxSpends.end() && iter->first.hash == hash; ++iter)
+                if (!setDone.count(iter->second))
+                    setTodo.insert(iter->second);
+        }
+        if (!fBusy)
+            vDead.emplace_back(item.first, strReason);
+    }
+    for (const auto& e : vDead) {
+        if (AbandonTransaction(e.first))
+            LogPrintf("%s: abandoned demand %s and its in-wallet descendants: consensus refuses it from block %d on (%s); "
+                      "the notes or receipt it spent are spendable again\n", __func__, e.first.ToString(), nNext, e.second);
     }
 }
 
+void CWallet::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock) {
+    DamageScope scope(DamagePath::Wallet);
+    {
+        LOCK2(cs_main, cs_wallet);
+
+        for (const CTransactionRef& ptx : pblock->vtx) {
+            SyncTransaction(ptx);
+        }
+    }
+    NoteWalletDamage(scope, __func__);
+}
+
+// Called once per command, by the RPC before it takes LOCK2(cs_main, cs_wallet), never by the builders it calls: a
+// builder runs under its RPC's LOCK2 (or under another builder's), and waiting on the validation queue with cs_main
+// held freezes the node, since the queued BlockConnected needs that lock. A command whose RPC takes no lock still
+// syncs at its entry.
 void CWallet::BlockUntilSyncedToCurrentChain() {
     AssertLockNotHeld(cs_main);
     AssertLockNotHeld(cs_wallet);
@@ -1813,6 +2176,7 @@ int64_t CWallet::RescanFromTime(int64_t startTime, const WalletRescanReserver& r
  */
 CBlockIndex* CWallet::ScanForWalletTransactions(CBlockIndex* pindexStart, CBlockIndex* pindexStop, const WalletRescanReserver &reserver, bool fUpdate)
 {
+    DamageScope scope(DamagePath::Wallet);   // the rescan's reads, at load or from an RPC: kept, as the wallet's entries
     int64_t nNow = GetTime();
     const CChainParams& chainParams = Params();
 
@@ -1880,41 +2244,1284 @@ CBlockIndex* CWallet::ScanForWalletTransactions(CBlockIndex* pindexStart, CBlock
         }
         ShowProgress(_("Rescanning..."), 100); // hide progress dialog in GUI
     }
+    NoteWalletDamage(scope, __func__);
     return ret;
 }
 
-/** A pending FreeBank op the node refuses for a lasting reason can never confirm. The main case: a coin its reserve
- *  proof names is gone on chain (MINT, ATTEST, DISCOUNT: "<prefix>-coin-missing", VerifyReserveProofs reads the
- *  confirmed UTXO set); the rest are listed below. Until abandoned it keeps its children pending too, and the coins
- *  they spend (a holder's notes) vanish from the wallet's views and coin selection though they are unspent on chain.
- *  A reorg's "-asof-unknown" is transient (the block may come back) and is not this. */
-static bool IsFreeBankProofGoneRefusal(const CTransaction& tx, const std::string& strReason)
+/** The wallet's table of the reasons the node gives when it refuses a tx: every reason literal in src/, consensus/
+ *  and policy/ (validation*.cpp, tx_verify.cpp, issued*.cpp, house.cpp, note.cpp, bill.cpp, policy.cpp and the rest),
+ *  each classed for a pending FreeBank op as lasting (it can never confirm on this branch) or curable (keep it pending
+ *  and resend). One table, so a reason can't fall between two lists: test/refactor/refusal_table_check.py reads the
+ *  sources and fails while a reason is in neither list, in both, or listed but no longer in the sources (it reads
+ *  these two arrays as written: keep each a plain list of literals). Composed reasons are listed whole:
+ *  VerifyReserveProofs' "<prefix>-<suffix>" (HouseTokenCoinCountable's suffixes too), BoundHouseRate's and
+ *  BoundDischargeRate's "<prefix>-no-rate" and "<prefix>-rate", "bad-bill-<op>-<suffix>", "bad-house-close-",
+ *  "bad-house-settle-" or "bad-house-winddown-" with HouseTxSpendsEveryLiveEscrow's reason, "bad-note-demand-" or
+ *  "bad-deposit-demand-" with DemandBidHeightRefusal's, "bad-note-demand-choice-" or "bad-deposit-demand-choice-" with
+ *  DemandChoiceAllowedForChecks', "bad-note-redeem-discharge-" or "bad-deposit-discharge-" with
+ *  DischargeTokenValueForChecks', and UsdRateReject's "bad-house-rate-usd-<suffix>" for each of ApplyHouseRatePost's.
+ *  A reason built with strprintf (the script-verify-flag failures, which carry the script error) is in neither: a
+ *  reason the table doesn't know keeps the op.
+ *  Lasting includes a state only a reorg undoes, and a prior a later op can move back (ABA, a settle's priors: MINT
+ *  then REDEEM). Abandoning is still right: it cancels nothing on chain, the op still needs its inputs unspent (and a
+ *  round every signature), and an abandoned tx that confirms anyway is taken back into the wallet. A participant who
+ *  wants it dead for certain spends one of its inputs (for a round, one presented note). */
+static const char* const LASTING_REFUSALS[] = {
+    // ---- The op's own bytes, or the coins it spends, which no block, clock or mempool changes: CheckTransaction
+    // and the payload decoders; CheckTxInputs' checks of the spent coins' tags, values and scripts (a coin never
+    // changes, and the mempool refuses a spend of a pooled credit output before these: unconfirmed-credit-parent,
+    // unconfirmed-stamp-parent); signatures over the op. The wallet checked the op when it made it, so one of these
+    // means a rule changed under it (a version retired, a fork height passed) or a wallet fault: it never passes.
+    // txns
+    "bad-txns-coin-form", "bad-txns-family-output-fund", "bad-txns-family-output-untagged", "bad-txns-fee-outofrange",
+    "bad-txns-in-belowout", "bad-txns-inputs-duplicate", "bad-txns-inputvalues-outofrange", "bad-txns-optrue-scriptsig",
+    "bad-txns-oversize", "bad-txns-prevout-null", "bad-txns-spend-bill-coin",
+    "bad-txns-spend-custody",
+    "bad-txns-spend-deposit-coin", "bad-txns-spend-house-coin", "bad-txns-spend-lp-coin", "bad-txns-spend-mutual-fund",
+    "bad-txns-spend-note-coin", "bad-txns-spend-pool-coin", "bad-txns-spend-pool-custody",
+    "bad-txns-txouttotal-toolarge", "bad-txns-version-retired", "bad-txns-vin-empty", "bad-txns-vout-empty",
+    "bad-txns-vout-negative", "bad-txns-vout-toolarge",
+    // house
+    "bad-house-admit-approvers", "bad-house-admit-escrow", "bad-house-admit-new-sig", "bad-house-admit-payload",
+    "bad-house-admit-pubkey", "bad-house-admit-vout", "bad-house-attest-amount", "bad-house-attest-approvers",
+    "bad-house-attest-dup-outpoint", "bad-house-attest-outpoint", "bad-house-attest-payload",
+    "bad-house-attest-proof-count", "bad-house-attest-proof-pubkey", "bad-house-attest-schema",
+    "bad-house-attest-spends-reserve", "bad-house-attest-sum", "bad-house-charter-add", "bad-house-charter-approvers",
+    "bad-house-charter-index-op", "bad-house-charter-kind", "bad-house-charter-payload", "bad-house-charter-units",
+    "bad-house-close-payload", "bad-house-colored-input", "bad-house-defer-approvers", "bad-house-defer-lock-script",
+    "bad-house-defer-payload", "bad-house-defer-stray-escrow", "bad-house-defer-vout", "bad-house-exit-approvers",
+    "bad-house-exit-noauth", "bad-house-exit-payload", "bad-house-exit-sig", "bad-house-exit-twoauth",
+    "bad-house-input-id-mismatch", "bad-house-inputs-mixed", "bad-house-member-already", "bad-house-member-approvers",
+    "bad-house-member-cap", "bad-house-member-count", "bad-house-member-dup-key", "bad-house-member-house",
+    "bad-house-member-not-active", "bad-house-member-op", "bad-house-member-op-route", "bad-house-member-payload",
+    "bad-house-members-only-script", "bad-house-merge-annex", "bad-house-merge-inputs", "bad-house-merge-output",
+    "bad-house-merge-payload", "bad-house-merge-stray-escrow", "bad-house-merge-sum", "bad-house-merge-tagged-input",
+    "bad-house-merge-vout", "bad-house-op", "bad-house-op-retired", "bad-house-op-spends-escrow",
+    "bad-house-payload-oversize", "bad-house-rate-approvers", "bad-house-rate-kind", "bad-house-rate-payload",
+    "bad-house-rate-post", "bad-house-rate-setkey", "bad-house-rate-spread", "bad-house-rate-units",
+    "bad-house-reclaim-inputs", "bad-house-reclaim-payload", "bad-house-reclaim-sig", "bad-house-redeem-only",
+    "bad-house-register-classid", "bad-house-register-denom", "bad-house-register-dup-key",
+    "bad-house-register-escrow", "bad-house-register-flags", "bad-house-register-multi-size",
+    "bad-house-register-multi-threshold", "bad-house-register-parallel-arrays", "bad-house-register-partner-count",
+    "bad-house-register-payload", "bad-house-register-pledge", "bad-house-register-pubkey",
+    "bad-house-register-redemptionpk", "bad-house-register-sig", "bad-house-register-solo-shape",
+    "bad-house-register-threshold", "bad-house-register-threshold-too-high", "bad-house-register-tier",
+    "bad-house-register-vout-size", "bad-house-release-approvers", "bad-house-release-inputs",
+    "bad-house-release-payload", "bad-house-release-stray-escrow", "bad-house-renew-retired", "bad-house-topup-escrow",
+    "bad-house-topup-payload", "bad-house-topup-sig", "bad-house-topup-vout", "bad-house-winddown-approvers",
+    "bad-house-winddown-payload",
+    // D-2026-12-23-3: the vault op's shape; a USD POST's spread; a proof set's distinct tokens past the charter's
+    // maximum (fixed by the coins it names; unreachable, as each must be a live charter entry)
+    "bad-house-attest-token-count", "bad-house-rate-usd-spread", "bad-house-vault-add", "bad-house-vault-approvers",
+    "bad-house-vault-kind", "bad-house-vault-payload", "bad-house-vault-remove", "bad-house-vault-units",
+    // note
+    "bad-note-claim-auth", "bad-note-claim-escrow-inflation", "bad-note-claim-escrow-mismatch",
+    "bad-note-claim-escrow-script", "bad-note-claim-flag", "bad-note-claim-inputs", "bad-note-claim-payload",
+    "bad-note-claim-sig", "bad-note-claim-stray-escrow", "bad-note-claim-vout", "bad-note-colored-input",
+    // D-2026-12-24-4, a failed-house claim registration: its payload, burn and outputs, the coins it burns, its fee
+    // floor and its signature
+    "bad-claim-register-auth", "bad-claim-register-burn", "bad-claim-register-fee", "bad-claim-register-fee-floor",
+    "bad-claim-register-inputs", "bad-claim-register-output", "bad-claim-register-payload", "bad-claim-register-payout",
+    "bad-claim-register-relayer-script", "bad-claim-register-sig", "bad-claim-register-units",
+    // D-2026-12-24-4, a failed-house COLLECT: its payload and entries, the escrow it spends and returns
+    "bad-note-collect-duplicate", "bad-note-collect-escrow-inflation", "bad-note-collect-escrow-mismatch",
+    "bad-note-collect-escrow-script", "bad-note-collect-other-escrow", "bad-note-collect-payload",
+    "bad-note-collect-shape", "bad-note-collect-spends-note", "bad-note-collect-stray-escrow",
+    "bad-note-demand-already-demanded", "bad-note-demand-auth", "bad-note-demand-conservation",
+    "bad-note-demand-custody-script", "bad-note-demand-flag", "bad-note-demand-inputs", "bad-note-demand-payload",
+    "bad-note-demand-preauth-script", "bad-note-demand-preauth-script-escrow",
+    "bad-note-demand-preauth-script-unpayable", "bad-note-demand-preauth-sig", "bad-note-demand-preauth-sig-invalid",
+    "bad-note-demand-preauth-unexpected", "bad-note-demand-prior-unexpected", "bad-note-demand-sig",
+    "bad-note-demand-units", "bad-note-demand-upgrade-height", "bad-note-demand-upgrade-mode",
+    "bad-note-demand-upgrade-prior", "bad-note-input-house-mismatch", "bad-note-input-not-holder",
+    // D-2026-12-23-9: a demand past its window S + 11 (heights only grow), and one without S once the switch is on (signed
+    // before it, unconfirmed when it came). AbandonUnconfirmableDemands usually frees the notes first.
+    "bad-note-demand-expired", "bad-deposit-demand-expired", "bad-note-demand-no-bid-height",
+    "bad-deposit-demand-no-bid-height",
+    "bad-note-inputs-mixed-demand", "bad-note-inputs-mixed-house", "bad-note-lock-approvers", "bad-note-lock-auth",
+    "bad-note-lock-change-not-holder", "bad-note-lock-change-units", "bad-note-lock-conservation",
+    "bad-note-lock-demanded", "bad-note-lock-inputs", "bad-note-lock-payload", "bad-note-lock-sig",
+    "bad-note-lock-units", "bad-note-mint-approvers", "bad-note-mint-payload", "bad-note-mint-reserve-count",
+    "bad-note-mint-reserve-dup", "bad-note-mint-reserve-dup-outpoint", "bad-note-mint-reserve-pubkey",
+    "bad-note-mint-reserve-sig", "bad-note-mint-reserve-spends-reserve", "bad-note-mint-spends-note",
+    "bad-note-mint-units", "bad-note-op", "bad-note-op-spends-escrow", "bad-note-output-script",
+    "bad-note-output-value", "bad-note-payload-oversize", "bad-note-protest-already", "bad-note-protest-auth",
+    "bad-note-protest-conservation", "bad-note-protest-custody-script", "bad-note-protest-inputs",
+    "bad-note-protest-mixed-demand", "bad-note-protest-not-preauth", "bad-note-protest-payload",
+    "bad-note-protest-sig", "bad-note-protest-tag", "bad-note-protest-tag-mismatch", "bad-note-protest-units",
+    "bad-note-redeem-auth", "bad-note-redeem-brassage-script", "bad-note-redeem-discharge-count",
+    "bad-note-redeem-discharge-custody", "bad-note-redeem-discharge-entry-unused", "bad-note-redeem-discharge-flag",
+    "bad-note-redeem-discharge-house-auth", "bad-note-redeem-discharge-mixed-demand",
+    "bad-note-redeem-discharge-not-preauth", "bad-note-redeem-discharge-order",
+    "bad-note-redeem-discharge-payout-script", "bad-note-redeem-discharge-script", "bad-note-redeem-discharge-sig",
+    "bad-note-redeem-discharge-sig-invalid", "bad-note-redeem-discharge-sum", "bad-note-redeem-discharge-unexpected",
+    "bad-note-redeem-discharge-units", "bad-note-redeem-flag", "bad-note-redeem-inputs", "bad-note-redeem-payload",
+    "bad-note-redeem-sig", "bad-note-redeem-spends-escrow", "bad-note-redeem-stray-escrow", "bad-note-redeem-vout",
+    "bad-note-swap-claim-escrow-script", "bad-note-swap-claim-inputs", "bad-note-swap-claim-payload",
+    "bad-note-swap-claim-stray-escrow", "bad-note-swap-demanded", "bad-note-swap-done-payload",
+    "bad-note-swap-expire-payload", "bad-note-swap-inputs", "bad-note-swap-pay-payload", "bad-note-swap-payload",
+    "bad-note-swap-payout-script", "bad-note-swap-preimage", "bad-note-swap-protest-payload", "bad-note-swap-sig",
+    "bad-note-swap-spends-escrow", "bad-note-swap-stray-escrow", "bad-note-transfer-auth",
+    "bad-note-transfer-conservation", "bad-note-transfer-demand-mismatch", "bad-note-transfer-inputs",
+    "bad-note-transfer-payload", "bad-note-transfer-preauth", "bad-note-transfer-sig", "bad-note-transfer-units",
+    "bad-note-units-count", "bad-note-units-overflow", "bad-note-unlock-approvers", "bad-note-unlock-payload",
+    "bad-note-unlock-spends-note", "bad-note-unlock-units", "bad-note-vout-size",
+    // D-2026-12-23-3: a token choice's shape and the 10 g minimum; as the house's -token-count
+    "bad-note-demand-choice", "bad-note-demand-choice-small", "bad-note-mint-reserve-token-count",
+    "bad-note-redeem-discharge-choice",
+    // bill
+    "bad-bill-asset-input", "bad-bill-claim-inputs", "bad-bill-claim-payload", "bad-bill-discount-approver-shape",
+    "bad-bill-discount-custody-shape", "bad-bill-discount-fee", "bad-bill-discount-ids", "bad-bill-discount-inputs",
+    "bad-bill-discount-link-shape", "bad-bill-discount-maturity", "bad-bill-discount-no-expiry",
+    "bad-bill-discount-note-out", "bad-bill-discount-payload", "bad-bill-discount-price-range",
+    "bad-bill-discount-proofs-shape", "bad-bill-discount-reserve-dup-outpoint",
+    "bad-bill-discount-reserve-spends-reserve", "bad-bill-discount-self-purchase",
+    "bad-bill-discount-seller-side-payment", "bad-bill-discount-seller-sig", "bad-bill-discount-sig-encoding",
+    "bad-bill-discount-title-out", "bad-bill-discount-units", "bad-bill-discount-vout-size", "bad-bill-endorse-fee",
+    "bad-bill-endorse-inputs", "bad-bill-endorse-payload", "bad-bill-endorse-pubkey", "bad-bill-endorse-title",
+    "bad-bill-endorse-vout-size", "bad-bill-hclaim-approver-shape", "bad-bill-hclaim-fields", "bad-bill-hclaim-inputs",
+    "bad-bill-hclaim-payload", "bad-bill-hclaim-sig-encoding", "bad-bill-hclaimescrow-fields",
+    "bad-bill-hclaimescrow-inputs", "bad-bill-hclaimescrow-payload", "bad-bill-hclaimescrow-payment",
+    "bad-bill-hclaimescrow-stray-escrow", "bad-bill-hclaimescrow-vout", "bad-bill-hretire-fields",
+    "bad-bill-hretire-inputs", "bad-bill-hretire-payload", "bad-bill-hretire-payment", "bad-bill-hretire-sig",
+    "bad-bill-hretire-sig-encoding", "bad-bill-hretireescrow-burn-mismatch", "bad-bill-hretireescrow-fields",
+    "bad-bill-hretireescrow-inputs", "bad-bill-hretireescrow-payload", "bad-bill-hretireescrow-payment",
+    "bad-bill-hretireescrow-sig", "bad-bill-hretireescrow-sig-encoding", "bad-bill-hretireescrow-stray-escrow",
+    "bad-bill-hretireescrow-units", "bad-bill-hretireescrow-vout", "bad-bill-hretirenotes-burn-mismatch",
+    "bad-bill-hretirenotes-demanded", "bad-bill-hretirenotes-fields", "bad-bill-hretirenotes-inputs",
+    "bad-bill-hretirenotes-issuer", "bad-bill-hretirenotes-payload", "bad-bill-hretirenotes-payment",
+    "bad-bill-hretirenotes-sig", "bad-bill-hretirenotes-sig-encoding", "bad-bill-hretirenotes-tagged-input",
+    "bad-bill-hretirenotes-units", "bad-bill-hretirenotes-units-overflow", "bad-bill-input-id-mismatch",
+    "bad-bill-inputs-mixed", "bad-bill-issue-acceptor-sig", "bad-bill-issue-amount", "bad-bill-issue-body",
+    "bad-bill-issue-drawer-sig", "bad-bill-issue-escrow", "bad-bill-issue-grace", "bad-bill-issue-inputs",
+    "bad-bill-issue-maturity", "bad-bill-issue-payload", "bad-bill-issue-pubkey", "bad-bill-issue-title",
+    "bad-bill-issue-vout-size", "bad-bill-op", "bad-bill-payload-oversize", "bad-bill-recourse-fields",
+    "bad-bill-recourse-inputs", "bad-bill-recourse-no-deficiency", "bad-bill-recourse-payer-sig",
+    "bad-bill-recourse-payload", "bad-bill-recourse-self", "bad-bill-recourse-sig-encoding", "bad-bill-retire-inputs",
+    "bad-bill-retire-payload", "bad-bill-retire-sig", "bad-bill-titlerelease-inputs", "bad-bill-titlerelease-payload",
+    "bad-bill-titlerelease-stray-escrow", "bad-bill-titlerelease-vout",
+    "bad-bill-discount-reserve-token-count", // D-2026-12-23-3: as bad-house-attest-token-count
+    // deposit
+    "bad-deposit-claim-register-auth", "bad-deposit-claim-register-burn", "bad-deposit-claim-register-fee",
+    "bad-deposit-claim-register-fee-floor", "bad-deposit-claim-register-inputs", "bad-deposit-claim-register-output",
+    "bad-deposit-claim-register-payload", "bad-deposit-claim-register-payout",
+    "bad-deposit-claim-register-relayer-script", "bad-deposit-claim-register-sig", "bad-deposit-claim-register-units",
+    "bad-deposit-claim-escrow-inflation", "bad-deposit-claim-escrow-mismatch", "bad-deposit-claim-escrow-script",
+    "bad-deposit-claim-flag", // from the family rules' switch: the escrow-change byte above 1
+    "bad-deposit-claim-inputs", "bad-deposit-claim-payload", "bad-deposit-claim-sig", "bad-deposit-claim-sig-shape",
+    "bad-deposit-claim-stray-escrow", "bad-deposit-claim-vout", "bad-deposit-coinbase", "bad-deposit-colored-input",
+    "bad-deposit-demand-custody-script", "bad-deposit-demand-fields", "bad-deposit-demand-inputs",
+    "bad-deposit-demand-payload", "bad-deposit-demand-payout-script", "bad-deposit-demand-preauth-sig",
+    "bad-deposit-demand-sig-shape", "bad-deposit-demand-terms-mismatch", "bad-deposit-demand-vout",
+    "bad-deposit-demanded", "bad-deposit-discharge-brassage-flag", "bad-deposit-discharge-brassage-script",
+    "bad-deposit-discharge-count", "bad-deposit-discharge-custody", "bad-deposit-discharge-fields",
+    "bad-deposit-discharge-house-auth", "bad-deposit-discharge-payload", "bad-deposit-discharge-payout-script",
+    "bad-deposit-discharge-preauth-sig", "bad-deposit-discharge-stray-escrow", "bad-deposit-discharge-vout",
+    "bad-deposit-input-house-mismatch", "bad-deposit-input-not-holder", "bad-deposit-inputs-mixed-house",
+    "bad-deposit-not-demanded", "bad-deposit-op", "bad-deposit-op-spends-escrow", "bad-deposit-originate-approvers",
+    "bad-deposit-originate-arrays", "bad-deposit-originate-payload", "bad-deposit-originate-principal",
+    "bad-deposit-originate-rate", "bad-deposit-originate-spends-receipt", "bad-deposit-output-script",
+    "bad-deposit-output-value", "bad-deposit-payload", "bad-deposit-payload-oversize",
+    "bad-deposit-protest-custody-script", "bad-deposit-protest-fields", "bad-deposit-protest-no-demand-height",
+    "bad-deposit-protest-payload", "bad-deposit-protest-payout-script", "bad-deposit-protest-preauth-sig",
+    "bad-deposit-protest-sig", "bad-deposit-protest-terms-mismatch", "bad-deposit-receipt-count",
+    "bad-deposit-transfer-inputs", "bad-deposit-transfer-payload", "bad-deposit-transfer-principal",
+    "bad-deposit-transfer-sig", "bad-deposit-transfer-sig-shape", "bad-deposit-vout-size",
+    "bad-deposit-withdraw-inputs", "bad-deposit-withdraw-payload", "bad-deposit-withdraw-sig",
+    "bad-deposit-withdraw-sig-shape", "bad-deposit-withdraw-vout",
+    // D-2026-12-23-3: a token choice's shape and the 10 g minimum
+    "bad-deposit-demand-choice", "bad-deposit-demand-choice-small", "bad-deposit-discharge-choice",
+    "bad-deposit-protest-choice",
+    // pool
+    "bad-pool-add-amounts", "bad-pool-add-conservation", "bad-pool-add-payload", "bad-pool-add-sig",
+    "bad-pool-add-sig-shape", "bad-pool-add-spends-lp", "bad-pool-btx-escrow-output", "bad-pool-btx-payout",
+    "bad-pool-coinbase", "bad-pool-colored-input", "bad-pool-create-approvers", "bad-pool-create-conservation",
+    "bad-pool-create-creator-sig", "bad-pool-create-fee", "bad-pool-create-payload", "bad-pool-create-seed",
+    "bad-pool-create-sig-shape", "bad-pool-create-spends-escrow", "bad-pool-create-spends-lp",
+    "bad-pool-demanded-note", "bad-pool-escrow-inputs", "bad-pool-escrow-position", "bad-pool-escrow-value",
+    "bad-pool-id", "bad-pool-input-id-mismatch", "bad-pool-inputs-mixed", "bad-pool-lp-change",
+    "bad-pool-lp-change-output", "bad-pool-lp-id-mismatch", "bad-pool-lp-input-not-provider",
+    "bad-pool-lp-inputs-count", "bad-pool-lp-inputs-mixed", "bad-pool-lp-output", "bad-pool-lp-units-overflow",
+    "bad-pool-note-change", "bad-pool-note-change-output", "bad-pool-note-escrow-output",
+    "bad-pool-note-house-mismatch", "bad-pool-note-input-not-owner", "bad-pool-note-payout", "bad-pool-op",
+    "bad-pool-payload-oversize", "bad-pool-prior-mismatch", "bad-pool-remove-amounts",
+    "bad-pool-remove-lp-conservation", "bad-pool-remove-lp-inputs", "bad-pool-remove-note-inputs",
+    "bad-pool-remove-payload", "bad-pool-remove-sig", "bad-pool-remove-sig-shape", "bad-pool-retire-amounts",
+    "bad-pool-retire-approvers", "bad-pool-retire-auth-shape", "bad-pool-retire-fee", "bad-pool-retire-not-floor",
+    "bad-pool-retire-note-inputs", "bad-pool-retire-payload", "bad-pool-retire-payout", "bad-pool-retire-spends-lp",
+    "bad-pool-retire-stray-escrow", "bad-pool-retire-trigger-sig", "bad-pool-swap-amounts", "bad-pool-swap-change",
+    "bad-pool-swap-conservation", "bad-pool-swap-direction", "bad-pool-swap-formula", "bad-pool-swap-min-out",
+    "bad-pool-swap-note-inputs", "bad-pool-swap-payload", "bad-pool-swap-sig", "bad-pool-swap-sig-shape",
+    "bad-pool-swap-spends-lp", "bad-pool-vin-size", "bad-pool-vout-size",
+    // settle
+    "bad-settle-approvers", "bad-settle-bundle-count", "bad-settle-bundle-issuer", "bad-settle-bundle-sum",
+    "bad-settle-demanded-note", "bad-settle-house-order", "bad-settle-input-not-presenter", "bad-settle-mode",
+    "bad-settle-net-bundle-order", "bad-settle-net-bundles", "bad-settle-net-houses", "bad-settle-net-idle-house",
+    "bad-settle-net-receive", "bad-settle-net-shape", "bad-settle-op", "bad-settle-payload", "bad-settle-payload-size",
+    "bad-settle-presenter-key", "bad-settle-presenter-sig", "bad-settle-presenter-sig-invalid",
+    "bad-settle-residual-dest", "bad-settle-residual-out", "bad-settle-tagged-input", "bad-settle-units-exceed-minted",
+    "bad-settle-units-overflow", "bad-settle-units-range", "bad-settle-vin-size",
+    // issued
+    "bad-issued-annex-op", "bad-issued-annex-order", "bad-issued-annex-out", "bad-issued-annex-size",
+    "bad-issued-annex-tagged-output", "bad-issued-annex-tokens", "bad-issued-annex-units",
+    "bad-issued-annex-unspendable", "bad-issued-burn-dest", "bad-issued-burn-dest-zero", "bad-issued-burn-flow",
+    "bad-issued-burn-payload", "bad-issued-burn-small", "bad-issued-burn-units", "bad-issued-create-backing",
+    "bad-issued-create-fee", "bad-issued-create-freeze-key", "bad-issued-create-freeze-sig", "bad-issued-create-house",
+    "bad-issued-create-issuer-key",
+    "bad-issued-create-kind", "bad-issued-create-payload", "bad-issued-create-sidechain-obj", "bad-issued-create-sig",
+    "bad-issued-create-ticker", "bad-issued-create-upstream", "bad-issued-flow", "bad-issued-freeze-duplicate",
+    "bad-issued-freeze-payload", "bad-issued-freeze-shape", "bad-issued-freeze-spent", "bad-issued-input-op",
+    "bad-issued-input-units", "bad-issued-mint-flow", "bad-issued-mint-payload", "bad-issued-mint-units",
+    "bad-issued-op", "bad-issued-payload-size", "bad-issued-pool-amounts", "bad-issued-pool-custody",
+    "bad-issued-pool-custody-amount", "bad-issued-pool-custody-in", "bad-issued-pool-custody-position",
+    "bad-issued-pool-custody-value", // from the family rules' switch: the token custody's sats other than the coin value
+    "bad-issued-pool-lp-amount", "bad-issued-pool-lp-out", "bad-issued-pool-payload", "bad-issued-pool-reserves",
+    "bad-issued-pool-stray", "bad-issued-pool-swap-amount", "bad-issued-transfer-empty", "bad-issued-transfer-payload",
+    // D-2026-12-23-3 and -4: CREATE_V2's, BURN_V2's and the rotations' shapes; frozen units in a non-token op's
+    // annex; a BURN_V2 in a form its token refuses (its burn forms are fixed at CREATE_V2, as its minimum: burn-small)
+    "bad-issued-annex-frozen", "bad-issued-burn-form", "bad-issued-burn-form-refused", "bad-issued-create-backing-form",
+    "bad-issued-create-burn-forms", "bad-issued-create-burn-min", "bad-issued-create-unit", "bad-issued-create-version",
+    "bad-issued-rotate-key", "bad-issued-rotate-payload",
+    // token
+    "bad-token-claim-condition", "bad-token-claim-duplicate", "bad-token-claim-fee", "bad-token-claim-payload",
+    "bad-token-claim-payout", "bad-token-claim-proof", "bad-token-claim-relayer-script", "bad-token-claim-secret",
+    "bad-token-claim-sig", "bad-token-claim-size", "bad-token-collect-duplicate", "bad-token-collect-empty",
+    "bad-token-collect-escrow-inflation", "bad-token-collect-escrow-mismatch", "bad-token-collect-escrow-script",
+    "bad-token-collect-other-escrow", "bad-token-collect-payload", "bad-token-collect-shape",
+    "bad-token-collect-stray-escrow", "bad-token-keyset-amounts", "bad-token-keyset-approvers", "bad-token-keyset-key",
+    "bad-token-keyset-payload", "bad-token-keyset-posting-key", "bad-token-keyset-size", "bad-token-op",
+    "bad-token-op-spends-note", "bad-token-post-issued", "bad-token-post-payload", "bad-token-post-size",
+    "bad-token-post-spent",
+    // asset
+    "bad-asset-control-dest", "bad-asset-control-multiple", "bad-asset-genesis-coloured-input",
+    "bad-asset-genesis-control-dest", "bad-asset-genesis-decimals", "bad-asset-genesis-headline",
+    "bad-asset-genesis-headline-table", // from the family rules' switch: a code point of asset_headline_table.h
+    "bad-asset-genesis-supply", "bad-asset-genesis-supply-dest", "bad-asset-genesis-ticker",
+    "bad-asset-genesis-vout-count", "bad-asset-input-op", "bad-asset-input-tag", "bad-asset-input-withdrawal",
+    "bad-asset-inputs-mixed", "bad-asset-units-not-conserved", "bad-asset-units-range", "bad-asset-units-zero-output",
+    // other
+    "bad-escrow-change-zero", "bad-escrow-reserve-zero", "bad-sidechain-obj-not-coinbase",
+    "bad-withdrawal-address-encoding", // from the family rules' switch: an address string not in its own encoding
+    "bad-withdrawal-burn", "bad-withdrawal-refund-sentinel", "bad-withdrawal-unpayable", "coinbase", "invalid-sidechain-obj-script",
+    "invalid-withdrawal-burn-already-claimed", "invalid-withdrawal-missing-or-invalid-burn",
+    "invalid-withdrawal-unpayable", "sidechain-obj-coinbase-only", "verify-withdrawal-refund-no-script",
+    // ---- Chain state that has moved past the op on this branch: heights only grow, a counter or prior it names was
+    // moved by a confirmed op, a record is in a terminal state, a one-time id is taken, a coin it needs is spent.
+    // house
+    "bad-house-admit-already-partner", // key already in the partner list (any status); entries are never removed
+    "bad-house-admit-expired", // height passed the approval expiry; heights only grow
+    // The family rules' approval expiry (ApprovalExpiryRefusal): an approval past its height, or one with none from the
+    // switch (heights only grow); an expulsion its subject approves stays so.
+    "bad-house-exit-expired", "bad-house-winddown-expired", "bad-house-defer-expired", "bad-house-release-expired",
+    "bad-house-exit-no-expiry", "bad-house-winddown-no-expiry", "bad-house-defer-no-expiry",
+    "bad-house-release-no-expiry", "bad-house-exit-self-approver", "bad-bill-issue-expired",
+    "bad-bill-issue-no-expiry",
+    // A token claim without its keyset txids from the family rules' switch (heights only grow).
+    "bad-token-claim-keyset-txids",
+    // A token claim whose secrets take more hash-to-curve tries than its budget, from the family rules' switch.
+    "bad-token-claim-tries",
+    // More signature checks than any block takes (block cost, part 3): from its bytes and the coins it spends.
+    "bad-txns-too-many-sigchecks",
+    // A pre-authorised demand under 1 g in more than one coin, from the family rules' switch (the wallet builds one).
+    "bad-note-demand-preauth-coins",
+    "bad-house-admit-full", // house already has 64 partners; the partner list never shrinks
+    "bad-house-admit-tier", // house tier is not multi-partner; tier is fixed at registration
+    "bad-house-attest-closed", // house effectively insolvent or wound down; both are terminal
+    "bad-house-attest-coin-fresh",
+        // a reorg re-mined the proof coin above the as-of height; lasts while the branch stands
+    "bad-house-attest-coin-missing", // a proof coin is spent on chain (read from the confirmed UTXO set)
+    "bad-house-attest-coin-script", // a proof coin is not on the declared key; a coin never changes
+    "bad-house-attest-coin-token-kind", // a proof coin is of a general or LP token; a token's kind is fixed at CREATE
+    "bad-house-attest-monotone",
+        // a newer confirmed ATTEST moved the last attest height to or past as-of; it only rises
+    "bad-house-attest-priors", // named house fields moved by a confirmed DEFER or ATTEST; each move is permanent
+    "bad-house-attest-proof-sig", // the proof signature fails over the as-of block hash; lasts while the branch stands
+    "bad-house-attest-stale", // as-of height more than HOUSE_ATTEST_STALENESS back; heights only grow
+    "bad-house-charter-closed", // house effectively insolvent or wound down; both are terminal
+    "bad-house-charter-house",
+        // the dense id holds another house than the one signed for (a reorg); fixed on this branch
+    "bad-house-charter-index",
+        // index past the list or entry removal took effect (one-way); list changes only by ops that stale it
+    "bad-house-charter-last",
+        // removing the last staying gold entry (Ethereum, or a native gold token; D-2026-12-23-3); the count grows
+        // only by ADD, which stales this op, and a native token's kind is fixed at CREATE
+    "bad-house-charter-mismatch",
+        // entry at index is another token; the list changes only by charter ops, which stale this op
+    "bad-house-charter-native-burnmin", // the token's burn minimum is above the cap; it is fixed at CREATE_V2
+    "bad-house-charter-native-kind", // the named token is no gold or USD token; a token's kind is fixed at CREATE
+    "bad-house-charter-removing", // the token already has a removal pending; removal is one-way
+    "bad-house-charter-stale",
+        // named charter-op count is behind the house's, and it only rises (one ahead is bad-house-charter-ahead)
+    "bad-house-classid-taken", // a confirmed house already holds this class id; the one-time slot is taken
+    "bad-house-close-closed", // house already closed (insolvent, every partner settled); terminal
+    "bad-house-close-fund", // mutual fund output differs from the fixed remainder of spent escrow over the shares
+    "bad-house-close-no-price",
+        // house never posted a rate before failing; an insolvent house cannot post, so no snapshot price ever
+    "bad-house-close-payout",
+        // a pinned partner payout differs from the share the fixed snapshot and spent escrow determine
+    "bad-house-close-stray", // an output past the fixed pinned layout carries an escrow or fund script
+    "bad-house-close-underfunded",
+        // live escrow below the floor shares, both fixed by the tx inputs and the snapshot; unreachable guard
+    "bad-house-close-unlisted-escrow", // spends a confirmed house-escrow coin on no list; lists only gain new coins
+    "bad-house-close-vout",
+        // fewer outputs than the pinned payouts, which the fixed snapshot and spent escrow determine
+    "bad-house-defer-priors",
+        // named activation/episode fields moved by a confirmed DEFER or recovery ATTEST; the activation height only
+        // rises
+    "bad-house-duplicate", // a confirmed house already has this declaration id; the one-time id is taken
+    "bad-house-exit-partner-tail", // partner is tail or settled; a partner never returns to active
+    "bad-house-exit-tier", // house tier is not multi-partner; tier is fixed at registration
+    "bad-house-member-open-house", // the house at that id is open, not members-only; flags are fixed at registration
+    "bad-house-member-own-key",
+        // ADD names the house redemption key, fixed at registration and always an implicit member
+    "bad-house-merge-not-listed", // escrow input not on the named list; lists only add new outputs, so it never joins
+    "bad-house-merge-parts-full",
+        // the merged coin's parts would pass the cap; the heights its inputs carry are fixed by the inputs and their
+        // records
+    "bad-house-rate-closed", // house effectively insolvent or wound down; both are terminal
+    "bad-house-rate-house", // the dense id holds another house than the one signed for (a reorg); fixed on this branch
+    "bad-house-rate-nokey", // no rate key at the named count; the SETKEY that sets one also makes this POST stale
+    "bad-house-rate-sig", // not signed by the rate key at the named count; every key change bumps that count
+    "bad-house-rate-stale",
+        // named post or key count is behind the house's, and counts only rise (one ahead is bad-house-rate-ahead)
+    "bad-house-reclaim-not-own-pledge",
+        // spends a live house-escrow coin outside own pledges; a tail partner own list never grows
+    "bad-house-reclaim-wrong-partner", // spends another partner pledge outpoint; pledge lists only gain new outputs
+    "bad-house-release-wrong-escrow",
+        // spends a live house-escrow coin not on the reserve list; lists only add new outputs
+    "bad-house-settle-already", // trigger partner already settled at an insolvent house; settlement is terminal
+    "bad-house-settle-fund", // mutual fund output differs from the fixed remainder of spent escrow over the partners
+    "bad-house-settle-no-price",
+        // house never posted a rate before failing; an insolvent house cannot post, so no snapshot price ever
+    "bad-house-settle-no-residual",
+        // snapshot leaves no partner residual or no positive share; snapshot and frozen weights are fixed
+    "bad-house-settle-payout",
+        // a pinned partner payout differs from the share the fixed snapshot and spent escrow determine
+    "bad-house-settle-stray-escrow",
+        // an output carries an escrow script, or a fund script past the fixed pinned layout
+    "bad-house-settle-underfunded",
+        // live escrow below the floor shares, both fixed by the tx inputs and the snapshot; unreachable guard
+    "bad-house-settle-unlisted-escrow", // spends a confirmed house-escrow coin on no list; lists only gain new coins
+    "bad-house-settle-vout",
+        // fewer outputs than the pinned payouts, which the fixed snapshot and spent escrow determine
+    "bad-house-topup-closed", // house effectively insolvent or wound down; both are terminal
+    "bad-house-topup-merge-not-young",
+        // names a merge but the newest tranche is past its first ramp period; tranches only age
+    "bad-house-topup-merge-prior",
+        // named tranche amount/start moved by a confirmed TOPUP (never returns), or merge prior out of range
+    "bad-house-topup-outpoint-cap",
+        // active partner already has 64 pledge outpoints; only a tail partner RECLAIM ever prunes the list
+    "bad-house-topup-partner-tail", // partner is tail or settled; a partner never returns to active
+    "bad-house-vault-closed", // house effectively insolvent or wound down; both are terminal
+    "bad-house-vault-duplicate",
+        // the list at the named vault-op count holds this chain id and address; only vault ops change it, and they
+        // stale this op (no entry leaves by time, unlike the charter's)
+    "bad-house-vault-full", // the list at the named count is full; only vault ops change it, and they stale this op
+    "bad-house-vault-house", // the dense id holds another house than the one signed for (a reorg); fixed on this branch
+    "bad-house-vault-index", // index past the list at the named count; only vault ops change it, and they stale this op
+    "bad-house-vault-mismatch",
+        // entry at index is another chain id or address; only vault ops change the list, and they stale this op
+    "bad-house-vault-stale",
+        // named vault-op count is behind the house's, and it only rises (one ahead is bad-house-vault-ahead)
+    "bad-house-winddown-change-payout",
+        // a pinned partner payout differs from the share of the spent CHANGE by live pledge; a confirmed TOPUP or
+        // RECLAIM moved the pledges, so the approvers sign again
+    "bad-house-winddown-pledge",
+        // spends a partner's pledge or an escrow coin on neither list; pledge lists keep their coins and lists only
+        // add new outputs
+    "bad-house-winddown-unlisted-escrow", // spends a confirmed house-escrow coin on no list; lists only gain new coins
+    // note
+    "bad-note-claim-house-closed", // house closed: materialized Insolvent with every partner settled; terminal
+    "bad-note-claim-two-step", // the family rules are on (they stay on): a failed house's claims are registered
+    "bad-claim-register-house-closed", // as bad-note-claim-house-closed
+    "bad-claim-register-window-closed", // the claim window from E has run out; the chain clock only moves forward
+    "bad-note-collect-collected", // claim already paid by a confirmed COLLECT
+    "bad-note-collect-house-closed", // as bad-note-claim-house-closed
+    "bad-note-demand-choice-token",
+        // a named token isn't a live native charter entry of the house of the choice's kind: kinds are fixed, and an
+        // entry added now stays young (30 days) past S + 11, the last height the demand can confirm at
+    "bad-note-demand-choice-young",
+        // a named entry is under 30 days old. The wallet builds no demand naming one young at the next block, so the
+        // entry was removed and added again since, and it stays young past S + 11
+    "bad-note-demand-house-closed", // house Insolvent or wound down; terminal, nothing to demand
+    "bad-note-lock-members-only", // house is members-only; house flags are immutable after REGISTER
+    "bad-note-mint-reserve-coin-fresh",
+        // a reorg re-mined the proof coin above the as-of height; lasts while the branch stands
+    "bad-note-mint-reserve-coin-missing", // a proof coin is spent on chain (read from the confirmed UTXO set)
+    "bad-note-mint-reserve-coin-script", // a proof coin is not on the declared key; a coin never changes
+    "bad-note-mint-reserve-coin-token-kind", // as bad-house-attest-coin-token-kind
+    "bad-note-mint-reserve-proof-sig",
+        // the proof signature fails over the as-of block hash; lasts while the branch stands
+    "bad-note-mint-reserve-stale", // as-of height more than HOUSE_ATTEST_STALENESS back; heights only grow
+    "bad-note-redeem-discharge-token-late",
+        // tokens delivered past the demand's first hour (6 clock blocks); the chain clock only moves forward
+    "bad-note-redeem-discharge-token-not-chosen",
+        // a delivered token is not one the holder named (its pre-auth signed them) or of that kind (fixed at CREATE)
+    "bad-note-redeem-discharge-token-own",
+        // the delivered token is the house's own; a token's issuer house is fixed at CREATE (and none is a house today)
+    "bad-note-redeem-house-closed",
+        // house effectively Insolvent or wound down; terminal, the waterfall replaces redemption
+    "bad-note-swap-claim-house-closed", // house closed: materialized Insolvent with every partner settled; terminal
+    "bad-note-swap-claim-lapsed", // paid shortfall settled outside the lapse before failure E; both clocks are fixed
+    "bad-note-swap-claim-payout",
+        // vout[0] not the record's immutable payout script, or below the escrow it releases; can never pass
+    "bad-note-swap-claim-settled", // swap DONE, CLAIMED, or PAID with no shortfall; nothing left to claim, terminal
+    "bad-note-swap-expired", // swap settled, or its deadline bid already fixed by a confirmed op; neither reverts
+    "bad-note-swap-hash-used",
+        // a confirmed swap record holds this hash lock; records are never erased (pooled ones fail earlier: swap-op-
+        // pending)
+    "bad-note-swap-house-closed",
+        // house effectively Insolvent or wound down; both terminal, so no swap can open there again
+    "bad-note-swap-late", // chain active time has reached the swap deadline; active time never goes back
+    "bad-note-swap-not-pending", // swap already protested or settled; its status never returns to PENDING
+    "bad-note-swap-pay-insolvent",
+        // house Insolvent at block start; insolvency is absorbing, its swaps go to SWAP_CLAIM instead
+    "bad-note-swap-settled", // swap record already DONE, PAID or CLAIMED; those statuses are terminal
+    // bill
+    "bad-bill-claim-house-held", // bill in a house book; it leaves only retired/defaulted, so plain CLAIM never passes
+    "bad-bill-claim-inactive", // bill retired or defaulted; terminal on this branch
+    "bad-bill-claim-sig",
+        // holder sig over the whole tx fails: bad sig, or a confirmed op moved the holder (back only by ABA)
+    "bad-bill-discount-already-held", // bill already in a house book; it leaves only retired/defaulted
+    "bad-bill-discount-bill-mismatch", // payload face/maturity differ from the bill record, whose fields are immutable
+    "bad-bill-discount-book-overflow",
+        // book would pass LOAN_BOOK_MAX_FACE; book face is pinned by priors, so payload-fixed or stale
+    "bad-bill-discount-chain-full", // as bad-bill-endorse-chain-full, for the DISCOUNT's link
+    "bad-bill-discount-custody-key", // custody key differs from the house redemption key, set once at registration
+    "bad-bill-discount-own-acceptance",
+        // from the family rules' switch: the bill's acceptor (fixed at issue) is the house's custody key (fixed) or a
+        // partner's in its record, which only a confirmed op changes
+    "bad-bill-discount-expired", // next height past the discount expiry; heights only grow
+    "bad-bill-discount-height",
+        // the link is older than BILL_ENDORSE_HEIGHT_SLACK; a link above the height only a shortening reorg makes
+    "bad-bill-discount-inactive", // bill retired or defaulted; terminal on this branch
+    "bad-bill-discount-link-sig",
+        // link sig binds the link index; a confirmed endorsement moved it (only grows), or sig bad
+    "bad-bill-discount-matured", // bill matured in clock time; the clock never goes backwards
+    "bad-bill-discount-not-holder", // link endorser no longer the holder; a confirmed op moved the bill
+    "bad-bill-discount-payment",
+        // note leg not exactly the price to the current holder: tx-fixed, or a confirmed op moved the holder
+    "bad-bill-discount-priors",
+        // house minted/book/weight priors moved by a confirmed op (exact ABA return possible, rare)
+    "bad-bill-discount-reserve-coin-fresh",
+        // a reorg re-mined the proof coin above the as-of height; lasts while the branch stands
+    "bad-bill-discount-reserve-coin-missing", // a proof coin is spent on chain (read from the confirmed UTXO set)
+    "bad-bill-discount-reserve-coin-script", // a proof coin is not on the declared key; a coin never changes
+    "bad-bill-discount-reserve-coin-token-kind", // as bad-house-attest-coin-token-kind
+    "bad-bill-discount-reserve-proof-sig",
+        // the proof signature fails over the as-of block hash; lasts while the branch stands
+    "bad-bill-discount-reserve-stale", // as-of height more than HOUSE_ATTEST_STALENESS back; heights only grow
+    "bad-bill-duplicate",
+        // a confirmed bill already has this body id (e.g. a re-wrapped copy confirmed); ids are taken once
+    "bad-bill-endorse-chain-full",
+        // from the family rules' switch, the chain already holds BILL_ENDORSE_MAX_LINKS links; a chain only grows
+    "bad-bill-endorse-height", // as bad-bill-discount-height, for an ENDORSE link
+    "bad-bill-endorse-house-held",
+        // bill is in a house book; it leaves only retired or defaulted, never endorsable again
+    "bad-bill-endorse-inactive", // bill retired or defaulted; status never returns to active on this branch
+    "bad-bill-endorse-not-holder",
+        // a confirmed op moved the holder; endorse-back changes the signed link index; only own recourse-back (rare)
+        // restores
+    "bad-bill-endorse-sig",
+        // sig binds link index vEndorsement.size(); a confirmed endorsement moved it (only grows), or sig bad
+    "bad-bill-hclaim-book-underflow",
+        // book below the bill face/weight; pinned by priors checked first, so fixed (defensive)
+    "bad-bill-hclaim-inactive", // bill retired or defaulted; terminal on this branch
+    "bad-bill-hclaim-priors", // house book/weight priors moved by a confirmed op (exact ABA return possible, rare)
+    "bad-bill-hclaimescrow-book-underflow",
+        // book below the bill face/weight; pinned by priors checked first, so fixed (defensive)
+    "bad-bill-hclaimescrow-house-closed",
+        // owner house closed (insolvent, all partners settled); terminal (practically unreachable with a bill in book)
+    "bad-bill-hclaimescrow-inactive", // bill retired or defaulted; terminal on this branch
+    "bad-bill-hclaimescrow-priors",
+        // house book/weight (and minted for op 10) priors moved by a confirmed op (ABA rare)
+    "bad-bill-hretire-book-underflow",
+        // book below the bill face/weight; pinned by priors checked first, so fixed (defensive)
+    "bad-bill-hretire-inactive", // bill retired or defaulted; terminal on this branch
+    "bad-bill-hretire-priors", // house book/weight priors moved by a confirmed op (exact ABA return possible, rare)
+    "bad-bill-hretireescrow-book-underflow",
+        // book below the bill face/weight; pinned by priors checked first, so fixed (defensive)
+    "bad-bill-hretireescrow-house-closed",
+        // owner house closed (insolvent, all partners settled); terminal (practically unreachable with a bill in book)
+    "bad-bill-hretireescrow-inactive", // bill retired or defaulted; terminal on this branch
+    "bad-bill-hretireescrow-notes-insolvent",
+        // notes burned at an Insolvent owner house; insolvency is absorbing, flips only towards refusal
+    "bad-bill-hretireescrow-priors",
+        // house book/weight (and minted for op 10) priors moved by a confirmed op (ABA rare)
+    "bad-bill-hretireescrow-units-exceed-minted",
+        // burn exceeds house minted units, which the priors pin; payload-fixed or stale (defensive)
+    "bad-bill-hretirenotes-book-underflow",
+        // book below the bill face/weight; pinned by priors checked first, so fixed (defensive)
+    "bad-bill-hretirenotes-inactive", // bill retired or defaulted; terminal on this branch
+    "bad-bill-hretirenotes-priors",
+        // house book/weight/minted priors moved by a confirmed op (exact ABA return possible, rare)
+    "bad-bill-hretirenotes-units-exceed-minted",
+        // burn exceeds minted units, pinned by priors checked first; fixed (defensive)
+    "bad-bill-issue-maturity-past", // maturity at or below the next block height; heights only grow
+    "bad-bill-recourse-escrow-house",
+        // named escrow house mismatches the bill hclaim state (fixed, recourse count only grows) or dense id
+    "bad-bill-recourse-escrowed", // a failed house escrow took the bill (op 10/11); nEscrowHouseID is permanent
+    "bad-bill-recourse-house-closed", // op-8 house closed (insolvent, all partners settled); terminal
+    "bad-bill-recourse-not-liable",
+        // payer outside the liable set for the pinned holder; set grows only if the bill circulates back
+    "bad-bill-recourse-priors", // holder/status/bond priors moved by a confirmed op (another recourse, claim, endorse)
+    "bad-bill-recourse-status", // bill retired; terminal on this branch
+    "bad-bill-retire-house-held",
+        // bill moved into a house book; it leaves only retired/defaulted, so plain RETIRE never passes
+    "bad-bill-retire-inactive", // bill retired or defaulted; terminal on this branch
+    "bad-bill-retire-payment",
+        // underpays at its own named rate (fixed), or a confirmed op moved the holder; back only if endorsed back
+    "bad-bill-titlerelease-escrowed", // a failed house escrow took the bill (op 10/11); nEscrowHouseID is permanent
+    "bad-bill-titlerelease-house", // named op-8 house mismatches the ended bill hclaim house, fixed once the bill ended
+    // deposit
+    "bad-deposit-claim-house-closed", // house insolvent with every partner settled (closed); both states are terminal
+    "bad-deposit-claim-two-step", // as bad-note-claim-two-step
+    "bad-deposit-claim-register-house-closed", // as bad-note-claim-house-closed
+    "bad-deposit-claim-register-window-closed", // as bad-claim-register-window-closed
+    "bad-deposit-claim-underflow",
+        // invariant guard: deposit total below principal; an insolvent house's deposit total can never grow
+    "bad-deposit-claim-book-underflow", // the same guard on the book's weight, the same reason it lasts
+    "bad-deposit-demand-choice-token", // as bad-note-demand-choice-token
+    "bad-deposit-demand-choice-young", // as bad-note-demand-choice-young
+    "bad-deposit-discharge-token-late", // as bad-note-redeem-discharge-token-late
+    "bad-deposit-discharge-token-not-chosen", // as bad-note-redeem-discharge-token-not-chosen
+    "bad-deposit-discharge-token-own", // as bad-note-redeem-discharge-token-own
+    "bad-deposit-originate-not-future",
+        // a receipt's maturity height is at or below the next block height; heights only rise
+    "bad-deposit-transfer-terms-mismatch",
+        // payload terms differ from the confirmed receipt's tags; both are fixed on this branch
+    "bad-deposit-withdraw-underpaid",
+        // holder outputs below principal plus interest at the pinned bid; interest only grows, the gap never closes
+    // pool
+    "bad-pool-members-only-house", // house is members-only; house flags are immutable from registration
+    "bad-pool-retire-no-dest", // house has no redemption key; set at registration and immutable
+    "bad-pool-retire-trigger-partner",
+        // trigger index past the partner list of an insolvent house; ADMIT needs Open, so it never grows
+    "bad-pool-retire-trigger-settled", // trigger partner already settled; a terminal partner state
+    "bad-pool-wrong-escrow-outpoint",
+        // escrow inputs are not the pool's live pair though priors match; the pair moves only by being spent
+    // settle
+    "bad-settle-expired", // tip+1 above the payload's expiry height; height only grows. Checked last, so often masked
+    "bad-settle-priors-mismatch",
+        // a confirmed op moved the priors the round names (ABA possible, abandoning still safe)
+    // issued
+    "bad-issued-burn-lp", // token is a pool's LP share (kind fixed); LP shares leave only through REMOVE
+    "bad-issued-create-exists", // token id (this txid) already recorded; happens only if this very tx confirmed
+    "bad-issued-freeze-no-key",
+        // no freeze key: none declared at CREATE, or a ROTATE_FREEZE (D-2026-12-23-4) removed it; one is never added
+    "bad-issued-freeze-units", // frozen amount above the target coin's units, which its txid fixes
+    "bad-issued-op-replaced",
+        // CREATE or BURN from the gold and USD switch, where CREATE_V2 and BURN_V2 replace them; heights only grow
+    "bad-issued-pool-exists",
+        // the token's pool already created by a confirmed POOL_CREATE; pool records are never removed
+    "bad-issued-pool-lp-prior",
+        // named LP supply isn't the confirmed one bound to the custody pair spent; only a reorg can cure
+    "bad-issued-rotate-lp", // token is a pool's LP share (kind fixed), which has no keys
+    "bad-issued-rotate-no-freeze-key", // as bad-issued-freeze-no-key
+    "bad-issued-rotate-new-sig",
+        // the new key's own signature (D-2026-12-24-1): checked against the key the payload names, so bytes only
+    "bad-issued-rotate-same",
+        // the new key is the current one, which its own signature was checked against; a key change fails that first
+    // token
+    "bad-token-claim-amount", // the keyset has no key for the amount; keyset records never change
+    "bad-token-claim-claimed", // token already claimed by a confirmed CLAIM
+    "bad-token-claim-dleq", // DLEQ proof fails against the confirmed keyset's amount key, which never changes
+    "bad-token-claim-keyset", // keyset missing or registered at/after failure E; no keyset can confirm below E any more
+    "bad-token-claim-not-issued",
+        // b not posted before failure E, or terms differ; posts are refused once insolvent, marks never change
+    "bad-token-claim-spent", // token marked spent by a confirmed POST; marks are permanent
+    "bad-token-claim-total",
+        // house's confirmed claim total past the cap; the total only rises (practically unreachable)
+    "bad-token-claim-window-closed",
+        // claim window from the insolvency height has run out; the chain clock only moves forward
+    "bad-token-collect-collected", // claim already collected by a confirmed COLLECT
+    "bad-token-collect-fee", // relayer fee output wrong; relayer script, fee rate and entitlement are all fixed
+    "bad-token-collect-house-closed", // failed house closed (every partner settled); terminal
+    "bad-token-collect-over-entitlement",
+        // takes more escrow than the claims' entitlement, which is fixed by records and the snapshot
+    "bad-token-collect-payout",
+        // payout misses the claim's script or entitlement; both fixed (claim record, failure snapshot)
+    "bad-token-collect-unknown", // no such confirmed claim; claims close with the window, which COLLECT requires closed
+    "bad-token-keyset-exists", // keyset id already registered by a confirmed KEYSET; keyset records are never removed
+    "bad-token-keyset-house-status", // house insolvent or wound down; both terminal (insolvency is absorbing)
+    "bad-token-keyset-members-only",
+        // members-only house can't register bearer tokens; the flag is fixed at house registration
+    "bad-token-post-amount", // the confirmed keyset has no key for that amount; keyset records never change
+    "bad-token-post-house-status", // house insolvent or wound down; both terminal
+    "bad-token-post-sig",
+        // not signed by the confirmed keyset's posting key (fixed once recorded), or signature misshaped
+};
+
+static const char* const CURABLE_REFUSALS[] = {
+    // ---- Relay policy, a node setting rather than the chain: the op passed it when the wallet committed it.
+    "bad-txns-nonstandard-too-many-sigops", "bad-txns-too-many-sigops", "bare-multisig", "dust",
+    "early-input-no-signature",
+        // an op its spent coins authorize, whose first sigop-bearing input passed no signature check (or none has one)
+    "freebank-too-many-outputs", "freebank-untagged-family-output", "multi-op-return", "scriptpubkey",
+    "scriptsig-not-pushonly", "scriptsig-size", "settle-net-too-many-houses", "sidechain-object",
+    "token-claim-too-many-entries", "token-claim-try-budget", "tx-size", "version", "withdrawal-multiple",
+    "withdrawal-refund-multiple", "withdrawal-refund-not-plain",
+    // ---- Mempool guards and Core's mempool reasons: another op holds the slot or the coin, fees, limits. A block
+    // clears them.
+    "absurdly-high-fee", "asset-unconfirmed-parent", "bill-op-in-mempool", "block-validation-failed", "chain-dormant",
+    "credit-binding-not-active", "free-yield-incomer-replaceable", "freeze-target-pending",
+    "freeze-target-spent-in-mempool", "house-member-op-in-mempool", "house-op-in-mempool",
+    "house-op-settle-in-mempool", "house-rate-op-in-mempool", "house-rate-setkey-in-mempool",
+    "house-slot-op-in-mempool", "insufficient fee", "invalid-deposit-amount", "invalid-deposit-missing-output",
+    "issued-mint-supply-pending", "issued-pool-lp-op-pending", "mempool full", "mempool min fee not met",
+    "min relay fee not met", "no-prev-commit", "no-version-commit", "no-withdrawal-bundle-commit", "no-witness-yet",
+    "non-BIP68-final", "non-final", "pool-op-in-mempool", "refund-already-in-mempool", "replacement-adds-unconfirmed",
+    "settle-house-op-in-mempool", "spends-coin-pending-freeze", "swap-op-pending", "time-too-new", "time-too-old",
+    "token-claim-pending", "token-slot-pending", "too many potential replacements", "too-long-mempool-chain",
+    "txn-already-in-mempool", "txn-already-known", "txn-mempool-conflict", "txn-mempool-conflict-merge-yields",
+    "unconfirmed-credit-parent", "unconfirmed-stamp-parent", "unexpected-witness",
+    "verify-withdrawal-refund-duplicate", "verify-withdrawal-refund-missing-payout",
+    // ---- Lasting for one cause and curable for another under the one string. The wallet can't tell which from the
+    // reason alone, so it keeps the op; bad-issued-freeze-coin (FreezeTargetGone), the discharges' -token-frozen
+    // (DischargeTokenWindowPassed) and the issuer ops' -sig reasons (IssuerSlotPooled) it reads again.
+    // house
+    "bad-house-admit-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-admit-closed",
+        // not effectively Open: stressed/deferred can clear (curable); insolvent or wound down is terminal (lasting)
+    "bad-house-attest-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-attest-coin-tagged",
+        // a proof coin carries a consensus tag (lasts: a coin never changes), or is a gold or USD token coin before the
+        // gold and USD switch (D-2026-12-23-3), which cures as heights grow. The wallet offers token coins only from
+        // the switch, so the second comes only from a reorg back across it
+    "bad-house-charter-ahead",
+        // named charter-op count is ahead of the house's: the op it follows isn't on this branch (a reorg took it
+        // back, or it is still pooled); it cures when that op confirms
+    "bad-house-charter-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-charter-duplicate",
+        // token already live: lasting unless that entry is pending removal (time cures). Other changes stale the op
+    "bad-house-charter-full",
+        // charter full: curable only if a live entry is pending removal (time); otherwise lasting, any op stales it
+    "bad-house-close-not-insolvent",
+        // open/stressed/deferred house may still fail (curable); a wound-down house never turns insolvent (lasting)
+    "bad-house-defer-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-defer-not-stressed",
+        // open can turn stressed, a deferral can lift (curable); insolvent or wound down is terminal (lasting)
+    "bad-house-exit-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-exit-below-threshold",
+        // fewer than M active would remain; an ADMIT can add one (curable) unless the house has 64 partners (lasting)
+    "bad-house-exit-closed",
+        // not effectively Open: stressed/deferred can clear (curable); insolvent or wound down is terminal (lasting)
+    "bad-house-exit-partner",
+        // index past the partner list: an ADMIT can extend it (curable) unless the list is full (lasting)
+    "bad-house-member-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-member-not-final", // prior absent or not removed lasts; removal height not yet reached cures with time
+    "bad-house-member-prior",
+        // shape fPresent>1 lasts; a stale key record can return (re-ADD restores it, purge re-empties: ABA)
+    "bad-house-rate-ahead",
+        // named post or key count is ahead of the house's: the op it follows isn't on this branch (a reorg took it
+        // back, or it is still pooled); it cures when that op confirms
+    "bad-house-rate-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-rate-rise",
+        // curable if bid is within (1+rise) x the current bid (window base rises with time); lasting above that
+    "bad-house-rate-usd-rise", // as bad-house-rate-rise, for the USD bid of a POST_USD (D-2026-12-23-3)
+    "bad-house-reclaim-partner",
+        // index past the partner list: an ADMIT can extend a non-full multi-partner house (curable); solo or terminal
+        // house lasts
+    "bad-house-release-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-release-not-open",
+        // not effectively Open: stressed/deferred can clear (curable); insolvent or wound down is terminal (lasting)
+    "bad-house-topup-partner",
+        // index past the partner list: an ADMIT can extend a non-full multi-partner house (curable); solo or terminal
+        // house lasts
+    "bad-house-vault-ahead",
+        // named vault-op count is ahead of the house's: the op it follows isn't on this branch (a reorg took it back,
+        // or it is still pooled); it cures when that op confirms
+    "bad-house-vault-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-winddown-approver",
+        // approver not active, wrong count or bad sig lasts; an index past the partner list cures if an ADMIT confirms
+    "bad-house-winddown-closed",
+        // not effectively Open: stressed/deferred can clear (curable); insolvent or wound down is terminal (lasting)
+    // note
+    "bad-note-claim-over-entitlement",
+        // takes more than the entitlement. Snapshot materialized: fixed, lasting. Not yet: pot or units may move,
+        // curable
+    "bad-note-collect-fee", "bad-note-collect-over-entitlement", "bad-note-collect-payout",
+        // as bad-note-claim-over-entitlement: the records fix the scripts and fee rates, the snapshot the entitlements
+    "bad-note-collect-not-insolvent", // as bad-token-collect-not-insolvent
+    "bad-note-collect-unknown",
+        // no confirmed record: curable while its registration is pooled or in the block (it confirms); lasting if
+        // none was made or a reorg dropped it and its burned coins are back
+    "bad-note-lock-approver",
+        // wrong count, bad sig or exited signer: lasting. Index past the tip's partner set (pending ADMIT): curable
+    "bad-note-lock-house-status",
+        // house Deferred (can recover: curable) or Insolvent (absorbing: lasting); check the effective status
+    "bad-note-mint-approver",
+        // wrong count, bad sig or exited signer: lasting. Index past the tip's partner set (pending ADMIT): curable
+    "bad-note-mint-house-not-open",
+        // stressed or Deferred (can reopen: curable); Insolvent or wound down (terminal: lasting); check the effective
+        // status
+    "bad-note-mint-reserve-coin-tagged", // as bad-house-attest-coin-tagged
+    "bad-note-protest-prior",
+        // stale protest priors. Named heights overwritten: lasting. Only the counter moved (heights match): it can
+        // return, curable
+    "bad-note-protest-status",
+        // house Deferred (can recover: curable) or Insolvent (absorbing: lasting); check the effective status
+    "bad-note-redeem-discharge-token-frozen",
+        // a delivered token coin has frozen units: an UNFREEZE cures in the demand's first hour; past it the discharge
+        // can't pass (token-late, checked after this one), which DischargeTokenWindowPassed reads
+    "bad-note-swap-claim-amount",
+        // escrow taken differs from entitlement. Snapshot materialized: fixed, lasting. Not yet: pot or units may move,
+        // curable
+    "bad-note-swap-pay-amount",
+        // paid below owed. Before the deadline owed is bid0 and later drops (curable); past it owed only rises
+        // (lasting)
+    "bad-note-swap-pay-protest-flag",
+        // flag 0 but swap now PROTESTED (never reverts: lasting); flag 1 but still PENDING (protest may confirm:
+        // curable)
+    "bad-note-swap-protest-priors",
+        // stale protest priors. Named heights overwritten: lasting. Only the counter moved (heights match): it can
+        // return, curable
+    "bad-note-swap-protest-status",
+        // house Deferred (can recover: curable) or Insolvent (absorbing: lasting); check the effective status
+    "bad-note-swap-units",
+        // note.cpp: swap has issued outputs (lasting). validation: tip's minted total below swap units, notes from
+        // pooled MINT/DISCOUNT (curable)
+    "bad-note-swap-unknown",
+        // no record (SWAP unconfirmed: curable) or the record is another house's (immutable: lasting); look up the hash
+        // lock
+    "bad-note-unlock-approver",
+        // wrong count, bad sig or exited signer: lasting. Index past the tip's partner set (pending ADMIT): curable
+    "bad-note-unlock-house-status",
+        // house Deferred (can recover: curable) or Insolvent (absorbing: lasting); check the effective status
+    // bill
+    "bad-bill-discount-approvers",
+        // index beyond current partners curable (pending ADMIT); wrong count, exited partner, bad sig lasting (M, keys
+        // immutable)
+    "bad-bill-discount-house-status",
+        // house not effective Open: Stressed/Deferred can recover (curable); Insolvent or wound down never reopens
+        // (lasting)
+    "bad-bill-discount-reserve-coin-tagged", // as bad-house-attest-coin-tagged
+    "bad-bill-discount-tenor",
+        // term+grace beyond nCollectWindow: waiting cures, unless grace >= window (matures first) or discount expiry
+        // comes first
+    "bad-bill-hclaim-approvers",
+        // index beyond current partners curable (pending ADMIT); wrong count, exited partner, bad sig lasting (M, keys
+        // immutable)
+    "bad-bill-hclaim-bill-mismatch",
+        // owner/face/maturity differ: lasting, except bill active with owner 0 (discount reorged out), which a discount
+        // cures
+    "bad-bill-hclaim-house-failed",
+        // owner house Deferred (curable on recovery) or Insolvent (lasting, absorbing; use op 11)
+    "bad-bill-hclaimescrow-bill-mismatch",
+        // owner/face/maturity differ: lasting, except bill active with owner 0 (discount reorged out), which a discount
+        // cures
+    "bad-bill-hretire-bill-mismatch",
+        // owner/face/maturity differ: lasting, except bill active with owner 0 (discount reorged out), which a discount
+        // cures
+    "bad-bill-hretire-house-failed",
+        // owner house Deferred (curable on recovery) or Insolvent (lasting, absorbing; use op 10)
+    "bad-bill-hretireescrow-bill-mismatch",
+        // owner/face/maturity differ: lasting, except bill active with owner 0 (discount reorged out), which a discount
+        // cures
+    "bad-bill-hretirenotes-bill-mismatch",
+        // owner/face/maturity differ: lasting, except bill active with owner 0 (discount reorged out), which a discount
+        // cures
+    "bad-bill-hretirenotes-house-failed",
+        // owner house Deferred (curable on recovery) or Insolvent (lasting, absorbing; use op 10)
+    "bad-bill-issue-ref-house",
+        // ref house id 0 (payload, lasting) or unknown at tip (curable: a pending or reorged REGISTER may confirm)
+    "bad-bill-issue-ref-no-rate",
+        // ref house never posted: curable when it posts; lasting if Insolvent or wound down (cannot post)
+    "bad-bill-recourse-escrow-payment",
+        // plain-form tx at a now-Deferred op-8 house curable (recovery); at Insolvent, or underpaid escrow form,
+        // lasting
+    "bad-bill-recourse-house-held",
+        // usually lasting (book exits change holder/status); curable if payload priors already name the post-op-8 state
+        // (op 8 reorged out)
+    "bad-bill-recourse-payment",
+        // plain form underpays the pinned holder (lasting); escrow-form tx after the op-8 house recovered (curable: may
+        // defer again)
+    "bad-bill-recourse-stray-escrow",
+        // escrow-shaped vout[1+] lasting; vout[0] at a recovered named house curable (rarely reached, -payment fires
+        // first)
+    "bad-bill-titlerelease-house-failed",
+        // op-8 house Deferred (curable on recovery) or Insolvent/closed (lasting, absorbing)
+    // deposit
+    "bad-deposit-claim-over-entitlement",
+        // takes more than its share: lasting once the snapshot is frozen; before the first claim the pot can move
+    "bad-deposit-demand-house-status",
+        // not Open/Stressed: Deferred house can recover (curable); Insolvent is absorbing, claim instead (lasting)
+    "bad-deposit-discharge-house-status",
+        // not Open/Stressed: Deferred house can recover (curable); Insolvent is absorbing (lasting)
+    "bad-deposit-discharge-token-frozen", // as bad-note-redeem-discharge-token-frozen
+    "bad-deposit-discharge-underpaid",
+        // wrong payout script is lasting; short value: floor rises each block, only a bigger spread (paid with flag)
+        // cures
+    "bad-deposit-originate-approver",
+        // m-of-N: bad sig, count or exited partner is lasting; index past partner list cures if pending ADMIT confirms
+    "bad-deposit-originate-house-not-open",
+        // house not effectively Open: Stressed/Deferred can recover (curable); Insolvent or WoundDown are terminal
+        // (lasting)
+    "bad-deposit-protest-house-status",
+        // not Open/Stressed: Deferred house can recover (curable); Insolvent is absorbing (lasting)
+    "bad-deposit-protest-prior",
+        // stale protest priors: a moved nProtestHeight never returns (lasting); open count or demand height alone can
+        // return
+    "bad-deposit-withdraw-house-not-open",
+        // stressed/Deferred house can reopen (curable); Insolvent is absorbing, the receipt must CLAIM instead
+        // (lasting)
+    // pool
+    "bad-pool-create-approver",
+        // m-of-N: bad sig, count or exited partner is lasting; index past partner list cures if pending ADMIT confirms
+    "bad-pool-create-house-not-open",
+        // house not effectively Open: Stressed/Deferred can recover (curable); Insolvent or WoundDown are terminal
+        // (lasting)
+    "bad-pool-priors-mismatch",
+        // priors differ from tip record: escrow inputs from a pooled pool op cure on confirm; confirmed escrow inputs,
+        // lasting
+    "bad-pool-retire-approver",
+        // m-of-N: bad sig, count or exited partner is lasting; index past partner list cures if pending ADMIT confirms
+    "bad-pool-retire-priors-mismatch",
+        // priors differ from tip record: escrow inputs from a pooled pool op cure on confirm; confirmed escrow inputs,
+        // lasting
+    // settle
+    "bad-settle-approver",
+        // lasting: count vs fixed M, bad sig, partner exited (one-way). Curable: index past partner list (an ADMIT may
+        // add it)
+    "bad-settle-band",
+        // lasting in settle.cpp shape (mode/min residual, DoS 100); curable in validation_settle (residual vs current
+        // rates, DoS 0)
+    "bad-settle-house-ineligible",
+        // curable: stressed/deferred or till below floor (an attest cures). Lasting: house insolvent or wound down
+    // issued
+    "bad-issued-freeze-coin",
+        // a target spent on chain, or not a coin of the token, lasts; an unconfirmed one cures when it confirms
+    "bad-issued-freeze-sig",
+        // not signed by the token's confirmed freeze key: a bad sig, or a confirmed ROTATE_FREEZE moved it (back only
+        // by a rotation to the old key: ABA), lasts; signed with the key a pooled rotation moves to, it cures when
+        // that confirms (IssuerSlotPooled)
+    "bad-issued-mint-sig", // as bad-issued-freeze-sig, for the issuer key and a ROTATE_ISSUER
+    "bad-issued-pool-kind",
+        // LP or general token: lasting; dollar token before nDollarPoolTime (main 2027-10-31, regtest never), gold
+        // token before the gold and USD switch (D-2026-12-23-3): curable when the rule switches on
+    "bad-issued-rotate-freeze-sig", // as bad-issued-freeze-sig, for a ROTATE_FREEZE
+    "bad-issued-rotate-sig", // as bad-issued-mint-sig, for a rotation
+    "bad-issued-rotate-token",
+        // null token id (payload) lasts; a token unknown at the tip (its CREATE reorged out) cures when that confirms
+    // token
+    "bad-token-claim-not-insolvent",
+        // curable while the house is not yet insolvent; lasting if it is WOUNDDOWN (terminal, never insolvent)
+    "bad-token-collect-not-insolvent",
+        // not insolvent: curable while open, stressed or deferred (may still fail); lasting when the house is wound
+        // down
+    "bad-token-keyset-approver",
+        // bad count, order, signature or exited partner: lasting; index past the partner list (pending ADMIT): curable
+    // other
+    "bad-withdrawal-not-new",
+        // block-only (ConnectBlock/CheckBlock): id already in the DB (lasting) or a twin earlier in the same block
+        // (block composition)
+    "verify-withdrawal-refund-invalid",
+        // lasting: bad sig, destination mismatch, row SPENT. Curable: row unknown yet, or IN_BUNDLE (bundle may fail)
+    "withdrawal-not-new",
+        // lasting: id twice in tx or already in withdrawal DB (debug "already exists"). Curable: a pooled tx creates it
+    // ---- Waiting on chain state that can still arrive or come back: a parent or input to confirm, a height or
+    // time to come, a house to recover or attest, a rate, cap, balance or record to change; and checks only a
+    // block reaches.
+    // txns
+    "bad-txns-BIP30", "bad-txns-accumulated-fee-outofrange", "bad-txns-asset-colour", "bad-txns-duplicate",
+    "bad-txns-inputs-missingorspent", "bad-txns-nonfinal", "bad-txns-nonstandard-inputs",
+    "bad-txns-premature-spend-of-coinbase", "bad-txns-spends-conflicting-tx",
+    // house
+    "bad-house-admit-expiry-far",
+    // The family rules' approval expiry: too far ahead (the chain catches up), or carried below the switch (after a
+    // reorg; valid again at the switch).
+    "bad-house-exit-expiry-far", "bad-house-winddown-expiry-far", "bad-house-defer-expiry-far",
+    "bad-house-release-expiry-far", "bad-house-exit-trailer-early", "bad-house-winddown-trailer-early",
+    "bad-house-defer-trailer-early", "bad-house-release-trailer-early", "bad-bill-issue-expiry-far",
+    "bad-bill-issue-trailer-early",
+    // A token claim's keyset txids carried below the family rules' switch (after a reorg; valid again at the switch).
+    "bad-token-claim-trailer-early",
+    "bad-house-attest-asof-unknown", "bad-house-attest-coin-immature",
+    "bad-house-attest-future", "bad-house-charter-noclock", "bad-house-close-book-open", "bad-house-close-claims-unpaid",
+    "bad-house-close-collecting",
+    "bad-house-close-incomplete", "bad-house-close-swaps-pending", "bad-house-close-token-claims-unpaid",
+    "bad-house-close-window-open", "bad-house-coinbase",
+    "bad-house-defer-attest-stale", "bad-house-defer-episode-cap", "bad-house-defer-lock-short", "bad-house-exit-cap",
+    "bad-house-member-multiple-ops", "bad-house-member-prior-count", "bad-house-merge-input-unseen",
+    "bad-house-merge-parts-damaged", "bad-house-merge-pledge-left", "bad-house-merge-pledge-not-yet",
+    "bad-house-multiple-ops", "bad-house-not-member", "bad-house-rate-multiple-ops", "bad-house-rate-noclock",
+    "bad-house-rate-same-block", "bad-house-reclaim-cap", "bad-house-reclaim-early", "bad-house-reclaim-not-tail",
+    "bad-house-reclaim-stressed", "bad-house-release-nothing-locked", "bad-house-settle-book-open",
+    "bad-house-settle-claims-unpaid", "bad-house-settle-collecting", "bad-house-settle-incomplete",
+    "bad-house-settle-notes-outstanding", "bad-house-settle-swaps-outstanding", "bad-house-settle-swaps-pending",
+    "bad-house-settle-token-claims-unpaid", "bad-house-stale-base",
+    "bad-house-topup-merge-required", "bad-house-unknown", "bad-house-winddown-book-open",
+    "bad-house-winddown-escrow-input", "bad-house-winddown-incomplete", "bad-house-winddown-liabilities",
+    "bad-house-winddown-shortfall",
+    // From the family rules' switch, the house's CHANGE or RESERVE list is full (HOUSE_ESCROW_LIST_MAX): an
+    // ESCROW_MERGE, or an op spending listed coins, makes room
+    "bad-escrow-list-full",
+    // D-2026-12-23-3: an op of the gold and USD switch before its height; a native charter entry whose token's
+    // CREATE_V2 hasn't confirmed; a proof token coin the house's charter doesn't name (its charter ADD cures, -stale
+    // ends it)
+    "bad-house-attest-coin-token-charter", "bad-house-charter-native-token", "bad-house-charter-not-yet",
+    "bad-house-rate-not-yet", "bad-house-rate-usd-same-block", "bad-house-vault-not-yet",
+    "bad-house-attest-token-proofs-not-active",
+    // note
+    "bad-claim-register-not-active", "bad-claim-register-not-insolvent", "bad-claim-register-total",
+    "bad-note-collect-book-underflow", "bad-note-collect-collecting", "bad-note-collect-no-price",
+    "bad-note-collect-not-active", "bad-note-collect-swaps-pending", "bad-note-collect-underflow",
+    "bad-note-claim-collecting", "bad-note-claim-no-price", "bad-note-claim-not-insolvent",
+    "bad-note-claim-swaps-pending", "bad-note-claim-underflow", "bad-note-coinbase",
+    "bad-note-demand-preauth-queue-required", "bad-note-demand-preauth-required", "bad-note-demand-queue-not-deferred",
+    "bad-note-lock-over-outstanding", "bad-note-mint-over-cap", "bad-note-mint-rate-stale",
+    "bad-note-mint-reserve-asof-unknown", "bad-note-mint-reserve-coin-immature", "bad-note-mint-under-reserved",
+    "bad-note-protest-early", "bad-note-redeem-brassage-missing",
+    "bad-note-redeem-brassage-no-price", "bad-note-redeem-brassage-short", "bad-note-redeem-brassage-unexpected",
+    "bad-note-redeem-deferred", "bad-note-redeem-discharge-house-key", "bad-note-redeem-interest-short",
+    "bad-note-redeem-no-rate", "bad-note-redeem-rate", "bad-note-redeem-underflow", "bad-note-swap-claim-collecting",
+    "bad-note-swap-claim-early", "bad-note-swap-claim-no-price", "bad-note-swap-claim-not-insolvent",
+    "bad-note-swap-claim-swaps-pending", "bad-note-swap-expire-early", "bad-note-swap-expire-no-rate",
+    "bad-note-swap-expire-rate", "bad-note-swap-no-rate", "bad-note-swap-noclock", "bad-note-swap-pay-house",
+    "bad-note-swap-pay-no-rate", "bad-note-swap-pay-rate", "bad-note-swap-protest-clock",
+    "bad-note-swap-protest-early", "bad-note-swap-rate", "bad-note-swap-spread-owed", "bad-note-swap-token",
+    "bad-note-unknown-house", "bad-note-unlock-over-locked",
+    // D-2026-12-23-3: before the switch; a USD choice at a house with no USD bid (its POST_USD cures); as
+    // bad-house-attest-coin-token-charter. S + 11 passing ends each (demand-expired)
+    "bad-note-demand-choice-no-usd-rate", "bad-note-demand-choice-not-yet",
+    "bad-note-mint-reserve-coin-token-charter", "bad-note-redeem-discharge-choice-not-yet",
+    // bill
+    "bad-bill-claim-early", "bad-bill-coinbase", "bad-bill-discount-capital-cap", "bad-bill-discount-expiry-far",
+    "bad-bill-discount-match-funding", "bad-bill-discount-no-house", "bad-bill-discount-rate-stale",
+    "bad-bill-discount-reserve-asof-unknown", "bad-bill-discount-reserve-cap",
+    "bad-bill-discount-reserve-coin-immature", "bad-bill-hclaim-early", "bad-bill-hclaim-no-house",
+    "bad-bill-hclaimescrow-early", "bad-bill-hclaimescrow-house-not-failed", "bad-bill-hclaimescrow-no-house",
+    "bad-bill-hretire-no-house", "bad-bill-hretire-no-rate", "bad-bill-hretire-rate",
+    "bad-bill-hretireescrow-house-not-failed", "bad-bill-hretireescrow-no-house", "bad-bill-hretireescrow-no-rate",
+    "bad-bill-hretireescrow-rate", "bad-bill-hretirenotes-no-house", "bad-bill-hretirenotes-no-rate",
+    "bad-bill-hretirenotes-rate", "bad-bill-issue-tenor", "bad-bill-recourse-early", "bad-bill-recourse-no-rate",
+    "bad-bill-recourse-rate", "bad-bill-retire-no-rate", "bad-bill-retire-rate", "bad-bill-titlerelease-active",
+    "bad-bill-unknown",
+    "bad-bill-discount-reserve-coin-token-charter", // D-2026-12-23-3: as bad-house-attest-coin-token-charter
+    // deposit
+    "bad-deposit-claim-register-not-active", "bad-deposit-claim-register-not-insolvent",
+    "bad-deposit-claim-register-total",
+    "bad-deposit-amount-range", "bad-deposit-claim-collecting", "bad-deposit-claim-no-price",
+    "bad-deposit-claim-no-receipt", "bad-deposit-claim-not-insolvent", "bad-deposit-claim-swaps-pending",
+    // D-2026-12-23-9: a demand signed for a bid height above the next block (h < S), or carrying S before the switch:
+    // the chain reaches S, and the switch's height, in time.
+    "bad-note-demand-bid-height", "bad-deposit-demand-bid-height", "bad-note-demand-bid-height-not-yet",
+    "bad-deposit-demand-bid-height-not-yet",
+    "bad-deposit-demand-early", "bad-deposit-demand-no-receipt", "bad-deposit-discharge-accounting",
+    "bad-deposit-discharge-brassage-missing", "bad-deposit-discharge-brassage-short",
+    "bad-deposit-discharge-brassage-unexpected", "bad-deposit-discharge-house-key", "bad-deposit-discharge-no-rate",
+    "bad-deposit-discharge-no-receipt", "bad-deposit-discharge-prior", "bad-deposit-discharge-rate",
+    "bad-deposit-duplicate", "bad-deposit-l1", "bad-deposit-not-matured", "bad-deposit-originate-match-funding",
+    "bad-deposit-originate-over-cap", "bad-deposit-originate-rate-stale", "bad-deposit-originate-term-too-long",
+    "bad-deposit-protest-custody", "bad-deposit-protest-early", "bad-deposit-transfer-no-receipt",
+    "bad-deposit-unknown-house", "bad-deposit-withdraw-accounting", "bad-deposit-withdraw-no-rate",
+    // invariant guards on the book's weight, curable as the -accounting ones beside them (a later ORIGINATE grows it)
+    "bad-deposit-withdraw-book-underflow", "bad-deposit-discharge-book-underflow",
+    "bad-deposit-withdraw-no-receipt", "bad-deposit-withdraw-rate",
+    // D-2026-12-23-3: as the note demand's and discharge's
+    "bad-deposit-demand-choice-no-usd-rate", "bad-deposit-demand-choice-not-yet",
+    "bad-deposit-discharge-choice-not-yet", "bad-deposit-protest-choice-not-yet",
+    // pool
+    "bad-pool-already-exists", "bad-pool-closed", "bad-pool-multiple-ops", "bad-pool-retire-trigger-not-insolvent",
+    "bad-pool-retire-underflow", "bad-pool-unknown-house", "bad-pool-unknown-pool",
+    // settle
+    "bad-settle-band-too-wide", "bad-settle-cadence", "bad-settle-net-band-too-wide", "bad-settle-net-no-rate",
+    "bad-settle-net-not-attested", "bad-settle-no-rate", "bad-settle-unknown-house",
+    // issued
+    "bad-issued-burn-supply", "bad-issued-burn-token", "bad-issued-coinbase", "bad-issued-freeze-direction",
+    "bad-issued-freeze-token", "bad-issued-frozen-flow", "bad-issued-internal-inputs", "bad-issued-mint-supply",
+    "bad-issued-mint-token", "bad-issued-pool-token", "bad-issued-pool-unknown",
+    // D-2026-12-23-3 and -4: a second-form op or a rotation before the switch; a freeze-key removal while units are
+    // frozen (an UNFREEZE cures); a token with a freeze key, which a ROTATE_FREEZE can remove, pooled; the frozen
+    // total's guard (unreachable: it covers each coin; a FREEZE raises it)
+    "bad-issued-freeze-total", "bad-issued-op-not-yet", "bad-issued-pool-freeze-key", "bad-issued-rotate-frozen",
+    // token
+    "bad-token-collect-collecting", "bad-token-collect-no-price", "bad-token-collect-swaps-pending",
+    "bad-token-collect-underflow", "bad-token-collect-window-open", "bad-token-post-keyset",
+    // asset
+    "bad-asset-genesis-coinbase", "bad-asset-internal-inputs",
+    // other
+    "bad-blk-bill-slot", "bad-blk-freeze-spend", "bad-blk-length", "bad-blk-sigops", "bad-blk-swap-lock-slot",
+    "bad-blk-token-lp-slot", "bad-blk-token-slot", "bad-blk-weight", "bad-bmm", "bad-bmm-time",
+    "bad-bundle-block-mark", "bad-bundle-block-refund", "bad-bundle-hash-null", "bad-bundle-invalid",
+    "bad-bundle-mark-duplicate", "bad-bundle-mark-l1", "bad-bundle-mark-not-pending", "bad-bundle-not-new",
+    "bad-bundle-still-pending",
+    "bad-cb-amount", "bad-cb-height", "bad-cb-length", "bad-cb-missing", "bad-cb-multiple", "bad-clock-record-missing",
+    "bad-fork-prior-to-checkpoint", "bad-header-withdrawal-bundle-commit", "bad-header-withdrawal-bundle-nonnull",
+    "bad-mc-order", "bad-mc-prev", "bad-mc-prev-orphaned", "bad-op-table-apply", "bad-prevblk",
+    "bad-prevblk-l1-orphaned", "bad-prevblk-selfcheck", "bad-sc-prev",
+    "bad-shortfall-below-start", "bad-shortfall-duplicate", "bad-shortfall-expected", "bad-shortfall-l1",
+    "bad-shortfall-l1-order", "bad-shortfall-l1-unlisted", "bad-txnmrklroot", "bad-version-commit",
+    "bad-withdrawal-bundle-commit", "bad-witness-merkle-match", "bad-witness-nonce-size", "bad-witness-nonstandard",
+    "bad-blk-legacy-sigops", "bad-txns-legacy-sigops",   // from the family rules' switch: the per-block budgets
+    "bad-blk-sigchecks", "bad-txns-sigchecks",           // the same (block cost, part 3)
+    "bad-blk-walk-units",
+    // Core's two block refusals with no reject code (a known-invalid block's header again; a parent we don't have)
+    "duplicate", "prev-blk-not-found",
+};
+
+/** bad-issued-freeze-coin names no cause. A FREEZE or UNFREEZE target that is spent on chain, or is a confirmed coin
+ *  that isn't one of the token's, lasts; a target that is only unconfirmed cures when it confirms (the check refuses
+ *  a coin at MEMPOOL_HEIGHT, issued_connect.cpp). True if some target is gone: it is not in the confirmed UTXO set,
+ *  and the tx that makes it is neither in the mempool nor a pending tx of this wallet. Caller holds cs_main and
+ *  cs_wallet. */
+static bool FreezeTargetGone(const CWallet* pwallet, const CTransaction& tx)
 {
-    // An explicit list of lasting reasons, never a pattern. The three callers of VerifyReserveProofs: no other
-    // "-coin-missing" counts. And a bill ISSUE whose maturity height the chain has passed (relayed with no peer, never
-    // mined, its escrow coin pinned): heights only grow.
-    // A settle whose priors a confirmed op has moved (a pooled round displaced by a member house's MINT, which then
-    // confirmed: the house's minted units and last settle height), and one past its expiry height (NET checks priors
-    // first, so expiry is only the cleanup). Pool ops need no entry: each spends the pool's escrow coins, so a stale
-    // one is a conflict ("Missing inputs") and the wallet already frees its coins (gate pool_stale_op_roundtrip).
-    // Priors move both ways (MINT then REDEEM), so a stale round can come back valid (ABA). Abandoning is still right:
-    // it cancels nothing on chain, the op still needs its inputs unspent (and a round every signature), and an
-    // abandoned tx that confirms anyway is taken back into the wallet. A participant who wants it dead for certain
-    // spends one of its inputs (for a round, one presented note). Cure-able refusals stay off: house-ineligible,
-    // net-not-attested and cadence (an ATTEST or time cures them). Slot held, fees, a full mempool, "-asof-unknown" and
-    // missing inputs are never here.
-    // Two more lasting refusals of VerifyReserveProofs, for each of its three callers. "-proof-sig": a reorg replaced
-    // the proof's as-of block and the new branch grew past it, so the signature over HouseAttestChallenge(house,
-    // height, hashAsOf, outpoint) can't verify on this branch. "-coin-fresh": a reorg re-mined the proof coin above the
-    // as-of height. Both last while the branch stands; if it returns, an abandoned op that confirms is taken back, as
-    // above.
-    return tx.nVersion >= TRANSACTION_BILL_VERSION && tx.nVersion <= TRANSACTION_TOKEN_VERSION &&
-           (strReason == "bad-house-attest-coin-missing" || strReason == "bad-note-mint-reserve-coin-missing" ||
-            strReason == "bad-bill-discount-reserve-coin-missing" || strReason == "bad-bill-issue-maturity-past" ||
-            strReason == "bad-settle-priors-mismatch" || strReason == "bad-settle-expired" ||
-            strReason == "bad-house-attest-proof-sig" || strReason == "bad-note-mint-reserve-proof-sig" ||
-            strReason == "bad-bill-discount-reserve-proof-sig" || strReason == "bad-house-attest-coin-fresh" ||
-            strReason == "bad-note-mint-reserve-coin-fresh" || strReason == "bad-bill-discount-reserve-coin-fresh");
+    AssertLockHeld(cs_main);
+    IssuedFreeze x;
+    if ((tx.nIssuedOp != ISSUED_OP_FREEZE && tx.nIssuedOp != ISSUED_OP_UNFREEZE) ||
+        !DecodeIssuedPayload(tx.vchIssuedPayload, x))
+        return false;
+    for (const COutPoint& o : x.vOutpoint) {
+        const Coin& coin = pcoinsTip->AccessCoin(o);
+        if (!coin.IsSpent()) {
+            if (!coin.fIssued || coin.assetID != x.tokenID)
+                return true;
+            continue;
+        }
+        if (mempool.exists(o.hash))
+            continue;
+        std::map<uint256, CWalletTx>::const_iterator it = pwallet->mapWallet.find(o.hash);
+        if (it != pwallet->mapWallet.end() && !it->second.isAbandoned() && it->second.GetDepthInMainChain() == 0)
+            continue;
+        return true;
+    }
+    return false;
+}
+
+/** The house ops' reasons that come before the house's status, which a house op checks only after its authorizer (RULE-A:
+ *  no status or clock read before the authorizer): a TOPUP's partner index, an ATTEST's as-of height and approvers, a
+ *  CHARTER's, VAULT's or rate SETKEY's approvers. Each cures, but a house that closed while the op was pending
+ *  (insolvent or wound down: both last, and each of these ops is refused at both for good, its -closed) can sit behind
+ *  one of them. */
+static const char* const HOUSE_REASONS_BEFORE_STATUS[] = {
+    "bad-house-topup-partner", "bad-house-attest-future", "bad-house-attest-approver", "bad-house-charter-approver",
+    "bad-house-vault-approver", "bad-house-rate-approver",
+};
+
+/** True if the house a TOPUP, ATTEST, CHARTER, VAULT or RATE names is closed (insolvent or wound down) at the next
+ *  block. Caller holds cs_main. */
+static bool HouseOpHouseClosed(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    uint32_t nHouseID = 0;
+    bool fDecoded = false;
+    if (tx.nHouseOp == HOUSE_OP_TOPUP) {
+        HouseTopup p;
+        fDecoded = DecodeHousePayload(tx.vchHousePayload, p);
+        nHouseID = p.nHouseID;
+    } else if (tx.nHouseOp == HOUSE_OP_ATTEST) {
+        HouseAttest p;
+        fDecoded = DecodeHousePayload(tx.vchHousePayload, p);
+        nHouseID = p.nHouseID;
+    } else if (tx.nHouseOp == HOUSE_OP_CHARTER) {
+        HouseCharter p;
+        fDecoded = DecodeHousePayload(tx.vchHousePayload, p);
+        nHouseID = p.nHouseID;
+    } else if (tx.nHouseOp == HOUSE_OP_VAULT) {
+        HouseVault p;
+        fDecoded = DecodeHousePayload(tx.vchHousePayload, p);
+        nHouseID = p.nHouseID;
+    } else if (tx.nHouseOp == HOUSE_OP_RATE) {
+        HouseRate p;
+        fDecoded = DecodeHousePayload(tx.vchHousePayload, p);
+        nHouseID = p.nHouseID;
+    }
+    CHouse house;
+    if (!fDecoded || !phousetree->GetHouse(nHouseID, house))
+        return false;
+    const char chEff = HouseEffectiveStatus(house, chainActive.Height() + 1);
+    return chEff == HOUSE_STATUS_INSOLVENT || chEff == HOUSE_STATUS_WOUNDDOWN;
+}
+
+/** bad-note-redeem-discharge-token-frozen and bad-deposit-discharge-token-frozen name no window. Consensus checks that
+ *  the token coins a choice discharge spends are unfrozen (DischargeTokenInputsUnfrozenForChecks) before it checks each
+ *  entry's token window (DischargeTokenValueForChecks: token-late), so an UNFREEZE cures the refusal only while every
+ *  entry that carries tokens is inside its window. True if one is past it at the next block, measured as consensus
+ *  measures it (ClockSince from its demand's height): once the freeze is gone that entry is token-late, which lasts.
+ *  An entry's demand height comes from the coins it retires as the confirmed UTXO set holds them (a note's by the
+ *  demand id its custody script carries; a deposit's receipts in vin order, so an input not there decides nothing);
+ *  one not found, or a clock record missing, decides nothing. Caller holds cs_main. */
+static bool DischargeTokenWindowPassedReads(const CTransaction& tx);
+
+/** Its own scope: a damaged read is "not passed" (the discharge is kept). */
+static bool DischargeTokenWindowPassed(const CTransaction& tx)
+{
+    DamageScope scope(DamagePath::Wallet);
+    const bool fPassed = DischargeTokenWindowPassedReads(tx);
+    if (scope.Damaged()) {
+        NoteWalletDamage(scope, __func__);
+        return false;
+    }
+    return fPassed;
+}
+
+static bool DischargeTokenWindowPassedReads(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    std::vector<std::pair<size_t, uint32_t>> vEntry;   // each entry's payout output and demand height (0: unknown)
+    if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_REDEEM) {
+        NoteRedeem redeem;
+        if (!DecodeNotePayload(tx.vchNotePayload, redeem) || redeem.fPreAuthDischarge != NOTE_DISCHARGE_CHOICE)
+            return false;
+        std::vector<uint32_t> vHeight(redeem.vDischarge.size(), 0);
+        for (const CTxIn& in : tx.vin) {
+            const Coin& coin = pcoinsTip->AccessCoin(in.prevout);
+            uint256 id;
+            if (coin.IsSpent() || !coin.fNote || !NoteCustodyDemandId(coin.out.scriptPubKey, id))
+                continue;
+            for (size_t k = 0; k < redeem.vDischarge.size(); k++)
+                if (redeem.vDischarge[k].demandId == id)
+                    vHeight[k] = NoteDemandHeightOf(coin.nDemandHeight);
+        }
+        for (size_t k = 0; k < vHeight.size(); k++)
+            vEntry.emplace_back(NoteDischargePayoutVout(k, redeem.fBrassage != 0), vHeight[k]);
+    } else if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DISCHARGE) {
+        DepositDischarge dc;
+        if (!DecodeDepositPayload(tx.vchDepositPayload, dc) || dc.vChoice.empty())
+            return false;
+        for (const CTxIn& in : tx.vin) {
+            const Coin& coin = pcoinsTip->AccessCoin(in.prevout);
+            if (coin.IsSpent())
+                return false;
+            if (coin.fDeposit)
+                vEntry.emplace_back(DepositDischargePayoutVout(vEntry.size(), dc.fBrassage != 0),
+                                    NoteDemandHeightOf(coin.nDemandHeight));
+        }
+    }
+    const int nNextHeight = chainActive.Height() + 1;
+    for (const std::pair<size_t, uint32_t>& e : vEntry) {
+        if (e.second == 0 || !FindIssuedOut(tx, (uint32_t)e.first))
+            continue;
+        if (ClockSince(e.second, nNextHeight).ValueOr(CLOCK_IF_UNKNOWN) > DEMAND_CHOICE_TOKEN_CLOCK_BLOCKS)
+            return true;
+    }
+    return false;
+}
+
+/** bad-issued-mint-sig, -freeze-sig, -rotate-sig and -rotate-freeze-sig name no cause either. A bad signature, or a key
+ *  a confirmed rotation moved (back only by a rotation to the old key: ABA), lasts. But the mempool checks the
+ *  signature against the confirmed key (ConnectIssuedTx) before the token-slot guard, so an op signed with the key a
+ *  pooled rotation moves to (a reorg put the confirmed rotation back in the pool after the op was signed) is refused
+ *  for its signature, and cures when that rotation confirms. Every issuer op on a token, rotations included, takes the
+ *  token's one issuer slot (TokenSlotKeys, the keys the guard reads): true while the mempool holds that slot, and the
+ *  refusal is kept; with the slot free no pending rotation can cure it, and it lasts. A slot held by some other issuer
+ *  op of the token only puts the call off until that op confirms. Caller holds cs_main. */
+static bool IssuerSlotPooled(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    std::vector<uint256> vSlotKeys;
+    TokenSlotKeys(tx, vSlotKeys);
+    return !vSlotKeys.empty() && mempool.HaveIdentityKey(vSlotKeys);
+}
+
+/** A discharge's bad-note-redeem-discharge-house-key, a POST's bad-token-post-keyset and a KEYSET's
+ *  bad-token-keyset-approver are checked before the op's authorizer verifies, and its house's status only after it (RULE-A:
+ *  no status or clock read before the authorizer). So a house that closed while the op was pending (insolvent or wound
+ *  down: both last) can sit behind one of them. True if the op's house is closed at the next block, where its own status
+ *  check refuses it for good (-house-closed, -house-status). Caller holds cs_main. */
+static bool NoteOpHouseClosed(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    uint32_t nHouseID = 0;
+    if (tx.nNoteOp == NOTE_OP_REDEEM) {
+        NoteRedeem r;
+        if (!DecodeNotePayload(tx.vchNotePayload, r))
+            return false;
+        nHouseID = r.nHouseID;
+    } else if (tx.nNoteOp == NOTE_OP_TOKEN_POST) {
+        NoteTokenPost p;
+        if (!DecodeNotePayload(tx.vchNotePayload, p))
+            return false;
+        nHouseID = p.nHouseID;
+    } else if (tx.nNoteOp == NOTE_OP_TOKEN_KEYSET) {
+        NoteTokenKeyset k;
+        if (!DecodeNotePayload(tx.vchNotePayload, k))
+            return false;
+        nHouseID = k.nHouseID;
+    } else {
+        return false;
+    }
+    CHouse house;
+    if (!phousetree->GetHouse(nHouseID, house))
+        return false;
+    const char chEff = HouseEffectiveStatus(house, chainActive.Height() + 1);
+    return chEff == HOUSE_STATUS_INSOLVENT || chEff == HOUSE_STATUS_WOUNDDOWN;
+}
+
+/** Consensus's maturity test for a DISCOUNT at nHeight (CheckBillOperation: the bill's term in clock time). */
+static bool DiscountBillMaturedAt(const CBill& bill, int nHeight)
+{
+    return (uint32_t)nHeight >= TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, 0, nHeight)
+            .ValueOr(DEADLINE_IF_UNKNOWN);
+}
+
+/** Is a DISCOUNT's bill matured at the next block, in clock time, as consensus judges it (bad-bill-discount-matured,
+ *  which lasts: the chain clock only moves forward)? A DISCOUNT's -no-house and -approvers (both CURABLE) are checked
+ *  before its maturity (RULE-A: no clock read before the authorizers), so a pending discount whose bill matured can sit
+ *  behind one of them. The wallet's own builders check this too (DiscountBillMaturedAt) before they sign. Caller holds
+ *  cs_main. */
+static bool DiscountBillMatured(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    BillDiscount d;
+    if (tx.nBillOp != BILL_OP_DISCOUNT || !DecodeBillPayload(tx.vchBillPayload, d) || !pbilltree)
+        return false;
+    // Its own scope (the resend and reaccept paths run outside any RPC): a damaged read is "not matured", so the
+    // discount is kept and its refusal stays curable.
+    DamageScope scope(DamagePath::Wallet);
+    CBill bill;
+    const bool fMatured = pbilltree->GetBill(d.nBillID, bill) && DiscountBillMaturedAt(bill, chainActive.Height() + 1);
+    if (scope.Damaged()) {
+        NoteWalletDamage(scope, __func__);
+        return false;
+    }
+    return fMatured;
+}
+
+/** A pending FreeBank op the node refuses for a lasting reason can never confirm (the table above). Until abandoned
+ *  it keeps its children pending too, and the coins they spend (a holder's notes) vanish from the wallet's views and
+ *  coin selection though they are unspent on chain. Only ops (versions TRANSACTION_BILL_VERSION to
+ *  TRANSACTION_TOKEN_VERSION): a plain tx is Core's to judge. Missing inputs (no reason), a full mempool, a slot held
+ *  and fees are never lasting.
+ *  A pool op that spends the contested custody or escrow coin itself needs no entry: a stale one is a conflict
+ *  ("Missing inputs"), and the block op that took the coin marks it conflicted (gate pool_stale_op_roundtrip). That is
+ *  every note pool op (built on the record's escrow, refused while another op of the pool is pending) and a token pool
+ *  op built on the confirmed custody or on our own pending op; one built on another wallet's pending op shares no coin
+ *  with the winner, and PoolCustodyConflicts conflicts it. Caller holds cs_main and cs_wallet. */
+bool IsFreeBankProofGoneRefusal(const CWallet* pwallet, const CTransaction& tx, const std::string& strReason)
+{
+    static const std::set<std::string> setLasting(std::begin(LASTING_REFUSALS), std::end(LASTING_REFUSALS));
+    if (tx.nVersion < TRANSACTION_BILL_VERSION || tx.nVersion > TRANSACTION_TOKEN_VERSION)
+        return false;
+    static const std::set<std::string> setBeforeStatus(std::begin(HOUSE_REASONS_BEFORE_STATUS),
+                                                       std::end(HOUSE_REASONS_BEFORE_STATUS));
+    if (tx.nVersion == TRANSACTION_HOUSE_VERSION && setBeforeStatus.count(strReason))
+        return HouseOpHouseClosed(tx);
+    if (strReason == "bad-issued-freeze-coin")
+        return FreezeTargetGone(pwallet, tx);
+    if (strReason == "bad-note-redeem-discharge-token-frozen" || strReason == "bad-deposit-discharge-token-frozen")
+        return DischargeTokenWindowPassed(tx);
+    if (strReason == "bad-issued-mint-sig" || strReason == "bad-issued-freeze-sig" ||
+            strReason == "bad-issued-rotate-sig" || strReason == "bad-issued-rotate-freeze-sig")
+        return !IssuerSlotPooled(tx);
+    if (tx.nVersion == TRANSACTION_NOTE_VERSION &&
+            (strReason == "bad-note-redeem-discharge-house-key" || strReason == "bad-token-post-keyset" ||
+             strReason == "bad-token-keyset-approver"))
+        return NoteOpHouseClosed(tx);
+    if (tx.nVersion == TRANSACTION_BILL_VERSION &&
+            (strReason == "bad-bill-discount-no-house" || strReason == "bad-bill-discount-approvers"))
+        return DiscountBillMatured(tx);
+    return setLasting.count(strReason) > 0;
 }
 
 /** A wallet tx that spends an output of one of this wallet's own coinbases which a reorg has taken off the active
@@ -1933,16 +3540,113 @@ static uint256 OrphanedCoinbaseInput(const CWallet* pwallet, const CWalletTx& wt
     return uint256();
 }
 
+/** The count series a house op follows, and the count it names: a charter op its house's charter-op count, a vault op
+ *  the vault-op count, a SETKEY the rate-key count, a POST the post count (houserate.h). False for any other tx. */
+enum class HouseOpSeries { CHARTER, VAULT, RATE_KEY, RATE_POST };
+static bool HouseOpCount(const CTransaction& tx, uint32_t& nHouseID, HouseOpSeries& series, uint64_t& nCount)
+{
+    if (tx.nVersion != TRANSACTION_HOUSE_VERSION)
+        return false;
+    if (tx.nHouseOp == HOUSE_OP_RATE) {
+        HouseRate rate;
+        if (!DecodeHousePayload(tx.vchHousePayload, rate))
+            return false;
+        if (rate.nKind != HOUSE_RATE_SETKEY && !IsHouseRatePostKind(rate.nKind))
+            return false;
+        nHouseID = rate.nHouseID;
+        series = rate.nKind == HOUSE_RATE_SETKEY ? HouseOpSeries::RATE_KEY : HouseOpSeries::RATE_POST;
+        nCount = rate.nPrevSeq;
+        return true;
+    }
+    if (tx.nHouseOp == HOUSE_OP_CHARTER) {
+        HouseCharter ch;
+        if (!DecodeHousePayload(tx.vchHousePayload, ch))
+            return false;
+        nHouseID = ch.nHouseID;
+        series = HouseOpSeries::CHARTER;
+        nCount = ch.nPrevSeq;
+        return true;
+    }
+    if (tx.nHouseOp == HOUSE_OP_VAULT) {
+        HouseVault v;
+        if (!DecodeHousePayload(tx.vchHousePayload, v))
+            return false;
+        nHouseID = v.nHouseID;
+        series = HouseOpSeries::VAULT;
+        nCount = v.nPrevSeq;
+        return true;
+    }
+    return false;
+}
+
+/** The house's count in the series at the tip (what an op built now names). Caller holds cs_main. */
+static uint64_t HouseOpCountAtTip(uint32_t nHouseID, HouseOpSeries series)
+{
+    switch (series) {
+    case HouseOpSeries::CHARTER: return HouseCharterSeqForChecks(ReadView::SoFar, nHouseID);
+    case HouseOpSeries::VAULT: return HouseVaultSeqForChecks(ReadView::SoFar, nHouseID);
+    case HouseOpSeries::RATE_KEY: return HouseRateKeySeqForChecks(ReadView::SoFar, nHouseID);
+    case HouseOpSeries::RATE_POST: return HouseRatePostSeqForChecks(ReadView::SoFar, nHouseID);
+    }
+    return 0;
+}
+
+/** The pending ops that follow an abandoned charter, vault or rate op: the same house's ops in the same series that
+ *  name a count above both the abandoned op's and the tip's. Such an op was built after the abandoned one counted (a
+ *  reorg took it back); kept, it would connect after whatever op next takes the abandoned one's count, over it. A
+ *  SETKEY also moves the post count, so an abandoned SETKEY takes with it the house's POSTs that name a post count
+ *  above the tip's. An op at or below the tip's count is left to its own verdict (it may confirm now). Caller holds
+ *  cs_main and cs_wallet. */
+static std::vector<uint256> HouseOpsFollowing(const CWallet* pwallet, const CTransaction& txGone)
+{
+    std::vector<uint256> vFollow;
+    uint32_t nHouseID = 0;
+    HouseOpSeries series;
+    uint64_t nCount = 0;
+    if (!HouseOpCount(txGone, nHouseID, series, nCount))
+        return vFollow;
+    // Its own scope (the resend and reaccept paths run outside any RPC): a damaged count read follows nothing, so no
+    // op is abandoned on it (each keeps its own verdict).
+    DamageScope scope(DamagePath::Wallet);
+    const uint64_t nTip = HouseOpCountAtTip(nHouseID, series);
+    const uint64_t nPostTip = HouseOpCountAtTip(nHouseID, HouseOpSeries::RATE_POST);
+    if (scope.Damaged()) {
+        NoteWalletDamage(scope, __func__);
+        return vFollow;
+    }
+    for (const std::pair<const uint256, CWalletTx>& item : pwallet->mapWallet) {
+        const CWalletTx& wtx = item.second;
+        if (item.first == txGone.GetHash() || wtx.isAbandoned() || wtx.GetDepthInMainChain() != 0 || wtx.InMempool())
+            continue;
+        uint32_t nHouseX = 0;
+        HouseOpSeries seriesX;
+        uint64_t nCountX = 0;
+        if (!HouseOpCount(*wtx.tx, nHouseX, seriesX, nCountX) || nHouseX != nHouseID)
+            continue;
+        if ((seriesX == series && nCountX > nCount && nCountX > nTip) ||
+                (series == HouseOpSeries::RATE_KEY && seriesX == HouseOpSeries::RATE_POST && nCountX > nPostTip))
+            vFollow.push_back(item.first);
+    }
+    return vFollow;
+}
+
 /** Abandon each FreeBank op whose resend found its proof gone (and, through AbandonTransaction, its in-wallet
- *  descendants), so the coins they held come back. AbandonTransaction takes cs_main then cs_wallet: callers either
- *  hold neither (ResendWalletTransactionsBefore, after its wallet-only loop) or both in that order
- *  (ReacceptWalletTransactions). */
+ *  descendants), so the coins they held come back; and with a charter, vault or rate op, the pending ops that follow
+ *  it (HouseOpsFollowing). AbandonTransaction takes cs_main then cs_wallet: callers either hold neither
+ *  (ResendWalletTransactionsBefore, after its wallet-only loop) or both in that order (ReacceptWalletTransactions). */
 static void AbandonProofGoneOps(CWallet* pwallet, const std::vector<std::pair<uint256, std::string>>& vGone)
 {
     for (const auto& g : vGone) {
-        if (pwallet->AbandonTransaction(g.first))
-            LogPrintf("%s: abandoned pending FreeBank op %s and its in-wallet descendants: it can't confirm (%s); "
-                      "the coins it held are spendable again\n", __func__, g.first.ToString(), g.second);
+        if (!pwallet->AbandonTransaction(g.first))
+            continue;
+        LogPrintf("%s: abandoned pending FreeBank op %s and its in-wallet descendants: it can't confirm (%s); "
+                  "the coins it held are spendable again\n", __func__, g.first.ToString(), g.second);
+        LOCK2(cs_main, pwallet->cs_wallet);
+        for (const uint256& hash : HouseOpsFollowing(pwallet, *pwallet->mapWallet.at(g.first).tx)) {
+            if (pwallet->AbandonTransaction(hash))
+                LogPrintf("%s: abandoned pending FreeBank op %s too: it names a later count of the same house's op "
+                          "series than %s, which can't confirm\n", __func__, hash.ToString(), g.first.ToString());
+        }
     }
 }
 
@@ -1985,12 +3689,18 @@ void CWallet::ReacceptWalletTransactions()
 
     // Try to add wallet transactions to memory pool
     std::vector<std::pair<uint256, std::string>> vGone;   // ops that can't confirm, abandoned after the loop
+    // While blocks are still being connected (a -reindex or an import, or a best header above the tip, as under
+    // -reindex-chainstate; headers are ranked by height here) a refusal may be for state not yet built: abandon nothing;
+    // the periodic resend, which net_processing runs only after sync, judges the op. An ordinary restart checks against
+    // its own tip and abandons.
+    const bool fChainBuilding = fReindex || fImporting ||
+        (pindexBestHeader && pindexBestHeader->nHeight > chainActive.Height());
     for (std::pair<const int64_t, CWalletTx*>& item : mapSorted) {
         CWalletTx& wtx = *(item.second);
         CValidationState state;
-        if (wtx.AcceptToMemoryPool(maxTxFee, state))
+        if (wtx.AcceptToMemoryPool(maxTxFee, state) || fChainBuilding)
             continue;
-        if (IsFreeBankProofGoneRefusal(*wtx.tx, state.GetRejectReason())) {
+        if (IsFreeBankProofGoneRefusal(this, *wtx.tx, state.GetRejectReason())) {
             vGone.emplace_back(wtx.GetHash(), state.GetRejectReason());
         } else {
             const uint256 hashCoinbase = OrphanedCoinbaseInput(this, wtx);
@@ -2117,6 +3827,15 @@ CAmount CWalletTx::GetImmatureCredit(bool fUseCache) const
     return 0;
 }
 
+/** One wallet tx's decoded payloads, for IsCreditTaggedOutput asked of each of its outputs in turn: decoded on the first
+ *  output and reused, the same answers as a fresh decode. One cache, one transaction. */
+struct CreditTagCache {
+    BillTagCache bill;
+    PoolTagCache pool;
+    int64_t nNoteTagged = -1;      // a note op's leading note outputs; -1 until decoded
+    int64_t nDepositTagged = -1;   // an ORIGINATE's receipts; -1 until decoded
+};
+
 CAmount CWalletTx::GetAvailableCredit(bool fUseCache) const
 {
     if (pwallet == nullptr)
@@ -2134,6 +3853,7 @@ CAmount CWalletTx::GetAvailableCredit(bool fUseCache) const
     // Asset coins (units or control) are not ECX.
     const int nDepth = GetDepthInMainChain();
     const bool fUnconfirmedAssetTx = nDepth <= 0 && pwallet->IsUnconfirmedAssetTx(*this);
+    CreditTagCache tagCache;
     for (unsigned int i = 0; i < tx->vout.size(); i++)
     {
         if (!pwallet->IsSpent(hashTx, i))
@@ -2141,7 +3861,7 @@ CAmount CWalletTx::GetAvailableCredit(bool fUseCache) const
             if (fUnconfirmedAssetTx || pwallet->IsOutputAssetColoured(*this, i, nDepth))
                 continue;
             // Nor are credit-tagged coins, which listunspent hides
-            if (pwallet->IsCreditTaggedOutput(*this, i))
+            if (pwallet->IsCreditTaggedOutput(*this, i, &tagCache))
                 continue;
             const CTxOut &txout = tx->vout[i];
             nCredit += pwallet->GetCredit(txout, ISMINE_SPENDABLE);
@@ -2184,13 +3904,14 @@ CAmount CWalletTx::GetAvailableWatchOnlyCredit(const bool fUseCache) const
     CAmount nCredit = 0;
     const int nDepth = GetDepthInMainChain();
     const bool fUnconfirmedAssetTx = nDepth <= 0 && pwallet->IsUnconfirmedAssetTx(*this);
+    CreditTagCache tagCache;
     for (unsigned int i = 0; i < tx->vout.size(); i++)
     {
         if (!pwallet->IsSpent(GetHash(), i))
         {
             if (fUnconfirmedAssetTx || pwallet->IsOutputAssetColoured(*this, i, nDepth))
                 continue;    // asset coins are not ECX
-            if (pwallet->IsCreditTaggedOutput(*this, i))
+            if (pwallet->IsCreditTaggedOutput(*this, i, &tagCache))
                 continue;    // nor are credit-tagged coins
             const CTxOut &txout = tx->vout[i];
             nCredit += pwallet->GetCredit(txout, ISMINE_WATCH_ONLY);
@@ -2291,7 +4012,7 @@ std::vector<uint256> CWallet::ResendWalletTransactionsBefore(int64_t nTime, CCon
         std::string strRefusal;
         if (wtx.RelayWalletTransaction(connman, &strRefusal))
             result.push_back(wtx.GetHash());
-        else if (IsFreeBankProofGoneRefusal(*wtx.tx, strRefusal))
+        else if (IsFreeBankProofGoneRefusal(this, *wtx.tx, strRefusal))
             vGone.emplace_back(wtx.GetHash(), strRefusal);
         else if (!wtx.IsCoinBase() && !wtx.isAbandoned() && wtx.GetDepthInMainChain() == 0) {
             const uint256 hashCoinbase = OrphanedCoinbaseInput(this, wtx);
@@ -2394,8 +4115,10 @@ std::string CWallet::GetEncryptionWarning() const
             const CWalletTx& wtx = entry.second;
             if (wtx.GetDepthInMainChain() < 0)
                 continue;
+            CreditTagCache tagCache;
             for (unsigned int i = 0; i < wtx.tx->vout.size(); i++)
-                if (!IsSpent(entry.first, i) && (IsMine(wtx.tx->vout[i]) & ISMINE_SPENDABLE) && IsCreditTaggedOutput(wtx, i))
+                if (!IsSpent(entry.first, i) && (IsMine(wtx.tx->vout[i]) & ISMINE_SPENDABLE) &&
+                        IsCreditTaggedOutput(wtx, i, &tagCache))
                     nTagged += wtx.tx->vout[i].nValue;
         }
     }
@@ -2474,9 +4197,9 @@ CAmount CWallet::GetLegacyBalance(const isminefilter& filter, int minDepth, cons
     // Credit-tagged and asset coins are not ECX, on both sides: an output is not added, and an input spending one is
     // not debited (dropping the output alone would still debit the coin when it is spent). getbalance without "*"
     // leaves them out too.
-    const auto fnNotECX = [this](const CWalletTx& w, unsigned int n) {
+    const auto fnNotECX = [this](const CWalletTx& w, unsigned int n, CreditTagCache* pCache) {
         const int d = w.GetDepthInMainChain();
-        return IsCreditTaggedOutput(w, n) || (d <= 0 && IsUnconfirmedAssetTx(w)) || IsOutputAssetColoured(w, n, d);
+        return IsCreditTaggedOutput(w, n, pCache) || (d <= 0 && IsUnconfirmedAssetTx(w)) || IsOutputAssetColoured(w, n, d);
     };
     CAmount balance = 0;
     for (const auto& entry : mapWallet) {
@@ -2493,13 +4216,14 @@ CAmount CWallet::GetLegacyBalance(const isminefilter& filter, int minDepth, cons
             const auto mi = mapWallet.find(txin.prevout.hash);
             if (mi == mapWallet.end() || txin.prevout.n >= mi->second.tx->vout.size())
                 continue;
-            if ((IsMine(mi->second.tx->vout[txin.prevout.n]) & filter) && !fnNotECX(mi->second, txin.prevout.n))
+            if ((IsMine(mi->second.tx->vout[txin.prevout.n]) & filter) && !fnNotECX(mi->second, txin.prevout.n, nullptr))
                 debit += mi->second.tx->vout[txin.prevout.n].nValue;
         }
         const bool outgoing = debit > 0;
+        CreditTagCache tagCache;
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
             const CTxOut& out = wtx.tx->vout[i];
-            if (fnNotECX(wtx, i)) {
+            if (fnNotECX(wtx, i, &tagCache)) {
                 continue;
             }
             if (outgoing && IsChange(out)) {
@@ -2537,10 +4261,63 @@ CAmount CWallet::GetAvailableBalance(const CCoinControl* coinControl) const
     return balance;
 }
 
+static std::atomic<uint64_t> g_nWalletTagDecodes{0};
+
+uint64_t WalletTagDecodesForTest() { return g_nWalletTagDecodes; }
+
+/** How many leading outputs a v13 op leaves as notes, by its payload (0 when it does not decode or re-issues none). */
+static size_t WalletNoteTaggedOutputs(const CTransaction& tx)
+{
+    if (tx.nNoteOp == NOTE_OP_MINT) {
+        g_nWalletTagDecodes++;
+        NoteMint m;
+        if (DecodeNotePayload(tx.vchNotePayload, m))
+            return m.vUnits.size();
+    } else if (tx.nNoteOp == NOTE_OP_TRANSFER) {
+        g_nWalletTagDecodes++;
+        NoteTransfer x;
+        if (DecodeNotePayload(tx.vchNotePayload, x))
+            return x.vUnits.size();
+    } else if (tx.nNoteOp == NOTE_OP_DEMAND) {
+        // A DEMAND RE-ISSUES its notes and AddCoins tags them fNote
+        // (coins.cpp, the nNoteDemandHeight arm). A demanded note
+        // carries an interest clock, so losing it to an unminable
+        // spend would strand principal AND accrued deferral interest.
+        // TODO: the enumerations here should follow the pool/bill arms
+        // onto a shared payload-pure tagger.
+        g_nWalletTagDecodes++;
+        NoteDemand dm;
+        if (DecodeNotePayload(tx.vchNotePayload, dm))
+            return dm.vUnits.size();
+    } else if (tx.nNoteOp == NOTE_OP_LOCK) {
+        // A lock's change notes come back to the holder
+        g_nWalletTagDecodes++;
+        NoteLock lk;
+        if (DecodeNotePayload(tx.vchNotePayload, lk))
+            return lk.vChangeUnits.size();
+    } else if (tx.nNoteOp == NOTE_OP_UNLOCK) {
+        // Released backing is new note coins
+        g_nWalletTagDecodes++;
+        NoteUnlock ul;
+        if (DecodeNotePayload(tx.vchNotePayload, ul))
+            return ul.vUnits.size();
+    }
+    return 0;
+}
+
+/** An ORIGINATE's receipt count, by its payload (0 when it does not decode). */
+static size_t WalletOriginateReceipts(const CTransaction& tx)
+{
+    g_nWalletTagDecodes++;
+    DepositOriginate o;
+    return DecodeDepositPayload(tx.vchDepositPayload, o) ? o.vPrincipal.size() : 0;
+}
+
 /** An output consensus locks to a credit operation (bill title or escrow, notes, term-deposit receipts, pool coins,
  *  issued token units). Not ECX: coin selection never offers one (AvailableCoins) and the balance does not count it
- *  (GetAvailableCredit), as listunspent hides it. Asset coins are checked apart. */
-bool CWallet::IsCreditTaggedOutput(const CWalletTx& wtx, unsigned int i) const
+ *  (GetAvailableCredit), as listunspent hides it. Asset coins are checked apart. A loop over one tx's outputs passes
+ *  one cache, so the tx's payload is decoded once. */
+bool CWallet::IsCreditTaggedOutput(const CWalletTx& wtx, unsigned int i, CreditTagCache* pCache) const
 {
     // An output the issued-units annex names carries token units (the same payload-pure rule AddCoins tags with);
     // spent as a fee coin it would lose them, so CheckIssuedFlow refuses that spend.
@@ -2554,44 +4331,20 @@ bool CWallet::IsCreditTaggedOutput(const CWalletTx& wtx, unsigned int i) const
     // (the seller's whole payment sits in those note outputs).
     if (wtx.tx->nVersion == TRANSACTION_BILL_VERSION) {
         Coin coinProbe;
-        ApplyBillCoinTags(*wtx.tx, i, coinProbe);
+        ApplyBillCoinTags(*wtx.tx, i, coinProbe, pCache ? &pCache->bill : nullptr);
         if (coinProbe.fBill || coinProbe.fBillEscrow || coinProbe.fNote)
             return true;
     }
 
     // Skip note outputs - they are P2PKH (IsMine) but consensus locks
     // them to v13 TRANSFER/REDEEM; spending one as a base fee coin would
-    // build a tx the note guard rejects.
+    // build a tx the note guard rejects. MINT, TRANSFER, DEMAND, LOCK
+    // (its change) and UNLOCK leave their leading outputs as notes.
     if (wtx.tx->nVersion == TRANSACTION_NOTE_VERSION) {
-        if (wtx.tx->nNoteOp == NOTE_OP_MINT) {
-            NoteMint m;
-            if (DecodeNotePayload(wtx.tx->vchNotePayload, m) && i < m.vUnits.size())
-                return true;
-        } else if (wtx.tx->nNoteOp == NOTE_OP_TRANSFER) {
-            NoteTransfer x;
-            if (DecodeNotePayload(wtx.tx->vchNotePayload, x) && i < x.vUnits.size())
-                return true;
-        } else if (wtx.tx->nNoteOp == NOTE_OP_DEMAND) {
-            // A DEMAND RE-ISSUES its notes and AddCoins tags them fNote
-            // (coins.cpp, the nNoteDemandHeight arm). A demanded note
-            // carries an interest clock, so losing it to an unminable
-            // spend would strand principal AND accrued deferral interest.
-            // TODO: the enumerations here should follow the pool/bill arms
-            // onto a shared payload-pure tagger.
-            NoteDemand dm;
-            if (DecodeNotePayload(wtx.tx->vchNotePayload, dm) && i < dm.vUnits.size())
-                return true;
-        } else if (wtx.tx->nNoteOp == NOTE_OP_LOCK) {
-            // A lock's change notes come back to the holder
-            NoteLock lk;
-            if (DecodeNotePayload(wtx.tx->vchNotePayload, lk) && i < lk.vChangeUnits.size())
-                return true;
-        } else if (wtx.tx->nNoteOp == NOTE_OP_UNLOCK) {
-            // Released backing is new note coins
-            NoteUnlock ul;
-            if (DecodeNotePayload(wtx.tx->vchNotePayload, ul) && i < ul.vUnits.size())
-                return true;
-        }
+        if (pCache && pCache->nNoteTagged < 0)
+            pCache->nNoteTagged = (int64_t)WalletNoteTaggedOutputs(*wtx.tx);
+        if (i < (pCache ? (size_t)pCache->nNoteTagged : WalletNoteTaggedOutputs(*wtx.tx)))
+            return true;
     }
 
     // Skip term-deposit RECEIPT outputs (same reason as notes): P2PKH and
@@ -2605,8 +4358,9 @@ bool CWallet::IsCreditTaggedOutput(const CWalletTx& wtx, unsigned int i) const
     // are plain base-coin payouts and stay spendable.
     if (wtx.tx->nVersion == TRANSACTION_DEPOSIT_VERSION) {
         if (wtx.tx->nDepositOp == DEPOSIT_OP_ORIGINATE) {
-            DepositOriginate o;
-            if (DecodeDepositPayload(wtx.tx->vchDepositPayload, o) && i < o.vPrincipal.size())
+            if (pCache && pCache->nDepositTagged < 0)
+                pCache->nDepositTagged = (int64_t)WalletOriginateReceipts(*wtx.tx);
+            if (i < (pCache ? (size_t)pCache->nDepositTagged : WalletOriginateReceipts(*wtx.tx)))
                 return true;
         } else if (wtx.tx->nDepositOp == DEPOSIT_OP_TRANSFER && i == 0) {
             return true;
@@ -2620,11 +4374,20 @@ bool CWallet::IsCreditTaggedOutput(const CWalletTx& wtx, unsigned int i) const
     // Untagged pool outputs (the plain BTX payouts) stay spendable.
     if (wtx.tx->nVersion == TRANSACTION_POOL_VERSION) {
         Coin coinProbe;
-        ApplyPoolCoinTags(*wtx.tx, i, coinProbe);
+        ApplyPoolCoinTags(*wtx.tx, i, coinProbe, pCache ? &pCache->pool : nullptr);
         if (coinProbe.fNote || coinProbe.fLpShare || coinProbe.fPoolEscrow)
             return true;
     }
     return false;
+}
+
+std::vector<bool> CWallet::CreditTaggedOutputsForTest(const CWalletTx& wtx) const
+{
+    CreditTagCache cache;
+    std::vector<bool> v;
+    for (unsigned int i = 0; i < wtx.tx->vout.size(); i++)
+        v.push_back(IsCreditTaggedOutput(wtx, i, &cache));
+    return v;
 }
 
 void CWallet::AvailableCoins(std::vector<COutput> &vCoins, bool fOnlySafe, const CCoinControl *coinControl, const CAmount &nMinimumAmount, const CAmount &nMaximumAmount, const CAmount &nMinimumSumAmount, const uint64_t nMaximumCount, const int nMinDepth, const int nMaxDepth) const
@@ -2700,6 +4463,7 @@ void CWallet::AvailableCoins(std::vector<COutput> &vCoins, bool fOnlySafe, const
         // acceptance refuses spending them anyway).
         const bool fUnconfirmedAssetTx = nDepth <= 0 && IsUnconfirmedAssetTx(*pcoin);
 
+        CreditTagCache tagCache;
         for (unsigned int i = 0; i < pcoin->tx->vout.size(); i++) {
             // Skip asset outputs (units or control) - colour from the UTXO set,
             // the same coins consensus reads, never a per-wallet-tx record.
@@ -2707,7 +4471,7 @@ void CWallet::AvailableCoins(std::vector<COutput> &vCoins, bool fOnlySafe, const
                 continue;
 
             // Skip outputs consensus locks to credit operations (see IsCreditTaggedOutput)
-            if (IsCreditTaggedOutput(*pcoin, i))
+            if (IsCreditTaggedOutput(*pcoin, i, &tagCache))
                 continue;
 
             if (pcoin->tx->vout[i].nValue < nMinimumAmount || pcoin->tx->vout[i].nValue > nMaximumAmount)
@@ -3507,13 +5271,35 @@ bool CWallet::CreateTransaction(const std::vector<CRecipient>& vecSend, CWalletT
  *  no mempool, its coins locked until a resend went through. Called right after each credit op's commit: if the pool
  *  refused it, abandon it (freeing its coins) and say why, as MintNote does. The caller resends once the cause clears
  *  (usually the next block). */
-static bool RefusedByPool(CWallet* pwallet, const CWalletTx& wtx, const CValidationState& state, std::string& strFail)
+bool RefusedByPool(CWallet* pwallet, const CWalletTx& wtx, const CValidationState& state, std::string& strFail)
 {
-    if (state.IsValid())
-        return false;
+    if (state.IsValid()) {
+        // ATMP returns false on missing inputs without marking the state invalid ("don't set state.Invalid()"), so a
+        // valid state alone doesn't mean the pool took it: a counterparty may have spent a coin a part-signed op relies
+        // on. With broadcasting off (-walletbroadcast=0, -blocksonly) CommitTransaction never offers it to the pool, and
+        // it stays the wallet's to send, as before.
+        if (!pwallet->GetBroadcastTransactions() || mempool.exists(wtx.GetHash()))
+            return false;
+        pwallet->AbandonTransaction(wtx.GetHash());
+        strFail = "Refused: an input is missing or already spent (the pool did not take it); rebuild once the coins it "
+                  "spends are confirmed and unspent";
+        return true;
+    }
     pwallet->AbandonTransaction(wtx.GetHash());
     strFail = "Refused: " + FormatStateMessage(state);
     return true;
+}
+
+/** From the family rules' switch, the approvals an op's signers give (a WINDDOWN, DEFER, RELEASE, a bill ISSUE) name
+ *  their last valid height: this many blocks past the next block, about a day. */
+static const uint32_t WALLET_APPROVAL_EXPIRY_BLOCKS = 144;
+/** The expiry the wallet writes into such a payload, judged at the next block: none before the switch, where a
+ *  present one is refused. cs_main held. */
+static uint32_t WalletApprovalExpiry()
+{
+    AssertLockHeld(cs_main);
+    const int nNext = chainActive.Height() + 1;
+    return FamilyRulesOn(nNext) ? (uint32_t)nNext + WALLET_APPROVAL_EXPIRY_BLOCKS : 0;
 }
 
 bool CWallet::IssueBill(CTransactionRef& tx, std::string& strFail, const std::vector<unsigned char>& vchBody, const CAmount& nAmount, const CAmount& nAmountEscrow, uint32_t nMaturityHeight, uint32_t nGraceBlocks, const CAmount& nFee, uint32_t nRefHouseID)
@@ -3533,7 +5319,6 @@ bool CWallet::IssueBill(CTransactionRef& tx, std::string& strFail, const std::ve
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -3565,6 +5350,7 @@ bool CWallet::IssueBill(CTransactionRef& tx, std::string& strFail, const std::ve
     issue.vchAcceptorPubKey = std::vector<unsigned char>(pubAcceptor.begin(), pubAcceptor.end());
     issue.vchHolderPubKey = std::vector<unsigned char>(pubHolder.begin(), pubHolder.end());
     issue.nRefHouseID = nRefHouseID;
+    issue.nExpiryHeight = WalletApprovalExpiry();   // from the family rules' switch; none before it
 
     const uint256 billID = BillIDFromBody(vchBody);
     CHouse houseRef;   // the signatures bind the reference house's permanent id
@@ -3572,8 +5358,7 @@ bool CWallet::IssueBill(CTransactionRef& tx, std::string& strFail, const std::ve
         LOCK(cs_main);
         if (!phousetree->GetHouse(nRefHouseID, houseRef)) { strFail = "Unknown reference house!"; return false; }
     }
-    const uint256 sighash = BillIssueSigHash(billID, nAmount, nAmountEscrow, nMaturityHeight, nGraceBlocks,
-            issue.vchDrawerPubKey, issue.vchAcceptorPubKey, issue.vchHolderPubKey, nRefHouseID, houseRef.houseID);
+    const uint256 sighash = BillIssueDigest(issue, billID, nAmountEscrow, houseRef.houseID);   // V2 with an expiry
 
     if (!keyDrawer.Sign(sighash, issue.vchDrawerSig) || !keyAcceptor.Sign(sighash, issue.vchAcceptorSig)) {
         strFail = "Failed to sign bill issue!";
@@ -3650,6 +5435,17 @@ bool CWallet::IssueBill(CTransactionRef& tx, std::string& strFail, const std::ve
     return true;
 }
 
+/** From the family rules' switch a bill's chain holds at most BILL_ENDORSE_MAX_LINKS links: consensus refuses the next
+ *  link, by ENDORSE or by DISCOUNT ("-chain-full", which lasts: a chain only grows). The builders check it first. */
+static bool BillChainFull(const CBill& bill, int nNextHeight, std::string& strFail)
+{
+    if (!FamilyRulesOn(nNextHeight) || bill.vEndorsement.size() + 1 <= BILL_ENDORSE_MAX_LINKS)
+        return false;
+    strFail = strprintf("Bill %u's endorsement chain is full: it holds %u links, the most a chain may hold!",
+                        bill.nBillID, (unsigned)bill.vEndorsement.size());
+    return true;
+}
+
 bool CWallet::EndorseBill(std::string& strFail, uint256& txidOut, const uint32_t nBillID, const std::vector<unsigned char>& vchToPubKey, const CAmount& nFee)
 {
     strFail = "Unknown error!";
@@ -3665,7 +5461,6 @@ bool CWallet::EndorseBill(std::string& strFail, uint256& txidOut, const uint32_t
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -3678,6 +5473,8 @@ bool CWallet::EndorseBill(std::string& strFail, uint256& txidOut, const uint32_t
         strFail = "Bill is not active!";
         return false;
     }
+    if (BillChainFull(bill, chainActive.Height() + 1, strFail))
+        return false;
 
     CPubKey pubHolder(bill.vchHolderPubKey);
     CKey keyHolder;
@@ -3785,13 +5582,15 @@ bool CWallet::ReleaseBillTitle(std::string& strFail, uint256& txidOut, const uin
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CBill bill;
     if (!pbilltree->GetBill(nBillID, bill)) { strFail = "Unknown bill!"; return false; }
     if (bill.status == BILL_STATUS_ACTIVE) { strFail = "The bill is still active - its title is live"; return false; }
-    if (bill.nEscrowHouseID != 0) {
+    // With the family rules on at the next block, an escrowed bill's title is released once its escrow house has
+    // recovered (consensus names that house); before the switch it never is.
+    const bool fFamily = FamilyRulesOn(chainActive.Height() + 1);
+    if (bill.nEscrowHouseID != 0 && !fFamily) {
         strFail = strprintf("Bill %u went into failed house %u's escrow - its title stays where it is", nBillID, bill.nEscrowHouseID);
         return false;
     }
@@ -3813,13 +5612,19 @@ bool CWallet::ReleaseBillTitle(std::string& strFail, uint256& txidOut, const uin
 
     BillTitleRelease rel;
     rel.nBillID = nBillID;
-    if (!bill.hclaimHouseID.IsNull()) {   // name the op-8 house; refused while it is failed or closed
+    // Name the house whose custody key holds the title (the escrow house after ops 10/11; else op 8's, and ops 7 and
+    // 9's from the switch); refused while it is failed or closed.
+    if (bill.nEscrowHouseID != 0 || !bill.hclaimHouseID.IsNull()) {
         CHouse houseHC;
-        if (!WalletHouseByCanonical(bill.hclaimHouseID, houseHC)) { strFail = "The bill's op-8 house is unknown"; return false; }
+        if (bill.nEscrowHouseID != 0 ? !phousetree->GetHouse(bill.nEscrowHouseID, houseHC)
+                                     : !WalletHouseByCanonical(bill.hclaimHouseID, houseHC)) {
+            strFail = "The house holding the bill's title is unknown";
+            return false;
+        }
         const char chHC = HouseEffectiveStatus(houseHC, chainActive.Height() + 1);
         if (HouseClosed(houseHC) || chHC == HOUSE_STATUS_DEFERRED || chHC == HOUSE_STATUS_INSOLVENT) {
-            strFail = strprintf("House %u, whose quorum defaulted this bill, has failed: its title stays where it is",
-                                houseHC.nHouseID);
+            strFail = strprintf("House %u, whose custody key holds this bill's title, has failed: its title stays where "
+                                "it is", houseHC.nHouseID);
             return false;
         }
         rel.nHClaimHouseID = houseHC.nHouseID;
@@ -3870,7 +5675,6 @@ bool CWallet::RetireBill(std::string& strFail, uint256& txidOut, const uint32_t 
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -4025,7 +5829,6 @@ bool CWallet::ClaimBillEscrow(std::string& strFail, uint256& txidOut, const uint
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -4052,7 +5855,8 @@ bool CWallet::ClaimBillEscrow(std::string& strFail, uint256& txidOut, const uint
         }
         return HouseHeldClaimBillEscrow(strFail, txidOut, bill, nFee);
     }
-    if ((uint32_t)chainActive.Height() + 1 < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, chainActive.Height() + 1)) {
+    if ((uint32_t)chainActive.Height() + 1 < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, chainActive.Height() + 1)
+            .ValueOr(DEADLINE_IF_UNKNOWN)) {
         strFail = "Bill has not passed maturity + grace yet!";
         return false;
     }
@@ -4198,6 +6002,15 @@ static bool HouseStateChangePendingExceptRatePosts(uint32_t nHouseID, std::vecto
  *  holder's notes don't vanish from view while the op waits for a block.
  *  fConfirmedNotesOnly (the REDEEM and PROTEST builders): offer confirmed note coins only - the node refuses a REDEEM or
  *  PROTEST of a pooled tx's notes (unconfirmed-credit-parent), so the wallet says "not enough notes" instead. */
+/** Whether a confirmed wallet output still exists in the tip's coin set. The wallet's own spend record (IsSpent) misses a
+ *  spend it never stored, so the note collector also asks the coin set. Caller holds cs_main. */
+static bool NoteCoinInTipSet(const COutPoint& out)
+{
+    AssertLockHeld(cs_main);
+    Coin coin;
+    return pcoinsTip->GetCoin(out, coin) && !coin.IsSpent();
+}
+
 static void CollectWalletNoteCoins(CWallet* pwallet, uint32_t nHouseID,
                                    std::map<std::pair<CKeyID, uint32_t>, std::vector<WalletNoteCoin>>& mapByHolder,
                                    bool fIncludePending = false, bool fSlotOp = false, bool fConfirmedNotesOnly = false)
@@ -4241,16 +6054,20 @@ static void CollectWalletNoteCoins(CWallet* pwallet, uint32_t nHouseID,
         if (pcoin->tx->nVersion == TRANSACTION_BILL_VERSION ||
                 pcoin->tx->nVersion == TRANSACTION_POOL_VERSION) {
             const bool fBillTx = pcoin->tx->nVersion == TRANSACTION_BILL_VERSION;
+            BillTagCache billCache;   // the payload decoded once for the tx's outputs
+            PoolTagCache poolCache;
             for (unsigned int i = 0; i < pcoin->tx->vout.size(); i++) {
                 Coin probe;
                 if (fBillTx)
-                    ApplyBillCoinTags(*pcoin->tx, i, probe);
+                    ApplyBillCoinTags(*pcoin->tx, i, probe, &billCache);
                 else
-                    ApplyPoolCoinTags(*pcoin->tx, i, probe);
+                    ApplyPoolCoinTags(*pcoin->tx, i, probe, &poolCache);
                 if (!probe.fNote || probe.fPoolEscrow || probe.nHouseID != nHouseID)
                     continue;
                 if (pwallet->IsSpent(wtxid, i))
                     continue;
+                if (nDepth > 0 && !NoteCoinInTipSet(COutPoint(wtxid, i)))
+                    continue;   // spent in a block by a tx this wallet never stored
                 if (pwallet->IsMine(pcoin->tx->vout[i]) == ISMINE_NO)
                     continue;
                 CTxDestination dest;
@@ -4344,6 +6161,10 @@ static void CollectWalletNoteCoins(CWallet* pwallet, uint32_t nHouseID,
             uint32_t nDemandHeight = 0;
             if (pcoinsTip->GetCoin(COutPoint(wtxid, i), coinUtxo) && !coinUtxo.IsSpent())
                 nDemandHeight = coinUtxo.nDemandHeight;
+            else if (nDepth > 0)
+                continue;   // confirmed but gone from the coin set: spent in a block by a tx this wallet never stored. The
+                            // house's discharge of a demand's custody coins is one: it pays the demand's payout address,
+                            // which may belong to another wallet, so the holder's wallet never sees the spend.
             else if (!fIncludePending && (pcoin->tx->nNoteOp == NOTE_OP_DEMAND || pcoin->tx->nNoteOp == NOTE_OP_PROTEST))
                 continue;   // a pending DEMAND/PROTEST's outputs get their demand tag only when it confirms; offered
                             // as tag 0 they would look undemanded, and a second demandnote could pick a custody coin it
@@ -4486,7 +6307,8 @@ static bool HousePayoutReady(CWallet* pwallet, const CHouse& house, int nNext, c
     for (const CBill& b : pbilltree->GetBills()) {
         if (b.nOwnerHouseID != house.nHouseID || b.status != BILL_STATUS_ACTIVE)
             continue;
-        const uint32_t nOpen = TermDeadlineHeight(b.nIssuedHeight, b.nMaturityHeight, (uint64_t)b.nGraceBlocks + 1, nNext);
+        const uint32_t nOpen = TermDeadlineHeight(b.nIssuedHeight, b.nMaturityHeight, (uint64_t)b.nGraceBlocks + 1, nNext)
+                .ValueOr(DEADLINE_IF_UNKNOWN);
         if ((uint32_t)nNext >= nOpen && !fReady) {
             fReady = true;
             billReady = b;
@@ -4530,10 +6352,15 @@ static bool HousePayoutReady(CWallet* pwallet, const CHouse& house, int nNext, c
 
 /** The issuing caps the wallet's fail-fasts check (consensus's CapitalCapUnits / TillCapUnits in
  *  validation_credit.cpp): the house's sECX escrow, or the till amountTillSats, in mg at its 30-day highest ask. */
-static uint64_t WalletGoldCap(const CHouse& house, int nHeight, bool fTill, CAmount amountTillSats = 0)
+static uint64_t WalletGoldCap(const CHouse& house, int nHeight, bool fTill, CAmount amountTillSats = 0,
+                              const HouseTillTokens* pvTokens = nullptr)
 {
     CHouseCapital cap;
     if (!HouseCapitalForChecks(house, nHeight, amountTillSats, cap))
+        return 0;
+    // With proven gold and USD tokens, the till as consensus counts it (TillCapUnits: S + min(K, S), D-2026-12-23-3).
+    if (fTill && pvTokens && !pvTokens->empty() &&
+            !HouseTillMgForChecks(house, nHeight, amountTillSats, cap.nTillMg, pvTokens))
         return 0;
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
     // As consensus counts it (CapitalCapUnits / TillCapUnits): the ramped capacity, less what the house owes outside its
@@ -4542,6 +6369,76 @@ static uint64_t WalletGoldCap(const CHouse& house, int nHeight, bool fTill, CAmo
     const uint64_t nCap = fTill ? (uint64_t)((unsigned __int128)cap.nTillMg * 10000 / gp.nTillMinBps) : cap.nCapacityMg;
     const unsigned __int128 nOwed = HouseOwedOutsideNotesMg(house, nHeight);
     return (unsigned __int128)nCap > nOwed ? nCap - (uint64_t)nOwed : 0;
+}
+
+/** From the gold and USD switch (D-2026-12-23-3, draft 4 F and I): reserve proofs for this wallet's gold and USD token
+ *  coins the house's charter names, the most units first, at most nMax, appended to vProofsOut; their unfrozen units
+ *  per token go to vTokensOut. The tests consensus applies (HouseTokenCoinCountable, owned as of nAsOfHeight, a
+ *  P2PKH / P2WPKH script of a key this wallet holds). Token coins never fund a tx, so the caller's fee pool is
+ *  untouched. */
+static bool WalletTokenReserveProofs(CWallet* pwallet, const CHouse& house, uint32_t nAsOfHeight, const uint256& hashAsOf,
+                                     int nNextH, size_t nMax, std::vector<AttestProof>& vProofsOut,
+                                     HouseTillTokens& vTokensOut, std::string& strFail)
+{
+    AssertLockHeld(cs_main);
+    vTokensOut.clear();
+    if (!NativeTokensOn(nNextH) || nMax == 0)
+        return true;
+    std::vector<CIssuedWalletCoin> vCoins;
+    pwallet->ListIssuedCoins(uint256(), vCoins);
+    struct TokenCand { COutPoint outpoint; CKeyID keyid; uint256 tokenID; uint64_t nUnits; };
+    std::vector<TokenCand> vCand;
+    HouseTokenCountMemo memoTokens;   // one house, one height: the reads consensus shares across a proof set
+    for (const CIssuedWalletCoin& t : vCoins) {
+        if (t.nDepth < 1)
+            continue;
+        Coin coin;
+        if (!pcoinsTip->GetCoin(t.outpoint, coin) || coin.IsSpent() || coin.nHeight > nAsOfHeight)
+            continue;
+        uint64_t nUnits = 0;
+        std::string strWhy;
+        if (!HouseTokenCoinCountable(house.nHouseID, t.outpoint, coin, nNextH, nUnits, strWhy, &memoTokens) ||
+                nUnits == 0)
+            continue;
+        CTxDestination dest;
+        if (!ExtractDestination(t.txout.scriptPubKey, dest))
+            continue;
+        CKeyID keyid;
+        if (const CKeyID* id = boost::get<CKeyID>(&dest))
+            keyid = *id;
+        else if (const WitnessV0KeyHash* wid = boost::get<WitnessV0KeyHash>(&dest))
+            keyid = CKeyID(*wid);
+        else
+            continue;
+        if (t.txout.scriptPubKey != GetScriptForDestination(keyid) &&
+                t.txout.scriptPubKey != GetScriptForDestination(WitnessV0KeyHash(keyid)))
+            continue;
+        CKey probe;
+        if (!pwallet->GetKey(keyid, probe))
+            continue;
+        vCand.push_back(TokenCand{t.outpoint, keyid, t.tokenID, nUnits});
+    }
+    std::sort(vCand.begin(), vCand.end(), [](const TokenCand& a, const TokenCand& b) { return a.nUnits > b.nUnits; });
+    if (vCand.size() > nMax)
+        vCand.resize(nMax);
+    std::map<uint256, unsigned __int128> mapUnits;
+    for (const TokenCand& c : vCand) {
+        CKey key;
+        if (!pwallet->GetKey(c.keyid, key)) { strFail = "Lost a reserve key mid-build!"; return false; }
+        AttestProof proof;
+        proof.outpoint = c.outpoint;
+        const CPubKey pub = key.GetPubKey();
+        proof.vchPubKey = std::vector<unsigned char>(pub.begin(), pub.end());
+        if (!key.Sign(HouseAttestChallenge(house.houseID, nAsOfHeight, hashAsOf, c.outpoint), proof.vchSig)) {
+            strFail = "Failed to sign a reserve proof!";
+            return false;
+        }
+        vProofsOut.push_back(proof);
+        mapUnits[c.tokenID] += c.nUnits;
+    }
+    for (const auto& u : mapUnits)
+        vTokensOut.emplace_back(u.first, (uint64_t)std::min<unsigned __int128>(u.second, (unsigned __int128)MAX_MONEY));
+    return true;
 }
 
 bool CWallet::MintNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, const CScript& scriptRecipient)
@@ -4558,7 +6455,6 @@ bool CWallet::MintNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID
     }
     if (nUnits == 0 || nUnits > (uint64_t)MAX_MONEY) { strFail = "Invalid note units!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse house;
@@ -4672,7 +6568,14 @@ bool CWallet::MintNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID
         vReserveProofs.push_back(proof);
         amountProven += c.txout.nValue;
     }
-    if (needUnits > WalletGoldCap(house, nNextH, true, amountProven)) {
+    // From the gold and USD switch the house's gold and USD token coins may cover the rest (D-2026-12-23-3, draft 4 F),
+    // proved only when the sECX alone falls short; they count for at most as much as the sECX proved.
+    HouseTillTokens vTillTokens;
+    if (needUnits > WalletGoldCap(house, nNextH, true, amountProven) &&
+            !WalletTokenReserveProofs(this, house, nAsOfHeight, hashAsOf, nNextH, MAX_ATTEST_PROOFS - vReserveProofs.size(),
+                                      vReserveProofs, vTillTokens, strFail))
+        return false;
+    if (needUnits > WalletGoldCap(house, nNextH, true, amountProven, &vTillTokens)) {
         strFail = "Mint would exceed the till cap (notes <= sECX this wallet can prove / 2%, at the house's 30-day highest ask) - "
                   "hold more plain sECX in this wallet before minting!";
         return false;
@@ -4747,11 +6650,8 @@ bool CWallet::MintNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID
         strFail = "Failed to commit note mint! Reject reason: " + FormatStateMessage(state); return false;
     }
     // CommitTransaction keeps a mint the pool refused and returns true; say so and abandon it.
-    if (!state.IsValid()) {
-        AbandonTransaction(walletTx.tx->GetHash());
-        strFail = "Refused: " + FormatStateMessage(state);
+    if (RefusedByPool(this, walletTx, state, strFail))
         return false;
-    }
     txidOut = walletTx.tx->GetHash();
     return true;
 }
@@ -4763,7 +6663,6 @@ bool CWallet::TransferNote(std::string& strFail, uint256& txidOut, uint32_t nHou
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (nUnits == 0) { strFail = "Invalid note units!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // Pick a single holder whose note coins sum to >= nUnits (a TRANSFER has a single sender).
@@ -4920,7 +6819,6 @@ bool CWallet::LockNotes(std::string& strFail, uint256& txidOut, uint32_t nHouseI
     }
     if (nUnits == 0 || nUnits > (uint64_t)MAX_MONEY) { strFail = "Invalid note units!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse house;
@@ -5112,7 +7010,6 @@ bool CWallet::UnlockNotes(std::string& strFail, uint256& txidOut, uint32_t nHous
     }
     if (nUnits == 0 || nUnits > (uint64_t)MAX_MONEY) { strFail = "Invalid note units!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse house;
@@ -5245,11 +7142,60 @@ void CWallet::CollectNoteHoldings(std::map<uint32_t, WalletNoteHolding>& out)
                     h.protestedUnits += nc.units;
                 if (nc.fPending)
                     h.pendingUnits += nc.units;   // received, waiting for a block
+                if (nc.nDemandHeight > 0) {
+                    // By the choice its demand signed. Only a pre-auth demand carries one, and its coins stay on
+                    // custody (DEMAND or PROTEST outputs), so a demanded coin with no DEMAND behind it is ECX.
+                    uint256 demandTxid;
+                    DemandTokenChoice choice;
+                    DemandBehind(nc.outpoint.hash, demandTxid, &choice);   // the choice stays unset without one
+                    if (choice.nKind == ISSUED_KIND_GOLD_MG)
+                        h.demandedGoldUnits += nc.units;
+                    else if (choice.nKind == ISSUED_KIND_USD_CENTS)
+                        h.demandedUsdUnits += nc.units;
+                }
                 h.coins++;
             }
         }
         if (h.units > 0) out[house.nHouseID] = h;
     }
+}
+
+bool CWallet::DemandBehind(const uint256& txid, uint256& demandTxid, DemandTokenChoice* pChoice) const
+{
+    AssertLockHeld(cs_wallet);
+    if (pChoice)
+        *pChoice = DemandTokenChoice();
+    uint256 hash = txid;
+    for (int nStep = 0; nStep < 64; nStep++) {   // a PROTEST re-issues a demand's coins; bounded all the same
+        const auto it = mapWallet.find(hash);
+        if (it == mapWallet.end())
+            return false;
+        const CTransaction& tx = *it->second.tx;
+        if (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_DEMAND) {
+            NoteDemand d;
+            if (!DecodeNotePayload(tx.vchNotePayload, d))
+                return false;
+            if (pChoice && NoteDemandModeHasChoice(d.fPreAuth))
+                *pChoice = d.choice;
+            demandTxid = hash;
+            return true;
+        }
+        if (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_DEMAND) {
+            DepositDemand d;
+            if (!DecodeDepositPayload(tx.vchDepositPayload, d))
+                return false;
+            if (pChoice)
+                *pChoice = d.choice;
+            demandTxid = hash;
+            return true;
+        }
+        const bool fProtest = (tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_PROTEST) ||
+                              (tx.nVersion == TRANSACTION_DEPOSIT_VERSION && tx.nDepositOp == DEPOSIT_OP_PROTEST);
+        if (!fProtest || tx.vin.empty())
+            return false;
+        hash = tx.vin[0].prevout.hash;
+    }
+    return false;
 }
 
 bool CWallet::SendFundedNoteOp(std::string& strFail, uint256& txidOut, CMutableTransaction& mtx, const CAmount& amountExtraIn,
@@ -5318,11 +7264,8 @@ bool CWallet::SendFundedNoteOp(std::string& strFail, uint256& txidOut, CMutableT
     }
     // CommitTransaction keeps a transaction the pool refused and still returns true: a note op the pool refuses is a
     // rule failure, not a relay delay - say so and abandon it (as CommitIssuedTx does).
-    if (!state.IsValid()) {
-        AbandonTransaction(walletTx.tx->GetHash());
-        strFail = "Refused: " + FormatStateMessage(state);
+    if (RefusedByPool(this, walletTx, state, strFail))
         return false;
-    }
     txidOut = walletTx.tx->GetHash();
     return true;
 }
@@ -5332,7 +7275,6 @@ bool CWallet::RegisterTokenKeyset(std::string& strFail, uint256& txidOut, uint64
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     CHouse house;
     if (!phousetree->GetHouse(nHouseID, house)) { strFail = "Unknown house!"; return false; }
@@ -5363,7 +7305,6 @@ bool CWallet::PostTokens(std::string& strFail, uint256& txidOut, uint32_t nHouse
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     CTokenKeyset ks;
     if (!phousetree->GetTokenKeyset(nHouseID, nKeysetID, ks)) { strFail = "Unknown keyset for this house!"; return false; }
@@ -5399,6 +7340,11 @@ bool CWallet::SignTokenClaims(std::string& strFail, uint32_t nHouseID, const std
     vEntryOut.clear();
     for (const TokenProofIn& p0 : vProof) {
         TokenProofIn p = p0;
+        // This copy of r is wiped when the entry is done, on every path out of it.
+        struct WipeR {
+            CashuScalar& r;
+            ~WipeR() { memory_cleanse(r.data(), r.size()); }
+        } wipeR{p.r};
         CTokenKeyset ks;
         CPubKey A, Y, B, C;
         if (!CashuHashToCurve(p.vchSecret, Y)) { strFail = "A token's secret does not hash to the curve!"; return false; }
@@ -5450,7 +7396,6 @@ bool CWallet::RelayTokenClaims(std::string& strFail, uint256& txidOut, uint32_t 
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (vEntry.empty() || vEntry.size() > MAX_TOKEN_CLAIM_ENTRIES) { strFail = "Claim 1 to 64 tokens at a time!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     // Relays take at most 32 entries per claim, hashed within 2 x entries + 32 tries (a relay's work stays bounded).
     // Pack the parts by tries: a fixed split at 32 could draw a part needing more than its 96 (an honest part
@@ -5486,6 +7431,17 @@ bool CWallet::RelayTokenClaims(std::string& strFail, uint256& txidOut, uint32_t 
         NoteTokenClaim claim;
         claim.nHouseID = nHouseID;
         claim.vEntry = vPart[n];
+        // From the family rules' switch (at the next block) each entry names its keyset record's txid.
+        if (FamilyRulesOn(chainActive.Height() + 1)) {
+            for (const TokenClaimEntry& e : claim.vEntry) {
+                CTokenKeyset ks;
+                if (!phousetree->GetTokenKeyset(nHouseID, e.nKeysetID, ks)) {
+                    strFail = "Unknown keyset for a token in the claim!";
+                    return false;
+                }
+                claim.vKeysetTxid.push_back(ks.txid);
+            }
+        }
         CMutableTransaction mtx;
         mtx.nVersion = TRANSACTION_NOTE_VERSION;
         mtx.nNoteOp = NOTE_OP_TOKEN_CLAIM;
@@ -5527,7 +7483,6 @@ bool CWallet::CollectTokens(std::string& strFail, uint256& txidOut, uint32_t nHo
     if (HouseStateChangePending(this, nHouseID, nFee, true, true)) {
         strFail = "A house-state-changing op for this house is already in the mempool - retry next block!" + HouseSlotFeeHint(); return false;
     }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     CHouse house;
     if (!phousetree->GetHouse(nHouseID, house)) { strFail = "Unknown house!"; return false; }
@@ -5535,11 +7490,9 @@ bool CWallet::CollectTokens(std::string& strFail, uint256& txidOut, uint32_t nHo
     // and wait for it, as the other payouts do (past the backstop too).
     if (!HousePayoutReady(this, house, chainActive.Height() + 1, nFee, strFail, fClearBills))
         return false;
-    const bool fNamed = !vY.empty();   // the caller named these claims: each is paid, a sub-dust payout topped up
+    const bool fNamed = !vY.empty();   // the caller named these claims: each is paid
     if (vY.empty()) {
-        // Every uncollected claim as a candidate; the loop below takes the first MAX_TOKEN_COLLECT_ENTRIES it will pay,
-        // so claims it leaves for their holders (sub-dust, another's script) never fill the selection (SEC-12-10-2:
-        // 100 of them at the front would stall every default collect)
+        // Every uncollected claim as a candidate; the loop below takes the first MAX_TOKEN_COLLECT_ENTRIES
         for (const auto& kv : phousetree->ListTokenClaims(nHouseID, uint256(), 100000)) {
             if (kv.second.nCollectHeight == 0)
                 vY.push_back(kv.first);
@@ -5577,7 +7530,6 @@ bool CWallet::CollectTokens(std::string& strFail, uint256& txidOut, uint32_t nHo
     std::vector<std::pair<CTxOut, CIssuedOut>> vPay;   // an annex entry with a null token = a plain ECX output
     CAmount amountDue = 0;
     std::vector<uint256> vYKept;
-    size_t nSkipped = 0;
     for (const uint256& y : vY) {
         if (!fNamed && vYKept.size() >= MAX_TOKEN_COLLECT_ENTRIES)
             break;   // the per-tx limit
@@ -5589,46 +7541,37 @@ bool CWallet::CollectTokens(std::string& strFail, uint256& txidOut, uint32_t nHo
         TokenCollectSplit(amountEnt, c.nFeeBps, CScript(c.vchRelayerScript.begin(), c.vchRelayerScript.end()),
                           amountPay, amountFee);
         const CScript scriptPay(c.vchPayoutScript.begin(), c.vchPayoutScript.end());
-        if (amountPay > 0) {
-            // A sub-dust payout would make the whole collect non-standard (S1X-51). Consensus takes at least what is
-            // owed, so it is topped up to dust from this wallet's coins, but only for a claim paying this wallet or one
-            // the caller named (SEC-12-10-2: a holder could split a CLAIM into many 1-unit entries, ~20 sat each, and
-            // have a default collect pay ~546 sat for each). Any other is left for its holder, who can collect it by
-            // id and top it up; CLOSE runs past the claim window with it outstanding.
-            CTxOut outPay(amountPay, scriptPay);
-            const CAmount amountDust = GetDustThreshold(outPay, ::dustRelayFee);
-            if (amountPay < amountDust) {
-                if (!fNamed && !(IsMine(outPay) & ISMINE_SPENDABLE)) {
-                    nSkipped++;
-                    continue;
-                }
-                outPay.nValue = amountDust;
-            }
-            vPay.push_back(std::make_pair(outPay, CIssuedOut()));
-        }
+        // What is owed exactly, under dust too: policy waives the dust rule for a collect's pinned payouts and fees
+        // (AreFreeBankOutputsStandard), so no claim costs the collector a top-up
+        if (amountPay > 0)
+            vPay.push_back(std::make_pair(CTxOut(amountPay, scriptPay), CIssuedOut()));
         if (amountFee > 0)
             vPay.push_back(std::make_pair(CTxOut(amountFee, CScript(c.vchRelayerScript.begin(), c.vchRelayerScript.end())), CIssuedOut()));
         amountDue += amountEnt;
         vYKept.push_back(y);
     }
-    if (vYKept.empty() && nSkipped) {   // none at all is the write-off: it goes ahead
-        strFail = strprintf("Each of the %u uncollected claims pays under dust to a script this wallet doesn't hold: their holders can collect them by id", (unsigned)nSkipped);   // all of them: the scan above stops only at the per-tx limit
-        return false;
-    }
-    if (nSkipped)
-        LogPrintf("CollectTokens: %u claim(s) left for their holders (a payout under dust to a script this wallet doesn't hold)\n", (unsigned)nSkipped);
     vY = vYKept;
     // Escrow coins, largest first, until the payouts are covered; change back to escrow at vout[0].
     std::sort(vEscrowAll.begin(), vEscrowAll.end(),
               [](const std::pair<COutPoint, CAmount>& a, const std::pair<COutPoint, CAmount>& b) { return a.second > b.second; });
     CAmount amountEscrowIn = 0;
+    std::vector<COutPoint> vEscrowSpend;
     for (const auto& e : vEscrowAll) {
         if (amountEscrowIn >= amountDue)
             break;
         mtx.vin.push_back(CTxIn(e.first.hash, e.first.n, CScript()));
+        vEscrowSpend.push_back(e.first);
         amountEscrowIn += e.second;
     }
     if (amountEscrowIn < amountDue) { strFail = "The escrow pot no longer covers these claims!"; return false; }
+    {   // at a full change list, one listed coin among the inputs makes room for the change
+        std::pair<COutPoint, CAmount> extra;
+        if (WalletChangeListCure(house, chainActive.Height() + 1, amountEscrowIn - amountDue, vEscrowAll, vEscrowSpend,
+                                 extra)) {
+            mtx.vin.push_back(CTxIn(extra.first.hash, extra.first.n, CScript()));
+            amountEscrowIn += extra.second;
+        }
+    }
     NoteTokenCollect col;
     col.nHouseID = nHouseID;
     col.vY = vY;
@@ -5652,13 +7595,147 @@ bool CWallet::CollectTokens(std::string& strFail, uint256& txidOut, uint32_t nHo
     });
 }
 
-bool CWallet::DemandNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, const CScript& scriptPayout, bool fPlain, bool fUpgrade)
+/** D-2026-12-23-9: the S a demand built for block nNext signs. From the switch: the caller's (pnBidHeight non-zero) or
+ *  nNext, within [nNext - 11, nNext], consensus's window at nNext. Before it: none, and a requested one is refused. */
+static bool WalletDemandBidHeight(int nNext, const uint32_t* pnBidHeight, uint32_t& nBidHeight, std::string& strFail)
+{
+    const uint32_t nWant = pnBidHeight ? *pnBidHeight : 0;
+    nBidHeight = 0;
+    if (!NativeTokensOn(nNext)) {
+        if (nWant != 0) {
+            strFail = "A bid height rides a demand only from the gold and USD switch, which is not on at the next block on "
+                      "this network";
+            return false;
+        }
+        return true;
+    }
+    nBidHeight = nWant != 0 ? nWant : (uint32_t)nNext;
+    if (DemandBidHeightRefusal(nBidHeight, nNext, true) != nullptr) {
+        strFail = "bid_height must be within the last 12 blocks";
+        return false;
+    }
+    return true;
+}
+
+/** The margin the "gold" / "usd" shorthand leaves on a charter entry's age and its removal time: the 12 blocks a demand
+ *  may wait for confirmation (D-2026-12-23-9) at the 10-minute target. An entry it names is in the charter for at least
+ *  30 days and this long at the chain clock now, and not due to leave it within this long, so a demand signed now still
+ *  names only entries consensus takes at any block up to S + 11. */
+static const int64_t DEMAND_CHOICE_FILL_MARGIN_SECS = 2 * 3600;
+
+/** Draft 4 A (D-2026-12-23-3): the holder's token choice for a demand of nMg at house nHouseID, checked before signing by
+ *  consensus's own rules (DemandChoiceAllowedForChecks, one id at a time so the error names the id). A kind with no ids
+ *  is filled from the house's charter: every native token of that kind a demand may name at the next block and through
+ *  the demand's window (DEMAND_CHOICE_FILL_MARGIN_SECS), up to the most a choice holds. An id the caller names is held to
+ *  consensus's rule at the next block only. The ids end sorted, as consensus requires; a duplicate is refused. */
+static bool WalletDemandChoice(uint32_t nHouseID, uint64_t nMg, int nNext, DemandTokenChoice& choice, std::string& strFail)
+{
+    if (choice.nKind != ISSUED_KIND_GOLD_MG && choice.nKind != ISSUED_KIND_USD_CENTS) {
+        strFail = "A token choice is of gold or usd";
+        return false;
+    }
+    const std::string strKind = choice.nKind == ISSUED_KIND_GOLD_MG ? "gold" : "USD";
+    if (!NativeTokensOn(nNext)) {
+        strFail = "A token choice needs the gold and USD switch, which is not on at the next block on this network";
+        return false;
+    }
+    if (nMg < NOTE_SWAP_MIN_MG) {   // consensus: bad-note-demand-choice-small, bad-deposit-demand-choice-small
+        strFail = strprintf("A demand with a token choice is at least %u mg (10 g); this one is %u mg",
+                            (unsigned)NOTE_SWAP_MIN_MG, (unsigned)std::min<uint64_t>(nMg, 0xffffffffu));
+        return false;
+    }
+    const auto Allowed = [&](const uint256& id, std::string& strReject) {
+        DemandTokenChoice one;
+        one.nKind = choice.nKind;
+        one.vTokenID.push_back(id);
+        return DemandChoiceAllowedForChecks(ReadView::BlockStart, nHouseID, one, nNext, strReject);
+    };
+    const std::string strNoUsdBid = strprintf("House %u has no USD bid in effect: a USD choice needs one (the house posts "
+                                              "it with posthouserate)", nHouseID);
+    if (choice.vTokenID.empty()) {
+        CHouseCharter charter;
+        CChainClock clock;
+        {
+            CUnitsView view(punitsdb.get());
+            view.Get(HouseCharterKey(nHouseID), charter);
+            GetChainClock(view, clock);
+        }
+        const int64_t nNow = clock.nMonoTime;
+        CChainClock clockMargin = clock;   // the clock at the margin's end, on both counts (active never runs ahead)
+        clockMargin.nMonoTime += DEMAND_CHOICE_FILL_MARGIN_SECS;
+        clockMargin.nActiveTime += DEMAND_CHOICE_FILL_MARGIN_SECS;
+        bool fNoUsdBid = false;
+        for (size_t i = 0; i < charter.vToken.size(); i++) {
+            const CCharterToken& t = charter.vToken[i];
+            if (t.nChainID != CHARTER_CHAIN_NATIVE || t.vchContract.size() != 32)
+                continue;
+            // Through the window: old enough with the margin, and not leaving within it
+            if (nNow - t.nAddedTime < DEMAND_CHOICE_CHARTER_AGE_SECS + DEMAND_CHOICE_FILL_MARGIN_SECS ||
+                    !charter.Live(i, clockMargin))
+                continue;
+            const uint256 id(t.vchContract);
+            std::string strReject;
+            if (std::find(choice.vTokenID.begin(), choice.vTokenID.end(), id) == choice.vTokenID.end()) {
+                if (Allowed(id, strReject))
+                    choice.vTokenID.push_back(id);
+                else if (strReject == "no-usd-rate")
+                    fNoUsdBid = true;
+            }
+        }
+        if (choice.vTokenID.empty()) {
+            strFail = fNoUsdBid ? strNoUsdBid
+                                : strprintf("House %u's charter has no native %s token a demand can name now (an entry "
+                                            "must be live, of that kind, and in the charter for at least 30 days; "
+                                            "\"%s\" also leaves out one within 2 hours of either limit, so it still "
+                                            "qualifies when the demand confirms)",
+                                            nHouseID, strKind, choice.nKind == ISSUED_KIND_GOLD_MG ? "gold" : "usd");
+            return false;
+        }
+        std::sort(choice.vTokenID.begin(), choice.vTokenID.end());
+        if (choice.vTokenID.size() > MAX_DEMAND_CHOICE_TOKENS)
+            choice.vTokenID.resize(MAX_DEMAND_CHOICE_TOKENS);
+    }
+    if (choice.vTokenID.size() > MAX_DEMAND_CHOICE_TOKENS) {
+        strFail = strprintf("A token choice names 1 to %u tokens", (unsigned)MAX_DEMAND_CHOICE_TOKENS);
+        return false;
+    }
+    std::sort(choice.vTokenID.begin(), choice.vTokenID.end());
+    for (size_t i = 0; i < choice.vTokenID.size(); i++) {
+        if (choice.vTokenID[i].IsNull()) {
+            strFail = "A token id in the choice is zero";
+            return false;
+        }
+        if (i > 0 && choice.vTokenID[i] == choice.vTokenID[i - 1]) {
+            strFail = "Token " + choice.vTokenID[i].GetHex() + " is listed twice in the choice";
+            return false;
+        }
+    }
+    for (const uint256& id : choice.vTokenID) {
+        std::string strReject;
+        if (Allowed(id, strReject))
+            continue;
+        if (strReject == "no-usd-rate")
+            strFail = strNoUsdBid;
+        else if (strReject == "young")
+            strFail = strprintf("Token %s has been in house %u's charter for less than 30 days: a demand can name it 30 "
+                                "days after it was added", id.GetHex(), nHouseID);
+        else
+            strFail = strprintf("Token %s is not a native %s token in house %u's charter", id.GetHex(), strKind, nHouseID);
+        return false;
+    }
+    if (!DemandTokenChoiceShapeOK(choice)) {   // unreachable after the checks above
+        strFail = "The token choice is malformed";
+        return false;
+    }
+    return true;
+}
+
+bool CWallet::DemandNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, const CScript& scriptPayout, bool fPlain, bool fUpgrade, DemandTokenChoice* pChoice, uint32_t* pnBidHeight)
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (nUnits == 0) { strFail = "Invalid note units!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // Modes keyed on house status - the consensus matrix mirrored
@@ -5699,6 +7776,28 @@ bool CWallet::DemandNote(std::string& strFail, uint256& txidOut, uint32_t nHouse
             return false;
         }
     }
+    // The holder's token choice (draft 4 A, D-2026-12-23-3): mode 3, or 4 where it would be the queue's mode 2. It rides
+    // only a fresh pre-authorised demand (tx_verify: an upgrade is mode 2 exactly).
+    const bool fChoice = pChoice && pChoice->nKind != 0;
+    if (fChoice) {
+        if (fUpgrade) {
+            strFail = "A choice can't ride an upgrade: consensus keeps an upgraded demand in the queue's mode 2, with no choice";
+            return false;
+        }
+        if (fPlain) {
+            strFail = "A token choice rides only a pre-authorised demand, so it can't be plain";
+            return false;
+        }
+        if (!WalletDemandChoice(nHouseID, nUnits, chainActive.Height() + 1, *pChoice, strFail))
+            return false;
+        nMode = nMode == NOTE_DEMAND_MODE_PREAUTH_QUEUE ? NOTE_DEMAND_MODE_PREAUTH_QUEUE_CHOICE
+                                                        : NOTE_DEMAND_MODE_PREAUTH_CHOICE;
+    }
+    const DemandTokenChoice choiceSigned = fChoice ? *pChoice : DemandTokenChoice();
+    // S, every mode (D-2026-12-23-9)
+    uint32_t nBidHeight = 0;
+    if (!WalletDemandBidHeight(chainActive.Height() + 1, pnBidHeight, nBidHeight, strFail))
+        return false;
 
     // An UNdemanded holding of exactly nUnits (mixing demand heights in one op
     // is a consensus error, and re-demanding would reset an existing clock).
@@ -5771,8 +7870,10 @@ bool CWallet::DemandNote(std::string& strFail, uint256& txidOut, uint32_t nHouse
     for (const auto& coin : setCoins)
         mtx.vin.push_back(CTxIn(coin.outpoint.hash, coin.outpoint.n, CScript()));
 
+    dem.nBidHeight = nBidHeight;   // the trailer, from the switch
     if (fPreAuth) {
         dem.fPreAuth = nMode;
+        dem.choice = choiceSigned;   // written only for modes 3 and 4
         // The script the discharge must pay: the caller's, or the holder's own
         // P2PKH by default. The house's escrow script is poison (consensus
         // rejects it at the door - the discharge would be unbuildable and the
@@ -5787,11 +7888,12 @@ bool CWallet::DemandNote(std::string& strFail, uint256& txidOut, uint32_t nHouse
         // The demand id is this tx's (its inputs are all in by now; with the payout script and the vector,
         // NoteDemandId); the custody output carries it and the standing authorisation signs it, so it can discharge
         // only this demand.
-        const uint256 demandId = NoteDemandId(CTransaction(mtx), dem.vUnits, dem.vchPayoutScript);
+        const uint256 demandId = NoteDemandId(CTransaction(mtx), dem.vUnits, dem.vchPayoutScript, choiceSigned, nBidHeight);
         mtx.vout[0].scriptPubKey = NoteDemandCustodyScript(spend[0].vchHolderPubKey, demandId);
         CKey keyPre;
         if (!GetKey(CPubKey(spend[0].vchHolderPubKey).GetID(), keyPre) ||
-                !keyPre.Sign(NotePreAuthSigHash(nHouseID, dem.vUnits, dem.vchPayoutScript, demandId), dem.vchPreAuthSig)) {
+                !keyPre.Sign(NotePreAuthSigHash(nHouseID, dem.vUnits, dem.vchPayoutScript, demandId, choiceSigned),
+                             dem.vchPreAuthSig)) {
             strFail = "Failed to sign the standing authorisation!"; return false;
         }
     }
@@ -5835,6 +7937,8 @@ bool CWallet::DemandNote(std::string& strFail, uint256& txidOut, uint32_t nHouse
     if (RefusedByPool(this, walletTx, state, strFail))
         return false;
     txidOut = walletTx.tx->GetHash();
+    if (pnBidHeight)
+        *pnBidHeight = nBidHeight;
     return true;
 }
 
@@ -5850,7 +7954,6 @@ bool CWallet::ProtestNote(std::string& strFail, uint256& txidOut, uint32_t nHous
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     const int nNextHeight = chainActive.Height() + 1;
@@ -5884,7 +7987,8 @@ bool CWallet::ProtestNote(std::string& strFail, uint256& txidOut, uint32_t nHous
         const uint32_t nDH = NoteDemandHeightOf(tag);
         // Mirrors consensus: every demand's week starts again at a recovery from suspension.
         const uint32_t nWindowStart = std::max(nDH, house.nDeferEndedHeight);
-        if ((uint32_t)nNextHeight < ClockDeadlineHeight(nWindowStart, W, nNextHeight))   // clock time (GOLD_B §6)
+        if ((uint32_t)nNextHeight < ClockDeadlineHeight(nWindowStart, W, nNextHeight)
+                .ValueOr(DEADLINE_IF_UNKNOWN))   // clock time (GOLD_B §6)
             continue;                                  // window still running
         if (spend.empty() || nDH < NoteDemandHeightOf(nTag)) { spend = kv.second; nTag = tag; }
     }
@@ -5978,17 +8082,309 @@ bool CWallet::ProtestNote(std::string& strFail, uint256& txidOut, uint32_t nHous
 static bool WalletHouseDischargeKey(const CWallet* pwallet, uint32_t nHouseID, std::vector<unsigned char>& vchKey, CKey& key)
 {
     LOCK2(cs_main, pwallet->cs_wallet);
-    return HouseRateKeyAtBlockStartForChecks(nHouseID, vchKey) && pwallet->GetKey(CPubKey(vchKey).GetID(), key);
+    return HouseRateKeyForChecks(ReadView::BlockStart, nHouseID, vchKey) && pwallet->GetKey(CPubKey(vchKey).GetID(), key);
+}
+
+/** A clock block's seconds (GOLD_B §6; houserate.cpp's CLOCK_BLOCK_SECS). */
+static const int64_t WALLET_CLOCK_BLOCK_SECS = 600;
+
+/** Draft 4 B (D-2026-12-23-3): the most clock blocks, as ClockAtHeight counts them, the block nAhead blocks after the next
+ *  (the tip + 1 + nAhead, nAhead >= 1) can have, or -1 when the tip's clock record is missing. A token delivery is
+ *  planned against the block after next (nAhead 1), so that it still clears its window if it lands a block late: a token
+ *  payment that misses the window is refused as token-late. Where the clock is the height it is exactly the tip + 1 +
+ *  nAhead. Elsewhere a block is judged on its parent's clock record, which steps by the parent's median time past, made
+ *  monotone and capped at nActiveGapCapSecs a block (AdvanceChainClock): one step can add up to six clock blocks, so a
+ *  fixed margin is too thin. Of the eleven times the median of the tip + nAhead takes, 11 - nAhead are known (the tip
+ *  and the blocks before it) and the unknown ones can at most sort last, so the median is at most the known one at its
+ *  index (for the next block, the sixth smallest of ten); the median time past never falls, so the monotone time rises
+ *  by at most that over the tip's, and the active time by no more, nor by more than the cap per block. */
+static int64_t WalletClockBound(int nAhead)
+{
+    AssertLockHeld(cs_main);
+    const CBlockIndex* pTip = chainActive.Tip();
+    if (!pTip || nAhead < 1 || nAhead > 10)
+        return -1;
+    if (g_fClockIsHeightForTests || Params().GetConsensus().fClockIsHeight)
+        return pTip->nHeight + 1 + nAhead;
+    if (!punitsdb)
+        return -1;
+    CClockAt at;
+    {
+        CUnitsView view(punitsdb.get());
+        if (!view.Get(ClockAtKey((uint32_t)pTip->nHeight), at))
+            return -1;
+    }
+    std::vector<int64_t> vTime;   // the known times of the median of the tip + nAhead
+    for (const CBlockIndex* p = pTip; p && (int)vTime.size() < 11 - nAhead; p = p->pprev)
+        vTime.push_back(p->GetBlockTime());
+    std::sort(vTime.begin(), vTime.end());
+    int64_t nCapSum = 0;
+    for (int i = 1; i <= nAhead; i++)
+        nCapSum += (int64_t)Params().GetConsensus().GramAt(pTip->nHeight + i).nActiveGapCapSecs;
+    // GetMedianTimePast takes index n / 2 of its n times sorted (n = 11, or fewer near genesis), the unknown ones last.
+    const size_t nMedian = (vTime.size() + nAhead) / 2;
+    int64_t nRise = nCapSum;   // the median among the unknown times: only the caps bound the rise
+    if (nMedian < vTime.size())
+        nRise = std::min(nCapSum, std::max<int64_t>(0, vTime[nMedian] - at.nMono));
+    return (at.nActive + nRise) / WALLET_CLOCK_BLOCK_SECS;
+}
+
+/** The most token coins one discharge's deliveries spend: a signed P2PKH input weighs about 592, so 50 stay under 8% of
+ *  MAX_STANDARD_TX_WEIGHT, and a discharge too heavy for its entries sheds entries (deferred a block), never tokens. An
+ *  entry whose tokens need more coins than this alone is paid in sECX (a house consolidates to deliver); one that finds
+ *  the budget used by older entries is deferred to the next discharge, as for a full annex. */
+static const size_t MAX_DELIVERY_COINS = 50;
+
+/** Draft 4 B (D-2026-12-23-3): the gold or USD tokens a house's wallet delivers in a discharge that restates its demands'
+ *  token choices. A choice entry whose demand is inside the token window at the block after next, by
+ *  WalletClockBound (and so at the next block too; ClockSince, as DischargeTokenValueForChecks measures it),
+ *  gets, at its payout output, units of one token its holder named that cover all it is owed, valued as consensus values them (draft 4 H): gold at its units in mg; USD at
+ *  floor(cents x 1000 / the USD bid recorded at the demand), read through DemandUsdBidForChecks, never recomputed. Only
+ *  a token of the kind named, its record read as of the block's start, never the house's own, from this wallet's
+ *  confirmed coins with no frozen units and no pooled FREEZE or UNFREEZE targeting them: consensus refuses a discharge
+ *  that spends any frozen unit (DischargeTokenInputsUnfrozenForChecks), relay one that spends a coin a pooled FREEZE
+ *  targets, and a discharge takes the house slot, where a displacing op can't spend an unconfirmed coin. The largest
+ *  coins first, at most MAX_DELIVERY_COINS of them in all.
+ *  An entry the wallet can't cover in full with one token is paid in sECX as before (and counted short, as it would be
+ *  with part of it in tokens): the annex carries one token per output, a part delivery would leave the sECX rest on a
+ *  token coin that moves only by a token transfer, and the units kept may cover another entry in full. The caller plans
+ *  the oldest demand first, so when the tokens run short the demand nearest the end of its window has them. The annex's
+ *  bounds hold: at most MAX_ISSUED_TOKENS_PER_TX tokens and MAX_ISSUED_OUTS outputs, counting a change output per token. */
+class WalletTokenDeliveries
+{
+public:
+    struct Delivery {
+        uint256 tokenID;      // null: none, the entry is paid in sECX
+        uint64_t nUnits = 0;
+        uint64_t nMg = 0;     // the units' value as DischargeTokenValueForChecks counts it
+        // None, only because the older entries fill the discharge (the annex's MAX_ISSUED_TOKENS_PER_TX or
+        // MAX_ISSUED_OUTS, or the MAX_DELIVERY_COINS budget), while the next discharge could still deliver it: the batch
+        // ends before this entry (draft 4 G's split is not built).
+        bool fDeferrable = false;
+    };
+
+    WalletTokenDeliveries(const CWallet& wallet, uint32_t nHouseID, int nNextHeight)
+        : m_nHouseID(nHouseID), m_nNextHeight(nNextHeight)
+    {
+        // The most the clock of the block after next, and of the one after that, can be past the next block's (-1:
+        // unknown, no delivery).
+        const int64_t nNext = ClockAtHeight(nNextHeight).ValueOr(CLOCK_IF_UNKNOWN);
+        const int64_t nAfterNext = WalletClockBound(1), nAfterAfterNext = WalletClockBound(2);
+        m_nClockStepMax = nAfterNext >= 0 && nNext >= 0 && nAfterNext >= nNext ? nAfterNext - nNext : -1;
+        m_nClockStep2Max = nAfterAfterNext >= 0 && nNext >= 0 && nAfterAfterNext >= nNext ? nAfterAfterNext - nNext : -1;
+        std::vector<CIssuedWalletCoin> vCoins;
+        wallet.ListIssuedCoins(uint256(), vCoins);
+        for (const CIssuedWalletCoin& c : vCoins) {
+            // Not a coin a pooled FREEZE or UNFREEZE targets: relay refuses a spend of one (spends-coin-pending-freeze),
+            // and the whole discharge with it.
+            if (c.nDepth < 1 || c.nFrozen != 0 || mempool.HaveFreezeTarget(c.outpoint))
+                continue;
+            m_mapCoins[c.tokenID].push_back(c);
+            uint64_t& nHeld = m_mapHeld[c.tokenID];
+            nHeld = std::min<uint64_t>(nHeld + c.nUnits, (uint64_t)MAX_MONEY);   // each coin's units are at most MAX_MONEY
+        }
+        // Largest coins first (then by outpoint, so a rebuild picks the same): the fewest inputs for what is delivered.
+        // In the wallet's order, anyone's many small coins of a named token could make the discharge too heavy to relay.
+        for (std::pair<const uint256, std::vector<CIssuedWalletCoin>>& p : m_mapCoins)
+            std::sort(p.second.begin(), p.second.end(), [](const CIssuedWalletCoin& a, const CIssuedWalletCoin& b) {
+                return a.nUnits != b.nUnits ? a.nUnits > b.nUnits : a.outpoint < b.outpoint;
+            });
+    }
+
+    /** A new plan: each build of the discharge makes one. */
+    void Reset()
+    {
+        m_mapTaken.clear();
+        m_mapCoinsUsed.clear();
+        m_nCoinsUsed = 0;
+        m_nDeliveries = 0;
+    }
+
+    /** What the entry owed nOwedMg gets, whose demand at nDemandHeight named `choice` and is paid at scriptPayout. */
+    Delivery Plan(const DemandTokenChoice& choice, uint32_t nDemandHeight, uint64_t nOwedMg, const CScript& scriptPayout)
+    {
+        Delivery d;
+        if (!choice.IsSet() || nOwedMg == 0 || nOwedMg > (uint64_t)MAX_MONEY || IsGoldUnpayableScript(scriptPayout))
+            return d;
+        // Inside the window at the block after next as well as the next: a block late still clears it. Past that the
+        // house pays sECX at the demand's recorded bid.
+        const int64_t nClock = ClockSince(nDemandHeight, m_nNextHeight).ValueOr(CLOCK_IF_UNKNOWN);
+        if (nClock < 0 || m_nClockStepMax < 0 || nClock + m_nClockStepMax > DEMAND_CHOICE_TOKEN_CLOCK_BLOCKS)
+            return d;
+        bool fNoRoom = false;   // a token kept out only by what the older entries use
+        for (const uint256& tokenID : choice.vTokenID) {
+            CIssuedToken token;
+            if (!IssuedTokenForChecks(ReadView::BlockStart, tokenID, token) || token.nKind != choice.nKind)
+                continue;
+            if (token.nIssuerHouseID != 0 && token.nIssuerHouseID == m_nHouseID)
+                continue;
+            uint64_t nUnits = nOwedMg, nMg = nOwedMg;   // gold: a unit is a mg
+            if (choice.nKind == ISSUED_KIND_USD_CENTS) {
+                const uint64_t nUsdBid = DemandUsdBidForChecks(ReadView::SoFar, m_nHouseID, nDemandHeight);   // cents per gram
+                if (nUsdBid == 0)
+                    return d;   // none recorded: USD tokens count nothing
+                // The fewest cents whose floor(cents x 1000 / bid) reaches what is owed.
+                const unsigned __int128 nCents = ((unsigned __int128)nOwedMg * nUsdBid + 999) / 1000;
+                if (nCents > (unsigned __int128)MAX_MONEY)
+                    continue;
+                nUnits = (uint64_t)nCents;
+                nMg = (uint64_t)((unsigned __int128)nUnits * 1000 / nUsdBid);
+            }
+            const auto itTaken = m_mapTaken.find(tokenID);
+            const uint64_t nTaken = itTaken == m_mapTaken.end() ? 0 : itTaken->second;
+            const auto itHeld = m_mapHeld.find(tokenID);
+            if (itHeld == m_mapHeld.end() || itHeld->second - nTaken < nUnits)
+                continue;
+            // The coins it takes, largest first; at most MAX_DELIVERY_COINS in all, so the token inputs stay a small part
+            // of the standard weight however finely the wallet's units are split. More than that for this entry alone:
+            // not in tokens (a house consolidates to deliver). Within it alone but past what the older entries left:
+            // the next discharge, where they are gone.
+            if (CoinsToCover(tokenID, nUnits) > MAX_DELIVERY_COINS)
+                continue;
+            const size_t nCoinsNow = m_mapCoinsUsed.count(tokenID) ? m_mapCoinsUsed[tokenID] : 0;   // <= m_nCoinsUsed
+            const size_t nCoins = CoinsToCover(tokenID, nTaken + nUnits);
+            if (nCoins > MAX_DELIVERY_COINS || m_nCoinsUsed - nCoinsNow > MAX_DELIVERY_COINS - nCoins) {
+                fNoRoom = true;
+                continue;
+            }
+            const size_t nTokens = m_mapTaken.size() + (itTaken == m_mapTaken.end() ? 1 : 0);
+            if (nTokens > MAX_ISSUED_TOKENS_PER_TX || m_nDeliveries + 1 + nTokens > MAX_ISSUED_OUTS) {
+                fNoRoom = true;
+                continue;
+            }
+            m_nCoinsUsed = m_nCoinsUsed - nCoinsNow + nCoins;
+            m_mapCoinsUsed[tokenID] = nCoins;
+            m_mapTaken[tokenID] = nTaken + nUnits;
+            m_nDeliveries++;
+            d.tokenID = tokenID;
+            d.nUnits = nUnits;
+            d.nMg = nMg;
+            return d;
+        }
+        // The next discharge, a block later at the earliest, plans against the block after its own next.
+        d.fDeferrable = fNoRoom && m_nClockStep2Max >= 0 && nClock + m_nClockStep2Max <= DEMAND_CHOICE_TOKEN_CLOCK_BLOCKS;
+        return d;
+    }
+
+    bool Any() const { return m_nDeliveries > 0; }
+
+    /** The token coins the plan spends (PickTokenCoins, as sendissued picks them), and each token's change back to this
+     *  wallet appended to mtx with its annex entry, after every output already there. One change key per token, kept
+     *  across rebuilds. */
+    bool AddTokenInputsAndChange(CWallet& wallet, CMutableTransaction& mtx, std::vector<CIssuedWalletCoin>& vTokenIn,
+                                 CAmount& amountTokenInOut, CAmount& amountChangeOut, std::string& strFail)
+    {
+        vTokenIn.clear();
+        amountTokenInOut = amountChangeOut = 0;
+        size_t nChange = 0;
+        for (const std::pair<const uint256, uint64_t>& taken : m_mapTaken) {
+            std::vector<CIssuedWalletCoin> vPick;
+            uint64_t nUnitsIn = 0, nFrozenIn = 0;
+            if (!PickTokenCoins(m_mapCoins[taken.first], taken.second, vPick, nUnitsIn, nFrozenIn) || nFrozenIn != 0 ||
+                    nUnitsIn < taken.second) {
+                strFail = "Internal error: the token coins of a delivery!";
+                return false;
+            }
+            for (const CIssuedWalletCoin& c : vPick) {
+                vTokenIn.push_back(c);
+                amountTokenInOut += c.txout.nValue;
+            }
+            if (nUnitsIn == taken.second)
+                continue;
+            if (nChange == m_vChangeScript.size()) {
+                CPubKey pub;
+                if (!wallet.GetKeyFromPool(pub, true)) { strFail = "Keypool ran out!"; return false; }
+                m_vChangeScript.push_back(GetScriptForDestination(pub.GetID()));
+            }
+            CIssuedOut o;
+            o.nOut = (uint32_t)mtx.vout.size();
+            o.tokenID = taken.first;
+            o.nUnits = nUnitsIn - taken.second;
+            mtx.vout.push_back(CTxOut(ISSUED_COIN_VALUE, m_vChangeScript[nChange++]));
+            mtx.vIssuedOut.push_back(o);
+            amountChangeOut += ISSUED_COIN_VALUE;
+        }
+        return true;
+    }
+
+    /** The tokens at the entry's payout output nOut, valued by consensus's own DischargeTokenValueForChecks at the next
+     *  block, are the plan's: otherwise the wallet sends nothing (an internal error, never a discharge consensus
+     *  refuses or counts otherwise). */
+    bool Verify(const CTransaction& tx, uint32_t nOut, const DemandTokenChoice& choice, uint32_t nDemandHeight,
+                const Delivery& d, std::string& strFail) const
+    {
+        uint64_t nMg = 0;
+        std::string strReject;
+        const CIssuedOut* p = FindIssuedOut(tx, nOut);
+        if (!DischargeTokenValueForChecks(tx, nOut, m_nHouseID, choice, nDemandHeight, m_nNextHeight, nMg, strReject) ||
+                nMg != d.nMg || (p ? (p->tokenID != d.tokenID || p->nUnits != d.nUnits) : !d.tokenID.IsNull())) {
+            strFail = "Internal error: consensus would value a token delivery otherwise" +
+                      (strReject.empty() ? std::string() : " (" + strReject + ")") + "!";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    /** How many of the token's coins, largest first, cover nUnits (as PickTokenCoins takes them), counted no further than
+     *  MAX_DELIVERY_COINS + 1: that many if it takes more, or they can't. */
+    size_t CoinsToCover(const uint256& tokenID, uint64_t nUnits) const
+    {
+        const auto it = m_mapCoins.find(tokenID);
+        if (it == m_mapCoins.end())
+            return MAX_DELIVERY_COINS + 1;
+        uint64_t nSum = 0;   // at most MAX_DELIVERY_COINS + 1 coins of at most MAX_MONEY units each: no overflow
+        for (size_t i = 0; i < it->second.size() && i <= MAX_DELIVERY_COINS; i++) {
+            nSum += it->second[i].nUnits;
+            if (nSum >= nUnits)
+                return i + 1;
+        }
+        return MAX_DELIVERY_COINS + 1;
+    }
+
+    const uint32_t m_nHouseID;
+    const int m_nNextHeight;
+    int64_t m_nClockStepMax = -1;
+    int64_t m_nClockStep2Max = -1;
+    std::map<uint256, std::vector<CIssuedWalletCoin>> m_mapCoins;   // per token: the coins it may spend
+    std::map<uint256, uint64_t> m_mapHeld;                          // per token: their units
+    std::map<uint256, uint64_t> m_mapTaken;                         // per token: the units the plan delivers
+    std::map<uint256, size_t> m_mapCoinsUsed;                       // per token: the coins they take
+    size_t m_nCoinsUsed = 0;
+    size_t m_nDeliveries = 0;
+    std::vector<CScript> m_vChangeScript;
+};
+
+/** A delivery's annex entry at output nOut. */
+static CIssuedOut DeliveryAnnexOut(uint32_t nOut, const WalletTokenDeliveries::Delivery& d)
+{
+    CIssuedOut o;
+    o.nOut = nOut;
+    o.tokenID = d.tokenID;
+    o.nUnits = d.nUnits;
+    return o;
+}
+
+/** An entry's payout: the sECX for what the delivered tokens leave of nOwedMg (all of it with none) at its price, never
+ *  dust; a token output carries at least a token coin's value. */
+static CAmount DischargePayoutSats(uint64_t nOwedMg, uint64_t nPrice, const WalletTokenDeliveries::Delivery& d,
+                                   const CScript& scriptPayout)
+{
+    const uint64_t nRestMg = nOwedMg > d.nMg ? nOwedMg - d.nMg : 0;
+    const CAmount amount = WalletPayAtLeastDust(WalletMgToSats(nRestMg, nPrice), scriptPayout);
+    return d.tokenID.IsNull() ? amount : std::max<CAmount>(amount, ISSUED_COIN_VALUE);
 }
 
 bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t& nRemainingOut, uint32_t& nDischargedOut,
                                uint32_t nHouseID, const CAmount& nFee,
-                               bool fFromCapital, uint32_t nMax, bool* pfProtectiveOut)
+                               bool fFromCapital, uint32_t nMax, bool* pfProtectiveOut,
+                               std::vector<CDischargeEntryResult>* pvEntriesOut)
 {
     strFail = "Unknown error!";
     nRemainingOut = 0;
     nDischargedOut = 0;
     if (pfProtectiveOut) *pfProtectiveOut = false;
+    if (pvEntriesOut) pvEntriesOut->clear();
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     std::vector<unsigned char> vchAuthKey;
     CKey keyAuth;
@@ -5999,7 +8395,6 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     const int nNextHeight = chainActive.Height() + 1;
@@ -6023,7 +8418,7 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
     // custody script (the holder's keyid and the demand id), so the
     // coins group by script, one group per demand.
     FlushStateToDisk();
-    struct CustodyCoin { COutPoint out; uint64_t units; uint32_t tag; CScript script; uint32_t nCoinHeight; };
+    struct CustodyCoin { COutPoint out; uint64_t units; uint32_t tag; CScript script; uint32_t nCoinHeight; CAmount nValue; };
     std::map<CScript, std::vector<CustodyCoin>> mapGroups;
     {
         std::unique_ptr<CCoinsViewCursor> pcursor(pcoinsdbview->Cursor());
@@ -6041,6 +8436,7 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
                 cc.tag = coin.nDemandHeight;
                 cc.script = coin.out.scriptPubKey;
                 cc.nCoinHeight = coin.nHeight;
+                cc.nValue = coin.out.nValue;
                 mapGroups[cc.script].push_back(cc);
             }
             if (pcursor) pcursor->Next();
@@ -6124,11 +8520,28 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
         if (!FindDemandTx(group.second.front(), ptx, nTxHeight, nPos))
             continue;
         NoteDemand dem;
-        if (!DecodeNotePayload(ptx->vchNotePayload, dem) || dem.nHouseID != nHouseID || !dem.fPreAuth)
+        if (!DecodeNotePayload(ptx->vchNotePayload, dem) || dem.nHouseID != nHouseID ||
+                NoteDemandBaseMode(dem.fPreAuth) == NOTE_DEMAND_MODE_PLAIN)
             continue;
-        // The script binds the coins to THIS tx (its prevouts, vector and payout: NoteDemandId).
-        const uint256 demandId = NoteDemandId(*ptx, dem.vUnits, dem.vchPayoutScript);
+        // A choice demand (modes 3 and 4; draft 4 A, D-2026-12-23-3) is paid only by the discharge that restates its
+        // choice, a form valid from the gold and USD switch. A choice demand exists only once the switch is on, so
+        // this skips nothing on a real chain.
+        const bool fChoice = NoteDemandModeHasChoice(dem.fPreAuth);
+        if (fChoice && !NativeTokensOn(nNextHeight))
+            continue;
+        // The script binds the coins to THIS tx (its prevouts, vector and payout, and a choice demand's choice:
+        // NoteDemandId).
+        const uint256 demandId = NoteDemandId(*ptx, dem.vUnits, dem.vchPayoutScript,
+                                              fChoice ? dem.choice : DemandTokenChoice(), dem.nBidHeight);
         if (NoteDemandCustodyScript(dem.vchHolderPubKey, demandId) != group.first)
+            continue;
+        // Its standing authorisation must verify as the discharge restates it. Consensus verifies the pre-auths only
+        // after the rate and the token freezes, so a bad one would come back behind a reason that cures; and as the
+        // oldest demand it would head every discharge after. A demand whose pre-auth fails is never taken.
+        if (!FbVerifyStrict(CPubKey(dem.vchHolderPubKey),
+                            NotePreAuthSigHash(nHouseID, dem.vUnits, dem.vchPayoutScript, demandId,
+                                               fChoice ? dem.choice : DemandTokenChoice()),
+                            dem.vchPreAuthSig))
             continue;
         // The height the coins' tag carries: the DEMAND's block for a fresh
         // demand, the preserved original for an upgrade.
@@ -6180,6 +8593,16 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
     // The fee named is a floor: a batch near the standard weight needs more than a flat fee to relay.
     CAmount nFeeUse = nFee;
     CMutableTransaction mtx;
+    // Draft 4 B (D-2026-12-23-3): a choice demand inside its token window is paid in a token its holder named, when this
+    // wallet holds enough (WalletTokenDeliveries). Only with a choice demand among those taken; without one nothing
+    // below changes.
+    std::unique_ptr<WalletTokenDeliveries> pTokens;
+    for (size_t i = 0; i < nTake && !pTokens; i++) {
+        if (NoteDemandModeHasChoice(vCandidates[i].dem.fPreAuth))
+            pTokens.reset(new WalletTokenDeliveries(*this, nHouseID, nNextHeight));
+    }
+    std::vector<CDischargeEntryResult> vEntryResult;
+    int nReplans = 0;   // rebuilds for the token deliveries' sake, outside the fee and weight retries' counts
     for (int nTry = 0; ; nTry++) {
         // The chosen demands, in demand-id order (the payload's order; each entry's payout follows it).
         std::vector<const Candidate*> vChosen;
@@ -6187,36 +8610,84 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
             vChosen.push_back(&vCandidates[i]);
         std::sort(vChosen.begin(), vChosen.end(), [](const Candidate* a, const Candidate* b) { return a->demandId < b->demandId; });
         std::vector<uint64_t> vUnits;
+        std::vector<bool> vRoundsUp;   // the family rules' rounding, measured by the demand's signed total as consensus
         for (const Candidate* c : vChosen) {
             uint64_t U = 0;
             for (const CustodyCoin& cc : c->vGroup) U += cc.units;
             vUnits.push_back(U);
+            // Not the units burned: they fall below 1 g once the holder has redeemed part of a demand of 1 g or more.
+            uint64_t nSigned = 0;
+            for (const uint64_t u : c->dem.vUnits) nSigned += u;
+            vRoundsUp.push_back(NoteDemandRoundsUp(nSigned));
         }
         // Brassage incidence: each RUNNER bears the spread on its own units - it comes out of its payout, and the
-        // house's out-of-pocket stays U + interest.
-        std::vector<CAmount> vSpreadMg;
-        GoldBrassageAmounts(house, nNextHeight, vUnits, vSpreadMg);   // the consensus amounts
-        std::vector<CAmount> vPayout;
+        // house's out-of-pocket stays U + interest. The pot takes it rounded up; a demand of at least 1 g bears it
+        // rounded down.
+        std::vector<CAmount> vSpreadMg, vSpreadDownMg;
+        GoldBrassageAmounts(house, nNextHeight, vUnits, vSpreadMg, &vSpreadDownMg);   // the consensus amounts
+        std::vector<uint64_t> vOwedMg(vChosen.size()), vPrice(vChosen.size());
         CAmount amountSpread = 0;
         for (size_t k = 0; k < vChosen.size(); k++) {
             const Candidate& c = *vChosen[k];
             // The burned coins' REAL tag (a queue demand accrues from the demand, a formal one from lapse); the
-            // demand group is uniform (tx_verify), and the helper ignores the protested bit.
-            const CAmount amountInterest = NoteDemandInterest(house, c.vGroup[0].tag, vUnits[k],
-                (uint32_t)nNextHeight + NOTE_REDEEM_INTEREST_MARGIN_BLOCKS, Params().GetConsensus());
-            const CAmount amountPayoutMg = (CAmount)vUnits[k] + amountInterest - vSpreadMg[k];
-            // What's owed is mg, paid in sECX at this entry's price (GOLD_B §3).
-            const uint64_t nPrice = DischargePriceAt(house.nHouseID, nBid, c.nTagHeight);
-            const CScript scriptPayout(c.dem.vchPayoutScript.begin(), c.dem.vchPayoutScript.end());
-            // Never a dust output, or relay refuses the discharge (consensus takes >= due).
+            // demand group is uniform (tx_verify), and the helper ignores the protested bit. The family rules'
+            // rounding at every height: never less than today's, so valid on both sides of the switch.
+            const CAmount amountInterest = NoteDemandInterestOwed(house, c.vGroup[0].tag, vUnits[k],
+                (uint32_t)nNextHeight + NOTE_REDEEM_INTEREST_MARGIN_BLOCKS, Params().GetConsensus(), vRoundsUp[k]);
+            const CAmount amountPayoutMg = (CAmount)vUnits[k] + amountInterest - (vRoundsUp[k] ? vSpreadDownMg[k]
+                                                                                               : vSpreadMg[k]);
             // At a non-Open house the spread rounds up, so a 1 mg demand can owe the holder 0 mg.
-            vPayout.push_back(WalletPayAtLeastDust(WalletMgToSats((uint64_t)std::max<CAmount>(amountPayoutMg, 0), nPrice),
-                                                   scriptPayout));
+            vOwedMg[k] = (uint64_t)std::max<CAmount>(amountPayoutMg, 0);
+            // What's owed is mg, paid in sECX at this entry's price (GOLD_B §3).
+            vPrice[k] = DischargePriceAt(house.nHouseID, nBid, c.nTagHeight);
             if (vSpreadMg[k] > 0)
-                amountSpread += WalletMgToSats((uint64_t)vSpreadMg[k], nPrice);
+                amountSpread += WalletMgToSats((uint64_t)vSpreadMg[k], vPrice[k]);
         }
         if (amountSpread > 0)
             amountSpread = WalletPayAtLeastDust(amountSpread, HouseEscrowScript(house.houseID));
+        // The tokens each choice entry gets, planned oldest demand first (vCandidates' order) and priced, as its sECX,
+        // at the confirmation margin, so a later block in the window still finds them covering what is owed.
+        std::vector<WalletTokenDeliveries::Delivery> vDeliver(vChosen.size());
+        if (pTokens) {
+            pTokens->Reset();
+            std::vector<size_t> vAge(vChosen.size());
+            for (size_t k = 0; k < vAge.size(); k++)
+                vAge[k] = k;
+            std::sort(vAge.begin(), vAge.end(), [&](size_t a, size_t b) {
+                return vChosen[a]->nHeight != vChosen[b]->nHeight ? vChosen[a]->nHeight < vChosen[b]->nHeight
+                                                                  : vChosen[a]->nPos < vChosen[b]->nPos;
+            });
+            size_t nDefer = nTake;   // the oldest entry with no room left, though the next discharge could pay it in tokens
+            for (const size_t k : vAge) {
+                const Candidate& c = *vChosen[k];
+                if (NoteDemandModeHasChoice(c.dem.fPreAuth))
+                    vDeliver[k] = pTokens->Plan(c.dem.choice, c.nTagHeight, vOwedMg[k],
+                                                CScript(c.dem.vchPayoutScript.begin(), c.dem.vchPayoutScript.end()));
+                if (vDeliver[k].fDeferrable && nDefer == nTake)
+                    nDefer = (size_t)(vChosen[k] - &vCandidates[0]);
+            }
+            // A full annex or coin budget (draft 4 G's split is not built): the batch ends before that entry, which goes in
+            // the next discharge ("remaining"), not paid in sECX now. The entries before it plan the same again.
+            if (nDefer > 0 && nDefer < nTake) {
+                nTake = nDefer;
+                nReplans++;
+                continue;
+            }
+        }
+        // Never a dust output, or relay refuses the discharge (consensus takes >= due). Each payout also carries the sats
+        // of the custody coins its entry burns, on top of what it is owed: from the family rules' switch consensus counts
+        // only the rest toward the floor, and below it the extra is valid too, so a discharge built at any height stays
+        // valid across the switch.
+        std::vector<CAmount> vPayout;
+        CAmount nBurnedDust = 0;
+        for (size_t k = 0; k < vChosen.size(); k++) {
+            CAmount nEntryDust = 0;
+            for (const CustodyCoin& cc : vChosen[k]->vGroup)
+                nEntryDust += cc.nValue;
+            nBurnedDust += nEntryDust;
+            vPayout.push_back(DischargePayoutSats(vOwedMg[k], vPrice[k], vDeliver[k],
+                CScript(vChosen[k]->dem.vchPayoutScript.begin(), vChosen[k]->dem.vchPayoutScript.end())) + nEntryDust);
+        }
 
         mtx = CMutableTransaction();
         mtx.nVersion = TRANSACTION_NOTE_VERSION;
@@ -6232,16 +8703,28 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
         }
         if (vChosen.size() == 1 && amountSpread > 0)
             mtx.vout.push_back(CTxOut(amountSpread, HouseEscrowScript(house.houseID)));
+        // The tokens at each entry's own output (one token per output, ascending as the outputs), then each token's
+        // change back to this wallet; the token coins bring their carrier sats.
+        std::vector<CIssuedWalletCoin> vTokenIn;
+        CAmount amountTokenIn = 0, amountTokenChange = 0;
+        if (pTokens && pTokens->Any()) {
+            for (size_t k = 0; k < vChosen.size(); k++) {
+                if (!vDeliver[k].tokenID.IsNull())
+                    mtx.vIssuedOut.push_back(DeliveryAnnexOut((uint32_t)NoteDischargePayoutVout(k, amountSpread > 0),
+                                                              vDeliver[k]));
+            }
+            if (!pTokens->AddTokenInputsAndChange(*this, mtx, vTokenIn, amountTokenIn, amountTokenChange, strFail))
+                return false;
+        }
 
         size_t nBurnCoins = 0;
         for (const Candidate* c : vChosen) nBurnCoins += c->vGroup.size();
-        const CAmount nBurnedDust = (CAmount)nBurnCoins * NOTE_DUST_VALUE;
-        const CAmount nTarget = amountPayouts + amountSpread + nFeeUse;
-        const CAmount nRaise = nTarget > nBurnedDust ? nTarget - nBurnedDust : 0;
+        const CAmount nTarget = amountPayouts + amountSpread + amountTokenChange + nFeeUse;
+        const CAmount nRaise = nTarget > nBurnedDust + amountTokenIn ? nTarget - nBurnedDust - amountTokenIn : 0;
         std::set<CInputCoin> setCoins;
         CAmount nAmountRet = 0;
         if (nRaise > 0 && !SelectCoins(vCoinsAvail, nRaise, setCoins, nAmountRet)) { strFail = "House could not fund the discharge payout + fee!"; return false; }
-        const CAmount nChange = (nBurnedDust + nAmountRet) - nTarget;
+        const CAmount nChange = (nBurnedDust + amountTokenIn + nAmountRet) - nTarget;
         if (nChange > 0) {
             CPubKey vchPubKey;
             if (!reserveKey.GetReservedKey(vchPubKey)) { strFail = "Keypool ran out!"; return false; }
@@ -6250,12 +8733,17 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
         }
 
         // The standing authorisations, re-supplied verbatim; no holder's fresh
-        // signature is needed - that is what a discharge is.
+        // signature is needed - that is what a discharge is. A choice demand's pre-auth signed its choice (draft 4 A),
+        // so with one among the entries the discharge takes form 2 and restates every entry's choice (none for an entry
+        // whose demand made none). Without one it stays form 1, the same bytes as before.
+        bool fAnyChoice = false;
+        for (const Candidate* c : vChosen)
+            fAnyChoice |= NoteDemandModeHasChoice(c->dem.fPreAuth);
         NoteRedeem redeem;
         redeem.nHouseID = nHouseID;
         redeem.fBrassage = amountSpread > 0 ? 1 : 0;
         redeem.nRateNamed = nBid;
-        redeem.fPreAuthDischarge = 1;
+        redeem.fPreAuthDischarge = fAnyChoice ? NOTE_DISCHARGE_CHOICE : NOTE_DISCHARGE_PREAUTH;
         if (fAuth)
             redeem.vchHolderPubKey = vchAuthKey;   // bound before the inputs sign; its signature is added after them
         for (const Candidate* c : vChosen) {
@@ -6266,19 +8754,62 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
             e.vchPayoutScript = c->dem.vchPayoutScript;
             e.vchPreAuthSig = c->dem.vchPreAuthSig;
             redeem.vDischarge.push_back(e);
+            if (fAnyChoice)
+                redeem.vDischargeChoice.push_back(NoteDemandModeHasChoice(c->dem.fPreAuth) ? c->dem.choice
+                                                                                            : DemandTokenChoice());
         }
         CDataStream ssPayload(SER_NETWORK, PROTOCOL_VERSION);
         ssPayload << redeem;
         mtx.vchNotePayload = std::vector<unsigned char>(ssPayload.begin(), ssPayload.end());
 
-        // Custody inputs: empty scriptSig. Funding inputs: signed.
+        // Each entry's tokens as consensus will value them at the next block, and whether it will count the entry
+        // paid short: a choice entry whose tokens are worth less than it is owed there (U + interest - spread).
+        vEntryResult.assign(vChosen.size(), CDischargeEntryResult());
+        std::unique_ptr<const CTransaction> ptxValued;   // the outputs and annex as built (no input is read)
+        if (pTokens && fAnyChoice)
+            ptxValued.reset(new CTransaction(mtx));
+        for (size_t k = 0; k < vChosen.size(); k++) {
+            const Candidate& c = *vChosen[k];
+            CDischargeEntryResult& er = vEntryResult[k];
+            er.id = c.demandId;
+            er.nOut = (uint32_t)NoteDischargePayoutVout(k, amountSpread > 0);
+            er.tokenID = vDeliver[k].tokenID;
+            er.nUnits = vDeliver[k].nUnits;
+            er.nMg = vDeliver[k].nMg;
+            if (!NoteDemandModeHasChoice(c.dem.fPreAuth))
+                continue;
+            if (ptxValued && !pTokens->Verify(*ptxValued, er.nOut, c.dem.choice, c.nTagHeight, vDeliver[k], strFail))
+                return false;
+            // As consensus will count it at the next block: the family rules' rounding only from the switch.
+            const bool fRulesNext = FamilyRulesOn(nNextHeight);
+            const bool fUpNext = fRulesNext && vRoundsUp[k];
+            const CAmount amountInterestNext = fRulesNext
+                ? NoteDemandInterestOwed(house, c.vGroup[0].tag, vUnits[k], (uint32_t)nNextHeight,
+                                         Params().GetConsensus(), fUpNext)
+                : NoteDemandInterest(house, c.vGroup[0].tag, vUnits[k], (uint32_t)nNextHeight, Params().GetConsensus());
+            const CAmount amountDueNext = (CAmount)vUnits[k] + amountInterestNext - (fUpNext ? vSpreadDownMg[k]
+                                                                                             : vSpreadMg[k]);
+            er.fPaidShort = (CAmount)vDeliver[k].nMg < amountDueNext;
+        }
+
+        // Custody inputs: empty scriptSig. Token and funding inputs: signed.
         for (const Candidate* c : vChosen)
             for (const CustodyCoin& cc : c->vGroup)
                 mtx.vin.push_back(CTxIn(cc.out, CScript()));
+        for (const CIssuedWalletCoin& t : vTokenIn)
+            mtx.vin.push_back(CTxIn(t.outpoint, CScript()));
         for (const auto& coin : setCoins)
             mtx.vin.push_back(CTxIn(coin.outpoint.hash, coin.outpoint.n, CScript()));
         const CTransaction txToSign = mtx;
         int nIn = (int)nBurnCoins;
+        for (const CIssuedWalletCoin& t : vTokenIn) {
+            SignatureData sigdata;
+            if (!ProduceSignature(TransactionSignatureCreator(this, &txToSign, nIn, t.txout.nValue, SIGHASH_ALL), t.txout.scriptPubKey, sigdata)) {
+                strFail = "Signing the discharge's token inputs failed!"; return false;
+            }
+            UpdateTransaction(mtx, nIn, sigdata);
+            nIn++;
+        }
         for (const auto& coin : setCoins) {
             SignatureData sigdata;
             if (!ProduceSignature(TransactionSignatureCreator(this, &txToSign, nIn, coin.txout.nValue, SIGHASH_ALL), coin.txout.scriptPubKey, sigdata)) {
@@ -6303,11 +8834,18 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
             const CAmount nNeed = GetRequiredFee((unsigned int)GetVirtualTransactionSize(CTransaction(mtx)) + 1000);
             if (nFeeUse >= nNeed)
                 break;
-            if (nTry >= 6) { strFail = "Could not cover the discharge's minimum fee!"; return false; }
+            if (nTry - nReplans >= 6) { strFail = "Could not cover the discharge's minimum fee!"; return false; }
             nFeeUse = nNeed;
             continue;
         }
-        if (nTake <= 1 || nTry >= 4) {
+        // The oldest demand alone too heavy with its tokens (MAX_DELIVERY_COINS keeps them light, so this is a backstop):
+        // it is paid in sECX rather than blocking every discharge after it.
+        if (nTake <= 1 && pTokens && pTokens->Any()) {
+            pTokens.reset();
+            nReplans++;
+            continue;
+        }
+        if (nTake <= 1 || nTry - nReplans >= 4) {
             strFail = strprintf("The discharge of the oldest demand alone weighs %d, over the standard %u!", nWeight, MAX_STANDARD_TX_WEIGHT);
             return false;
         }
@@ -6330,6 +8868,7 @@ bool CWallet::DischargeDemands(std::string& strFail, uint256& txidOut, uint32_t&
         return false;
     txidOut = walletTx.tx->GetHash();
     if (pfProtectiveOut) *pfProtectiveOut = fAuth;
+    if (pvEntriesOut) *pvEntriesOut = vEntryResult;
     return true;
 }
 
@@ -6361,7 +8900,6 @@ bool CWallet::RedeemNote(std::string& strFail, uint256& txidOut, uint32_t nHouse
     }
     if (nUnits == 0) { strFail = "Invalid note units!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // Fail-fast mirror of the consensus gate: redemption is open through
@@ -6379,7 +8917,7 @@ bool CWallet::RedeemNote(std::string& strFail, uint256& txidOut, uint32_t nHouse
             return false;
         }
         if (!HoldsHouseKey(house)) {
-            strFail = "Redeem pays from the house's own reserves, so it needs the house's keys, and this wallet holds "
+            strFail = "Redeem pays from the house's own wallet, so it needs the house's keys, and this wallet holds "
                       "none: here it would burn your notes and pay you out of your own coins. Lodge a demand instead "
                       "(demandnote; upgradedemand turns a plain demand into one the house can pay alone), and the "
                       "house pays you.";
@@ -6442,9 +8980,11 @@ bool CWallet::RedeemNote(std::string& strFail, uint256& txidOut, uint32_t nHouse
         // rule, the rate schedule). For a fixed house state the floor
         // never falls as the payment height rises, so pricing at the margin
         // height covers every confirmation height up to it.
+        // The family rules' rounding at every height (up on a redemption of at least 1 g): never less than today's,
+        // so valid on both sides of the switch.
         const uint32_t NOTE_REDEEM_INTEREST_MARGIN_BLOCKS = WalletClockMargin(6);   // clock blocks (GOLD_B §6)
-        amountInterest = NoteDemandInterest(houseB, nDemandTag, U,
-            (uint32_t)nNextHeight + NOTE_REDEEM_INTEREST_MARGIN_BLOCKS, Params().GetConsensus());
+        amountInterest = NoteDemandInterestOwed(houseB, nDemandTag, U,
+            (uint32_t)nNextHeight + NOTE_REDEEM_INTEREST_MARGIN_BLOCKS, Params().GetConsensus(), NoteDemandRoundsUp(U));
     }
     // U + interest is mg, paid in sECX at the house's bid in effect.
     uint64_t nPrice = 0;
@@ -6558,7 +9098,6 @@ bool CWallet::ClaimNote(std::string& strFail, uint256& txidOut, uint32_t nHouseI
     }
     if (nUnits == 0) { strFail = "Invalid note units!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse house;
@@ -6641,6 +9180,14 @@ bool CWallet::ClaimNote(std::string& strFail, uint256& txidOut, uint32_t nHouseI
         amountEscrowIn += e.second;
     }
     if (amountEscrowIn < amountEntitlement) { strFail = "Escrow pot no longer covers the entitlement!"; return false; }
+    {   // at a full change list, one listed coin among the inputs makes room for the change
+        std::pair<COutPoint, CAmount> extra;
+        if (WalletChangeListCure(house, chainActive.Height() + 1, amountEscrowIn - amountEntitlement, vEscrowAll,
+                                 vEscrowSpend, extra)) {
+            vEscrowSpend.push_back(extra.first);
+            amountEscrowIn += extra.second;
+        }
+    }
     const CAmount amountEscrowChange = amountEscrowIn - amountEntitlement;
 
     // Outputs: payout at vout[0]; escrow change (if any) at vout[1] with the
@@ -6827,7 +9374,6 @@ bool CWallet::OriginateDeposit(std::string& strFail, uint256& txidOut, uint32_t 
     }
     if (nPrincipal == 0 || nPrincipal > (uint64_t)MAX_MONEY) { strFail = "Invalid deposit principal!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     const int nNextHeight = chainActive.Height() + 1;
@@ -6946,18 +9492,44 @@ static bool SelectDepositReceipt(CWallet* pwallet, uint32_t nHouseID, uint64_t n
     return false;
 }
 
-bool CWallet::TransferDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal, const CAmount& nFee, const CScript& scriptRecipient)
+bool CWallet::TransferDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal, const CAmount& nFee, const CScript& scriptRecipient, const COutPoint& outReceipt)
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
-    WalletDepositCoin dc;
-    if (!SelectDepositReceipt(this, nHouseID, nPrincipal, false, chainActive.Height() + 1, dc)) {
-        strFail = "No receipt of that house and principal is held by this wallet!"; return false;
+    // The receipt: this wallet's own (its key held, so not a watch-only one), undemanded, of this house and principal;
+    // the named one if given. A transfer hands the recipient the receipt's terms for good, so when receipts of one house
+    // and principal differ in terms (rate, maturity, origination) and none is named, refuse and list them.
+    std::vector<WalletDepositCoin> vDep, vMatch;
+    CollectWalletDepositCoins(this, nHouseID, vDep);
+    for (const WalletDepositCoin& c : vDep) {
+        if (c.principal != nPrincipal || c.nDemandTag != 0 || !HaveKey(CPubKey(c.vchHolderPubKey).GetID()))
+            continue;
+        if (!outReceipt.IsNull() && c.outpoint != outReceipt)
+            continue;
+        vMatch.push_back(c);
     }
+    if (vMatch.empty()) {
+        strFail = outReceipt.IsNull() ? "No receipt of that house and principal is held by this wallet!"
+                                      : "The named receipt is not an undemanded receipt of that house and principal that "
+                                        "this wallet can spend!";
+        return false;
+    }
+    for (const WalletDepositCoin& c : vMatch) {
+        if (c.rateBps == vMatch[0].rateBps && c.maturityHeight == vMatch[0].maturityHeight &&
+                c.originationHeight == vMatch[0].originationHeight)
+            continue;
+        std::string strList;
+        for (const WalletDepositCoin& m : vMatch)
+            strList += strprintf(" %s:%u (rate %u bps, maturity %u, originated %u);", m.outpoint.hash.ToString(),
+                                 m.outpoint.n, m.rateBps, m.maturityHeight, m.originationHeight);
+        strFail = "This wallet holds receipts of that house and principal with different terms - name the one to transfer "
+                  "(receipt txid:vout):" + strList;
+        return false;
+    }
+    const WalletDepositCoin dc = vMatch[0];
     CKey keySender;
     if (!GetKey(CPubKey(dc.vchHolderPubKey).GetID(), keySender)) { strFail = "Sender key missing!"; return false; }
 
@@ -7062,7 +9634,6 @@ bool CWallet::WithdrawDeposit(std::string& strFail, uint256& txidOut, uint32_t n
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     const int nNextHeight = chainActive.Height() + 1;
@@ -7072,7 +9643,7 @@ bool CWallet::WithdrawDeposit(std::string& strFail, uint256& txidOut, uint32_t n
         strFail = "House is not effectively open - a matured deposit queues behind notes until recovery (or claim at insolvency)!"; return false;
     }
     if (!HoldsHouseKey(house)) {
-        strFail = "Withdrawal pays from the house's own reserves, so it needs the house's keys, and this wallet holds "
+        strFail = "Withdrawal pays from the house's own wallet, so it needs the house's keys, and this wallet holds "
                   "none: here it would burn your receipt and pay you out of your own coins. A holder cashes out through "
                   "the house (transferdeposit the receipt to it) or sells the receipt."; return false;
     }
@@ -7093,9 +9664,11 @@ bool CWallet::WithdrawDeposit(std::string& strFail, uint256& txidOut, uint32_t n
     // per-block-growing deposit interest.
     const uint32_t WITHDRAW_CONFIRM_MARGIN = WalletClockMargin(12);   // clock blocks (GOLD_B §6)
     const uint32_t nPayHeight = (uint32_t)nNextHeight + WITHDRAW_CONFIRM_MARGIN;
-    const uint32_t nBlocks = (uint32_t)ClockSince(dc.originationHeight, nNextHeight) + WITHDRAW_CONFIRM_MARGIN;   // clock blocks
+    const uint32_t nBlocks = (uint32_t)ClockSince(dc.originationHeight, nNextHeight)
+            .ValueOr(CLOCK_IF_UNKNOWN) + WITHDRAW_CONFIRM_MARGIN;   // clock blocks
     (void)nPayHeight;
-    const CAmount amountInterest = DepositMaturityInterest(dc.principal, nBlocks, dc.rateBps);
+    // Rounded up, as consensus from the family rules' switch: valid on both sides of it.
+    const CAmount amountInterest = DepositMaturityInterest(dc.principal, nBlocks, dc.rateBps, /*fUp=*/true);
     // Principal + interest are mg, paid in sECX at the house's bid in effect.
     uint64_t nPrice = 0;
     if (!WalletHouseRate(nHouseID, false, nPrice, strFail))
@@ -7175,14 +9748,24 @@ bool CWallet::WithdrawDeposit(std::string& strFail, uint256& txidOut, uint32_t n
 
 // A saver forces payment at maturity (FAILED_HOUSE_DESIGN.md D). Shared: fund nFee from plain coins and
 // sign those inputs; vin[0] is the receipt (signed here only when it is still on its P2PKH, i.e. for DEMAND).
+// vTokenIn: the token coins a discharge delivers (draft 4 B), spent after the receipts and signed with the funding
+// inputs; they bring their carrier sats.
 bool CWallet::FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CMutableTransaction& mtx,
                                       const CAmount& amountReceiptIn, const CAmount& amountOutPinned, const CAmount& nFee,
                                       bool fSignReceipt, const CScript& scriptReceipt,
-                                      const std::function<bool(CMutableTransaction&)>& fnFinish)
+                                      const std::function<bool(CMutableTransaction&)>& fnFinish,
+                                      const std::vector<CIssuedWalletCoin>& vTokenIn)
 {
     CWallet* pwallet = this;
+    const unsigned int nFirstToken = mtx.vin.size();
+    CAmount amountTokenIn = 0;
+    for (const CIssuedWalletCoin& t : vTokenIn) {
+        mtx.vin.push_back(CTxIn(t.outpoint, CScript()));
+        amountTokenIn += t.txout.nValue;
+    }
+    const CAmount amountIn = amountReceiptIn + amountTokenIn;
     const CAmount nTarget = amountOutPinned + nFee;
-    const CAmount nRaise = nTarget > amountReceiptIn ? nTarget - amountReceiptIn : 0;
+    const CAmount nRaise = nTarget > amountIn ? nTarget - amountIn : 0;
     std::vector<COutput> vCoins;
     pwallet->AvailableCoins(vCoins, true);
     // A displacing op spends confirmed coins only.
@@ -7194,14 +9777,15 @@ bool CWallet::FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CM
         strFail = "Could not fund the transaction + fee!"; return false;
     }
     CReserveKey reserveKey(pwallet);
-    const CAmount nChange = amountReceiptIn + nAmountRet - nTarget;
+    const CAmount nChange = amountIn + nAmountRet - nTarget;
     if (nChange > 0) {
         CPubKey pubChange;
         if (!reserveKey.GetReservedKey(pubChange, true)) { strFail = "Keypool ran out!"; return false; }
         CTxOut out(nChange, GetScriptForDestination(pubChange.GetID()));
         if (!IsDust(out, ::dustRelayFee)) mtx.vout.push_back(out);
     }
-    const unsigned int nFirstFunding = mtx.vin.size();   // after the receipt inputs (one, or a discharge's batch)
+    // After the receipt inputs (one, or a discharge's batch) and the token inputs.
+    const unsigned int nFirstFunding = mtx.vin.size();
     for (const auto& coin : setCoins)
         mtx.vin.push_back(CTxIn(coin.outpoint.hash, coin.outpoint.n, CScript()));
     const CTransaction txToSign(mtx);
@@ -7210,6 +9794,13 @@ bool CWallet::FundSignCommitDepositOp(std::string& strFail, uint256& txidOut, CM
         if (!ProduceSignature(TransactionSignatureCreator(pwallet, &txToSign, 0, amountReceiptIn, SIGHASH_ALL),
                 scriptReceipt, sigdata)) { strFail = "Signing the receipt input failed!"; return false; }
         UpdateTransaction(mtx, 0, sigdata);
+    }
+    for (unsigned int i = 0; i < vTokenIn.size(); i++) {
+        SignatureData sigdata;
+        if (!ProduceSignature(TransactionSignatureCreator(pwallet, &txToSign, nFirstToken + i, vTokenIn[i].txout.nValue,
+                                                          SIGHASH_ALL),
+                vTokenIn[i].txout.scriptPubKey, sigdata)) { strFail = "Signing the token inputs failed!"; return false; }
+        UpdateTransaction(mtx, nFirstToken + i, sigdata);
     }
     unsigned int nIn = nFirstFunding;
     for (const auto& coin : setCoins) {
@@ -7247,14 +9838,14 @@ static bool GetDepositCustodyTx(CWallet* pwallet, const uint256& txid, CTransact
 }
 
 bool CWallet::DemandDeposit(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nPrincipal,
-                            const CScript& scriptPayoutIn, const CAmount& nFee)
+                            const CScript& scriptPayoutIn, const CAmount& nFee, DemandTokenChoice* pChoice,
+                            uint32_t* pnBidHeight)
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (HouseFailFastEnabled() && HouseStateChangePending(this, nHouseID, nFee, false)) {
         strFail = "A house-state-changing op for this house is already in the mempool - retry next block!" + HouseSlotFeeHint(); return false;
     }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     const int nNext = chainActive.Height() + 1;
     CHouse house;
@@ -7264,6 +9855,13 @@ bool CWallet::DemandDeposit(std::string& strFail, uint256& txidOut, uint32_t nHo
         strFail = "A demand is made while the house is open or stressed (suspended: savers wait; insolvent: claimdeposit)!";
         return false;
     }
+    // The saver's token choice (draft 4 A, D-2026-12-23-3), the demand's optional trailer.
+    const bool fChoice = pChoice && pChoice->nKind != 0;
+    if (fChoice && !WalletDemandChoice(nHouseID, nPrincipal, nNext, *pChoice, strFail))
+        return false;
+    uint32_t nBidHeight = 0;   // S (D-2026-12-23-9)
+    if (!WalletDemandBidHeight(nNext, pnBidHeight, nBidHeight, strFail))
+        return false;
     WalletDepositCoin dc;
     if (!SelectDepositReceipt(this, nHouseID, nPrincipal, true, nNext, dc)) {
         strFail = "No matured receipt of that house and principal is held by this wallet!"; return false;
@@ -7280,11 +9878,14 @@ bool CWallet::DemandDeposit(std::string& strFail, uint256& txidOut, uint32_t nHo
     d.nOriginationHeight = dc.originationHeight;
     d.vchHolderPubKey = dc.vchHolderPubKey;
     d.vchPayoutScript = std::vector<unsigned char>(scriptPayout.begin(), scriptPayout.end());
-    // The demand's id (this receipt, its terms, the payout) goes into the custody script and the standing
+    if (fChoice)
+        d.choice = *pChoice;
+    d.nBidHeight = nBidHeight;
+    // The demand's id (this receipt, its terms, the payout, a choice, S) goes into the custody script and the standing
     // pre-auth.
     const uint256 demandId = DepositDemandId(dc.outpoint, d);
     if (!keyHolder.Sign(DepositPreAuthSigHash(d.nHouseID, d.nPrincipal, d.nRateBps, d.nMaturityHeight,
-            d.nOriginationHeight, d.vchPayoutScript, demandId), d.vchPreAuthSig)) { strFail = "Failed to sign the pre-authorization!"; return false; }
+            d.nOriginationHeight, d.vchPayoutScript, demandId, d.choice), d.vchPreAuthSig)) { strFail = "Failed to sign the pre-authorization!"; return false; }
 
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_DEPOSIT_VERSION;
@@ -7294,14 +9895,17 @@ bool CWallet::DemandDeposit(std::string& strFail, uint256& txidOut, uint32_t nHo
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << d;
     mtx.vchDepositPayload = std::vector<unsigned char>(ss.begin(), ss.end());
-    return FundSignCommitDepositOp(strFail, txidOut, mtx, DEPOSIT_DUST_VALUE, DEPOSIT_DUST_VALUE, nFee, true, dc.script);
+    if (!FundSignCommitDepositOp(strFail, txidOut, mtx, DEPOSIT_DUST_VALUE, DEPOSIT_DUST_VALUE, nFee, true, dc.script))
+        return false;
+    if (pnBidHeight)
+        *pnBidHeight = nBidHeight;
+    return true;
 }
 
 bool CWallet::ProtestDeposit(std::string& strFail, uint256& txidOut, const uint256& txidCustody, const CAmount& nFee)
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     const COutPoint out(txidCustody, 0);
     Coin coin;
@@ -7322,7 +9926,8 @@ bool CWallet::ProtestDeposit(std::string& strFail, uint256& txidOut, const uint2
     if (!phousetree->GetHouse(coin.nHouseID, house)) { strFail = "Unknown house!"; return false; }
     const int nNext = chainActive.Height() + 1;
     const uint32_t nOpens = ClockDeadlineHeight(std::max(NoteDemandHeightOf(coin.nDemandHeight), house.nDeferEndedHeight),
-                                                Params().GetConsensus().nDemandWindow, nNext);   // clock time (GOLD_B §6)
+                                                Params().GetConsensus().nDemandWindow, nNext)
+                                                        .ValueOr(DEADLINE_IF_UNKNOWN);   // clock time (GOLD_B §6)
     if ((uint32_t)nNext < nOpens) { strFail = strprintf("The house has until block %u to pay - protest from then on!", nOpens); return false; }
 
     DepositProtest pr;
@@ -7338,14 +9943,36 @@ bool CWallet::ProtestDeposit(std::string& strFail, uint256& txidOut, const uint2
     pr.nPrevProtestDemandHeight = house.nProtestDemandHeight;
     pr.vchPayoutScript = d.vchPayoutScript;
     pr.vchPreAuthSig = d.vchPreAuthSig;
+    // A choice demand's pre-auth signed its choice (draft 4 A, D-2026-12-23-3), so the protest re-states it: the
+    // pre-auth verifies only with it. That form is valid from the gold and USD switch (a choice demand exists only
+    // once the switch is on).
+    if (d.choice.IsSet() && !NativeTokensOn(nNext)) {
+        strFail = "This demand names a token choice; its protest needs the gold and USD switch, which is not on at the "
+                  "next block on this network";
+        return false;
+    }
+    pr.choice = d.choice;
 
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_DEPOSIT_VERSION;
     mtx.nDepositOp = DEPOSIT_OP_PROTEST;
     mtx.vin.push_back(CTxIn(out, CScript()));   // custody: <keyid> OP_DROP <demand id> OP_DROP OP_TRUE, no scriptSig
-    uint256 demandIdCopy;   // the re-issue copies the receipt's demand id
-    if (!NoteCustodyDemandId(coin.out.scriptPubKey, demandIdCopy)) { strFail = "The receipt's custody script carries no demand id!"; return false; }
-    mtx.vout.push_back(CTxOut(DEPOSIT_DUST_VALUE, NoteDemandCustodyScript(d.vchHolderPubKey, demandIdCopy)));
+    uint256 demandIdPrior;   // the receipt's demand id
+    if (!NoteCustodyDemandId(coin.out.scriptPubKey, demandIdPrior)) {
+        strFail = "The receipt's custody script carries no demand id!";
+        return false;
+    }
+    // From the family rules' switch (at the next block) the re-issue carries a new id over the payout and choice, and
+    // the pre-auth is signed afresh over it; before it the re-issue copies the id and restates the DEMAND's pre-auth.
+    uint256 demandIdNew = demandIdPrior;
+    if (FamilyRulesOn(nNext)) {
+        demandIdNew = DepositProtestDemandId(demandIdPrior, pr.vchPayoutScript, pr.choice);
+        pr.vchPreAuthSig.clear();
+        if (!keyHolder.Sign(DepositPreAuthSigHash(pr.nHouseID, pr.nPrincipal, pr.nRateBps, pr.nMaturityHeight,
+                                                  pr.nOriginationHeight, pr.vchPayoutScript, demandIdNew, pr.choice),
+                            pr.vchPreAuthSig)) { strFail = "Failed to sign the pre-authorization!"; return false; }
+    }
+    mtx.vout.push_back(CTxOut(DEPOSIT_DUST_VALUE, NoteDemandCustodyScript(d.vchHolderPubKey, demandIdNew)));
     // The holder signs the exact output set, so fund first (change included), then sign the payload.
     std::vector<COutput> vCoins;
     AvailableCoins(vCoins, true);
@@ -7392,18 +10019,18 @@ bool CWallet::ProtestDeposit(std::string& strFail, uint256& txidOut, const uint2
 
 bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& amountPaidOut,
                                const std::vector<uint256>& vTxidCustody, const CAmount& nFee, bool* pfProtectiveOut,
-                               CAmount* pamountSpreadOut)
+                               CAmount* pamountSpreadOut, std::vector<CDischargeEntryResult>* pvEntriesOut)
 {
     strFail = "Unknown error!";
     amountPaidOut = 0;
     if (pfProtectiveOut) *pfProtectiveOut = false;
     if (pamountSpreadOut) *pamountSpreadOut = 0;
+    if (pvEntriesOut) pvEntriesOut->clear();
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (vTxidCustody.empty() || vTxidCustody.size() > MAX_DEPOSIT_DISCHARGE_ENTRIES) {
         strFail = strprintf("Give 1 to %u demanded receipts (one discharge pays them all)!", (unsigned)MAX_DEPOSIT_DISCHARGE_ENTRIES);
         return false;
     }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     // One DISCHARGE pays every receipt given (D-2026-12-18-1): entry i is the i-th receipt input, paid at
     // vout[DepositDischargePayoutVout(i)] (with a spread, vout[1] is the escrow output).
@@ -7411,6 +10038,8 @@ bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& 
     std::set<uint256> setSeen;
     std::vector<Coin> vCoin;
     DepositDischarge dc;
+    std::vector<DemandTokenChoice> vChoice;   // each receipt's choice, as its DEMAND or PROTEST stated it
+    bool fAnyChoice = false;
     for (const uint256& txidCustody : vTxidCustody) {
         if (!setSeen.insert(txidCustody).second) { strFail = "Receipt " + txidCustody.GetHex() + " given twice!"; return false; }
         const COutPoint out(txidCustody, 0);
@@ -7423,15 +10052,41 @@ bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& 
         CTransactionRef txC;
         if (!GetDepositCustodyTx(this, txidCustody, txC)) { strFail = "Could not read the demand or protest transaction!"; return false; }
         DepositDischargeEntry e;
+        DemandTokenChoice choice;
         if (txC->nDepositOp == DEPOSIT_OP_DEMAND) {
             DepositDemand d;
             if (!DecodeDepositPayload(txC->vchDepositPayload, d)) { strFail = "Undecodable demand!"; return false; }
             e.vchHolderPubKey = d.vchHolderPubKey; e.vchPayoutScript = d.vchPayoutScript; e.vchPreAuthSig = d.vchPreAuthSig;
+            choice = d.choice;
         } else if (txC->nDepositOp == DEPOSIT_OP_PROTEST) {
             DepositProtest pr;
             if (!DecodeDepositPayload(txC->vchDepositPayload, pr)) { strFail = "Undecodable protest!"; return false; }
             e.vchHolderPubKey = pr.vchHolderPubKey; e.vchPayoutScript = pr.vchPayoutScript; e.vchPreAuthSig = pr.vchPreAuthSig;
+            choice = pr.choice;
         } else { strFail = "That transaction is not a deposit demand or protest!"; return false; }
+        // A choice demand's pre-auth signed its choice (draft 4 A, D-2026-12-23-3), so the discharge restates it, a form
+        // valid from the gold and USD switch (a choice demand exists only once the switch is on).
+        if (choice.IsSet() && !NativeTokensOn(chainActive.Height() + 1)) {
+            strFail = txidCustody.GetHex() + ": this receipt's demand names a token choice; its discharge needs the gold "
+                      "and USD switch, which is not on at the next block on this network";
+            return false;
+        }
+        // Its standing authorisation must verify as the discharge restates it, against the receipt's own terms and the
+        // demand id its custody script carries. Consensus verifies the pre-auths only after the status, the token
+        // freezes and the rate, so a bad one (lasting) would come back behind a reason that cures.
+        uint256 demandId;
+        if (!NoteCustodyDemandId(coin.out.scriptPubKey, demandId) ||
+                !FbVerifyStrict(CPubKey(e.vchHolderPubKey),
+                                DepositPreAuthSigHash(coin.nHouseID, coin.nDepositPrincipal, coin.nDepositRateBps,
+                                                      coin.nDepositMaturityHeight, coin.nDepositOriginationHeight,
+                                                      e.vchPayoutScript, demandId, choice),
+                                e.vchPreAuthSig)) {
+            strFail = txidCustody.GetHex() + ": this receipt's pre-authorisation doesn't verify against its terms, so it "
+                      "can't be discharged!";
+            return false;
+        }
+        fAnyChoice |= choice.IsSet();
+        vChoice.push_back(choice);
         dc.vEntries.push_back(e);
         vCoin.push_back(coin);
     }
@@ -7459,6 +10114,9 @@ bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& 
     dc.nHouseID = nHouseID;
     dc.nPrevProtestOpen = house.nProtestOpen;
     dc.nRateNamed = nBid;
+    // With any receipt's choice, one per entry (none for a receipt without one); without, no trailer: the old bytes.
+    if (fAnyChoice)
+        dc.vChoice = vChoice;
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_DEPOSIT_VERSION;
     mtx.nDepositOp = DEPOSIT_OP_DISCHARGE;
@@ -7466,17 +10124,20 @@ bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& 
     std::vector<uint64_t> vOwedMg, vSpreadBase, vPrice;
     for (size_t i = 0; i < vCoin.size(); i++) {
         const Coin& coin = vCoin[i];
-        const uint32_t nBlocks = (uint32_t)ClockSince(coin.nDepositOriginationHeight, nNext) + DISCHARGE_CONFIRM_MARGIN;   // clock blocks
+        const uint32_t nBlocks = (uint32_t)ClockSince(coin.nDepositOriginationHeight, nNext)
+                .ValueOr(CLOCK_IF_UNKNOWN) + DISCHARGE_CONFIRM_MARGIN;   // clock blocks
         vPrice.push_back(DischargePriceAt(nHouseID, nBid, NoteDemandHeightOf(coin.nDemandHeight)));
         vOwedMg.push_back((uint64_t)coin.nDepositPrincipal +
-            (uint64_t)DepositMaturityInterest(coin.nDepositPrincipal, nBlocks, coin.nDepositRateBps));
+            (uint64_t)DepositMaturityInterest(coin.nDepositPrincipal, nBlocks, coin.nDepositRateBps, /*fUp=*/true));
         vSpreadBase.push_back(std::min<uint64_t>(vOwedMg.back(), (uint64_t)MAX_MONEY));
     }
     // The spread a note pays at this house (the consensus amounts): each holder bears it on its own amount, out of its
     // payout, and the house's outlay stays principal + interest. The interest's margin only raises both, so the
-    // payout and the escrow output still clear consensus's floors at a later block.
-    std::vector<CAmount> vSpreadMg;
-    GoldBrassageAmounts(house, nNext, vSpreadBase, vSpreadMg);
+    // payout and the escrow output still clear consensus's floors at a later block. The family rules' rounding at
+    // every height (valid on both sides of the switch): the interest up (above), the pot the spread rounded up, each
+    // payout less the spread rounded down.
+    std::vector<CAmount> vSpreadMg, vSpreadDownMg;
+    GoldBrassageAmounts(house, nNext, vSpreadBase, vSpreadMg, &vSpreadDownMg);
     bool fSpread = false;
     CAmount amountSpread = 0;
     for (size_t i = 0; i < vCoin.size(); i++) {
@@ -7489,12 +10150,49 @@ bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& 
     if (fSpread)
         amountSpread = WalletPayAtLeastDust(amountSpread, scriptEscrow);   // never dust, never 0
     dc.fBrassage = fSpread ? 1 : 0;
+    std::vector<uint64_t> vDueMg(vCoin.size());
+    for (size_t i = 0; i < vCoin.size(); i++)
+        vDueMg[i] = vOwedMg[i] > (uint64_t)vSpreadDownMg[i] ? vOwedMg[i] - (uint64_t)vSpreadDownMg[i] : 0;
+    // Draft 4 B (D-2026-12-23-3): a choice receipt inside its token window is paid in a token its saver named, when this
+    // wallet holds enough (WalletTokenDeliveries), planned oldest demand first and priced, as the sECX, at the margin.
+    std::vector<WalletTokenDeliveries::Delivery> vDeliver(vCoin.size());
+    std::unique_ptr<WalletTokenDeliveries> pTokens;
+    if (fAnyChoice) {
+        pTokens.reset(new WalletTokenDeliveries(*this, nHouseID, nNext));
+        std::vector<size_t> vAge(vCoin.size());
+        for (size_t i = 0; i < vAge.size(); i++)
+            vAge[i] = i;
+        std::stable_sort(vAge.begin(), vAge.end(), [&](size_t a, size_t b) {
+            return NoteDemandHeightOf(vCoin[a].nDemandHeight) < NoteDemandHeightOf(vCoin[b].nDemandHeight);
+        });
+        for (const size_t i : vAge) {
+            if (vChoice[i].IsSet())
+                vDeliver[i] = pTokens->Plan(vChoice[i], NoteDemandHeightOf(vCoin[i].nDemandHeight), vDueMg[i],
+                    CScript(dc.vEntries[i].vchPayoutScript.begin(), dc.vEntries[i].vchPayoutScript.end()));
+        }
+        // A full annex or coin budget (draft 4 G's split is not built): the receipts it can't take that a later discharge
+        // could still pay in tokens are left to the caller's next call, not paid in sECX now. The caller named the batch,
+        // so nothing is sent and the refusal names them.
+        std::string strDefer;
+        for (size_t i = 0; i < vCoin.size(); i++)
+            if (vDeliver[i].fDeferrable)
+                strDefer += (strDefer.empty() ? "" : ", ") + vTxidCustody[i].GetHex();
+        if (!strDefer.empty()) {
+            strFail = "One discharge takes at most " + std::to_string(MAX_ISSUED_TOKENS_PER_TX) + " tokens, " +
+                      std::to_string(MAX_ISSUED_OUTS) + " token outputs and " + std::to_string(MAX_DELIVERY_COINS) +
+                      " token coins: discharge these receipts in a later call, where they can still be paid in the "
+                      "tokens their demands named: " + strDefer;
+            return false;
+        }
+    }
     CAmount amountReceiptsIn = 0;
     for (size_t i = 0; i < vCoin.size(); i++) {
         const Coin& coin = vCoin[i];
         const CScript scriptPayout(dc.vEntries[i].vchPayoutScript.begin(), dc.vEntries[i].vchPayoutScript.end());
-        const uint64_t nDueMg = vOwedMg[i] > (uint64_t)vSpreadMg[i] ? vOwedMg[i] - (uint64_t)vSpreadMg[i] : 0;
-        const CAmount amountPaid = WalletPayAtLeastDust(WalletMgToSats(nDueMg, vPrice[i]), scriptPayout);   // not dust
+        // Not dust, and carrying the receipt's own sats on top of what it is owed: from the family rules' switch consensus
+        // counts only the rest toward the floor, and below it the extra is valid too, so a discharge built at any height
+        // stays valid across the switch.
+        const CAmount amountPaid = DischargePayoutSats(vDueMg[i], vPrice[i], vDeliver[i], scriptPayout) + coin.out.nValue;
         mtx.vin.push_back(CTxIn(COutPoint(vTxidCustody[i], 0), CScript()));   // custody: no scriptSig
         if (i == 1 && fSpread)
             mtx.vout.push_back(CTxOut(amountSpread, scriptEscrow));   // vout[1]: the spread, into the escrow pot
@@ -7509,6 +10207,58 @@ bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& 
                 CScript(dc.vEntries[i].vchPayoutScript.begin(), dc.vEntries[i].vchPayoutScript.end())) {
             strFail = "Internal error: the discharge's payout layout!"; return false;
         }
+    }
+    // The tokens at each entry's own output (one token per output, ascending as the outputs), then each token's change
+    // back to this wallet; the token coins are spent after the receipts and bring their carrier sats.
+    std::vector<CIssuedWalletCoin> vTokenIn;
+    CAmount amountTokenIn = 0, amountTokenChange = 0;
+    if (pTokens && pTokens->Any()) {
+        for (size_t i = 0; i < vCoin.size(); i++) {
+            if (!vDeliver[i].tokenID.IsNull())
+                mtx.vIssuedOut.push_back(DeliveryAnnexOut((uint32_t)DepositDischargePayoutVout(i, fSpread), vDeliver[i]));
+        }
+        if (!pTokens->AddTokenInputsAndChange(*this, mtx, vTokenIn, amountTokenIn, amountTokenChange, strFail))
+            return false;
+    }
+    // Each entry's tokens as consensus will value them at the next block, and whether it will count the entry paid
+    // short: a choice entry whose tokens are worth less than it is owed there (principal + interest - spread).
+    std::vector<CDischargeEntryResult> vEntryResult(vCoin.size());
+    std::vector<uint64_t> vDueNextMg(vCoin.size(), 0);
+    if (fAnyChoice) {
+        // As consensus will count it at the next block: the family rules' rounding only from the switch.
+        const bool fRulesNext = FamilyRulesOn(nNext);
+        std::vector<uint64_t> vOwedNextMg(vCoin.size()), vBaseNext(vCoin.size());
+        for (size_t i = 0; i < vCoin.size(); i++) {
+            const Coin& coin = vCoin[i];
+            const uint32_t nBlocks = (uint32_t)ClockSince(coin.nDepositOriginationHeight, nNext)
+                    .ValueOr(CLOCK_IF_UNKNOWN);   // clock blocks
+            vOwedNextMg[i] = (uint64_t)coin.nDepositPrincipal +
+                (uint64_t)DepositMaturityInterest(coin.nDepositPrincipal, nBlocks, coin.nDepositRateBps, fRulesNext);
+            vBaseNext[i] = std::min<uint64_t>(vOwedNextMg[i], (uint64_t)MAX_MONEY);
+        }
+        std::vector<CAmount> vSpreadNextMg, vSpreadNextDownMg;
+        GoldBrassageAmounts(house, nNext, vBaseNext, vSpreadNextMg, &vSpreadNextDownMg);
+        for (size_t i = 0; i < vCoin.size(); i++) {
+            const uint64_t nBorne = (uint64_t)(fRulesNext ? vSpreadNextDownMg[i] : vSpreadNextMg[i]);
+            vDueNextMg[i] = vOwedNextMg[i] > nBorne ? vOwedNextMg[i] - nBorne : 0;
+        }
+    }
+    std::unique_ptr<const CTransaction> ptxValued;   // the outputs and annex as built (no input is read)
+    if (pTokens)
+        ptxValued.reset(new CTransaction(mtx));
+    for (size_t i = 0; i < vCoin.size(); i++) {
+        CDischargeEntryResult& er = vEntryResult[i];
+        er.id = vTxidCustody[i];
+        er.nOut = (uint32_t)DepositDischargePayoutVout(i, fSpread);
+        er.tokenID = vDeliver[i].tokenID;
+        er.nUnits = vDeliver[i].nUnits;
+        er.nMg = vDeliver[i].nMg;
+        if (!vChoice[i].IsSet())
+            continue;
+        if (ptxValued && !pTokens->Verify(*ptxValued, er.nOut, vChoice[i], NoteDemandHeightOf(vCoin[i].nDemandHeight),
+                                          vDeliver[i], strFail))
+            return false;
+        er.fPaidShort = vDeliver[i].nMg < vDueNextMg[i];
     }
     // The house's authorisation (protective in the mempool) when this wallet holds the house's rate key: the key is
     // bound before the inputs sign, its signature added after them (the binding strips it).
@@ -7529,11 +10279,12 @@ bool CWallet::DischargeDeposit(std::string& strFail, uint256& txidOut, CAmount& 
             return true;
         };
     }
-    if (!FundSignCommitDepositOp(strFail, txidOut, mtx, amountReceiptsIn, amountPaidOut + amountSpread, nFee, false,
-                                 CScript(), fnAuth))
+    if (!FundSignCommitDepositOp(strFail, txidOut, mtx, amountReceiptsIn, amountPaidOut + amountSpread + amountTokenChange,
+                                 nFee, false, CScript(), fnAuth, vTokenIn))
         return false;
     if (pfProtectiveOut) *pfProtectiveOut = fAuth;
     if (pamountSpreadOut) *pamountSpreadOut = amountSpread;
+    if (pvEntriesOut) *pvEntriesOut = vEntryResult;
     return true;
 }
 
@@ -7551,7 +10302,6 @@ bool CWallet::ClaimDeposit(std::string& strFail, uint256& txidOut, uint32_t nHou
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     const int nNextHeight = chainActive.Height() + 1;
@@ -7628,6 +10378,14 @@ bool CWallet::ClaimDeposit(std::string& strFail, uint256& txidOut, uint32_t nHou
         amountEscrowIn += e.second;
     }
     if (amountEscrowIn < amountEntitlement) { strFail = "Escrow pot no longer covers the entitlement!"; return false; }
+    {   // at a full change list, one listed coin among the inputs makes room for the change
+        std::pair<COutPoint, CAmount> extra;
+        if (WalletChangeListCure(house, chainActive.Height() + 1, amountEscrowIn - amountEntitlement, vEscrowAll,
+                                 vEscrowSpend, extra)) {
+            vEscrowSpend.push_back(extra.first);
+            amountEscrowIn += extra.second;
+        }
+    }
     const CAmount amountEscrowChange = amountEscrowIn - amountEntitlement;
 
     CMutableTransaction mtx;
@@ -7710,6 +10468,419 @@ bool CWallet::ClaimDeposit(std::string& strFail, uint256& txidOut, uint32_t nHou
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// D-2026-12-24-4 (from the family switch): a failed house's note and deposit claims in two steps. The holder registers
+// (burns the notes or the receipt and names the payout); anyone later collects up to 100 registered claims in one
+// COLLECT. gateway/docs/freebank/FAILED_HOUSE_DESIGN.md.
+
+/** One coin a registration burns: its script (signed by its scriptSig unless a demand's custody coin, whose authority is
+ *  the payload signature) and value (signed over, and its dust funds the burn and the fee). */
+struct WalletClaimBurn {
+    COutPoint outpoint;
+    CScript script;
+    CAmount nValue = 0;
+    bool fCustody = false;
+};
+
+/** A registration's tx from its burned coins (input order: the first is the claim's key). vout[0] burns
+ *  FAILED_CLAIM_REGISTER_BURN to a bare OP_RETURN; the burn and the fee (at least FAILED_CLAIM_REGISTER_FEE) come from
+ *  the burned coins' dust first, this wallet's coins for the rest; change above dust last. The holder signs the
+ *  finished tx (the payload's signature), then each input is signed. A registration takes no slot, so it never needs
+ *  to displace a pooled op. */
+bool CWallet::SendClaimRegistration(std::string& strFail, uint256& txidOut, CMutableTransaction& mtx,
+                                    const std::vector<WalletClaimBurn>& vBurn, const CKey& keyHolder,
+                                    FailedClaimRegister& reg, const CAmount& nFee)
+{
+    CWallet* const pwallet = this;
+    const bool fNote = mtx.nVersion == TRANSACTION_NOTE_VERSION;
+    if (nFee < FAILED_CLAIM_REGISTER_FEE) {   // consensus: bad-claim-register-fee-floor
+        strFail = strprintf("A claim registration's fee is at least %s!", FormatMoney(FAILED_CLAIM_REGISTER_FEE));
+        return false;
+    }
+    CAmount amountDust = 0;
+    for (const WalletClaimBurn& b : vBurn)
+        amountDust += b.nValue;
+    const CAmount amountNeed = FAILED_CLAIM_REGISTER_BURN + nFee;
+    mtx.vout.push_back(CTxOut(FAILED_CLAIM_REGISTER_BURN, CScript() << OP_RETURN));
+    std::set<CInputCoin> setCoins;
+    CAmount nAmountRet = 0;
+    if (amountNeed > amountDust) {
+        std::vector<COutput> vCoins;
+        pwallet->AvailableCoins(vCoins, true);
+        if (!pwallet->SelectCoins(vCoins, amountNeed - amountDust, setCoins, nAmountRet)) {
+            strFail = "Could not fund the registration's fee!";
+            return false;
+        }
+    }
+    CReserveKey reserveKey(pwallet);
+    const CAmount nChange = amountDust + nAmountRet - amountNeed;
+    if (nChange > 0) {
+        CPubKey vchPubKey;
+        if (!reserveKey.GetReservedKey(vchPubKey)) { strFail = "Keypool ran out!"; return false; }
+        CTxOut out(nChange, GetScriptForDestination(vchPubKey.GetID()));
+        if (!IsDust(out, ::dustRelayFee))
+            mtx.vout.push_back(out);   // else it joins the fee
+    }
+    for (const WalletClaimBurn& b : vBurn)
+        mtx.vin.push_back(CTxIn(b.outpoint, CScript()));
+    for (const auto& coin : setCoins)
+        mtx.vin.push_back(CTxIn(coin.outpoint, CScript()));
+    std::vector<unsigned char>& vchField = fNote ? mtx.vchNotePayload : mtx.vchDepositPayload;
+    reg.vchHolderSig.clear();
+    WriteC1Payload(vchField, reg);
+    const uint256 hash = fNote ? NoteClaimRegisterSigHash(CTransaction(mtx)) : DepositClaimRegisterSigHash(CTransaction(mtx));
+    if (!keyHolder.Sign(hash, reg.vchHolderSig)) { strFail = "Failed to sign the claim registration!"; return false; }
+    WriteC1Payload(vchField, reg);
+
+    const CTransaction txToSign = mtx;
+    int nIn = 0;
+    for (const WalletClaimBurn& b : vBurn) {
+        if (!b.fCustody) {
+            SignatureData sigdata;
+            if (!ProduceSignature(TransactionSignatureCreator(pwallet, &txToSign, nIn, b.nValue, SIGHASH_ALL), b.script, sigdata)) {
+                strFail = "Signing the burned coins failed!"; return false;
+            }
+            UpdateTransaction(mtx, nIn, sigdata);
+        }
+        nIn++;
+    }
+    for (const auto& coin : setCoins) {
+        SignatureData sigdata;
+        if (!ProduceSignature(TransactionSignatureCreator(pwallet, &txToSign, nIn, coin.txout.nValue, SIGHASH_ALL), coin.txout.scriptPubKey, sigdata)) {
+            strFail = "Signing the fee inputs failed!"; return false;
+        }
+        UpdateTransaction(mtx, nIn, sigdata);
+        nIn++;
+    }
+    CWalletTx walletTx;
+    walletTx.fTimeReceivedIsTxTime = true;
+    walletTx.fFromMe = true;
+    walletTx.BindWallet(pwallet);
+    walletTx.SetTx(MakeTransactionRef(std::move(mtx)));
+    CValidationState state;
+    if (!pwallet->CommitTransaction(walletTx, reserveKey, g_connman.get(), state)) {
+        strFail = "Failed to commit the claim registration! Reject reason: " + FormatStateMessage(state); return false;
+    }
+    if (RefusedByPool(pwallet, walletTx, state, strFail))
+        return false;
+    txidOut = walletTx.tx->GetHash();
+    return true;
+}
+
+/** What a registration checks of the house before building (consensus mirrors: -not-insolvent, -house-closed,
+ *  -window-closed), and the payout script: the caller's, or a new address of this wallet. */
+static bool WalletClaimRegisterReady(CWallet* pwallet, uint32_t nHouseID, int nNext, CScript& scriptPayout,
+                                     uint16_t nFeeBps, const CScript& scriptRelayer, CReserveKey& reservePayout,
+                                     std::string& strFail)
+{
+    if (!FamilyRulesOn(nNext)) {
+        strFail = "Two-step claims (the family rules) are not on at the next block on this network!";
+        return false;
+    }
+    CHouse house;
+    if (!phousetree->GetHouse(nHouseID, house)) { strFail = "Unknown house!"; return false; }
+    if (HouseInsolventSince(house, nNext) == 0) { strFail = "The house is not insolvent!"; return false; }
+    if (HouseClosed(house)) { strFail = "The house is closed: its claim window has ended and claims are refused!"; return false; }
+    const uint32_t nCloses = HouseClaimWindowCloses(house, nNext);
+    if ((uint32_t)nNext >= nCloses) {
+        strFail = strprintf("The claim window closed at block %u: registrations are refused from then on!", nCloses);
+        return false;
+    }
+    if (nFeeBps > TOKEN_FEE_BPS_MAX || (nFeeBps == 0) != scriptRelayer.empty()) {
+        strFail = "A relayer fee (feebps 1 to 10000) goes with a relayer address, and no address without a fee!";
+        return false;
+    }
+    if (!scriptRelayer.empty() && (scriptRelayer.size() > MAX_TOKEN_RELAYER_SCRIPT || !IsHousePayableScript(scriptRelayer))) {
+        strFail = "The relayer address must be one a house can pay!";
+        return false;
+    }
+    if (scriptPayout.empty()) {
+        CPubKey pub;
+        if (!reservePayout.GetReservedKey(pub)) { strFail = "Keypool ran out!"; return false; }
+        scriptPayout = GetScriptForDestination(pub.GetID());
+    }
+    if (scriptPayout.size() > MAX_TOKEN_PAYOUT_SCRIPT || !IsHousePayableScript(scriptPayout)) {
+        strFail = "The payout address must be one a house can pay!";
+        return false;
+    }
+    return true;
+}
+
+bool CWallet::RegisterNoteClaim(std::string& strFail, uint256& txidOut, COutPoint& outKeyOut, CScript& scriptPayout,
+                                uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, uint16_t nFeeBps,
+                                const CScript& scriptRelayer, const CKeyID* pkeyFrom)
+{
+    strFail = "Unknown error!";
+    if (!HasWallets()) { strFail = "No active wallet!"; return false; }
+    if (nUnits == 0) { strFail = "Invalid note units!"; return false; }
+    LOCK2(cs_main, cs_wallet);
+    CReserveKey reservePayout(this);
+    if (!WalletClaimRegisterReady(this, nHouseID, chainActive.Height() + 1, scriptPayout, nFeeBps, scriptRelayer,
+                                  reservePayout, strFail))
+        return false;
+    // One holder's coins (one demand height, as every note op), summing exactly to nUnits: pkeyFrom's if named.
+    std::map<std::pair<CKeyID, uint32_t>, std::vector<WalletNoteCoin>> mapByHolder;
+    CollectWalletNoteCoins(this, nHouseID, mapByHolder, false, false, true);   // confirmed notes: no credit parent
+    std::vector<WalletNoteCoin> spend;
+    for (const auto& kv : mapByHolder) {
+        if (pkeyFrom && kv.first.first != *pkeyFrom)
+            continue;
+        uint64_t sum = 0;
+        for (const WalletNoteCoin& nc : kv.second)
+            sum += nc.units;
+        if (sum == nUnits) { spend = kv.second; break; }
+    }
+    if (spend.empty()) {
+        strFail = pkeyFrom ? "That address's confirmed note coins of this house don't sum exactly to the claim amount "
+                             "(transfer to consolidate first)!"
+                           : "No holder's confirmed note coins sum exactly to the claim amount (transfer to consolidate first)!";
+        return false;
+    }
+    CKey keyHolder;
+    if (!GetKey(CPubKey(spend[0].vchHolderPubKey).GetID(), keyHolder)) { strFail = "Holder key missing!"; return false; }
+    std::vector<WalletClaimBurn> vBurn;
+    for (const WalletNoteCoin& nc : spend) {
+        Coin coin;
+        if (!pcoinsTip->GetCoin(nc.outpoint, coin) || coin.IsSpent()) { strFail = "A note coin is no longer unspent!"; return false; }
+        WalletClaimBurn b;
+        b.outpoint = nc.outpoint;
+        b.script = nc.script;
+        b.nValue = coin.out.nValue;
+        b.fCustody = IsNotePreAuthScript(nc.script);
+        vBurn.push_back(b);
+    }
+    FailedClaimRegister reg;
+    reg.nHouseID = nHouseID;
+    reg.vchHolderPubKey = spend[0].vchHolderPubKey;
+    reg.vchPayoutScript.assign(scriptPayout.begin(), scriptPayout.end());
+    reg.nFeeBps = nFeeBps;
+    reg.vchRelayerScript.assign(scriptRelayer.begin(), scriptRelayer.end());
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_NOTE_VERSION;
+    mtx.nNoteOp = NOTE_OP_CLAIM_REGISTER;
+    if (!SendClaimRegistration(strFail, txidOut, mtx, vBurn, keyHolder, reg, nFee))
+        return false;
+    reservePayout.KeepKey();
+    outKeyOut = vBurn[0].outpoint;
+    return true;
+}
+
+bool CWallet::RegisterDepositClaim(std::string& strFail, uint256& txidOut, COutPoint& outKeyOut, CScript& scriptPayout,
+                                   uint32_t nHouseID, uint64_t nPrincipal, const CAmount& nFee, uint16_t nFeeBps,
+                                   const CScript& scriptRelayer, const CKeyID* pkeyFrom)
+{
+    strFail = "Unknown error!";
+    if (!HasWallets()) { strFail = "No active wallet!"; return false; }
+    LOCK2(cs_main, cs_wallet);
+    const int nNextHeight = chainActive.Height() + 1;
+    CReserveKey reservePayout(this);
+    if (!WalletClaimRegisterReady(this, nHouseID, nNextHeight, scriptPayout, nFeeBps, scriptRelayer, reservePayout, strFail))
+        return false;
+    // One receipt of that principal, demanded ones too (as CLAIM takes): pkeyFrom's if named, its key held.
+    std::vector<WalletDepositCoin> vDep;
+    CollectWalletDepositCoins(this, nHouseID, vDep);
+    const WalletDepositCoin* pdc = nullptr;
+    for (const WalletDepositCoin& c : vDep) {
+        const CKeyID keyid = CPubKey(c.vchHolderPubKey).GetID();
+        if (c.principal != nPrincipal || !HaveKey(keyid) || (pkeyFrom && keyid != *pkeyFrom))
+            continue;
+        pdc = &c;
+        break;
+    }
+    if (!pdc) {
+        strFail = pkeyFrom ? "That address holds no receipt of that house and principal!"
+                           : "No receipt of that house and principal is held by this wallet!";
+        return false;
+    }
+    CKey keyHolder;
+    if (!GetKey(CPubKey(pdc->vchHolderPubKey).GetID(), keyHolder)) { strFail = "Holder key missing!"; return false; }
+    Coin coin;
+    if (!pcoinsTip->GetCoin(pdc->outpoint, coin) || coin.IsSpent()) { strFail = "The receipt is no longer unspent!"; return false; }
+    WalletClaimBurn b;
+    b.outpoint = pdc->outpoint;
+    b.script = pdc->script;
+    b.nValue = coin.out.nValue;
+    b.fCustody = pdc->nDemandTag != 0;   // a demanded receipt sits on the custody script
+    FailedClaimRegister reg;
+    reg.nHouseID = nHouseID;
+    reg.vchHolderPubKey = pdc->vchHolderPubKey;
+    reg.vchPayoutScript.assign(scriptPayout.begin(), scriptPayout.end());
+    reg.nFeeBps = nFeeBps;
+    reg.vchRelayerScript.assign(scriptRelayer.begin(), scriptRelayer.end());
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_DEPOSIT_VERSION;
+    mtx.nDepositOp = DEPOSIT_OP_CLAIM_REGISTER;
+    if (!SendClaimRegistration(strFail, txidOut, mtx, {b}, keyHolder, reg, nFee))
+        return false;
+    reservePayout.KeepKey();
+    outKeyOut = b.outpoint;
+    return true;
+}
+
+/** collectclaims' default pick: the unpaid records, oldest registration first (then key order), at most nMax. */
+std::vector<std::pair<COutPoint, CFailedClaim>> PickFailedClaimsToCollect(std::vector<std::pair<COutPoint, CFailedClaim>> vAll,
+                                                                         size_t nMax)
+{
+    vAll.erase(std::remove_if(vAll.begin(), vAll.end(),
+                              [](const std::pair<COutPoint, CFailedClaim>& kv) { return kv.second.nCollectHeight != 0; }),
+               vAll.end());
+    std::stable_sort(vAll.begin(), vAll.end(),
+                     [](const std::pair<COutPoint, CFailedClaim>& a, const std::pair<COutPoint, CFailedClaim>& b) {
+                         return a.second.nHeight < b.second.nHeight;   // key order within a height (the list's)
+                     });
+    if (vAll.size() > nMax)
+        vAll.resize(nMax);
+    return vAll;
+}
+
+bool CWallet::CollectFailedClaims(std::string& strFail, uint256& txidOut, CAmount& amountPaidOut, uint32_t nHouseID,
+                                  std::vector<COutPoint>& vKey, const CAmount& nFee, bool fClearBills)
+{
+    strFail = "Unknown error!";
+    amountPaidOut = 0;
+    if (!HasWallets()) { strFail = "No active wallet!"; return false; }
+    if (HouseStateChangePending(this, nHouseID, nFee, true, true)) {
+        strFail = "A house-state-changing op for this house is already in the mempool - retry next block!" + HouseSlotFeeHint();
+        return false;
+    }
+    LOCK2(cs_main, cs_wallet);
+    const int nNext = chainActive.Height() + 1;
+    if (!FamilyRulesOn(nNext)) {
+        strFail = "Two-step claims (the family rules) are not on at the next block on this network!";
+        return false;
+    }
+    CHouse house;
+    if (!phousetree->GetHouse(nHouseID, house)) { strFail = "Unknown house!"; return false; }
+    // Consensus mirrors: bad-note-collect-not-insolvent / -house-closed; HousePayoutReady covers -collecting.
+    if (HouseInsolventSince(house, nNext) == 0) { strFail = "The house is not insolvent!"; return false; }
+    if (HouseClosed(house)) { strFail = "The house is closed!"; return false; }
+    if (!HousePayoutReady(this, house, nNext, nFee, strFail, fClearBills))
+        return false;
+
+    // The claims: the named ones (each confirmed and unpaid), or the unpaid ones oldest first, up to 100.
+    std::vector<std::pair<COutPoint, CFailedClaim>> vPick;
+    if (!vKey.empty()) {
+        if (vKey.size() > MAX_FAILED_CLAIM_COLLECT_ENTRIES) { strFail = "Collect 1 to 100 claims at a time!"; return false; }
+        std::set<COutPoint> setSeen;
+        for (const COutPoint& out : vKey) {
+            CFailedClaim rec;
+            if (!setSeen.insert(out).second) { strFail = "A claim is named twice!"; return false; }
+            if (!phousetree->GetFailedClaim(nHouseID, out, rec)) {
+                strFail = strprintf("%s:%u is not a confirmed claim of this house (a registration counts from its block)!",
+                                    out.hash.ToString(), out.n);
+                return false;
+            }
+            if (rec.nCollectHeight != 0) {
+                strFail = strprintf("%s:%u was paid at block %u!", out.hash.ToString(), out.n, rec.nCollectHeight);
+                return false;
+            }
+            vPick.emplace_back(out, rec);
+        }
+    } else {
+        std::vector<std::pair<COutPoint, CFailedClaim>> vAll;
+        COutPoint start(uint256(), 0);
+        bool fFirst = true;
+        for (;;) {
+            const size_t nPage = 10000;
+            std::vector<std::pair<COutPoint, CFailedClaim>> v = phousetree->ListFailedClaims(nHouseID, start, nPage);
+            const size_t nGot = v.size();
+            if (!fFirst && !v.empty() && v.front().first == start)
+                v.erase(v.begin());   // the page starts at the last key read
+            vAll.insert(vAll.end(), v.begin(), v.end());
+            if (nGot < nPage)
+                break;
+            start = vAll.back().first;
+            fFirst = false;
+        }
+        vPick = PickFailedClaimsToCollect(vAll, MAX_FAILED_CLAIM_COLLECT_ENTRIES);
+        if (vPick.empty()) { strFail = "No unpaid registered claims at this house!"; return false; }
+    }
+
+    // The snapshot this collect pays at: the stored one, or exactly what it will take (consensus HouseEscrowOutpoints,
+    // HouseLiveEscrowPot; the units and principal as the one-step claims forecast them).
+    LOCK(mempool.cs);
+    CCoinsViewMemPool viewMempool(pcoinsTip.get(), mempool);
+    std::vector<COutPoint> vEscrowOutpoints;
+    for (const HousePartner& p : house.vPartner)
+        vEscrowOutpoints.insert(vEscrowOutpoints.end(), p.vOutPledge.begin(), p.vOutPledge.end());
+    { const std::vector<COutPoint> vList = house.EscrowListLoad(HOUSE_ESCROW_LIST_CHANGE); vEscrowOutpoints.insert(vEscrowOutpoints.end(), vList.begin(), vList.end()); }
+    { const std::vector<COutPoint> vList = house.EscrowListLoad(HOUSE_ESCROW_LIST_RESERVE); vEscrowOutpoints.insert(vEscrowOutpoints.end(), vList.begin(), vList.end()); }
+    std::vector<std::pair<COutPoint, CAmount>> vEscrowAll;
+    CAmount amountLive = 0;
+    for (const COutPoint& out : vEscrowOutpoints) {
+        Coin coin;
+        if (viewMempool.GetCoin(out, coin) && !coin.IsSpent() && coin.fHouseEscrow && coin.nHouseID == nHouseID) {
+            vEscrowAll.push_back(std::make_pair(out, coin.out.nValue));
+            amountLive += coin.out.nValue;
+        }
+    }
+    CHouse houseSnap = house;
+    if (house.status != HOUSE_STATUS_INSOLVENT) {
+        uint64_t nSnapPrice = 0, nSnapGold = 0;
+        if (!WalletClaimSnapshot(house, nSnapPrice, nSnapGold, strFail))
+            return false;
+        houseSnap.amountInsolventPot = amountLive;
+        houseSnap.nInsolventUnits = WalletSnapshotUnits(house);
+        houseSnap.nInsolventDepositPrincipal = house.nDepositUnits;
+        houseSnap.nInsolventSatsPerGram = nSnapPrice;
+        houseSnap.nInsolventGoldMg = nSnapGold;
+    }
+
+    // The pinned outputs, in entry order (consensus: the payout, at least what is owed, then the fee, exactly). A
+    // payout under dust stays as owed: policy waives dust for the outputs a COLLECT pins.
+    CMutableTransaction mtx;
+    mtx.nVersion = TRANSACTION_NOTE_VERSION;
+    mtx.nNoteOp = NOTE_OP_CLAIM_COLLECT;
+    std::vector<CTxOut> vPay;
+    CAmount amountDue = 0;
+    FailedClaimCollect col;
+    col.nHouseID = nHouseID;
+    for (const auto& kv : vPick) {
+        const CAmount amountEnt = FailedClaimEntitlement(houseSnap, kv.second);
+        CAmount amountPay = 0, amountFee = 0;
+        const CScript scriptRelayer(kv.second.vchRelayerScript.begin(), kv.second.vchRelayerScript.end());
+        TokenCollectSplit(amountEnt, kv.second.nFeeBps, scriptRelayer, amountPay, amountFee);
+        if (amountPay > 0)
+            vPay.push_back(CTxOut(amountPay, CScript(kv.second.vchPayoutScript.begin(), kv.second.vchPayoutScript.end())));
+        if (amountFee > 0)
+            vPay.push_back(CTxOut(amountFee, scriptRelayer));
+        amountDue += amountEnt;
+        col.vClaim.push_back(kv.first);
+    }
+    // Escrow coins, largest first, until the payouts are covered; change back to escrow at vout[0].
+    std::sort(vEscrowAll.begin(), vEscrowAll.end(),
+              [](const std::pair<COutPoint, CAmount>& a, const std::pair<COutPoint, CAmount>& b) { return a.second > b.second; });
+    std::vector<COutPoint> vEscrowSpend;
+    CAmount amountEscrowIn = 0;
+    for (const auto& e : vEscrowAll) {
+        if (amountEscrowIn >= amountDue)
+            break;
+        vEscrowSpend.push_back(e.first);
+        amountEscrowIn += e.second;
+    }
+    if (amountEscrowIn < amountDue) { strFail = "The escrow pot no longer covers these claims!"; return false; }
+    {   // at a full change list, one listed coin among the inputs makes room for the change, as the other claim builders
+        std::pair<COutPoint, CAmount> extra;
+        if (WalletChangeListCure(house, chainActive.Height() + 1, amountEscrowIn - amountDue, vEscrowAll, vEscrowSpend,
+                                 extra)) {
+            vEscrowSpend.push_back(extra.first);
+            amountEscrowIn += extra.second;
+        }
+    }
+    for (const COutPoint& out : vEscrowSpend)
+        mtx.vin.push_back(CTxIn(out, CScript()));
+    col.fEscrowChange = amountEscrowIn > amountDue ? 1 : 0;
+    if (col.fEscrowChange)
+        mtx.vout.push_back(CTxOut(amountEscrowIn - amountDue, HouseEscrowScript(house.houseID)));
+    mtx.vout.insert(mtx.vout.end(), vPay.begin(), vPay.end());
+    vKey = col.vClaim;
+    amountPaidOut = amountDue;
+    return SendFundedNoteOp(strFail, txidOut, mtx, amountEscrowIn, nFee, [&](CMutableTransaction& m, std::string&) {
+        WriteC1Payload(m.vchNotePayload, col);   // no signature: the records fix every amount and script
+        return true;
+    });
+}
+
 //
 // AMM pools
 //
@@ -7743,9 +10914,10 @@ static void CollectWalletLpCoins(CWallet* pwallet, uint32_t nPoolID,
         if (nDepth == 0 && !pcoin->InMempool())
             continue;
 
+        PoolTagCache poolCache;   // the payload decoded once for the tx's outputs
         for (unsigned int i = 0; i < pcoin->tx->vout.size(); i++) {
             Coin probe;
-            ApplyPoolCoinTags(*pcoin->tx, i, probe);
+            ApplyPoolCoinTags(*pcoin->tx, i, probe, &poolCache);
             if (!probe.fLpShare || probe.nHouseID != nPoolID)
                 continue;
             if (pwallet->IsSpent(wtxid, i))
@@ -7975,7 +11147,6 @@ bool CWallet::CreatePool(std::string& strFail, uint256& txidOut, uint32_t nPoolI
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (nFeeBps < POOL_FEE_BPS_MIN || nFeeBps > POOL_FEE_BPS_MAX) { strFail = "Pool fee out of bounds (1..100 bps)!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // Fail-fast mirrors of the consensus gates (CommitTransaction does not
@@ -8091,7 +11262,6 @@ bool CWallet::AddPoolLiquidity(std::string& strFail, uint256& txidOut, uint32_t 
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CPool pool;
@@ -8207,7 +11377,6 @@ bool CWallet::RemovePoolLiquidity(std::string& strFail, uint256& txidOut, uint32
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CPool pool;
@@ -8359,7 +11528,6 @@ bool CWallet::RetirePool(std::string& strFail, uint256& txidOut, uint32_t nPoolI
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // Fail-fast mirrors of the consensus gates.
@@ -8476,7 +11644,6 @@ bool CWallet::SwapNote(std::string& strFail, uint256& txidOut, uint32_t nPoolID,
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CPool pool;
@@ -8708,8 +11875,10 @@ bool CWallet::ProposeSettle(std::string& strFail, std::string& strHexOut, uint25
     txidConsolidate.SetNull();
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (nOwnHouseID == nCounterpartyHouseID) { strFail = "A house cannot settle with itself!"; return false; }
+    if (nExpiryBlocks == 0 || nExpiryBlocks > SETTLE_MAX_EXPIRY_BLOCKS) {
+        strFail = strprintf("The proposal must expire within 1 to %u blocks!", SETTLE_MAX_EXPIRY_BLOCKS); return false;
+    }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse houseOwn, houseCtpy;
@@ -8774,7 +11943,7 @@ bool CWallet::ProposeSettle(std::string& strFail, std::string& strHexOut, uint25
     prop.vchPresentKey = (*pUse)[0].vchHolderPubKey;
     for (const WalletNoteCoin& c : *pUse)
         prop.vBundle.push_back(c.outpoint);
-    prop.nExpiryHeight = (uint32_t)chainActive.Height() + (nExpiryBlocks ? nExpiryBlocks : 72);
+    prop.nExpiryHeight = (uint32_t)chainActive.Height() + nExpiryBlocks;
 
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << prop;
@@ -8810,7 +11979,6 @@ bool CWallet::SignSettle(std::string& strFail, std::string& strHexTxOut,
     if (prop.vBundle.empty() || prop.vBundle.size() > SETTLE_MAX_BUNDLE_INPUTS ||
             prop.nUnitsPresented == 0) { strFail = "Malformed proposal!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // We are the responder: prop.nHouseCounterparty is OUR house; the paper the
@@ -8823,6 +11991,14 @@ bool CWallet::SignSettle(std::string& strFail, std::string& strHexTxOut,
     AbandonDisplacedSettles(this, nOwn, nCtpy);
     if (prop.nExpiryHeight != 0 && (uint32_t)chainActive.Height() >= prop.nExpiryHeight) {
         strFail = "Proposal expired!"; return false;
+    }
+    // The proposal passes through the initiator's hands, and consensus takes expiry 0 as none: an open-ended or far
+    // expiry would let the initiator broadcast whenever the residual suits it, while both houses' priors hold. The
+    // option within the cap is the accepted residual of any last-signer broadcast.
+    if (prop.nExpiryHeight == 0 || prop.nExpiryHeight > (uint32_t)chainActive.Height() + SETTLE_MAX_EXPIRY_BLOCKS) {
+        strFail = strprintf("The proposal must expire within %u blocks (expiry height %u, tip %u) - ask for a fresh "
+                            "proposesettle!", SETTLE_MAX_EXPIRY_BLOCKS, prop.nExpiryHeight, chainActive.Height());
+        return false;
     }
 
     // Verify the initiator's bundle against confirmed state: our issue, pure
@@ -9032,7 +12208,6 @@ bool CWallet::CompleteSettle(std::string& strFail, uint256& txidOut, const std::
     SettleExchange x;
     if (!DecodeSettlePayload(mtx.vchSettlePayload, x)) { strFail = "Undecodable settle payload!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // Our side = the one whose approver slots are still empty.
@@ -9183,6 +12358,58 @@ static bool DecodeNettingRound(const std::string& strHex, SettleNetRoundV1& r, s
     } catch (const std::exception&) { strFail = "Undecodable round!"; return false; }
     if (r.nVersion != 1) { strFail = "Unknown round version!"; return false; }
     if (r.vHouseID.size() < 2) { strFail = "A round needs at least two houses!"; return false; }
+    // The blob comes from a counterparty, and every later step loops over what it names under cs_main and cs_wallet
+    // (CollectWalletNoteCoins, NettingPreflight and AbandonDisplacedSettles per house; a GetCoin per coin), so its
+    // shape is bounded here, before any of that runs: at most a standard transaction's worth of everything.
+    if (r.vHouseID.size() > MAX_SETTLE_NET_HOUSES_POLICY ||
+            std::adjacent_find(r.vHouseID.begin(), r.vHouseID.end(), [](uint32_t a, uint32_t b) { return a >= b; }) != r.vHouseID.end() ||
+            r.vHouseID[0] == 0) {
+        strFail = strprintf("The round's house list must be sorted, unique and at most %u houses!",
+                            (unsigned)MAX_SETTLE_NET_HOUSES_POLICY);
+        return false;
+    }
+    if (r.nFee < 0 || r.nFee > MAX_MONEY) { strFail = "The round's fee is out of range!"; return false; }
+    if (r.vchTx.size() > MAX_STANDARD_TX_WEIGHT) { strFail = "The round's transaction is larger than a standard transaction!"; return false; }
+    for (size_t k = 0; k < r.vPart.size(); k++) {
+        const SettleNetRoundPart& part = r.vPart[k];
+        if ((k > 0 && part.nHouseID <= r.vPart[k - 1].nHouseID) ||
+                !std::binary_search(r.vHouseID.begin(), r.vHouseID.end(), part.nHouseID)) {
+            strFail = "The round's part list must be sorted by house, unique, and name only the round's houses!";
+            return false;
+        }
+        if (!part.vchPresentKey.empty() && part.vchPresentKey.size() != CPubKey::COMPRESSED_PUBLIC_KEY_SIZE) {
+            strFail = strprintf("House %u's presentment key must be empty or 33 bytes!", part.nHouseID);
+            return false;
+        }
+        if (part.scriptChange.size() > (size_t)MAX_SCRIPT_SIZE) {
+            strFail = strprintf("House %u's change script is too large!", part.nHouseID);
+            return false;
+        }
+    }
+    // Inputs: each is at least 41 bytes before its signature, so a standard transaction holds at most this many.
+    static const size_t NETTING_MAX_INPUTS = MAX_STANDARD_TX_WEIGHT / (WITNESS_SCALE_FACTOR * 41);
+    size_t nInputs = 0;
+    for (const SettleNetRoundPart& part : r.vPart) {
+        if (part.vBundle.size() > r.vHouseID.size()) {
+            strFail = strprintf("House %u has more bundles than the round has houses!", part.nHouseID);
+            return false;
+        }
+        nInputs += part.vFunding.size();
+        for (const SettleNetRoundBundle& b : part.vBundle)
+            nInputs += b.vCoin.size();
+        if (nInputs > NETTING_MAX_INPUTS) {
+            strFail = strprintf("The round names more than %u inputs, more than a standard transaction holds!",
+                                (unsigned)NETTING_MAX_INPUTS);
+            return false;
+        }
+    }
+    // The rest of the shape (each part's bundles ascending by issuer and inside the round, each bundle 1 to
+    // SETTLE_MAX_BUNDLE_INPUTS coins, keys and bundles agreeing, units in range): the same rules BuildNettingTx applies,
+    // run here once, before any per-house work. No DB, no signatures.
+    SettleNet n;
+    std::vector<int64_t> vNet;
+    if (!SettleNetRoundBundles(r, n, vNet, strFail))
+        return false;
     return true;
 }
 
@@ -9191,6 +12418,148 @@ static std::string EncodeNettingRound(const SettleNetRoundV1& r)
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << r;
     return HexStr(ss.begin(), ss.end());
+}
+
+// The round a house started, remembered under its redemption key: houses, starter, expiry, fee and rate.
+static const char* const NETTING_START_DESTDATA = "fbnetstart";
+static std::string NettingRoundTerms(const SettleNetRoundV1& r)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << r.vHouseID << r.nStarter << r.nExpiryHeight << r.nFee << r.nRoundRate;
+    return HexStr(ss.begin(), ss.end());
+}
+
+/** The round blob passes through every house, so each checks what it would sign for (S1X-69), not only the starter:
+ *  the one rate must be the band's midpoint as this node computes it now (exactly: a house posting a new rate
+ *  mid-round makes the next step refuse and the round restart, failing closed, with no tolerance to choose), and a
+ *  house the blob names as starter (the starter pays the fee) must have started this very round with createnetting.
+ *  The fee's range is checked at decode. Caller holds cs_main and cs_wallet. */
+static bool NettingRoundTermsOk(CWallet* pwallet, const SettleNetRoundV1& r, uint32_t nOwnHouseID, std::string& strFail)
+{
+    uint64_t nRate = 0;
+    if (!WalletSettleRate(r.vHouseID, nRate, strFail))
+        return false;
+    if (r.nRoundRate != nRate) {
+        strFail = strprintf("The round's rate %u sats/g is not the band's midpoint at this node now (%u): a house has posted "
+                            "a new rate since the round started, or the round was edited - start a new round!",
+                            r.nRoundRate, nRate);
+        return false;
+    }
+    if (r.nStarter == nOwnHouseID) {
+        CHouse house;
+        std::string strRecord;
+        if (!phousetree->GetHouse(nOwnHouseID, house) ||
+                !pwallet->GetDestData(CPubKey(house.vchRedemptionDestPK).GetID(), NETTING_START_DESTDATA, &strRecord) ||
+                strRecord != NettingRoundTerms(r)) {
+            strFail = strprintf("The round names house %u as its starter, which pays the fee, but this wallet did not start "
+                                "this round (or has started a newer one): only the house's own createnetting makes it the "
+                                "starter!", nOwnHouseID);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Our own part of a round as this wallet built it, remembered under the house's redemption key as the starter's terms
+// are (and as CompleteSettle's proposal is): the round's terms and the part, written when the house joins
+// (createnetting, joinnetting) and again when it funds. One per house: joining a newer round replaces it. The blob
+// passes through every other house, so FundNetting goes on only while our presentment key and bundles in it are the
+// recorded ones, and SignNetting only while our whole part is (key, bundles, funding, change): a relaying house could
+// otherwise empty our bundle (our net debt grows) or swap other confirmed coins of ours into our funding before we
+// sign, and the last signature sends.
+static const char* const NETTING_PART_DESTDATA = "fbnetpart";
+static const uint8_t NETTING_PART_RECORD_VERSION = 1;
+
+std::string NettingPartRecordEncode(const std::string& strTerms, const SettleNetRoundPart& part)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << NETTING_PART_RECORD_VERSION << strTerms << part;
+    return HexStr(ss.begin(), ss.end());
+}
+
+bool NettingPartRecordDecode(const std::string& strRecord, std::string& strTermsOut, SettleNetRoundPart& partOut)
+{
+    if (!IsHex(strRecord))
+        return false;
+    try {
+        std::vector<unsigned char> vch = ParseHex(strRecord);
+        CDataStream ss(vch, SER_NETWORK, PROTOCOL_VERSION);
+        uint8_t nVersion = 0;
+        ss >> nVersion;
+        if (nVersion != NETTING_PART_RECORD_VERSION)
+            return false;
+        ss >> strTermsOut >> partOut;
+        return ss.empty();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+std::string NettingPartDiff(const SettleNetRoundPart& recorded, const SettleNetRoundPart& blob, bool fFunding)
+{
+    if (blob.nHouseID != recorded.nHouseID)
+        return "house";
+    if (blob.vchPresentKey != recorded.vchPresentKey)
+        return "presentment key";
+    bool fSame = blob.vBundle.size() == recorded.vBundle.size();
+    for (size_t i = 0; fSame && i < blob.vBundle.size(); i++)
+        fSame = blob.vBundle[i].nIssuer == recorded.vBundle[i].nIssuer && blob.vBundle[i].nUnits == recorded.vBundle[i].nUnits &&
+                blob.vBundle[i].vCoin == recorded.vBundle[i].vCoin;
+    if (!fSame)
+        return "bundles";
+    if (fFunding) {
+        if (blob.fFunded != recorded.fFunded || blob.vFunding != recorded.vFunding)
+            return "funding coins";
+        if (blob.scriptChange != recorded.scriptChange)
+            return "change address";
+    }
+    return "";
+}
+
+/** Record part (its house's) of round r as this wallet built it. Caller holds cs_main and cs_wallet. */
+static bool WriteNettingPart(CWallet* pwallet, const SettleNetRoundV1& r, const SettleNetRoundPart& part, std::string& strFail)
+{
+    CHouse house;
+    if (!phousetree->GetHouse(part.nHouseID, house)) { strFail = strprintf("Unknown house %u!", part.nHouseID); return false; }
+    const CKeyID keyRecord = CPubKey(house.vchRedemptionDestPK).GetID();
+    pwallet->EraseDestData(keyRecord, NETTING_PART_DESTDATA);   // the address book's in-memory insert keeps an existing value
+    if (!pwallet->AddDestData(keyRecord, NETTING_PART_DESTDATA, NettingPartRecordEncode(NettingRoundTerms(r), part))) {
+        strFail = "Could not record our part of the round in the wallet!";
+        return false;
+    }
+    return true;
+}
+
+/** Our part of round r as this wallet last recorded it. False when it holds none for this round (refused: the house
+ *  joined before this wallet kept the record, or has joined a newer round since; a round is short-lived, so the
+ *  remedy is a new round, never signing a part nothing vouches for). Caller holds cs_main and cs_wallet. */
+static bool ReadNettingPart(const CWallet* pwallet, const SettleNetRoundV1& r, uint32_t nOwn, SettleNetRoundPart& partOut,
+                            std::string& strFail)
+{
+    CHouse house;
+    std::string strRecord, strTerms;
+    if (!phousetree->GetHouse(nOwn, house) ||
+            !pwallet->GetDestData(CPubKey(house.vchRedemptionDestPK).GetID(), NETTING_PART_DESTDATA, &strRecord) ||
+            !NettingPartRecordDecode(strRecord, strTerms, partOut) || strTerms != NettingRoundTerms(r) ||
+            partOut.nHouseID != nOwn) {
+        strFail = strprintf("This wallet holds no record of house %u's part in this round: it joined before this version "
+                            "kept one, or has joined a newer round since - start a new round!", nOwn);
+        return false;
+    }
+    return true;
+}
+
+/** Our part in the blob against the recorded one (fFunding: its funding and change too, once it has funded). */
+static bool NettingOwnPartOk(const SettleNetRoundPart& recorded, const SettleNetRoundPart& blob, bool fFunding,
+                             std::string& strFail)
+{
+    const std::string strWhat = NettingPartDiff(recorded, blob, fFunding);
+    if (strWhat.empty())
+        return true;
+    strFail = strprintf("House %u's part of the round is not the one this wallet built: its %s changed since this wallet "
+                        "recorded it (a house the round passed through edited it) - start a new round!",
+                        recorded.nHouseID, strWhat);
+    return false;
 }
 
 static bool IsPlainCoin(const Coin& coin)
@@ -9204,6 +12573,35 @@ static bool IsPresentableNoteCoin(const Coin& coin, uint32_t nIssuer)
     return coin.fNote && !coin.fPoolEscrow && !coin.fLpShare && !coin.fHouseEscrow && !coin.fBill &&
            !coin.fBillEscrow && !coin.fDeposit && !coin.IsAssetColoured() && !coin.fCustody &&
            coin.nHouseID == nIssuer && coin.nDemandHeight == 0;
+}
+
+/** Every bundle in the round is what the chain holds: real undemanded notes of its issuer on its presenter's key,
+ *  summing to the units it names. FundNetting runs it before it sizes our debt and locks coins for it (an invented
+ *  bundle of our notes would lock coins against a debt that doesn't exist), SignNetting before it signs. */
+static bool NettingBundlesOnChain(const SettleNetRoundV1& r, std::string& strFail)
+{
+    for (const SettleNetRoundPart& part : r.vPart) {
+        const CScript scriptPresent = NoteScriptForPubKey(part.vchPresentKey);
+        for (const SettleNetRoundBundle& rb : part.vBundle) {
+            uint64_t nUnits = 0;
+            for (const COutPoint& out : rb.vCoin) {
+                Coin coin;
+                if (!pcoinsTip->GetCoin(out, coin) || !IsPresentableNoteCoin(coin, rb.nIssuer) ||
+                        coin.out.scriptPubKey != scriptPresent) {
+                    strFail = strprintf("House %u's bundle of house %u's notes doesn't match the chain!",
+                                        part.nHouseID, rb.nIssuer);
+                    return false;
+                }
+                nUnits += coin.nNoteUnits;
+            }
+            if (nUnits != rb.nUnits) {
+                strFail = strprintf("House %u's bundle of house %u's notes sums to %u, not %u!", part.nHouseID,
+                                    rb.nIssuer, (unsigned)nUnits, (unsigned)rb.nUnits);
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /** Advisory pre-flight at the next block for the given houses (the connect-time checks are the real gate):
@@ -9419,7 +12817,8 @@ static bool JoinNettingPart(CWallet* pwallet, SettleNetRoundV1& r, uint32_t nOwn
         *it = part;
     else
         r.vPart.insert(it, part);
-    return true;
+    // What FundNetting and SignNetting hold our part in the blob to (the round's terms are final by now).
+    return WriteNettingPart(pwallet, r, part, strFail);
 }
 
 bool CWallet::CreateNetting(std::string& strFail, std::string& strRoundOut, std::vector<uint256>& vConsolidate,
@@ -9439,9 +12838,11 @@ bool CWallet::CreateNetting(std::string& strFail, std::string& strRoundOut, std:
     std::set<uint32_t> setHouse(vHouseID.begin(), vHouseID.end());
     setHouse.insert(nOwnHouseID);
     if (setHouse.count(0) || setHouse.size() < 2) { strFail = "A round needs at least two houses!"; return false; }
+    if (setHouse.size() > MAX_SETTLE_NET_HOUSES_POLICY) {   // every other house's decode refuses a larger one
+        strFail = strprintf("A round holds at most %u houses!", (unsigned)MAX_SETTLE_NET_HOUSES_POLICY); return false;
+    }
     r.vHouseID.assign(setHouse.begin(), setHouse.end());
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     std::map<uint32_t, CHouse> mapHouse;
@@ -9456,6 +12857,15 @@ bool CWallet::CreateNetting(std::string& strFail, std::string& strRoundOut, std:
         return false;
     if (!JoinNettingPart(this, r, nOwnHouseID, nFee, vConsolidate, strFail))
         return false;
+    // Remembered under the house's redemption key: as starter it funds and signs only this round (S1X-69). A newer
+    // createnetting for the house replaces the record and so voids the older round (erase first: the address book's
+    // in-memory insert keeps an existing value).
+    const CKeyID keyStart = CPubKey(mapHouse[nOwnHouseID].vchRedemptionDestPK).GetID();
+    EraseDestData(keyStart, NETTING_START_DESTDATA);
+    if (!AddDestData(keyStart, NETTING_START_DESTDATA, NettingRoundTerms(r))) {
+        strFail = "Could not record the round in the wallet!";
+        return false;
+    }
     strRoundOut = EncodeNettingRound(r);
     return true;
 }
@@ -9478,12 +12888,13 @@ bool CWallet::JoinNetting(std::string& strFail, std::string& strRoundOut, std::v
         if (part.fFunded) { strFail = "Funding has started - start a new round to change the bundles!"; return false; }
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     if (r.nExpiryHeight != 0 && (uint32_t)chainActive.Height() >= r.nExpiryHeight) { strFail = "The round has expired!"; return false; }
     std::map<uint32_t, CHouse> mapHouse;
     if (!NettingPreflight({nOwnHouseID}, mapHouse, strFail))
+        return false;
+    if (!NettingRoundTermsOk(this, r, nOwnHouseID, strFail))
         return false;
     if (!JoinNettingPart(this, r, nOwnHouseID, nFee, vConsolidate, strFail))
         return false;
@@ -9502,12 +12913,20 @@ bool CWallet::FundNetting(std::string& strFail, std::string& strRoundOut, uint32
         return false;
     if (!r.vchTx.empty()) { strFail = "Signing has started - start a new round to change the funding!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     if (r.nExpiryHeight != 0 && (uint32_t)chainActive.Height() >= r.nExpiryHeight) { strFail = "The round has expired!"; return false; }
     std::map<uint32_t, CHouse> mapHouse;
     if (!NettingPreflight(r.vHouseID, mapHouse, strFail))
+        return false;
+    if (!NettingRoundTermsOk(this, r, nOwnHouseID, strFail))
+        return false;
+    auto it = std::lower_bound(r.vPart.begin(), r.vPart.end(), nOwnHouseID,
+                               [](const SettleNetRoundPart& p, uint32_t nID) { return p.nHouseID < nID; });
+    if (it == r.vPart.end() || it->nHouseID != nOwnHouseID) { strFail = strprintf("House %u has not joined!", nOwnHouseID); return false; }
+    // Our presentment key and bundles must be the ones we joined with, before they size what we pay.
+    SettleNetRoundPart recorded;
+    if (!ReadNettingPart(this, r, nOwnHouseID, recorded, strFail) || !NettingOwnPartOk(recorded, *it, false, strFail))
         return false;
     CMutableTransaction mtx;
     SettleNet n;
@@ -9515,9 +12934,9 @@ bool CWallet::FundNetting(std::string& strFail, std::string& strRoundOut, uint32
     std::vector<uint32_t> vInputHouse;
     if (!BuildNettingTx(r, mapHouse, false, mtx, n, vNet, vInputHouse, strFail))
         return false;
-    auto it = std::lower_bound(r.vPart.begin(), r.vPart.end(), nOwnHouseID,
-                               [](const SettleNetRoundPart& p, uint32_t nID) { return p.nHouseID < nID; });
-    if (it == r.vPart.end() || it->nHouseID != nOwnHouseID) { strFail = strprintf("House %u has not joined!", nOwnHouseID); return false; }
+    // And every house's bundles must be on the chain before we lock coins against the debt they make.
+    if (!NettingBundlesOnChain(r, strFail))
+        return false;
     const int64_t nNet = vNet[std::lower_bound(r.vHouseID.begin(), r.vHouseID.end(), nOwnHouseID) - r.vHouseID.begin()];
     const bool fStarter = nOwnHouseID == r.nStarter;
     if (fStarter && (r.nFee < 0 || r.nFee > maxTxFee)) {
@@ -9531,8 +12950,16 @@ bool CWallet::FundNetting(std::string& strFail, std::string& strRoundOut, uint32
     const bool fNoPayments = std::none_of(vNet.begin(), vNet.end(), [](int64_t v) { return v > 0; });
     const CAmount nTarget = nNeed + (fStarter && fNoPayments ? NETTING_MIN_CHANGE : 0);
 
-    for (const COutPoint& out : it->vFunding)
+    // A second fundnetting frees what this wallet locked for this round (its recorded funding), never the outpoints the
+    // blob names: those come from a counterparty, and may be coins locked for another round or by lockunspent. On a
+    // failure below they are locked again.
+    const std::vector<COutPoint> vPrevLocked = recorded.vFunding;
+    for (const COutPoint& out : vPrevLocked)
         UnlockCoin(out);
+    auto relockPrev = [this, &vPrevLocked]() {
+        for (const COutPoint& out : vPrevLocked)
+            LockCoin(out);
+    };
     it->vFunding.clear();
     it->scriptChange = CScript();
     if (nTarget > 0) {
@@ -9545,17 +12972,22 @@ bool CWallet::FundNetting(std::string& strFail, std::string& strRoundOut, uint32
         std::set<CInputCoin> setCoins;
         CAmount nValueRet = 0;
         if (!SelectCoins(vConfirmed, nTarget, setCoins, nValueRet)) {
+            relockPrev();
             strFail = strprintf("Could not fund %s from confirmed coins!", FormatMoney(nTarget)); return false;
         }
         CPubKey pubChange;
-        if (!GetKeyFromPool(pubChange)) { strFail = "Keypool ran out!"; return false; }
+        if (!GetKeyFromPool(pubChange)) { relockPrev(); strFail = "Keypool ran out!"; return false; }
         it->scriptChange = GetScriptForDestination(pubChange.GetID());
-        for (const CInputCoin& c : setCoins) {
+        for (const CInputCoin& c : setCoins)
             it->vFunding.push_back(c.outpoint);
-            LockCoin(c.outpoint);   // in memory only: a restart (or lockunspent) frees them if the round is dropped
-        }
     }
     it->fFunded = true;
+    if (!WriteNettingPart(this, r, *it, strFail)) {
+        relockPrev();
+        return false;
+    }
+    for (const COutPoint& out : it->vFunding)
+        LockCoin(out);   // in memory only: a restart (or lockunspent) frees them if the round is dropped
     strRoundOut = EncodeNettingRound(r);
     return true;
 }
@@ -9579,7 +13011,6 @@ bool CWallet::SignNetting(std::string& strFail, std::string& strRoundOut, uint25
     const size_t nOwn = itOwn - r.vHouseID.begin();
     if (!std::binary_search(r.vHouseID.begin(), r.vHouseID.end(), r.nStarter)) { strFail = "The round's starter is not in the round!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // The round file passes through other hands, so bound what it can make this house sign: it must expire soon (a
@@ -9593,6 +13024,21 @@ bool CWallet::SignNetting(std::string& strFail, std::string& strRoundOut, uint25
     if (nOwnHouseID == r.nStarter && (r.nFee < 0 || r.nFee > maxTxFee)) {
         strFail = strprintf("The round's fee %s is above -maxtxfee (%s)!", FormatMoney(r.nFee), FormatMoney(maxTxFee));
         return false;
+    }
+    if (!NettingRoundTermsOk(this, r, nOwnHouseID, strFail))
+        return false;
+    // Our own part must be exactly what this wallet built when it joined and funded (presentment key, bundles, funding
+    // and change), as CompleteSettle signs only the exchange it proposed: a key held, coins ours and change ours is not
+    // enough, since a relaying house could empty our bundle or move other coins of ours into our funding.
+    {
+        const auto itPart = std::lower_bound(r.vPart.begin(), r.vPart.end(), nOwnHouseID,
+                                             [](const SettleNetRoundPart& p, uint32_t nID) { return p.nHouseID < nID; });
+        if (itPart == r.vPart.end() || itPart->nHouseID != nOwnHouseID) {
+            strFail = strprintf("House %u has not joined!", nOwnHouseID); return false;
+        }
+        SettleNetRoundPart recorded;
+        if (!ReadNettingPart(this, r, nOwnHouseID, recorded, strFail) || !NettingOwnPartOk(recorded, *itPart, true, strFail))
+            return false;
     }
     for (const uint32_t nID : r.vHouseID)
         AbandonDisplacedSettles(this, nID, nID);
@@ -9608,28 +13054,9 @@ bool CWallet::SignNetting(std::string& strFail, std::string& strRoundOut, uint25
     nNetOut = vNet[nOwn];
 
     // Every bundle must be what the chain holds: real undemanded notes of its issuer on its presenter's key.
-    for (const SettleNetRoundPart& part : r.vPart) {
-        const CScript scriptPresent = NoteScriptForPubKey(part.vchPresentKey);
-        for (const SettleNetRoundBundle& rb : part.vBundle) {
-            uint64_t nUnits = 0;
-            for (const COutPoint& out : rb.vCoin) {
-                Coin coin;
-                if (!pcoinsTip->GetCoin(out, coin) || !IsPresentableNoteCoin(coin, rb.nIssuer) ||
-                        coin.out.scriptPubKey != scriptPresent) {
-                    strFail = strprintf("House %u's bundle of house %u's notes doesn't match the chain!",
-                                        part.nHouseID, rb.nIssuer);
-                    return false;
-                }
-                nUnits += coin.nNoteUnits;
-            }
-            if (nUnits != rb.nUnits) {
-                strFail = strprintf("House %u's bundle of house %u's notes sums to %u, not %u!", part.nHouseID,
-                                    rb.nIssuer, (unsigned)nUnits, (unsigned)rb.nUnits);
-                return false;
-            }
-        }
-    }
-    // Our own part: our presentment key, our funding coins and our change are ours.
+    if (!NettingBundlesOnChain(r, strFail))
+        return false;
+    // Our own part (recorded above): our presentment key, our funding coins and our change are still ours.
     const SettleNetRoundPart& own = r.vPart[nOwn];
     CKey keyPresent;
     if (!own.vchPresentKey.empty() && !GetKey(CPubKey(own.vchPresentKey).GetID(), keyPresent)) {
@@ -9798,10 +13225,11 @@ static bool GatherHouseReserveProofs(CWallet* pwallet, const CHouse& house, uint
                                      uint32_t nAsOfHeight, const uint256& hashAsOf, int nNextH,
                                      std::vector<AttestProof>& vProofsOut,
                                      std::vector<COutput>& vFeePoolOut,
-                                     CAmount& amountProvenOut, std::string& strFail)
+                                     CAmount& amountProvenOut, std::string& strFail, HouseTillTokens& vTokensOut)
 {
     vProofsOut.clear();
     vFeePoolOut.clear();
+    vTokensOut.clear();
     amountProvenOut = 0;
 
     std::vector<COutput> vCoins;
@@ -9871,7 +13299,20 @@ static bool GatherHouseReserveProofs(CWallet* pwallet, const CHouse& house, uint
         strFail = "The house holds no confirmed plain sECX coin to prove - a discount mints, so it needs the till floor!";
         return false;
     }
+    // From the gold and USD switch, its gold and USD token coins when the sECX alone falls short (as MintNote).
+    if (needUnits > WalletGoldCap(house, nNextH, true, amountProvenOut) &&
+            !WalletTokenReserveProofs(pwallet, house, nAsOfHeight, hashAsOf, nNextH, MAX_ATTEST_PROOFS - vProofsOut.size(),
+                                      vProofsOut, vTokensOut, strFail))
+        return false;
     return true;
+}
+
+// The seller's live discount proposal for a bill, remembered under the bill's holder key ("fbdiscount/<bill id>"):
+// completediscount checks the house's transaction against it (as completesettle checks against
+// SETTLE_PROPOSAL_DESTDATA). One live proposal per bill: a newer one replaces it.
+static std::string DiscountProposalDestKey(uint32_t nBillID)
+{
+    return strprintf("fbdiscount/%u", nBillID);
 }
 
 bool CWallet::ProposeDiscount(std::string& strFail, std::string& strHexOut, uint32_t nBillID,
@@ -9881,8 +13322,12 @@ bool CWallet::ProposeDiscount(std::string& strFail, std::string& strHexOut, uint
     strHexOut.clear();
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (nBillID == 0 || nHouseID == 0) { strFail = "Bill id and house id must both be nonzero!"; return false; }
+    // 0 = the default (a quarter of the most). The bound makes "no later than the proposal's expiry" mean something at
+    // completediscount; signdiscount refuses outside it too.
+    if (nExpiryBlocks > BILL_DISCOUNT_MAX_EXPIRY_AHEAD) {
+        strFail = strprintf("The offer must expire within 1 to %u blocks!", BILL_DISCOUNT_MAX_EXPIRY_AHEAD); return false;
+    }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CBill bill;
@@ -9894,10 +13339,13 @@ bool CWallet::ProposeDiscount(std::string& strFail, std::string& strHexOut, uint
         return false;
     }
     const int nNextHeight = chainActive.Height() + 1;
-    if ((uint32_t)nNextHeight >= bill.nMaturityHeight) {
+    // By height, and as consensus judges it (clock time), which reads the maturity only after the authorizers.
+    if ((uint32_t)nNextHeight >= bill.nMaturityHeight || DiscountBillMaturedAt(bill, nNextHeight)) {
         strFail = "Bill has matured - a discount buys UNMATURED paper (present it for payment instead)!";
         return false;
     }
+    if (BillChainFull(bill, nNextHeight, strFail))
+        return false;
     // Consensus mirror (bad-bill-discount-tenor): maturity + grace within the collection window.
     if ((uint64_t)bill.nMaturityHeight + bill.nGraceBlocks >
             (uint64_t)nNextHeight + Params().GetConsensus().nCollectWindow) {
@@ -9945,14 +13393,46 @@ bool CWallet::ProposeDiscount(std::string& strFail, std::string& strHexOut, uint
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
     ss << prop;
     strHexOut = HexStr(ss.begin(), ss.end());
+    // Remembered under the holder key, replacing any earlier proposal for this bill (erase first: the address book's
+    // in-memory insert keeps an existing value); completediscount signs only against it.
+    const CKeyID keyHolder = CPubKey(bill.vchHolderPubKey).GetID();
+    EraseDestData(keyHolder, DiscountProposalDestKey(nBillID));
+    if (!AddDestData(keyHolder, DiscountProposalDestKey(nBillID), strHexOut)) {
+        strFail = "Could not record the proposal in the wallet!";
+        strHexOut.clear();
+        return false;
+    }
     return true;
 }
 
+std::string DiscountPriceWarning(uint64_t nFaceMg, uint64_t nPriceMg, uint32_t nRefHouseID, uint64_t nRepayRate,
+                                 uint32_t nHouseID, uint64_t nPriceRate)
+{
+    if (nRepayRate == 0)
+        return strprintf("The bill's reference house %u has no rate, so what the bill repays can't be valued: check it "
+                         "before handing the signed hex to the seller", nRefHouseID);
+    if (nPriceRate == 0)
+        return strprintf("House %u has no 30-day ask, so the notes it pays for the bill can't be valued: check it before "
+                         "handing the signed hex to the seller", nHouseID);
+    const CAmount amountFace = WalletMgToSats(nFaceMg, nRepayRate);
+    const CAmount amountPrice = WalletMgToSats(nPriceMg, nPriceRate);
+    if (amountFace >= amountPrice)
+        return "";
+    return strprintf("At today's rates the bill repays %s sECX (its face, %u mg, at reference house %u's 30-day highest ask "
+                     "of %u sats/g), less than the %s sECX the notes paid for it are worth (the price, %u mg, at house %u's "
+                     "own 30-day highest ask of %u sats/g): even paid in full it returns less than it costs. Check the "
+                     "reference house's rate before handing the signed hex to the seller",
+                     FormatMoney(amountFace), nFaceMg, nRefHouseID, nRepayRate,
+                     FormatMoney(amountPrice), nPriceMg, nHouseID, nPriceRate);
+}
+
 bool CWallet::SignDiscount(std::string& strFail, std::string& strHexTxOut,
-                           const std::string& strHexProposal, const CAmount& nFee)
+                           const std::string& strHexProposal, const CAmount& nFee, DiscountFigures* pFigures)
 {
     strFail = "Unknown error!";
     strHexTxOut.clear();
+    if (pFigures)
+        *pFigures = DiscountFigures();
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
 
     DiscountProposalV1 prop;
@@ -9968,7 +13448,6 @@ bool CWallet::SignDiscount(std::string& strFail, std::string& strHexTxOut,
         strFail = "Malformed proposal!"; return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     // This fail-fast is the layer that tells the OPERATOR. ATMP carries the
@@ -9993,7 +13472,12 @@ bool CWallet::SignDiscount(std::string& strFail, std::string& strHexTxOut,
         strFail = strprintf("Bill %u is already in house %u's loan book!", prop.nBillID, bill.nOwnerHouseID);
         return false;
     }
-    if ((uint32_t)nNextHeight >= bill.nMaturityHeight) { strFail = "Bill has matured!"; return false; }
+    if ((uint32_t)nNextHeight >= bill.nMaturityHeight || DiscountBillMaturedAt(bill, nNextHeight)) {
+        strFail = "Bill has matured!";   // by height, or in clock time as consensus judges it
+        return false;
+    }
+    if (BillChainFull(bill, nNextHeight, strFail))
+        return false;
     // The proposal is unsigned, so every one of its claims is re-derived from
     // the record here; only the price and the expiry are the seller's to set.
     if (prop.vchSellerPubKey != bill.vchHolderPubKey) {
@@ -10047,10 +13531,11 @@ bool CWallet::SignDiscount(std::string& strFail, std::string& strHexTxOut,
     std::vector<COutput> vFeePool;
     CAmount amountProven = 0;
     // Prove the sECX the till floor needs (GOLD_B.md §5; the fewest largest coins that cover it).
+    HouseTillTokens vTillTokens;
     if (!GatherHouseReserveProofs(this, house, house.nMintedUnits + nPrice, nAsOfHeight, hashAsOf,
-                                  nNextHeight, vReserveProofs, vFeePool, amountProven, strFail))
+                                  nNextHeight, vReserveProofs, vFeePool, amountProven, strFail, vTillTokens))
         return false;
-    if (house.nMintedUnits + nPrice > WalletGoldCap(house, nNextHeight, true, amountProven)) {
+    if (house.nMintedUnits + nPrice > WalletGoldCap(house, nNextHeight, true, amountProven, &vTillTokens)) {
         strFail = "Discount would exceed the till cap (notes + price <= sECX this wallet can prove / 2%, at the house's 30-day highest ask)!";
         return false;
     }
@@ -10064,13 +13549,42 @@ bool CWallet::SignDiscount(std::string& strFail, std::string& strHexTxOut,
         post.nLoanBookFace += (uint64_t)bill.amount;
         post.SetLoanWtMaturity(post.LoanWtMaturity() +
                 (unsigned __int128)(uint64_t)bill.amount *
-                (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, bill.nMaturityHeight));
+                (unsigned __int128)TermClockMaturity(bill.nIssuedHeight, bill.nMaturityHeight)
+                        .ValueOr((uint64_t)(bill.nMaturityHeight - bill.nIssuedHeight)));
         if (!HouseMatchFundingOK(post, nNextHeight)) {
             strFail = "Discount would leave the house funding a longer book with shorter money "
                       "(match funding) - lengthen deposits or let the book run off first!";
             return false;
         }
     }
+
+    // -- what the house takes on, worked out before any signature --------------
+    // The face repays at the bill's reference house's 30-day highest ask (D-2026-11-20-1: consensus's BillRepaymentOwed),
+    // its window ending at that house's failure if it has failed. The price is paid in THIS house's notes, so it is worth
+    // what they are counted at: this house's own 30-day highest ask, the rate its capital and till caps count them at
+    // (WalletGoldCap). Valuing the price at the reference house's rate let a seller's own reference house, posting
+    // 1 sat/g, show a loss of nothing for any price.
+    DiscountFigures figures;
+    figures.nFaceMg = (uint64_t)bill.amount;
+    figures.nPriceMg = nPrice;
+    figures.amountBond = bill.amountEscrow;
+    figures.nRefHouseID = bill.nRefHouseID;
+    {
+        std::string strNoRate;
+        if (!WalletHouseRate(bill.nRefHouseID, true, figures.nRepayRate, strNoRate, 30, WalletRefAnchor(bill.nRefHouseID)))
+            figures.nRepayRate = 0;
+        if (!WalletHouseRate(house.nHouseID, true, figures.nPriceRate, strNoRate))   // an open house: no failure anchor
+            figures.nPriceRate = 0;
+    }
+    if (figures.nRepayRate != 0)
+        figures.amountMaxDeficiency = std::max<CAmount>(0, WalletMgToSats(figures.nFaceMg, figures.nRepayRate) - bill.amountEscrow);
+    if (figures.nPriceRate != 0)
+        figures.amountMaxLoss = std::max<CAmount>(0, WalletMgToSats(figures.nPriceMg, figures.nPriceRate) - bill.amountEscrow);
+    // A warning, not a refusal: nothing is broadcast here (the signed hex reaches the seller only if the operator hands
+    // it over), houses' rates differ and move, and a price may equal the face, so any refusal margin would be a policy
+    // figure of its own. The warning and max_loss reach the operator with the hex.
+    figures.strWarning = DiscountPriceWarning(figures.nFaceMg, figures.nPriceMg, figures.nRefHouseID, figures.nRepayRate,
+                                              house.nHouseID, figures.nPriceRate);
 
     // -- build the transaction: inputs AND outputs final before ANY signature --
     // The shared digest binds hashPrevouts and hashOutputs, so unlike AttestHouse
@@ -10191,6 +13705,8 @@ bool CWallet::SignDiscount(std::string& strFail, std::string& strHexTxOut,
     }
 
     strHexTxOut = EncodeHexTx(CTransaction(mtx));
+    if (pFigures)
+        *pFigures = figures;
     return true;
 }
 
@@ -10207,7 +13723,6 @@ bool CWallet::CompleteDiscount(std::string& strFail, uint256& txidOut, const std
     BillDiscount d;
     if (!DecodeBillPayload(mtx.vchBillPayload, d)) { strFail = "Undecodable discount payload!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     const int nNextHeight = chainActive.Height() + 1;
@@ -10219,7 +13734,12 @@ bool CWallet::CompleteDiscount(std::string& strFail, uint256& txidOut, const std
         strFail = strprintf("Bill %u is already in house %u's loan book!", d.nBillID, bill.nOwnerHouseID);
         return false;
     }
-    if ((uint32_t)nNextHeight >= bill.nMaturityHeight) { strFail = "Bill has matured!"; return false; }
+    if ((uint32_t)nNextHeight >= bill.nMaturityHeight || DiscountBillMaturedAt(bill, nNextHeight)) {
+        strFail = "Bill has matured!";   // by height, or in clock time as consensus judges it
+        return false;
+    }
+    if (BillChainFull(bill, nNextHeight, strFail))
+        return false;
 
     // We are the seller. Everything below re-derives the house's claims from the
     // chain: this is the ONLY point at which the seller is protected, because
@@ -10231,6 +13751,45 @@ bool CWallet::CompleteDiscount(std::string& strFail, uint256& txidOut, const std
     }
     if (d.endorsement.vchFrom != bill.vchHolderPubKey) {
         strFail = "The transaction endorses from a key that is not the current holder!"; return false;
+    }
+    // The terms are the seller's, not the house's: the house's transaction must carry the proposal this wallet made for
+    // this bill (proposediscount), at least its price, no later expiry. Without this the house could lower the price
+    // (to 1 mg) or swap in another bill this seller holds, and this wallet would sign the bill away.
+    DiscountProposalV1 prop;
+    {
+        std::string strProp;
+        if (!GetDestData(CPubKey(bill.vchHolderPubKey).GetID(), DiscountProposalDestKey(d.nBillID), &strProp) ||
+                !IsHex(strProp)) {
+            strFail = strprintf("This wallet made no discount proposal for bill %u (or it was completed) - run "
+                                "proposediscount first; REFUSING to sign!", d.nBillID);
+            return false;
+        }
+        try {
+            CDataStream ss(ParseHex(strProp), SER_NETWORK, PROTOCOL_VERSION);
+            ss >> prop;
+        } catch (const std::exception&) {
+            strFail = "The stored discount proposal is unreadable - run proposediscount again!"; return false;
+        }
+    }
+    if (prop.nBillID != d.nBillID || prop.nHouseID != d.nHouseID) {
+        strFail = strprintf("This wallet offered bill %u to house %u, but the transaction sells bill %u to house %u - "
+                            "REFUSING to sign!", prop.nBillID, prop.nHouseID, d.nBillID, d.nHouseID);
+        return false;
+    }
+    if (d.amountPrice < prop.amountPrice) {
+        strFail = strprintf("This wallet offered bill %u for %d mg, but the transaction pays %d mg - REFUSING to sign!",
+                            d.nBillID, (int64_t)prop.amountPrice, (int64_t)d.amountPrice);
+        return false;
+    }
+    if (prop.vchSellerPubKey != bill.vchHolderPubKey || prop.outTitle != bill.outTitle) {
+        strFail = "The bill has moved since this wallet's proposal (holder key or title coin) - run proposediscount "
+                  "again; REFUSING to sign!";
+        return false;
+    }
+    if (d.nExpiryHeight > prop.nExpiryHeight) {
+        strFail = strprintf("The transaction's expiry %u is later than this wallet's offer (%u) - REFUSING to sign!",
+                            d.nExpiryHeight, prop.nExpiryHeight);
+        return false;
     }
     CHouse house;
     if (!phousetree->GetHouse(d.nHouseID, house)) { strFail = "Unknown buying house!"; return false; }
@@ -10354,6 +13913,11 @@ bool CWallet::CompleteDiscount(std::string& strFail, uint256& txidOut, const std
     }
     if (RefusedByPool(this, walletTx, state, strFail))
         return false;
+    // Used: the proposal is erased, so the same terms can't be signed into a second transaction. RefusedByPool refuses
+    // a discount the pool didn't take (missing inputs included), so with broadcasting on the proposal goes only once
+    // the pool holds the discount. With broadcasting off (-walletbroadcast=0) the pool never sees it and the proposal
+    // goes at commit: if the discount never confirms, the seller proposes again (fails closed).
+    EraseDestData(CPubKey(bill.vchHolderPubKey).GetID(), DiscountProposalDestKey(d.nBillID));
     txidOut = walletTx.tx->GetHash();
     return true;
 }
@@ -10364,7 +13928,6 @@ bool CWallet::RecourseBill(std::string& strFail, uint256& txidOut, const uint32_
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CBill bill;
@@ -10386,7 +13949,8 @@ bool CWallet::RecourseBill(std::string& strFail, uint256& txidOut, const uint32_
     }
     const int nNextHeight = chainActive.Height() + 1;
     if (bill.status == BILL_STATUS_ACTIVE &&
-            (uint32_t)nNextHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nNextHeight)) {
+            (uint32_t)nNextHeight < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, nNextHeight)
+                    .ValueOr(DEADLINE_IF_UNKNOWN)) {
         strFail = "Bill has not passed maturity + grace yet - recourse cures a DISHONOURED bill!"; return false;
     }
 
@@ -10441,7 +14005,8 @@ bool CWallet::RecourseBill(std::string& strFail, uint256& txidOut, const uint32_
     const CScript scriptHolder = BillScriptForPubKey(bill.vchHolderPubKey);
 
     // D-2026-11-27-3: on a bill op 8 defaulted, name the op-8 house; while it is Deferred or Insolvent the cure
-    // goes to its escrow (consensus forces it), and once it is closed there is no recourse.
+    // goes to its escrow (consensus forces it), and once it is closed there is no recourse. A cure paid to the escrow
+    // after the insolvency snapshot is outside the frozen pot: it goes to the mutual fund at CLOSE, not to the claims.
     uint32_t nEscrowHouseID = 0;
     CScript scriptPayTo = scriptHolder;
     if (!bill.hclaimHouseID.IsNull() && bill.nHClaimRecourses == 0) {   // the first recourse after op 8 only
@@ -10878,7 +14443,8 @@ bool CWallet::ClaimBillIntoHouseEscrow(std::string& strFail, uint256& txidOut, c
         strFail = "A house-state-changing op for this house is already in the mempool - retry next block!" + HouseSlotFeeHint();
         return false;
     }
-    if ((uint32_t)chainActive.Height() + 1 < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, chainActive.Height() + 1)) {
+    if ((uint32_t)chainActive.Height() + 1 < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, chainActive.Height() + 1)
+            .ValueOr(DEADLINE_IF_UNKNOWN)) {
         strFail = "Bill has not passed maturity + grace yet!"; return false;
     }
     if (HouseClosed(house)) { strFail = "The owning house is closed!"; return false; }
@@ -10956,7 +14522,8 @@ bool CWallet::HouseHeldClaimBillEscrow(std::string& strFail, uint256& txidOut,
         strFail = "A house-state-changing op for this house is already in the mempool - retry next block!" + HouseSlotFeeHint();
         return false;
     }
-    if ((uint32_t)chainActive.Height() + 1 < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, chainActive.Height() + 1)) {
+    if ((uint32_t)chainActive.Height() + 1 < TermDeadlineHeight(bill.nIssuedHeight, bill.nMaturityHeight, (uint64_t)bill.nGraceBlocks + 1, chainActive.Height() + 1)
+            .ValueOr(DEADLINE_IF_UNKNOWN)) {
         strFail = "Bill has not passed maturity + grace yet!"; return false;
     }
     CHouse house;
@@ -11046,7 +14613,6 @@ bool CWallet::RegisterHouse(std::string& strFail, uint256& txidOut, uint8_t nTie
         }
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -11205,7 +14771,6 @@ bool CWallet::HouseMembersOp(std::string& strFail, uint256& txidOut, uint8_t nHo
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse house;
@@ -11327,11 +14892,13 @@ bool CWallet::HouseMembersOp(std::string& strFail, uint256& txidOut, uint8_t nHo
     walletTx.BindWallet(this);
     walletTx.SetTx(MakeTransactionRef(std::move(mtx)));
     CValidationState state;
-    if (!CommitTransaction(walletTx, reserveKey, g_connman.get(), state) || !state.IsValid()) {
+    if (!CommitTransaction(walletTx, reserveKey, g_connman.get(), state)) {
         strFail = "Member op refused: " + FormatStateMessage(state);
         AbandonTransaction(walletTx.GetHash());
         return false;
     }
+    if (RefusedByPool(this, walletTx, state, strFail))
+        return false;
     txidOut = walletTx.tx->GetHash();
     return true;
 }
@@ -11353,7 +14920,6 @@ bool CWallet::TopupHouse(std::string& strFail, uint256& txidOut, const uint32_t 
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -11488,7 +15054,6 @@ bool CWallet::AdmitPartner(std::string& strFail, uint256& txidOut, const uint32_
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -11616,7 +15181,6 @@ bool CWallet::ExitPartner(std::string& strFail, uint256& txidOut, const uint32_t
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -11735,7 +15299,6 @@ bool CWallet::WinddownHouse(std::string& strFail, uint256& txidOut, const uint32
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -11762,14 +15325,15 @@ bool CWallet::WinddownHouse(std::string& strFail, uint256& txidOut, const uint32
         strFail = "House has term deposits outstanding; they must mature and be withdrawn before winding down!";
         return false;
     }
-    if (HousePendingSwapUnitsForChecks(nHouseID) != 0) {
+    if (HousePendingSwapUnitsForChecks(ReadView::BlockStart, nHouseID) != 0) {
         strFail = "House has pending swaps; they must be paid, claimed or expire before winding down!";
         return false;
     }
     {
         const int nNextHeight = chainActive.Height() + 1;
         const int64_t nLapse = (int64_t)Params().GetConsensus().GramAt(nNextHeight).nShortfallLapseSecs / 600;
-        if (HouseLiveShortfallMgForChecks(nHouseID, ClockAtHeight(nNextHeight), nLapse) != 0) {
+        if (HouseLiveShortfallMgForChecks(ReadView::BlockStart, nHouseID, ClockAtHeight(nNextHeight)
+                .ValueOr(CLOCK_IF_UNKNOWN), nLapse) != 0) {
             strFail = "House owes a swap shortfall claim still inside its lapse; it can wind down once that lapses!";
             return false;
         }
@@ -11779,12 +15343,77 @@ bool CWallet::WinddownHouse(std::string& strFail, uint256& txidOut, const uint32
         return false;
     }
 
+    // From the family rules' switch a WINDDOWN spends every live coin on the house's two escrow lists, never a pledge,
+    // and pays the CHANGE coins to the partners by live pledge (consensus: CheckHouseOperation's WINDDOWN). The
+    // approvers sign every input, so each list is first merged to one coin and the merge confirmed: a MERGE needs two
+    // coins of a list, so none can then land between the signing and the mining and void the signatures. With more,
+    // this sends the merges and asks to be run again once they confirm.
+    std::vector<std::pair<COutPoint, CAmount>> vEscrowIn;
+    CAmount amountChangeIn = 0, amountReserveIn = 0;
+    std::vector<CTxOut> vPinned;
+    if (FamilyRulesOn(chainActive.Height() + 1)) {
+        std::string strMerged;
+        for (const uint8_t nList : {(uint8_t)HOUSE_ESCROW_LIST_CHANGE, (uint8_t)HOUSE_ESCROW_LIST_RESERVE}) {
+            const char* pszList = nList == HOUSE_ESCROW_LIST_CHANGE ? "change" : "reserve";
+            std::vector<std::pair<COutPoint, CAmount>> vLive;
+            for (const COutPoint& out : house.EscrowListLoad(nList)) {
+                Coin coin;
+                if (!pcoinsTip->GetCoin(out, coin) || coin.IsSpent() || !coin.fHouseEscrow)
+                    continue;
+                if (mempool.isSpent(out)) {
+                    strFail = strprintf("A pooled transaction spends the house's %s escrow (a merge?); run winddownhouse "
+                                        "again once it confirms.", pszList);
+                    return false;
+                }
+                vLive.emplace_back(out, coin.out.nValue);
+            }
+            if (vLive.size() > 1) {
+                uint256 txidMerge;
+                size_t nMerged = 0;
+                std::string strMergeFail;
+                if (!MergeHouseEscrow(strMergeFail, txidMerge, nMerged, nHouseID, nList, nFee)) {
+                    strFail = strprintf("The house's %s escrow is %u coins and must be merged to one first; the merge "
+                                        "failed: %s", pszList, vLive.size(), strMergeFail);
+                    return false;
+                }
+                strMerged += strprintf(" Merged %u of the house's %u %s escrow coins (%s).", nMerged, vLive.size(),
+                                       pszList, txidMerge.GetHex());
+                continue;
+            }
+            for (const std::pair<COutPoint, CAmount>& c : vLive) {
+                vEscrowIn.push_back(c);
+                (nList == HOUSE_ESCROW_LIST_CHANGE ? amountChangeIn : amountReserveIn) += c.second;
+            }
+        }
+        if (!strMerged.empty()) {
+            strFail = "A wind-down spends each escrow list as one coin, since the approvers sign every input." + strMerged +
+                      " Run winddownhouse again once the merge confirms.";
+            return false;
+        }
+        std::vector<CAmount> vLivePledge(house.vPartner.size(), 0);
+        CAmount amountPledgeSum = 0;
+        for (size_t j = 0; j < house.vPartner.size(); j++) {
+            for (const COutPoint& out : house.vPartner[j].vOutPledge) {
+                Coin coin;
+                if (pcoinsTip->GetCoin(out, coin) && !coin.IsSpent() && coin.fHouseEscrow && coin.nHouseID == nHouseID)
+                    vLivePledge[j] += coin.out.nValue;
+            }
+            amountPledgeSum += vLivePledge[j];
+        }
+        for (size_t j = 0; j < house.vPartner.size(); j++) {
+            const CAmount amountShare = HouseResidualShare(vLivePledge[j], amountChangeIn, amountPledgeSum);
+            if (amountShare > 0)
+                vPinned.push_back(CTxOut(amountShare, NoteScriptForPubKey(house.vPartner[j].vchPubKey)));
+        }
+    }
+
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_HOUSE_VERSION;
     mtx.nHouseOp = HOUSE_OP_WINDDOWN;
 
     // Outputs finalized before the approver signatures, which sign the whole
-    // tx (CreditTxSigHash).
+    // tx (CreditTxSigHash). The CHANGE payouts first (their places are pinned), then the wallet's change, which takes
+    // the RESERVE coins too (the approvers' to direct, as at RELEASE). The CHANGE payouts' floor remainder is fee.
     const CAmount nTarget = nFee;
     std::vector<COutput> vCoins;
     AvailableCoins(vCoins, true /* fOnlySafe */);
@@ -11796,17 +15425,21 @@ bool CWallet::WinddownHouse(std::string& strFail, uint256& txidOut, const uint32
     }
 
     CReserveKey reserveKey(this);
-    const CAmount nChange = nAmountRet - nTarget;
+    const CAmount nChange = nAmountRet - nTarget + amountReserveIn;
     CPubKey vchPubKey;
     if (!reserveKey.GetReservedKey(vchPubKey)) {
         strFail = "Keypool ran out, please call keypoolrefill first!";
         return false;
     }
+    mtx.vout = vPinned;
     mtx.vout.push_back(CTxOut(nChange, GetScriptForDestination(vchPubKey.GetID())));
 
     HouseWinddown wd;
     wd.nHouseID = nHouseID;
-    // The inputs first - the signature binds them
+    wd.nExpiryHeight = WalletApprovalExpiry();
+    // The inputs first - the signature binds them. The escrow coins lead: <house id> OP_DROP OP_TRUE, no signature.
+    for (const std::pair<COutPoint, CAmount>& c : vEscrowIn)
+        mtx.vin.push_back(CTxIn(c.first, CScript()));
     for (const auto& coin : setCoins)
         mtx.vin.push_back(CTxIn(coin.outpoint.hash, coin.outpoint.n, CScript()));
     WriteC1Payload(mtx.vchHousePayload, wd);   // signed over the finished tx
@@ -11820,7 +15453,7 @@ bool CWallet::WinddownHouse(std::string& strFail, uint256& txidOut, const uint32
 
 
     const CTransaction txToSign = mtx;
-    int nIn = 0;
+    int nIn = (int)vEscrowIn.size();
     for (const auto& coin : setCoins) {
         SignatureData sigdata;
         if (!ProduceSignature(TransactionSignatureCreator(this, &txToSign, nIn, coin.txout.nValue, SIGHASH_ALL), coin.txout.scriptPubKey, sigdata)) {
@@ -11872,7 +15505,6 @@ bool CWallet::BuildDeferOrRenew(std::string& strFail, uint256& txidOut,
         return false;
     }
 
-    pwallet->BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse house;
@@ -11895,8 +15527,11 @@ bool CWallet::BuildDeferOrRenew(std::string& strFail, uint256& txidOut,
 
     // A DEFER must LOCK THE TILL: vout[0] puts at least the house's
     // attested reserves into consensus custody, where the holders it has stopped
-    // paying can reach them. Suspension is not free.
-    const CAmount amountLock = fRenew ? 0 : house.amountLastAttestReserves;
+    // paying can reach them. Suspension is not free. With gold or USD tokens in the attested till, the lock adds their
+    // part in sECX at the 30-day highest ask (D-2026-12-23-3, draft 4 C).
+    // At least 1 sat: a house with no attested reserves still locks a coin (CheckHouseTransaction refuses a 0-value
+    // lock, "bad-house-defer-vout").
+    const CAmount amountLock = fRenew ? 0 : std::max<CAmount>(1, HouseDeferLockSats(house, chainActive.Height() + 1));
 
     // Outputs finalized before the approver signatures (which bind them).
     std::vector<COutput> vCoins;
@@ -11906,8 +15541,9 @@ bool CWallet::BuildDeferOrRenew(std::string& strFail, uint256& txidOut,
     if (!pwallet->SelectCoins(vCoins, amountLock + nFee + MinPlainChange(), setCoins, nAmountRet)) {   // no dust change
         strFail = fRenew ? "Could not collect enough coins to pay the fee!"
                          : "Could not fund the till lock: invoking the option clause requires locking "
-                           "the house's ATTESTED reserves into consensus custody. Re-attest (truthfully, "
-                           "lower) if the till has shrunk since the last attestation.";
+                           "the house's ATTESTED reserves into consensus custody (with gold or USD tokens in "
+                           "the attested till, their part too, in sECX). Re-attest (truthfully, lower) if the "
+                           "till has shrunk since the last attestation.";
         return false;
     }
     CReserveKey reserveKey(this);
@@ -11936,6 +15572,7 @@ bool CWallet::BuildDeferOrRenew(std::string& strFail, uint256& txidOut,
         def.nPrevEpisodeDeferBlocks = house.nEpisodeDeferBlocks;
         def.nPrevEpisodeFloorUsed = house.fEpisodeFloorUsed;
         def.nPrevDeferInEpisode = house.fDeferInEpisode;
+        def.nExpiryHeight = WalletApprovalExpiry();
         // Bind the anti-replay anchor (the prior activation height), NOT the
         // invocation height - see HouseDeferSigHash. A crisis tool must not be
         // valid in only one block.
@@ -11987,33 +15624,55 @@ bool CWallet::RenewDeferral(std::string& strFail, uint256& txidOut, const uint32
 }
 
 bool CWallet::MergeHouseEscrow(std::string& strFail, uint256& txidOut, size_t& nMergedOut, const uint32_t nHouseID,
-                               uint8_t nList, const CAmount& nFee)
+                               uint8_t nList, const CAmount& nFee, uint32_t nPartner)
 {
     strFail = "Unknown error!";
     nMergedOut = 0;
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    if (nList != HOUSE_ESCROW_LIST_CHANGE && nList != HOUSE_ESCROW_LIST_RESERVE) { strFail = "Unknown escrow list"; return false; }
-    BlockUntilSyncedToCurrentChain();
+    if (nList != HOUSE_ESCROW_LIST_CHANGE && nList != HOUSE_ESCROW_LIST_RESERVE && nList != HOUSE_ESCROW_LIST_PLEDGE) {
+        strFail = "Unknown escrow list";
+        return false;
+    }
     LOCK2(cs_main, cs_wallet);
     CHouse house;
     if (!phousetree->GetHouse(nHouseID, house)) { strFail = "Unknown house!"; return false; }
-    // D-2026-12-02-1: a merge takes no house slot, so another pooled op on the house doesn't stop it; the coins
-    // a pooled tx already spends are skipped below.
-    const std::vector<COutPoint> vList = house.EscrowListLoad(nList == HOUSE_ESCROW_LIST_RESERVE ? HOUSE_ESCROW_LIST_RESERVE : HOUSE_ESCROW_LIST_CHANGE);
     CMutableTransaction mtx;
     mtx.nVersion = TRANSACTION_HOUSE_VERSION;
     mtx.nHouseOp = HOUSE_OP_ESCROW_MERGE;
     CAmount nSum = 0;
-    for (const COutPoint& out : vList) {
-        if (mtx.vin.size() >= MAX_HOUSE_ESCROW_MERGE_INPUTS)
-            break;
-        Coin coin;
-        if (!pcoinsTip->GetCoin(out, coin) || coin.IsSpent() || !coin.fHouseEscrow || mempool.isSpent(out))
-            continue;
-        mtx.vin.push_back(CTxIn(out, CScript()));
-        nSum += coin.out.nValue;
+    if (nList == HOUSE_ESCROW_LIST_PLEDGE) {
+        // The rule takes every live pledge coin of the partner at once, so a coin a pooled tx spends stops the merge
+        // (the pool would refuse it as a conflict) instead of being skipped.
+        if (!FamilyRulesOn(chainActive.Height() + 1)) { strFail = "Pledge merges start at the family rules' switch"; return false; }
+        if (nPartner >= house.vPartner.size()) { strFail = "Unknown partner index"; return false; }
+        for (const COutPoint& out : house.vPartner[nPartner].vOutPledge) {
+            Coin coin;
+            if (!pcoinsTip->GetCoin(out, coin) || coin.IsSpent() || !coin.fHouseEscrow || coin.nHouseID != nHouseID)
+                continue;
+            if (mempool.isSpent(out)) {
+                strFail = "A pooled transaction spends one of the partner's pledge coins; merge once it confirms";
+                return false;
+            }
+            mtx.vin.push_back(CTxIn(out, CScript()));
+            nSum += coin.out.nValue;
+        }
+        if (mtx.vin.size() > MAX_HOUSE_ESCROW_MERGE_INPUTS) { strFail = "Too many pledge coins for one merge"; return false; }
+        if (mtx.vin.size() < 2) { strFail = "The partner has fewer than two live pledge coins - nothing to merge"; return false; }
+    } else {
+        // D-2026-12-02-1: a merge takes no house slot, so another pooled op on the house doesn't stop it; the coins
+        // a pooled tx already spends are skipped below.
+        const std::vector<COutPoint> vList = house.EscrowListLoad(nList == HOUSE_ESCROW_LIST_RESERVE ? HOUSE_ESCROW_LIST_RESERVE : HOUSE_ESCROW_LIST_CHANGE);
+        for (const COutPoint& out : vList) {
+            if (mtx.vin.size() >= MAX_HOUSE_ESCROW_MERGE_INPUTS)
+                break;
+            Coin coin;
+            if (!pcoinsTip->GetCoin(out, coin) || coin.IsSpent() || !coin.fHouseEscrow || mempool.isSpent(out))
+                continue;
+            mtx.vin.push_back(CTxIn(out, CScript()));
+            nSum += coin.out.nValue;
+        }
+        if (mtx.vin.size() < 2) { strFail = "Fewer than two of that list's escrow coins are spendable - nothing to merge"; return false; }
     }
-    if (mtx.vin.size() < 2) { strFail = "Fewer than two of that list's escrow coins are spendable - nothing to merge"; return false; }
     const size_t nEscrowIn = mtx.vin.size();
     mtx.vout.push_back(CTxOut(nSum, HouseEscrowScript(house.houseID)));
     HouseEscrowMerge m;
@@ -12080,7 +15739,6 @@ bool CWallet::ReleaseReserves(std::string& strFail, uint256& txidOut, const uint
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse house;
@@ -12123,6 +15781,7 @@ bool CWallet::ReleaseReserves(std::string& strFail, uint256& txidOut, const uint
 
     HouseRelease rel;
     rel.nHouseID = nHouseID;
+    rel.nExpiryHeight = WalletApprovalExpiry();
     WriteC1Payload(mtx.vchHousePayload, rel);   // signed over the finished tx
     const uint256 sighash = HouseReleaseSigHash(CTransaction(mtx), house.houseID);
     if (!SignHouseApprovers(this, house, sighash, rel.vApproverIndex, rel.vApproverSig, strFail))
@@ -12158,7 +15817,6 @@ bool CWallet::AttestHouse(std::string& strFail, uint256& txidOut, const uint32_t
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -12242,11 +15900,19 @@ bool CWallet::AttestHouse(std::string& strFail, uint256& txidOut, const uint32_t
             vFeePool.push_back(out);
         }
     }
+    // From the gold and USD switch the house's gold and USD token coins its charter names are proved too (D-2026-12-23-3,
+    // draft 4 F and I), in up to half the proof slots; consensus records their units beside the sECX. They never fund
+    // the fee, and they don't count in amountReserves (the sECX alone).
+    std::vector<AttestProof> vTokenProofs;
+    HouseTillTokens vTillTokens;
+    if (!WalletTokenReserveProofs(this, house, nAsOfHeight, hashAsOf, nNextHeight, MAX_ATTEST_PROOFS / 2, vTokenProofs,
+                                  vTillTokens, strFail))
+        return false;
     // Largest first; the proof list is capped, so attest the deepest value
     std::sort(vCandidate.begin(), vCandidate.end(),
         [](const ReserveCandidate& a, const ReserveCandidate& b) { return a.txout.nValue > b.txout.nValue; });
-    if (vCandidate.size() > MAX_ATTEST_PROOFS)
-        vCandidate.resize(MAX_ATTEST_PROOFS);
+    if (vCandidate.size() > MAX_ATTEST_PROOFS - vTokenProofs.size())
+        vCandidate.resize(MAX_ATTEST_PROOFS - vTokenProofs.size());
 
     // When another op holds this house's slot, the ATTEST has to displace it by fee, and a displacing tx may not add
     // unconfirmed inputs (BIP125 rule 2): fund it from CONFIRMED coins only, releasing proof coins (all confirmed) if
@@ -12300,7 +15966,7 @@ bool CWallet::AttestHouse(std::string& strFail, uint256& txidOut, const uint32_t
     // proof set: the house would publish an attestation of ZERO reserves
     // from a wallet that holds them.
     if (nCandidatesFound > 0 && vCandidate.empty() && !fAllowZero) {
-        strFail = "Paying the fee would use every reserve coin, so the attestation would prove zero reserves. Send a "
+        strFail = "Paying the fee would use every sECX coin, so the attestation would prove zero sECX. Send a "
                   "separate small coin to this wallet from another wallet, wait for one confirmation, then attest again.";
         return false;
     }
@@ -12311,7 +15977,7 @@ bool CWallet::AttestHouse(std::string& strFail, uint256& txidOut, const uint32_t
     // Nor zero while the house last proved reserves, whatever the reason (its reserve coins may be
     // unconfirmed change, which proves nothing yet). Attesting zero on purpose takes allowzero.
     if (amountReserves == 0 && house.amountLastAttestReserves > 0 && !fAllowZero) {
-        strFail = strprintf("This attestation would prove zero reserves; the house last proved %s. If its reserve "
+        strFail = strprintf("This attestation would prove zero sECX; the house last proved %s. If its sECX "
                             "coins are unconfirmed, wait for a confirmation and attest again. To attest zero on purpose, "
                             "pass allowzero=true.", FormatMoney(house.amountLastAttestReserves));
         return false;
@@ -12366,6 +16032,7 @@ bool CWallet::AttestHouse(std::string& strFail, uint256& txidOut, const uint32_t
         }
         att.vProofs.push_back(proof);
     }
+    att.vProofs.insert(att.vProofs.end(), vTokenProofs.begin(), vTokenProofs.end());
 
     // The inputs go in before the approvers sign, who sign the prevouts.
     for (const auto& coin : setCoins)
@@ -12436,7 +16103,6 @@ bool CWallet::ReclaimPledge(std::string& strFail, uint256& txidOut, const uint32
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
 
     LOCK2(cs_main, cs_wallet);
 
@@ -12533,8 +16199,14 @@ bool CWallet::ReclaimPledge(std::string& strFail, uint256& txidOut, const uint32
         if (house.status != HOUSE_STATUS_INSOLVENT) {
             const uint32_t nEpisodeStart = HouseFailingEpisodeStart(house, chainActive.Height() + 1);
             const auto fnGetCoin = [&viewSettle](const COutPoint& out, Coin& coin) { return viewSettle.GetCoin(out, coin); };
-            for (HousePartner& p : houseWeights.vPartner)
-                HousePartnerLiveSplit(house, p, nEpisodeStart, fnGetCoin, p.amountInsolventPledge, p.amountInsolventPar);
+            for (size_t i = 0; i < houseWeights.vPartner.size(); i++) {
+                HousePartner& p = houseWeights.vPartner.Edit(i);
+                if (!HousePartnerLiveSplit(house, p, nEpisodeStart, fnGetCoin, p.amountInsolventPledge,
+                                           p.amountInsolventPar)) {
+                    strFail = "The house's merged pledge record doesn't match its coin (damaged database record)!";
+                    return false;
+                }
+            }
         }
         std::vector<std::pair<size_t, CAmount>> vShare;
         CAmount amountShareSum = 0;
@@ -12710,7 +16382,6 @@ bool CWallet::CloseHouse(std::string& strFail, uint256& txidOut, CAmount& amount
     strFail = "Unknown error!";
     amountFundOut = 0;
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     CHouse house;
@@ -12728,6 +16399,17 @@ bool CWallet::CloseHouse(std::string& strFail, uint256& txidOut, CAmount& amount
     if (house.nLoanBookFace != 0) {
         strFail = "Bills are still in the house's loan book - clear each with claimbillescrow (anyone may, after maturity + "
                   "grace), then close!";
+        return false;
+    }
+    // Consensus mirrors (from the family switch, D-2026-12-24-4): bad-house-close-claims-unpaid / -token-claims-unpaid.
+    if (FamilyRulesOn(nNext) && house.nFailedClaimPaid != house.nFailedClaimRegs) {
+        strFail = strprintf("%u registered claim(s) of this house are unpaid: pay them first (collectclaims %u), then close!",
+                            house.nFailedClaimRegs - house.nFailedClaimPaid, nHouseID);
+        return false;
+    }
+    if (FamilyRulesOn(nNext) && house.nTokenCollected != house.nTokenClaims) {
+        strFail = strprintf("%u token claim(s) of this house are uncollected: collect them first (collecttokens %u), then "
+                            "close!", house.nTokenClaims - house.nTokenCollected, nHouseID);
         return false;
     }
     if (HouseStateChangePending(this, nHouseID, nFee, true, true)) {
@@ -12752,8 +16434,12 @@ bool CWallet::CloseHouse(std::string& strFail, uint256& txidOut, CAmount& amount
         // HR3-2: the split materialization will freeze (older money as the weight, late money at par)
         const uint32_t nEpisodeStart = HouseFailingEpisodeStart(house, nNext);
         const auto fnGetCoin = [&viewMempool](const COutPoint& out, Coin& coin) { return viewMempool.GetCoin(out, coin); };
-        for (size_t j = 0; j < house.vPartner.size(); j++)
-            HousePartnerLiveSplit(house, house.vPartner[j], nEpisodeStart, fnGetCoin, vPledgeLive[j], vParLive[j]);
+        for (size_t j = 0; j < house.vPartner.size(); j++) {
+            if (!HousePartnerLiveSplit(house, house.vPartner[j], nEpisodeStart, fnGetCoin, vPledgeLive[j], vParLive[j])) {
+                strFail = "The house's merged pledge record doesn't match its coin (damaged database record)!";
+                return false;
+            }
+        }
     }
     CAmount amountPot = house.amountInsolventPot;
     uint64_t nUnits = house.nInsolventUnits, nDeposit = house.nInsolventDepositPrincipal;
@@ -12762,8 +16448,9 @@ bool CWallet::CloseHouse(std::string& strFail, uint256& txidOut, CAmount& amount
         nUnits = WalletSnapshotUnits(house);
         nDeposit = house.nDepositUnits;
         for (size_t j = 0; j < house.vPartner.size(); j++) {
-            house.vPartner[j].amountInsolventPledge = vPledgeLive[j];
-            house.vPartner[j].amountInsolventPar = vParLive[j];
+            HousePartner& p = house.vPartner.Edit(j);
+            p.amountInsolventPledge = vPledgeLive[j];
+            p.amountInsolventPar = vParLive[j];
         }
     }
     uint64_t nSnapPrice = 0, nSnapGold = 0;
@@ -12839,6 +16526,43 @@ bool CWallet::CloseHouse(std::string& strFail, uint256& txidOut, CAmount& amount
     return true;
 }
 
+bool WalletChangeListCure(const CHouse& house, int nNextHeight, CAmount amountChange,
+                          const std::vector<std::pair<COutPoint, CAmount>>& vEscrowAll,
+                          const std::vector<COutPoint>& vPicked, std::pair<COutPoint, CAmount>& extra)
+{
+    if (amountChange <= 0 || !FamilyRulesOn(nNextHeight) ||
+            house.EscrowListCount(HOUSE_ESCROW_LIST_CHANGE) < HOUSE_ESCROW_LIST_MAX)
+        return false;
+    const std::vector<COutPoint> vListed = house.EscrowListLoad(HOUSE_ESCROW_LIST_CHANGE);   // sorted
+    auto fnListed = [&](const COutPoint& out) { return std::binary_search(vListed.begin(), vListed.end(), out); };
+    for (const COutPoint& out : vPicked)
+        if (fnListed(out))
+            return false;   // its prune already makes room
+    for (auto it = vEscrowAll.rbegin(); it != vEscrowAll.rend(); ++it) {
+        if (fnListed(it->first) && std::find(vPicked.begin(), vPicked.end(), it->first) == vPicked.end()) {
+            extra = *it;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WalletEscrowListFull(const CTransaction& tx, const CHouse& house, int nNextHeight, std::string& strWhy)
+{
+    const uint8_t esc = GetOpRule(tx).escrow;
+    if (!FamilyRulesOn(nNextHeight) || !(esc & (ESC_ADD_CHANGE | ESC_ADD_RESERVE)))
+        return false;
+    CHouse h = house;   // ApplyEscrowLists edits the copy
+    CValidationState stateLists;
+    if (ApplyEscrowLists(h, tx, nNextHeight, stateLists) || stateLists.GetRejectReason() != "bad-escrow-list-full")
+        return false;
+    const std::string strList = (esc & ESC_ADD_CHANGE) ? "change" : "reserve";
+    strWhy = strprintf("house %u's %s list holds %u coins, the most it may: merge it first (mergehouseescrow %u %s; "
+                       "anyone may), then build this again", house.nHouseID, strList, HOUSE_ESCROW_LIST_MAX,
+                       house.nHouseID, strList);
+    return true;
+}
+
 /**
  * Call after CreateTransaction unless you want to abort
  */
@@ -12846,6 +16570,23 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey, CCon
 {
     {
         LOCK2(cs_main, cs_wallet);
+        // An op adding to its house's CHANGE or RESERVE list when the list is full at the next block: refused, as the
+        // next block would refuse it, before it is stored (kept, it would wait in the wallet for a merge nobody asked
+        // for). Every builder of such an op commits here.
+        {
+            std::vector<uint32_t> vHouse;
+            CHouse house;
+            std::string strWhy;
+            if ((GetOpRule(*wtxNew.tx).escrow & (ESC_ADD_CHANGE | ESC_ADD_RESERVE)) && phousetree &&
+                    GetHouseSlotSet(*wtxNew.tx, vHouse) && vHouse.size() == 1 &&
+                    phousetree->GetHouse(vHouse[0], house) &&
+                    WalletEscrowListFull(*wtxNew.tx, house, chainActive.Height() + 1, strWhy)) {
+                state.DoS(0, false, REJECT_INVALID, "bad-escrow-list-full", false, strWhy);
+                LogPrintf("CommitTransaction(): refused %s, %s\n", wtxNew.GetHash().ToString(),
+                          FormatStateMessage(state));
+                return false;
+            }
+        }
         // Credit binding: below the binding height (easynet only) the mempool refuses every credit
         // transaction. Kept anyway, it would sit in the wallet with its inputs spent and go out once the height
         // passes, days after the operator gave up on it: refuse it before it is stored.
@@ -12856,6 +16597,15 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey, CCon
             LogPrintf("CommitTransaction(): refused %s, %s\n", wtxNew.GetHash().ToString(), FormatStateMessage(state));
             return false;
         }
+        // A transaction built on a damaged read is never committed: nothing is stored or sent (the open scope, the
+        // RPC's, holds the damage; damage.h).
+        TestDamagePoint("wallet-before-commit", chainActive.Height() + 1);
+        if (DamageScope::PeekDamaged()) {
+            state.Error(DamageAdvice());
+            LogPrintf("CommitTransaction(): refused %s: it was built on a damaged record (%s)\n",
+                      wtxNew.GetHash().ToString(), DamageAdvice());
+            return false;
+        }
         LogPrintf("CommitTransaction:\n%s", wtxNew.tx->ToString());
         {
             // Take key pair from key pool so it won't be used again
@@ -12864,6 +16614,7 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey, CCon
             // Add tx to wallet, because if it has change it's also ours,
             // otherwise just for transaction history.
             AddToWallet(wtxNew);
+            DamageScope::NoteCommitted();   // the RPC returns its result now, whatever it reads after
 
             // Notify that old coins are spent. A credit op can spend a counterparty's coin (a DEMAND the house
             // discharges, a claim): the wallet holds no record for it, so skip it rather than insert a blank one
@@ -12893,6 +16644,7 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey, CCon
                 wtx.RelayWalletTransaction(connman);
             }
         }
+        TestDamagePoint("wallet-after-commit", chainActive.Height() + 1);
     }
     return true;
 }
@@ -14110,7 +17862,7 @@ bool CWallet::CreateWithdrawal(const CAmount& nAmount, const CAmount& nFee, cons
     // address into a carrier string first, mainchainaddress.h). Check it the way
     // the bundle code will read it.
     CTxDestination dest = DecodeDestination(strDestination, true /*fMainchain */);
-    if (!IsValidDestination(dest)) {
+    if (!IsValidDestination(dest) || !WithdrawalAddressCanonical(strDestination)) {
         strFail = "Invalid destination";
         return false;
     }
@@ -14139,7 +17891,7 @@ bool CWallet::CreateWithdrawal(const CAmount& nAmount, const CAmount& nFee, cons
     }
 
     CTxDestination refundDest = DecodeDestination(strRefundDestination, false /*fMainchain */);
-    if (!IsValidDestination(refundDest)) {
+    if (!IsValidDestination(refundDest) || !WithdrawalAddressCanonical(strRefundDestination)) {
         strFail = "Invalid refund destination";
         return false;
     }
@@ -14510,7 +18262,6 @@ bool CWallet::CreateAsset(std::string& strFail, uint256& txidOut, const std::str
         return false;
     }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     return FundSignCommitAssetTx(mtx, {}, nFee, strFail, txidOut);
 }
@@ -14524,7 +18275,6 @@ bool CWallet::TransferAsset(std::string& strFail, uint256& txidOut, const uint25
     if (!IsValidDestination(dest)) { strFail = "Invalid destination!"; return false; }
     if (nUnits <= 0 || !MoneyRange(nUnits)) { strFail = "Invalid amount of units!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     std::vector<std::pair<COutPoint, Coin>> vAvail;
@@ -14572,7 +18322,6 @@ bool CWallet::TransferAssetControl(std::string& strFail, uint256& txidOut, const
     if (assetID.IsNull()) { strFail = "Invalid asset id!"; return false; }
     if (!IsValidDestination(dest)) { strFail = "Invalid destination!"; return false; }
 
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
 
     std::vector<std::pair<COutPoint, Coin>> vAvail;
@@ -14617,7 +18366,7 @@ static std::vector<unsigned char> SerNotePayload(const T& t)
 
 static bool OpenSwapRecord(const uint256& hashLock, CSwapRecord& r, std::string& strFail)
 {
-    if (!SwapRecordForChecks(hashLock, r)) { strFail = "Unknown swap (no record for this hash lock)"; return false; }
+    if (!SwapRecordForChecks(ReadView::SoFar, hashLock, r)) { strFail = "Unknown swap (no record for this hash lock)"; return false; }
     if (!r.Open()) { strFail = "The swap is already settled"; return false; }
     return true;
 }
@@ -14698,7 +18447,6 @@ bool CWallet::SwapNotesInKind(std::string& strFail, uint256& txidOut, uint32_t n
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
     if (nUnits < NOTE_SWAP_MIN_MG) { strFail = strprintf("A swap is at least %u mg (10 g)", NOTE_SWAP_MIN_MG); return false; }
     if (vchContract.size() != 20 || vchEthAddress.size() != 20) { strFail = "The contract and the address are 20 bytes"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     const int nNext = chainActive.Height() + 1;
     CHouse house;
@@ -14711,13 +18459,13 @@ bool CWallet::SwapNotesInKind(std::string& strFail, uint256& txidOut, uint32_t n
     }
     CChainClock clock;
     CCharterToken token;
-    if (!ChainClockForChecks(clock) || !HouseCharterTokenForChecks(nHouseID, nChainID, vchContract, clock.nMonoTime, token)) {
+    if (!ChainClockForChecks(ReadView::SoFar, clock) || !HouseCharterTokenForChecks(ReadView::SoFar, nHouseID, nChainID, vchContract, clock, token)) {
         strFail = "That token is not on the house's charter"; return false;
     }
     CSwapRecord existing;
-    if (SwapRecordForChecks(hashLock, existing)) { strFail = "This hash lock was used before (pick a new secret)"; return false; }
+    if (SwapRecordForChecks(ReadView::SoFar, hashLock, existing)) { strFail = "This hash lock was used before (pick a new secret)"; return false; }
     uint64_t nBid = 0, nAsk = 0;
-    if (!HouseRateForChecks(nHouseID, nNext, nBid, nAsk) || nBid == 0) { strFail = "The house has no rate in effect"; return false; }
+    if (!HouseRateForChecks(ReadView::SoFar, nHouseID, nNext, nBid, nAsk) || nBid == 0) { strFail = "The house has no rate in effect"; return false; }
 
     // One holder's plain (undemanded) coins summing to exactly nUnits: consensus burns the inputs' whole sum.
     std::map<std::pair<CKeyID, uint32_t>, std::vector<WalletNoteCoin>> mapByHolder;
@@ -14831,7 +18579,6 @@ bool CWallet::SwapPay(std::string& strFail, uint256& txidOut, const uint256& has
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     CSwapRecord r;
     if (!OpenSwapRecord(hashLock, r, strFail)) return false;
@@ -14846,10 +18593,10 @@ bool CWallet::SwapPay(std::string& strFail, uint256& txidOut, const uint256& has
         return false;
     }
     uint64_t nBid = 0, nAsk = 0;
-    if (!HouseRateForChecks(r.nHouseID, chainActive.Height() + 1, nBid, nAsk) || nBid == 0) { strFail = "The house has no rate in effect"; return false; }
+    if (!HouseRateForChecks(ReadView::SoFar, r.nHouseID, chainActive.Height() + 1, nBid, nAsk) || nBid == 0) { strFail = "The house has no rate in effect"; return false; }
     CChainClock clock;
-    if (!ChainClockForChecks(clock)) { strFail = "No chain clock"; return false; }
-    const uint64_t nRate = SwapPayRate(r, SwapBidAtDeadlineForChecks(r, (uint32_t)chainActive.Height() + 1), clock.nActiveTime);
+    if (!ChainClockForChecks(ReadView::SoFar, clock)) { strFail = "No chain clock"; return false; }
+    const uint64_t nRate = SwapPayRate(r, SwapBidAtDeadlineForChecks(ReadView::SoFar, r, (uint32_t)chainActive.Height() + 1), clock.nActiveTime);
     amountPaidOut = (CAmount)std::min<unsigned __int128>(((unsigned __int128)r.nUnits * nRate + 999) / 1000, (unsigned __int128)MAX_MONEY);
     NoteSwapPay p;
     p.nHouseID = r.nHouseID;
@@ -14883,12 +18630,11 @@ bool CWallet::SwapExpire(std::string& strFail, uint256& txidOut, const uint256& 
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     CSwapRecord r;
     if (!OpenSwapRecord(hashLock, r, strFail)) return false;
     uint64_t nBid = 0, nAsk = 0;
-    if (!HouseRateForChecks(r.nHouseID, chainActive.Height() + 1, nBid, nAsk) || nBid == 0) { strFail = "The house has no rate in effect"; return false; }
+    if (!HouseRateForChecks(ReadView::SoFar, r.nHouseID, chainActive.Height() + 1, nBid, nAsk) || nBid == 0) { strFail = "The house has no rate in effect"; return false; }
     NoteSwapExpire e;
     e.nHouseID = r.nHouseID;
     e.hashLock = hashLock;
@@ -14901,10 +18647,9 @@ bool CWallet::SwapClaimFromEscrow(std::string& strFail, uint256& txidOut, const 
 {
     strFail = "Unknown error!";
     if (!HasWallets()) { strFail = "No active wallet!"; return false; }
-    BlockUntilSyncedToCurrentChain();
     LOCK2(cs_main, cs_wallet);
     CSwapRecord r;
-    if (!SwapRecordForChecks(hashLock, r)) { strFail = "Unknown swap"; return false; }
+    if (!SwapRecordForChecks(ReadView::SoFar, hashLock, r)) { strFail = "Unknown swap"; return false; }
     CHouse house;
     if (!phousetree->GetHouse(r.nHouseID, house)) { strFail = "Unknown house"; return false; }
     const int nNext = chainActive.Height() + 1;
@@ -14952,6 +18697,14 @@ bool CWallet::SwapClaimFromEscrow(std::string& strFail, uint256& txidOut, const 
         amountEscrowIn += e.second;
     }
     if (vEscrowSpend.empty() || amountEscrowIn < amountEntitlement) { strFail = "The escrow pot no longer covers it"; return false; }
+    {   // at a full change list, one listed coin among the inputs makes room for the change
+        std::pair<COutPoint, CAmount> extra;
+        if (WalletChangeListCure(house, chainActive.Height() + 1, amountEscrowIn - amountEntitlement, vEscrowAll,
+                                 vEscrowSpend, extra)) {
+            vEscrowSpend.push_back(extra.first);
+            amountEscrowIn += extra.second;
+        }
+    }
     const CAmount amountEscrowChange = amountEscrowIn - amountEntitlement;
 
     NoteSwapClaim c;

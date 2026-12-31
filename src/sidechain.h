@@ -14,6 +14,8 @@
 #include <uint256.h>
 
 #include <limits.h>
+#include <deque>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -96,11 +98,21 @@ static const CAmount SIDECHAIN_DEPOSIT_FEE = 0.00001 * COIN;
 
 static const char DB_SIDECHAIN_DEPOSIT_OP = 'D';
 static const char DB_SIDECHAIN_WITHDRAWAL_OP = 'W';
-//! GS-C3 part 2: (DB_SIDECHAIN_UNSPENT_WITHDRAWAL, id) -> 1 exists exactly when the withdrawal row 'W' id has status
-//! WITHDRAWAL_UNSPENT, so the bundle builder reads the unspent rows only, not every row ever written. Written in the
-//! same batch as the row (the block's undo record covers it); a restore re-derives it from each restored row
-//! (StageUnspentWithdrawalIndexFixup); start-up checks it against a walk of the rows (CheckUnspentWithdrawalIndex).
+//! The unspent-withdrawal index: one key -> 1 exactly for each withdrawal row 'W' with status WITHDRAWAL_UNSPENT, its
+//! bytes in the order a bundle takes the row: DB_SIDECHAIN_UNSPENT_WITHDRAWAL, a class byte, then
+//! - UNSPENT_CLASS_REFUND: a deposit refund a bundle would pay; its sentinel's text after DEPOSIT_REFUND_TAG (fixed
+//!   width, no length prefix: first in, first out);
+//! - UNSPENT_CLASS_USER: a user withdrawal a bundle would pay; ~fee as a big-endian uint64 (fee > 0: fee descending),
+//!   then the id's 32 bytes (ascending, as uint256's <);
+//! - UNSPENT_CLASS_REFUSED: a row a bundle would refuse (WithdrawalPayoutRefused); the id's 32 bytes.
+//! The class and the key are fixed by the row's own fields, so a status change only writes or erases its key.
+//! Written in the same batch as the row (the block's undo record covers it, so a restore puts it back); start-up checks
+//! it against the rows (CheckUnspentWithdrawalIndex). A datadir of an older key layout is refused by the layout stamp
+//! (the golden table holds these keys' bytes).
 static const char DB_SIDECHAIN_UNSPENT_WITHDRAWAL = 'X';
+static const unsigned char UNSPENT_CLASS_REFUND = 0x00;
+static const unsigned char UNSPENT_CLASS_USER = 0x01;
+static const unsigned char UNSPENT_CLASS_REFUSED = 0x02;
 static const char DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP = 'P';
 
 /**
@@ -387,6 +399,21 @@ bool ClaimDepositPayoutOutput(const CTxOut& required,
                               std::set<size_t>& setClaimed);
 
 /**
+ * ClaimDepositPayoutOutput over one coinbase indexed once: Claim gives the same
+ * output (the lowest index equal to `required` not in `setClaimed`) without a
+ * scan of the coinbase for each record. `vout` must outlive the index.
+ */
+class CoinbasePayoutIndex
+{
+public:
+    explicit CoinbasePayoutIndex(const std::vector<CTxOut>& vout);
+    bool Claim(const CTxOut& required, std::set<size_t>& setClaimed);
+
+private:
+    std::map<std::pair<CAmount, CScript>, std::deque<size_t>> m_free;   // indices of each output, ascending
+};
+
+/**
  * The withdrawal-side twin of ClaimDepositPayoutOutput. A withdrawal
  * object must be backed by a DISTINCT burn OP_RETURN whose value equals its
  * amount (with a valid amount/fee). A check that set a flag on ANY match and
@@ -407,6 +434,20 @@ bool ClaimWithdrawalBurn(const SidechainWithdrawal& withdrawal,
  *  failing this could never be paid, and a bundle builder that took it would
  *  fail on it forever, blocking every peg-out. Pure. */
 bool CheckWithdrawalPayable(const SidechainWithdrawal& withdrawal, std::string& strReason);
+
+/** The longest withdrawal address string: bech32's own limit (90 characters), which every bech32 and bech32m
+ *  address meets; a base58check address is at most 35. */
+static const size_t MAX_WITHDRAWAL_ADDRESS_BYTES = 90;
+
+/** True iff str is empty, or is at most MAX_WITHDRAWAL_ADDRESS_BYTES and is either the base58check encoding of its own
+ *  decoded bytes or the lowercase bech32 (BIP173) or bech32m (BIP350) encoding of its own hrp and data, each read from
+ *  str alone: no chain or L1 family parameter. Pure. */
+bool WithdrawalAddressCanonical(const std::string& str);
+
+/** From the family rules' switch: every withdrawal object tx carries has a canonical strDestination and
+ *  strRefundDestination (WithdrawalAddressCanonical); false with strReject "bad-withdrawal-address-encoding"
+ *  otherwise. An object that does not parse is left to the checks that refuse it. Pure. */
+bool TxWithdrawalAddressesCanonical(const CTransaction& tx, std::string& strReject);
 
 /** Is the withdrawal poison-row guard active at sidechain height nHeight? */
 bool WithdrawalGuardActive(int nHeight, int nGuardHeight);

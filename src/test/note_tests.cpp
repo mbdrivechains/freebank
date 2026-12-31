@@ -37,7 +37,7 @@ bool CheckNoteOperation(const CTransaction& tx, CValidationState& state, int nHe
                         const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
                         const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
                         const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-                        CHouse& houseOut, bool& fHouseChanged, bool fMempool = false);
+                        CHouse& houseOut, bool& fHouseChanged, OpPath path);
 
 // Stage 0 C1 test shim: the transaction with payload p serialized into its op field (a C1 digest takes the whole tx;
 // the payload's signature fields are stripped, so it may be passed before or after they are filled).
@@ -65,7 +65,7 @@ static uint256 C1MintSigHash(uint32_t nHouse, const std::vector<uint64_t>& vU, c
     return NoteMintSigHash(C1With(m, &CMutableTransaction::vchNotePayload, mi), uint256S("f00d"));
 }
 
-BOOST_FIXTURE_TEST_SUITE(note_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(note_tests, CsMainTestingSetup)
 
 static std::vector<unsigned char> FreshPubKey(CKey& key)
 {
@@ -625,6 +625,15 @@ BOOST_AUTO_TEST_CASE(note_claim_shape)
 
 namespace {
 // A minimal effectively-DEFERRED house (option clause invoked, within window).
+/** RULE-A (FR-1 S3): a CLAIM's status gates come after its holder signature, so the tests that reach them sign it. */
+static void SignClaimTx(CMutableTransaction& mtx, NoteClaim& c, const CKey& key)
+{
+    BOOST_REQUIRE(key.Sign(NoteClaimSigHash(CTransaction(mtx)), c.vchHolderSig));
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << c;
+    mtx.vchNotePayload.assign(ss.begin(), ss.end());
+}
+
 static CHouse MakeDeferredHouse(uint32_t nHouseID)
 {
     CHouse house;
@@ -646,7 +655,8 @@ static CHouse MakeDeferredHouse(uint32_t nHouseID)
 BOOST_AUTO_TEST_CASE(note_claim_waits_for_collection_and_refuses_closed)
 {
     // v0.2.28 (FAILED_HOUSE_DESIGN.md B, E): an insolvent house's holders are paid once its loan book has run off (or
-    // the collection window has passed), and never once it is CLOSEd. The gates fire before the holder signature.
+    // the collection window has passed), and never once it is CLOSEd. RULE-A (FR-1 S3): the gates read the house's
+    // status and clock, so they fire after the holder signature.
     CHouse house = MakeDeferredHouse(1);
     house.nDeferInvokedHeight = 0;
     house.status = HOUSE_STATUS_INSOLVENT;
@@ -654,7 +664,7 @@ BOOST_AUTO_TEST_CASE(note_claim_waits_for_collection_and_refuses_closed)
     HousePartner pt;
     pt.vchPubKey = std::vector<unsigned char>(33, 0x02);
     pt.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(pt);
+    house.vPartner.Add(pt);
 
     NoteClaim c;
     c.nHouseID = 1;
@@ -675,23 +685,33 @@ BOOST_AUTO_TEST_CASE(note_claim_waits_for_collection_and_refuses_closed)
         auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
         auto fnNoBlock = [](uint32_t, uint256&) { return false; };
         CValidationState state; CHouse houseOut; bool fChanged = false;
-        CheckNoteOperation(CTransaction(mtx), state, 1600, 100, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged);
+        CheckNoteOperation(CTransaction(mtx), state, 1600, 100, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged, OpPath::BLOCK);
         return state.GetRejectReason();
     };
     CHouse hCollecting = house;
     hCollecting.nLoanBookFace = 5000;                  // a bill still in the book, inside the window
-    BOOST_CHECK_EQUAL(reason(hCollecting), "bad-note-claim-collecting");
-    BOOST_CHECK_EQUAL(reason(house), "bad-note-claim-sig");   // book empty: the gates open, the junk sig fails
     CHouse hClosed = house;
-    hClosed.vPartner[0].status = HOUSE_PARTNER_SETTLED;
+    hClosed.vPartner.Edit(0).status = HOUSE_PARTNER_SETTLED;
+    // The junk signature fails first, at every gate.
+    for (const CHouse* h : {&hCollecting, &house, &hClosed})
+        BOOST_CHECK_EQUAL(reason(*h), "bad-note-claim-sig");
+    SignClaimTx(mtx, c, key);
+    BOOST_CHECK_EQUAL(reason(hCollecting), "bad-note-claim-collecting");
     BOOST_CHECK_EQUAL(reason(hClosed), "bad-note-claim-house-closed");
+    const std::string strOpen = reason(house);   // book empty: the gates open; the claim fails later, on its escrow
+    BOOST_CHECK(strOpen != "bad-note-claim-sig" && strOpen != "bad-note-claim-collecting" &&
+                strOpen != "bad-note-claim-house-closed" && strOpen != "bad-note-claim-not-insolvent");
 }
 
 BOOST_AUTO_TEST_CASE(note_mint_rejected_when_house_not_open)
 {
     // A suspended (Deferred) house may not issue: no new liabilities while it has
-    // stopped paying the old ones.
+    // stopped paying the old ones. RULE-A (FR-1 S3): the status is read after the approvers, so they sign.
     CHouse house = MakeDeferredHouse(1);
+    HousePartner p;
+    p.vchPubKey = MintApproverPub();
+    p.status = HOUSE_PARTNER_ACTIVE;
+    house.vPartner.Add(p);
     BOOST_CHECK_EQUAL(HouseEffectiveStatus(house, 1600), HOUSE_STATUS_DEFERRED);
     auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == 1) { out = house; return true; } return false; };
     auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
@@ -699,7 +719,7 @@ BOOST_AUTO_TEST_CASE(note_mint_rejected_when_house_not_open)
     auto fnNoBlock = [](uint32_t, uint256&) { return false; };
     CMutableTransaction mtx = MakeMintTx(1, 100);
     CValidationState state; CHouse houseOut; bool fChanged = false;
-    BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, 1600, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged));
+    BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, 1600, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged, OpPath::BLOCK));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-note-mint-house-not-open");
 }
 
@@ -735,7 +755,7 @@ BOOST_AUTO_TEST_CASE(note_redeem_rejected_while_deferred)
 
     auto fnNoBlock = [](uint32_t, uint256&) { return false; };
     CValidationState state; CHouse houseOut; bool fChanged = false;
-    BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, 1600, 100, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged));
+    BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, 1600, 100, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged, OpPath::BLOCK));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-note-redeem-deferred");
 }
 
@@ -743,8 +763,15 @@ BOOST_AUTO_TEST_CASE(uf4_1_state_verdicts_score_zero_in_the_mempool)
 {
     // UF4-1 (testing's ultra on review-fixed s4, security Low): a verdict that reads chain state (the house record, its
     // status, the height) can differ between an honest sender's tip and ours one block apart. The same refusal on
-    // both paths; DoS 0 on the mempool path (fMempool), 100 in a block.
-    const CHouse deferred = MakeDeferredHouse(1);
+    // both paths; DoS 0 on the mempool path (fMempool), 100 in a block. The ops are signed: RULE-A (FR-1 S3) reads the
+    // status after the authorizer.
+    CHouse deferred = MakeDeferredHouse(1);
+    {
+        HousePartner p;
+        p.vchPubKey = MintApproverPub();
+        p.status = HOUSE_PARTNER_ACTIVE;
+        deferred.vPartner.Add(p);
+    }
     BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(deferred, 1600), HOUSE_STATUS_DEFERRED);
     auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
     auto fnNoBlock = [](uint32_t, uint256&) { return false; };
@@ -753,7 +780,7 @@ BOOST_AUTO_TEST_CASE(uf4_1_state_verdicts_score_zero_in_the_mempool)
         for (bool fMempool : {false, true}) {
             CValidationState state; CHouse houseOut; bool fChanged = false;
             BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, 1600, nUnitsIn, fnGetHouse, fnNoCoin, fnNoCoin,
-                                            fnNoBlock, houseOut, fChanged, fMempool));
+                                            fnNoBlock, houseOut, fChanged, fMempool ? OpPath::ATMP : OpPath::BLOCK));
             int nDoS = -1;
             BOOST_CHECK(state.IsInvalid(nDoS));
             BOOST_CHECK_EQUAL(state.GetRejectReason(), strReason);
@@ -801,6 +828,7 @@ BOOST_AUTO_TEST_CASE(uf4_1_state_verdicts_score_zero_in_the_mempool)
         mtx.vout.push_back(CTxOut(100, NoteScriptForPubKey(c.vchHolderPubKey)));
         CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << c;
         mtx.vchNotePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+        SignClaimTx(mtx, c, key);
         check(mtx, &deferred, 100, "bad-note-claim-not-insolvent");
     }
 }
@@ -811,7 +839,7 @@ BOOST_AUTO_TEST_CASE(uf4_1_guard_rescores_only_an_active_mempool_refusal)
     // reason, corruption flag and debug message; it leaves a pass, a run-time error, the block path and a state that
     // was already invalid on entry as they were.
     auto refuse = [](CValidationState& state, bool fActive, bool fCorrupt) {
-        const MempoolRefusalScoresZero guard(state, fActive);
+        const MempoolRefusalScoresZero guard(state, fActive ? OpPath::ATMP : OpPath::BLOCK);
         return state.DoS(100, false, REJECT_INVALID, "bad-test-verdict", fCorrupt, "debug detail");
     };
     int nDoS = -1;
@@ -842,7 +870,7 @@ BOOST_AUTO_TEST_CASE(uf4_1_guard_rescores_only_an_active_mempool_refusal)
     {
         CValidationState state;   // a run-time error stays an error
         {
-            const MempoolRefusalScoresZero guard(state, true);
+            const MempoolRefusalScoresZero guard(state, OpPath::ATMP);
             state.Error("disk");
         }
         BOOST_CHECK(state.IsError());
@@ -850,7 +878,7 @@ BOOST_AUTO_TEST_CASE(uf4_1_guard_rescores_only_an_active_mempool_refusal)
     }
     {
         CValidationState state;   // a pass stays valid
-        { const MempoolRefusalScoresZero guard(state, true); }
+        { const MempoolRefusalScoresZero guard(state, OpPath::ATMP); }
         BOOST_CHECK(state.IsValid());
     }
 }
@@ -875,7 +903,7 @@ BOOST_AUTO_TEST_CASE(note_mint_rho_liveness_gate)
     p.vchPubKey = MintApproverPub();             // Stage 0 rule A: MakeMintTx's approver
     p.amountPledge = 100 * COIN;                 // ample capital cap
     p.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(p);
+    house.vPartner.Add(p);
 
     BOOST_CHECK_EQUAL(HouseEffectiveStatus(house, 1000), HOUSE_STATUS_OPEN);
 
@@ -888,7 +916,7 @@ BOOST_AUTO_TEST_CASE(note_mint_rho_liveness_gate)
     {
         CMutableTransaction mtx = MakeMintTx(5, 100, /*nAsOfHeight=*/999);
         CValidationState state; CHouse houseOut; bool fChanged = false;
-        BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, 1000, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnBlock, houseOut, fChanged));
+        BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, 1000, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnBlock, houseOut, fChanged, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-note-mint-under-reserved");
     }
 }
@@ -970,12 +998,12 @@ BOOST_AUTO_TEST_CASE(note_redeem_interest_reopen_window)
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_OPEN);
         CMutableTransaction mtx = MakeDemandedRedeemTx(7, U, keyHolder, (CAmount)U + amountCapped);
         CValidationState state; CHouse houseOut; bool fChanged = false;
-        BOOST_CHECK(CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut, fChanged));
+        BOOST_CHECK(CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut, fChanged, OpPath::BLOCK));
         BOOST_CHECK(fChanged);
         BOOST_CHECK_EQUAL(houseOut.nMintedUnits, house.nMintedUnits - U);
         CMutableTransaction mtx2 = MakeDemandedRedeemTx(7, U, keyHolder, (CAmount)U + amountCapped - 1);
         CValidationState state2; CHouse houseOut2; bool fChanged2 = false;
-        BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx2), state2, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut2, fChanged2));
+        BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx2), state2, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut2, fChanged2, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state2.GetRejectReason(), "bad-note-redeem-interest-short");
     }
     // Long after (H = 60000): this is a PLAIN demand, so (Q8 follow-up "b")
@@ -989,10 +1017,10 @@ BOOST_AUTO_TEST_CASE(note_redeem_interest_reopen_window)
         BOOST_REQUIRE(FlatInterest(U, (uint32_t)H - D) > amountCap);
         CMutableTransaction mtx = MakeDemandedRedeemTx(7, U, keyHolder, (CAmount)U + amountCap);
         CValidationState state; CHouse houseOut; bool fChanged = false;
-        BOOST_CHECK(CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut, fChanged));
+        BOOST_CHECK(CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut, fChanged, OpPath::BLOCK));
         CMutableTransaction mtx2 = MakeDemandedRedeemTx(7, U, keyHolder, (CAmount)U + amountCap - 1);
         CValidationState state2; CHouse houseOut2; bool fChanged2 = false;
-        BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx2), state2, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut2, fChanged2));
+        BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx2), state2, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut2, fChanged2, OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state2.GetRejectReason(), "bad-note-redeem-interest-short");
     }
 }
@@ -1108,7 +1136,7 @@ BOOST_AUTO_TEST_CASE(note_redeem_demanded_note_pays_brassage)
     const CAmount amountPayout = (CAmount)U + FlatInterest(U, (uint32_t)H - D);
     CMutableTransaction mtx = MakeDemandedRedeemTx(8, U, keyHolder, amountPayout);
     CValidationState state; CHouse houseOut; bool fChanged = false;
-    BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut, fChanged));
+    BOOST_CHECK(!CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnDemandedCoin, fnDemandedCoin, fnNoBlock, houseOut, fChanged, OpPath::BLOCK));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-note-redeem-brassage-missing");
 }
 
@@ -1265,7 +1293,7 @@ struct TokenHouse {
         p.vchPubKey = pubPartner;
         p.amountPledge = 10 * COIN;
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     std::function<bool(uint32_t, CHouse&)> Get() const
     {
@@ -1334,7 +1362,7 @@ static std::string TokenOp(const CMutableTransaction& mtx, const std::function<b
     CHouse houseOut;
     bool fChanged = false;
     if (!CheckNoteOperation(CTransaction(mtx), state, nHeight, 1000, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock,
-            houseOut, fChanged))
+            houseOut, fChanged, OpPath::BLOCK))
         return state.GetRejectReason();
     if (!fChanged)
         return "unchanged";
@@ -1752,7 +1780,7 @@ BOOST_AUTO_TEST_CASE(testing_sa_n3_stressed_redeem_cannot_skip_brassage)
     p.vchPubKey = std::vector<unsigned char>(33, 0x02);
     p.amountPledge = 100 * COIN;
     p.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(p);
+    house.vPartner.Add(p);
 
     auto fnNoteCoin = [&](const COutPoint&, Coin& coin) {
         coin = Coin(CTxOut(NOTE_DUST_VALUE, NoteScriptForPubKey(vchHolder)), H - 100, false, false, false, uint256());
@@ -1778,7 +1806,7 @@ BOOST_AUTO_TEST_CASE(testing_sa_n3_stressed_redeem_cannot_skip_brassage)
         CMutableTransaction mtx = MakeDemandedRedeemTx(7, U, keyHolder, (CAmount)U);   // nRateNamed 0, no spread output
         CValidationState state; CHouse houseOut; bool fChanged = false;
         const bool fOk = CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnNoteCoin, fnNoteCoin, fnNoBlock,
-                                            houseOut, fChanged);
+                                            houseOut, fChanged, OpPath::BLOCK);
         if (!fStressed) {
             BOOST_CHECK_MESSAGE(fOk, "SA-N3 control: a rate-0 REDEEM at an Open house (no spread owed) was refused: " +
                                 state.GetRejectReason());
@@ -1824,7 +1852,7 @@ BOOST_AUTO_TEST_CASE(s1x_31_no_new_swap_where_a_redeem_would_owe_a_spread)
     p.vchPubKey = std::vector<unsigned char>(33, 0x02);
     p.amountPledge = 100 * COIN;
     p.status = HOUSE_PARTNER_ACTIVE;
-    base.vPartner.push_back(p);
+    base.vPartner.Add(p);
 
     CHouse hStressedThin = base;                     // an unpaid protest a few blocks ago: Stressed, its cure running
     hStressedThin.nProtestOpen = 1;
@@ -1860,7 +1888,7 @@ BOOST_AUTO_TEST_CASE(s1x_31_no_new_swap_where_a_redeem_would_owe_a_spread)
     clock.nHeight = (uint32_t)(H - 1);
     clock.nMonoTime = clock.nActiveTime = (int64_t)H * 600;
     units.Put(ChainClockKey(), clock);
-    UnitsCheckScope scope(&units);
+    ReadViewScope scope(&units);
 
     auto fnNoBlock = [](uint32_t, uint256&) { return false; };
     auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
@@ -1886,7 +1914,7 @@ BOOST_AUTO_TEST_CASE(s1x_31_no_new_swap_where_a_redeem_would_owe_a_spread)
         auto fnGetHouse = [&h](uint32_t id, CHouse& out) { if (id != 7) return false; out = h; return true; };
         CValidationState state; CHouse houseOut; bool fChanged = false;
         return CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock,
-                                  houseOut, fChanged) ? std::string() : state.GetRejectReason();
+                                  houseOut, fChanged, OpPath::BLOCK) ? std::string() : state.GetRejectReason();
     };
 
     // Controls: no spread owed, so a SWAP is accepted.
@@ -1915,7 +1943,7 @@ BOOST_AUTO_TEST_CASE(s1x_31_no_new_swap_where_a_redeem_would_owe_a_spread)
         CMutableTransaction mtx = MakeDemandedRedeemTx(7, U, keyHolder, (CAmount)U);
         CValidationState state; CHouse houseOut; bool fChanged = false;
         const bool fOk = CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnNoteCoin, fnNoteCoin, fnNoBlock,
-                                            houseOut, fChanged);
+                                            houseOut, fChanged, OpPath::BLOCK);
         g_nHouseRateTestOverride = nOverridePrev;
         BOOST_CHECK_MESSAGE(!fOk, "S1X-31 control: a REDEEM naming no rate at the Stressed thin-till house was accepted "
                             "(it owes a " + std::to_string(nSpreadBps) + " bps spread)");
@@ -1940,7 +1968,7 @@ static NoteVerdict CheckNoteVerdict(const CMutableTransaction& mtx, const CHouse
     CValidationState state; CHouse houseOut; bool fChanged = false;
     NoteVerdict v;
     v.fOk = CheckNoteOperation(CTransaction(mtx), state, nHeight, nUnitsIn, fnGetHouse, fnGetCoin, fnGetCoin,
-                               fnGetBlockHash, houseOut, fChanged, fMempool);
+                               fnGetBlockHash, houseOut, fChanged, fMempool ? OpPath::ATMP : OpPath::BLOCK);
     v.strReason = state.GetRejectReason();
     v.nDoS = 0;
     state.IsInvalid(v.nDoS);
@@ -1963,7 +1991,7 @@ static CHouse MakeOpenMintHouse()
     p.vchPubKey = MintApproverPub();   // Stage 0 rule A: MakeMintTx's approver
     p.amountPledge = 100 * COIN;
     p.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(p);
+    house.vPartner.Add(p);
     return house;
 }
 } // namespace
@@ -2002,7 +2030,7 @@ BOOST_AUTO_TEST_CASE(uf4_1_status_height_and_cap_refusals_ban_no_peer_in_the_mem
         HousePartner pt;
         pt.vchPubKey = std::vector<unsigned char>(33, 0x02);
         pt.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(pt);
+        house.vPartner.Add(pt);
         BOOST_REQUIRE(HouseEffectiveStatus(house, 1599) != HOUSE_STATUS_INSOLVENT);
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, 1600), HOUSE_STATUS_INSOLVENT);
 
@@ -2019,6 +2047,7 @@ BOOST_AUTO_TEST_CASE(uf4_1_status_height_and_cap_refusals_ban_no_peer_in_the_mem
         mtx.vout.push_back(CTxOut(100, NoteScriptForPubKey(c.vchHolderPubKey)));
         CDataStream ss(SER_NETWORK, PROTOCOL_VERSION); ss << c;
         mtx.vchNotePayload = std::vector<unsigned char>(ss.begin(), ss.end());
+        SignClaimTx(mtx, c, key);   // RULE-A (FR-1 S3): the status is read after the holder signature
 
         BOOST_CHECK(CheckNoteVerdict(mtx, house, 1600, 100, true, fnNoBlock, fnNoCoin).strReason != "bad-note-claim-not-insolvent");
         const NoteVerdict pool = CheckNoteVerdict(mtx, house, 1599, 100, true, fnNoBlock, fnNoCoin);
@@ -2082,7 +2111,7 @@ namespace {
 struct S1X6Scope {
     std::function<void(const CHouse&, int, CHouseCapital&)> fnPrev;
     CUnitsView units;
-    std::unique_ptr<UnitsCheckScope> pScope;
+    std::unique_ptr<ReadViewScope> pScope;
     S1X6Scope(uint32_t nHouseID, uint64_t nCapMg, uint64_t nTillMg, uint64_t nPending, uint64_t nShortfallMg,
               int64_t nPaidClock)
         : fnPrev(g_fnCapitalForChecksTestOverride), units(nullptr)
@@ -2099,7 +2128,7 @@ struct S1X6Scope {
             led.vEntry.push_back(std::make_pair(nPaidClock, nShortfallMg));
             units.Put(ShortfallLedgerKey(nHouseID), led);
         }
-        pScope.reset(new UnitsCheckScope(&units));
+        pScope.reset(new ReadViewScope(&units));
     }
     ~S1X6Scope()
     {
@@ -2114,7 +2143,7 @@ BOOST_AUTO_TEST_CASE(s1x_6_live_shortfall_uses_issuing_room_until_it_lapses)
     const int H = 20000;
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(H);
     const int64_t nLapse = (int64_t)gp.nShortfallLapseSecs / 600;   // as MaterializeInsolvency reads it
-    BOOST_REQUIRE(nLapse > 0 && ClockAtHeight(H) - nLapse - 1 > 0);
+    BOOST_REQUIRE(nLapse > 0 && ClockAtHeight(H).Value() - nLapse - 1 > 0);
     const std::function<bool(const COutPoint&, Coin&)> fnNoCoin = [](const COutPoint&, Coin&) { return false; };
     const std::function<bool(uint32_t, uint256&)> fnBlock = [](uint32_t, uint256& h) { h = uint256S("beef"); return true; };
 
@@ -2150,16 +2179,16 @@ BOOST_AUTO_TEST_CASE(s1x_6_live_shortfall_uses_issuing_room_until_it_lapses)
                             "): a MINT of R with R pending in swaps got past the cap");
         // (c) a live shortfall of S, paid the block before: the room is R - S.
         {
-            const NoteVerdict v = fnVerdict(0, ClockAtHeight(H - 1), R);
+            const NoteVerdict v = fnVerdict(0, ClockAtHeight(H - 1).Value(), R);
             BOOST_CHECK_MESSAGE(v.strReason == cap.strReason, "S1X-6 (" + strCap + "): a MINT of the full room " +
                                 std::to_string(R) + " was accepted past the cap while the house owes a live " +
                                 std::to_string(S) + " mg swap shortfall that MaterializeInsolvency would count (went on "
                                 "to: " + (v.strReason.empty() ? std::string("accepted") : v.strReason) + ")");
-            BOOST_CHECK_MESSAGE(fnVerdict(0, ClockAtHeight(H - 1), R - S).strReason != cap.strReason, "S1X-6 (" + strCap +
+            BOOST_CHECK_MESSAGE(fnVerdict(0, ClockAtHeight(H - 1).Value(), R - S).strReason != cap.strReason, "S1X-6 (" + strCap +
                                 "): a MINT of R - S was refused at the cap: the shortfall took more than its own room");
         }
         // (d) the same shortfall, paid just past the 90-day lapse: no longer a claim, the room is back.
-        BOOST_CHECK_MESSAGE(fnVerdict(0, ClockAtHeight(H) - nLapse - 1, R).strReason != cap.strReason, "S1X-6 (" + strCap +
+        BOOST_CHECK_MESSAGE(fnVerdict(0, ClockAtHeight(H).Value() - nLapse - 1, R).strReason != cap.strReason, "S1X-6 (" + strCap +
                             "): a MINT of R was refused after the shortfall lapsed");
     }
 }
@@ -2242,7 +2271,7 @@ CHouse S1X5FailedHouse(uint32_t nHouseID)
     pt.vchPubKey = std::vector<unsigned char>(33, 0x02);
     pt.amountPledge = 10 * COIN;
     pt.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(pt);
+    house.vPartner.Add(pt);
     return house;
 }
 
@@ -2284,12 +2313,12 @@ BOOST_AUTO_TEST_CASE(s1x_5_note_claim_waits_for_swaps_pending_at_the_failure)
     auto verdict = [&](int h, int nSwap, int& nDoS) {
         CUnitsView units(nullptr);
         S1X5Units(units, 1, t, h, nSwap);
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == 1) { out = house; return true; } return false; };
         auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
         auto fnNoBlock = [](uint32_t, uint256&) { return false; };
         CValidationState state; CHouse houseOut; bool fChanged = false;
-        CheckNoteOperation(CTransaction(mtx), state, h, 100, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged);
+        CheckNoteOperation(CTransaction(mtx), state, h, 100, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged, OpPath::BLOCK);
         nDoS = 0;
         state.IsInvalid(nDoS);
         return state.GetRejectReason();
@@ -2348,12 +2377,12 @@ BOOST_AUTO_TEST_CASE(s1x_5_swap_claim_waits_for_swaps_pending_at_the_failure)
         CUnitsView units(nullptr);
         S1X5Units(units, 1, t, h, nSwap);
         units.Put(SwapKey(hashMine), mine);   // not added to pending: a paid swap left it at SwapSettle
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         auto fnGetHouse = [&](uint32_t id, CHouse& out) { if (id == 1) { out = house; return true; } return false; };
         auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
         auto fnNoBlock = [](uint32_t, uint256&) { return false; };
         CValidationState state; CHouse houseOut; bool fChanged = false;
-        CheckNoteOperation(CTransaction(mtx), state, h, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged);
+        CheckNoteOperation(CTransaction(mtx), state, h, 0, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock, houseOut, fChanged, OpPath::BLOCK);
         nDoS = 0;
         state.IsInvalid(nDoS);
         return state.GetRejectReason();
@@ -2411,7 +2440,7 @@ BOOST_AUTO_TEST_CASE(s1x_65_swap_checks_the_holder_signature_before_the_spread)
     p.vchPubKey = std::vector<unsigned char>(33, 0x02);
     p.amountPledge = 100 * COIN;
     p.status = HOUSE_PARTNER_ACTIVE;
-    base.vPartner.push_back(p);
+    base.vPartner.Add(p);
     CHouse hStressedThin = base;                     // an unpaid protest a few blocks ago: Stressed, its cure running
     hStressedThin.nProtestOpen = 1;
     hStressedThin.nProtestHeight = H - 5;
@@ -2435,7 +2464,7 @@ BOOST_AUTO_TEST_CASE(s1x_65_swap_checks_the_holder_signature_before_the_spread)
     clock.nHeight = (uint32_t)(H - 1);
     clock.nMonoTime = clock.nActiveTime = (int64_t)H * 600;
     units.Put(ChainClockKey(), clock);
-    UnitsCheckScope scope(&units);
+    ReadViewScope scope(&units);
 
     auto fnNoBlock = [](uint32_t, uint256&) { return false; };
     auto fnNoCoin = [](const COutPoint&, Coin&) { return false; };
@@ -2462,7 +2491,7 @@ BOOST_AUTO_TEST_CASE(s1x_65_swap_checks_the_holder_signature_before_the_spread)
         auto fnGetHouse = [&h](uint32_t id, CHouse& out) { if (id != 7) return false; out = h; return true; };
         CValidationState state; CHouse houseOut; bool fChanged = false;
         return CheckNoteOperation(CTransaction(mtx), state, H, U, fnGetHouse, fnNoCoin, fnNoCoin, fnNoBlock,
-                                  houseOut, fChanged, true) ? std::string() : state.GetRejectReason();
+                                  houseOut, fChanged, OpPath::ATMP) ? std::string() : state.GetRejectReason();
     };
 
     // Controls.

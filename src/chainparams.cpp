@@ -66,6 +66,16 @@ void CChainParams::UpdateLaterRuleTimes(int64_t nNotePoolTime, int64_t nDollarPo
     consensus.nDollarPoolTime = nDollarPoolTime;
 }
 
+void CChainParams::UpdateNativeTokenHeight(int nNativeTokenHeight)
+{
+    consensus.nNativeTokenHeight = nNativeTokenHeight;
+}
+
+void CChainParams::UpdateFamilyRuleHeight(int nFamilyRuleHeight)
+{
+    consensus.nFamilyRuleHeight = nFamilyRuleHeight;
+}
+
 void CChainParams::UpdateDepositStartL1Height(int nHeight)
 {
     consensus.nDepositStartL1Height = nHeight;
@@ -75,12 +85,14 @@ void CChainParams::UpdateCreateFeeForTest(int64_t nCreateFeeSats)
 {
     for (Consensus::GramStep& step : consensus.vGramSchedule)
         step.p.nCreateFeeSats = nCreateFeeSats;
+    assert(GramScheduleIsValid(consensus.vGramSchedule));
 }
 
 void CChainParams::UpdateRampPeriodForTest(uint32_t nRampPeriodBlocks)
 {
     for (Consensus::GramStep& step : consensus.vGramSchedule)
         step.p.nRampPeriodBlocks = nRampPeriodBlocks;
+    assert(GramScheduleIsValid(consensus.vGramSchedule));
 }
 
 /**
@@ -94,9 +106,10 @@ void CChainParams::UpdateRampPeriodForTest(uint32_t nRampPeriodBlocks)
  * + Contains no strange transactions
  */
 
-// The interest schedule must start at height 0 and be strictly
-// increasing by height - NoteDeferralInterest sums its segments, so an unsorted
-// or overlapping entry would double-count interest.
+// The interest schedule must start at 0 and be strictly increasing -
+// NoteDeferralInterest sums its segments, so an unsorted or overlapping entry
+// would double-count interest. Its steps are clock blocks, not heights
+// (Consensus::DeferInterestStep).
 static bool DeferScheduleIsValid(const std::vector<Consensus::DeferInterestStep>& v)
 {
     if (v.empty() || v[0].nHeight != 0)
@@ -104,6 +117,19 @@ static bool DeferScheduleIsValid(const std::vector<Consensus::DeferInterestStep>
     for (size_t i = 1; i < v.size(); i++)
         if (v[i].nHeight <= v[i - 1].nHeight)
             return false;
+    return true;
+}
+
+bool GramScheduleIsValid(const std::vector<Consensus::GramStep>& v)
+{
+    if (v.empty() || v[0].nHeight != 0)
+        return false;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i > 0 && v[i].nHeight <= v[i - 1].nHeight)
+            return false;
+        if (v[i].p.nTillMinBps == 0)
+            return false;
+    }
     return true;
 }
 
@@ -139,10 +165,13 @@ public:
         assert(DeferScheduleIsValid(consensus.vDeferInterestSchedule));
         // One entry from genesis.
         consensus.vGramSchedule = {{0, Consensus::GramParams()}};
+        assert(GramScheduleIsValid(consensus.vGramSchedule));
         // No forks (D-2026-11-05-3): one time for both, the end of the sole producer's bidding; mainnet inherits
         // it, easynet sets its own.
         consensus.nDollarPoolTime = Consensus::LATER_RULES_TIME_MAIN;
         consensus.nNotePoolTime = Consensus::LATER_RULES_TIME_MAIN;
+        consensus.nNativeTokenHeight = Consensus::NATIVE_TOKEN_HEIGHT_NEVER;   // gold and USD: inert until the build is complete
+        consensus.nFamilyRuleHeight = Consensus::FAMILY_RULE_HEIGHT_NEVER;     // family rules: inert until the refactor is complete
         consensus.nDepositStartL1Height = 0;
         consensus.nDeferSilenceWindow = 4032;  // ~4 weeks after 2 missed cadences
         consensus.nTokenClaimWindow = 4032;    // the token claim window: ~4 weeks from insolvency
@@ -152,6 +181,8 @@ public:
         consensus.nInsolventClaimWindow = 105120;  // claims close 2 years after insolvency; CLOSE then
         assert(consensus.nCollectBackstop > 0);
         assert(consensus.nInsolventClaimWindow > consensus.nCollectWindow + consensus.nCollectBackstop);
+        // No token claim shares a block with CLOSE (D-2026-12-24-4): the token window ends first.
+        assert(consensus.nTokenClaimWindow < consensus.nInsolventClaimWindow);
         // Withdrawal poison-row guard from genesis (H = 0). Mainnet and easynet inherit it:
         // they have the rule from their first block, so they never need a flag day.
         consensus.nWithdrawalGuardHeight = 0;
@@ -326,26 +357,27 @@ public:
         pchMessageStart[0] = 0xfb;
         pchMessageStart[1] = 0x4b;
         pchMessageStart[2] = 0xea;
-        pchMessageStart[3] = 0x11;   // the chain of easynet genesis 14 (D-2026-11-23-1)
+        pchMessageStart[3] = 0x12;   // the chain of easynet genesis 15 (D-2026-11-23-1)
         nDefaultPort = 28455;
 
-        genesis = CreateGenesisBlock("FreeBank easynet genesis 14: v1.2.11 bill fixes, maturity 6, easynet slot 130, 2026-12-20",
+        genesis = CreateGenesisBlock("FreeBank easynet genesis 15: v1.2.12 family refactor, refund series, easynet slot 130, 2026-12-30",
                                      CScript() << OP_RETURN,
-                                     1797789600, 1, 0);   // 2026-12-20 18:00Z: before every L1 block it will use
+                                     1798653600, 1, 0);   // 2026-12-30 18:00Z: before every L1 block it will use
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0x25db296f9755494420c8dbf62916cf2aaa285f55379deae8e8f7e56956be7a97"));
+        assert(consensus.hashGenesisBlock == uint256S("0x75964d14ae8f7301712077de7508478d220128731cc042f926431e92650a2530"));
         // The fresh chain binds credit signatures from genesis.
         consensus.nCreditBindingHeight = 0;
-        // ...and credits only treasury changes from L1 block 7,628 (the L1 tip + 1 when this chain was cut): the
-        // 577.29792050 ECX in the treasury at L1 7,627 (CTIP 773bcd8c..:0, sequence 21; the last slot-130 event the
-        // deposit at 5,541; no bundle pending or in vote) stays the old chains'. Each later deposit credits what it
-        // added (DEPOSITS_664_SPEC).
-        consensus.nDepositStartL1Height = 7628;
+        // ...and credits only treasury changes from L1 block 9,069 (the L1 tip + 1 when this chain was cut): what the
+        // treasury held at L1 9,068 stays the old chains'. Each later deposit credits what it added (DEPOSITS_664_SPEC).
+        consensus.nDepositStartL1Height = 9069;
         consensus.defaultAssumeValid = consensus.hashGenesisBlock;
         // No forks (D-2026-11-05-3): easynet switches the later rules on days after the release that carries them, so
         // they can be seen working before mainnet's date. EASYNET_LATER_RULES_TIME: set at that release.
         consensus.nDollarPoolTime = EASYNET_LATER_RULES_TIME;
         consensus.nNotePoolTime = EASYNET_LATER_RULES_TIME;
+        consensus.nNativeTokenHeight = Consensus::NATIVE_TOKEN_HEIGHT_NEVER;   // gold and USD: inert until the build is complete
+        consensus.nFamilyRuleHeight = 1;   // the family rules from block 1 of this fresh chain (the refactor is complete; main
+                                           // stays never until its switch-on release)
 
         vSeeds.clear();
         // The easynet seed on freebanktest (no DNS seed): see pnSeed6_easynet.
@@ -397,9 +429,12 @@ public:
             gp.nSwapPayWindowSecs = 60;
             gp.nSwapBidWindowSecs = 30;     // the day before T_f, shortened so a gate can cut a bid before it
             consensus.vGramSchedule = {{0, gp}};
+            assert(GramScheduleIsValid(consensus.vGramSchedule));
         }
         consensus.nDollarPoolTime = Consensus::LATER_RULE_NEVER;    // regtest: -dollarpooltime
         consensus.nNotePoolTime = Consensus::LATER_RULE_NEVER;      // regtest: -housepooltime
+        consensus.nNativeTokenHeight = Consensus::NATIVE_TOKEN_HEIGHT_NEVER;   // regtest: -nativetokenheight
+        consensus.nFamilyRuleHeight = Consensus::FAMILY_RULE_HEIGHT_NEVER;     // regtest: -familyruleheight
         consensus.fClockIsHeight = true;                            // regtest windows count blocks (gates mine N blocks)
         consensus.nDepositStartL1Height = 0;
         consensus.nDeferSilenceWindow = 40;    // gate-testable silence clock (main: 4032)
@@ -410,6 +445,8 @@ public:
         consensus.nInsolventClaimWindow = 700; // gate-testable (main: 105120); after the collect window, as on main
         assert(consensus.nCollectBackstop > 0);
         assert(consensus.nInsolventClaimWindow > consensus.nCollectWindow + consensus.nCollectBackstop);
+        // No token claim shares a block with CLOSE (D-2026-12-24-4): the token window ends first.
+        assert(consensus.nTokenClaimWindow < consensus.nInsolventClaimWindow);
         consensus.nWithdrawalGuardHeight = 0;     // poison-row guard active from genesis on regtest
         consensus.nCreditBindingHeight = 0;       // credit binding from genesis on regtest
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
@@ -503,6 +540,16 @@ void SelectParams(const std::string& network)
 void UpdateVersionBitsParameters(Consensus::DeploymentPos d, int64_t nStartTime, int64_t nTimeout)
 {
     globalChainParams->UpdateVersionBitsParameters(d, nStartTime, nTimeout);
+}
+
+void UpdateNativeTokenHeight(int nNativeTokenHeight)
+{
+    globalChainParams->UpdateNativeTokenHeight(nNativeTokenHeight);
+}
+
+void UpdateFamilyRuleHeight(int nFamilyRuleHeight)
+{
+    globalChainParams->UpdateFamilyRuleHeight(nFamilyRuleHeight);
 }
 
 void UpdateLaterRuleTimes(int64_t nNotePoolTime, int64_t nDollarPoolTime)

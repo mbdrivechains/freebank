@@ -776,6 +776,33 @@ L1TxFetch FindL1TxInBlock(const std::vector<unsigned char>& vchBlock, const uint
     return L1TxFetch::FAILED; // not in that block
 }
 
+L1BlockTxIndex::L1BlockTxIndex(const std::vector<unsigned char>& vchBlock)
+{
+    try {
+        CDataStream ss(vchBlock, SER_NETWORK, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_L1);
+        ss.ignore(80); // the L1 block header
+        const uint64_t nTxs = ReadCompactSize(ss);
+        for (uint64_t i = 0; i < nTxs; i++) {
+            L1MutableTransaction txL1;
+            ss >> txL1;
+            m_tx.emplace(txL1.GetHash(), std::make_pair((int)i, CMutableTransaction(txL1)));
+        }
+    } catch (const std::exception&) {
+        m_fUndecodable = true;
+    }
+}
+
+L1TxFetch L1BlockTxIndex::Find(const uint256& txid, CMutableTransaction& tx, int& nTx) const
+{
+    nTx = -1;
+    const auto it = m_tx.find(txid);
+    if (it == m_tx.end())
+        return m_fUndecodable ? L1TxFetch::UNDECODABLE : L1TxFetch::FAILED;
+    tx = it->second.second;
+    nTx = it->second.first;
+    return L1TxFetch::OK;
+}
+
 L1TxFetch ClassifyRawTxBody(std::string body, CMutableTransaction& tx)
 {
     while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
@@ -1288,6 +1315,7 @@ bool ProbeMainchainRest(std::string& strError, bool* pfIdentityMismatch)
     {
         const UniValue& chainName = find_value(info, "chain");
         g_fMainchainMainFamily = chainName.isStr() && chainName.get_str() == "main";
+        g_fMainchainFamilyKnown = true;
     }
 
     const std::string strWantChain = gArgs.GetArg("-mainchainchain", "");
@@ -1481,6 +1509,7 @@ bool ProbeMainchainEnforcerOnly(std::string& strError, bool* pfIdentityMismatch)
     int nExpected = -1;
     if (nFamilySet.compare_exchange_strong(nExpected, nFamily)) {
         g_fMainchainMainFamily = nFamily == 1;
+        g_fMainchainFamilyKnown = true;
     } else if (nExpected != nFamily) {
         strError = strprintf("mainchain identity mismatch: the enforcer at %s now follows %s, a different L1 family "
                              "than at startup", strAddr, strChain);
@@ -1811,6 +1840,13 @@ TreasuryScan ScanTreasuryChanges(const L1PegEvents& events, int nLastRecordedPos
     return TreasuryScan::OK;
 }
 
+static std::atomic<uint64_t> g_nUpdateDepositsHistoryRows{0};
+
+uint64_t UpdateDepositsHistoryRowsRead()
+{
+    return g_nUpdateDepositsHistoryRows.load();
+}
+
 std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& hashLastDeposit, const uint32_t nLastBurnIndex)
 {
     std::vector<SidechainDeposit> incoming;
@@ -1841,6 +1877,7 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
                 hashStart.SetNull();   // a FreeBank or L1 reorg since: read everything again
         }
     }
+    const uint256 hashWindowFound = m_hashPegWindowStart;
     m_hashPegWindowStart.SetNull();   // set again only by a call that completes
     L1PegEvents events;
     if (GetPegEvents(hashStart, tip.hashBlock, events) != L1Answer::YES) {
@@ -1861,7 +1898,8 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
     // malformed paid events would then fail the batch closed and stall deposits.
     // In a window, the newest recorded change is the larger of the last call's (the recorded set only grew
     // since: the FreeBank tip it was taken at is still on the active chain) and any recorded change the window shows
-    // (everything recorded since was a change in the window). Only the whole-history read scans the DB.
+    // (everything recorded since was a change in the window). Only the whole-history read can scan the DB, when the
+    // highest recorded deposit's mark doesn't hold (LastRecordedDepositPos).
     int nLastRecordedPos = -1;
     std::vector<TreasuryChange> vChange;
     std::vector<SidechainDeposit> vRecord;
@@ -1873,13 +1911,18 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
         // reads the whole history). cs_main is released before the L1 blocks are read.
         LOCK(cs_main);
         if ((chainActive.Tip() ? chainActive.Tip()->GetBlockHash() : uint256()) != hashSideTip) {
+            // The window as this call found it, as if the call had not run: the next call checks it against its own
+            // tip (a FreeBank or L1 reorg since drops it there)
+            m_hashPegWindowStart = hashWindowFound;
             LogPrintf("Enforcer client: UpdateDeposits: the FreeBank tip moved while the L1 was asked; no new deposits this time\n");
             return incoming;
         }
         if (!psidechaintree) {
         } else if (hashStart.IsNull()) {
-            for (const SidechainDeposit& d : psidechaintree->GetDeposits(THIS_SIDECHAIN))
-                nLastRecordedPos = std::max(nLastRecordedPos, bmmCache.GetMainchainBlockHeight(d.hashMainchainBlock));
+            // From the highest recorded deposit's mark when it holds, else from every row (counted)
+            uint64_t nRows = 0;
+            nLastRecordedPos = psidechaintree->LastRecordedDepositPos(hashSideTip, &nRows);
+            g_nUpdateDepositsHistoryRows += nRows;
         } else {
             nLastRecordedPos = m_nPegWindowRecordedPos;
             for (const L1DepositEvent& ev : events.vDeposit)
@@ -1934,7 +1977,7 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
     // #664 one L1 block often holds several deposits (one block, not all of
     // them: a mainnet backlog's blocks would not fit in memory).
     uint256 hashBlockHeld;
-    std::vector<unsigned char> vchBlockHeld;
+    std::unique_ptr<L1BlockTxIndex> pBlockHeld;   // its txs, read once
     // The oldest change still pending (not recorded, not below the deposit start, able to fit a block), for the
     // next window's start; one whose L1 position isn't known leaves no window (the whole history next time)
     int nPendingPos = INT_MAX;
@@ -1955,10 +1998,13 @@ std::vector<SidechainDeposit> EnforcerL1Client::UpdateDeposits(const uint256& ha
             continue;
         }
         int nTx = -1;
-        if (hashBlockHeld != deposit.hashMainchainBlock)
-            hashBlockHeld = RestGetBlock(deposit.hashMainchainBlock, vchBlockHeld) ? deposit.hashMainchainBlock : uint256();
-        if (hashBlockHeld != deposit.hashMainchainBlock ||
-                FindL1TxInBlock(vchBlockHeld, vTxid[i], deposit.dtx, nTx) != L1TxFetch::OK) {
+        if (hashBlockHeld != deposit.hashMainchainBlock) {
+            std::vector<unsigned char> vchBlock;
+            hashBlockHeld = RestGetBlock(deposit.hashMainchainBlock, vchBlock) ? deposit.hashMainchainBlock : uint256();
+            pBlockHeld.reset(new L1BlockTxIndex(vchBlock));
+        }
+        if (hashBlockHeld != deposit.hashMainchainBlock || !pBlockHeld ||
+                pBlockHeld->Find(vTxid[i], deposit.dtx, nTx) != L1TxFetch::OK) {
             LogPrintf("ERROR Enforcer client: treasury change %s (number %u): could not read it from its L1 block %s (batch failed closed)\n",
                       vTxid[i].ToString(), vChange[i].nSequence, deposit.hashMainchainBlock.ToString());
             return std::vector<SidechainDeposit>();
@@ -2398,6 +2444,24 @@ bool EnforcerL1Client::GetAncestorHashes(const uint256& hashBlock, int nHeight, 
     return !vHash.empty();
 }
 
+namespace {
+/** A windowed GetTwoWayPegData whose end is at most this many L1 blocks above its start keeps the 15 s default; a longer
+ *  window gets ENFORCER_WHOLE_HISTORY_TIMEOUT. A bundle's outcome window starts at the L1 block of the FreeBank block
+ *  that created the bundle, so it grows with however long the bundle waits to be proposed, plus its vote: no preset
+ *  bounds it. */
+const int ENFORCER_SHORT_WINDOW_BLOCKS = 144;
+
+/** The timeout, in seconds, of a GetTwoWayPegData call whose ends sit at nStartHeight and nEndHeight in the node's L1
+ *  list (-1: not in the list; a null start, the whole history, is never in it). An end not in the list, or a start
+ *  above the end, gets the long timeout. It sets only how long the caller waits, never an answer. */
+int PegEventsCallTimeout(int nStartHeight, int nEndHeight)
+{
+    if (nStartHeight < 0 || nEndHeight < nStartHeight || nEndHeight - nStartHeight > ENFORCER_SHORT_WINDOW_BLOCKS)
+        return ENFORCER_WHOLE_HISTORY_TIMEOUT;
+    return enforcerconnect::DEFAULT_CALL_TIMEOUT;
+}
+} // namespace
+
 L1Answer EnforcerL1Client::GetPegEvents(const uint256& hashStart, const uint256& hashEnd, L1PegEvents& events)
 {
     events = L1PegEvents();
@@ -2406,7 +2470,16 @@ L1Answer EnforcerL1Client::GetPegEvents(const uint256& hashStart, const uint256&
         ", \"end_block_hash\": {\"hex\": \"" + hashEnd.ToString() + "\"}}";
 
     std::string strOutput;
-    const int nTimeout = hashStart.IsNull() ? ENFORCER_WHOLE_HISTORY_TIMEOUT : enforcerconnect::DEFAULT_CALL_TIMEOUT; // null: the whole history
+    // The wait grows with the window: a bundle's outcome window (GetBundleOutcomeOnL1, asked by ConnectBlock's mark check
+    // and the builder) runs from the bundle's creating L1 block, and a timeout there is UNKNOWN, retried at every block,
+    // so a fixed 15 s would stall the node at the marked block once its enforcer needs longer. Both heights come from one
+    // snapshot of the list, read before the call (the cache lock is not held across it). The cost: on a long window a
+    // hung enforcer holds the caller, often under cs_main, up to ENFORCER_WHOLE_HISTORY_TIMEOUT per call instead of 15 s,
+    // the trade the whole-history read already makes.
+    int nStartHeight = -1, nEndHeight = -1;
+    if (!hashStart.IsNull())   // null: the whole history
+        bmmCache.GetMainchainBlockHeights(hashStart, hashEnd, nStartHeight, nEndHeight);
+    const int nTimeout = PegEventsCallTimeout(nStartHeight, nEndHeight);
     if (RunEnforcerCall("cusf.mainchain.v1.ValidatorService", "GetTwoWayPegData", strRequest, true, strOutput,
                         true /* fRetrySafe */, nTimeout) != 0) {
         const L1Answer answer = ClassifyPegEventsError(strOutput);
@@ -2892,6 +2965,19 @@ L1Oracle& GetL1Oracle()
     static TransportL1Oracle oracleTransport;
     L1Oracle* pOracle = g_pL1OracleForTest.load();
     return pOracle ? *pOracle : oracleTransport;
+}
+
+const L1BlockEventsMemo::Answer& L1BlockEventsMemo::Get(const uint256& hashMainBlock)
+{
+    auto it = m_answers.find(hashMainBlock);
+    if (it == m_answers.end()) {
+        Answer a;
+        a.answer = GetL1Oracle().EventsInWindow(hashMainBlock, hashMainBlock, a.events);
+        for (size_t i = 0; i < a.events.vDeposit.size(); i++)
+            a.mapDepositByOutpoint.emplace(a.events.vDeposit[i].outpoint, i);   // the first of each outpoint
+        it = m_answers.emplace(hashMainBlock, std::move(a)).first;
+    }
+    return it->second;
 }
 
 void SetL1AnswersHeld(bool fHeld)

@@ -5,6 +5,7 @@
 
 #include <crypto/common.h>   // ReadLE32
 #include <validation.h>
+#include <damage.h>
 #include <miner.h>   // the inclusion log (7j)
 
 #include <arith_uint256.h>
@@ -21,10 +22,12 @@
 #include <checkqueue.h>
 #include <creditbind.h>
 #include <consensus/consensus.h>
+#include <consensus/family_outputs.h>
 #include <consensus/merkle.h>
 #include <consensus/params.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>
 #include <core_io.h>
 #include <cuckoocache.h>
 #include <hash.h>
@@ -94,10 +97,10 @@ uint64_t CapitalCapUnits(const CHouse& house, int nHeight)
     const unsigned __int128 nOwed = HouseOwedOutsideNotesMg(house, nHeight);
     return (unsigned __int128)nCap > nOwed ? nCap - (uint64_t)nOwed : 0;
 }
-uint64_t TillCapUnits(const CHouse& house, int nHeight, CAmount amountTillSats)
+uint64_t TillCapUnits(const CHouse& house, int nHeight, CAmount amountTillSats, const HouseTillTokens* pvTokens)
 {
     uint64_t nTillMg = 0;   // the till alone (D-2026-11-29-1), so MINT and DISCOUNT walk the tranches once
-    if (!HouseTillMgForChecks(house, nHeight, amountTillSats, nTillMg))
+    if (!HouseTillMgForChecks(house, nHeight, amountTillSats, nTillMg, pvTokens))
         return 0;
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
     const uint64_t nCap = (uint64_t)((unsigned __int128)nTillMg * 10000 / gp.nTillMinBps);
@@ -108,13 +111,15 @@ bool BoundHouseRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, HouseRa
                            CValidationState& state, const std::string& strPrefix, uint64_t& nSatsPerGram,
                            int nAnchorHeight, bool fBidFloor)
 {
+    OpRead(OpReadKind::INDEX, "BoundHouseRate");
     // nAnchorHeight: the house has failed at that height (E) - its windows end there (an insolvent house can't post, so
     // a window running on would only lose its highs).
     uint64_t nBid = 0, nAsk = 0;
     const uint32_t nDays = kind == HouseRateKind::ASK90 ? 90 : 30;
-    const bool fHave = kind == HouseRateKind::BID ? HouseRateForChecks(nHouseID, nHeight, nBid, nAsk)
-                     : nAnchorHeight > 0 ? HouseRateMaxAtForChecks(nHouseID, nAnchorHeight, nDays, nBid, nAsk)
-                                         : HouseRateMaxForChecks(nHouseID, nHeight, nDays, nBid, nAsk);
+    const bool fHave = kind == HouseRateKind::BID ? HouseRateForChecks(ReadView::SoFar, nHouseID, nHeight, nBid, nAsk)
+                     : nAnchorHeight > 0 ? HouseRateMaxAtForChecks(ReadView::SoFar, nHouseID, nAnchorHeight, nDays, nBid,
+                                                                   nAsk).ValueOr(false)
+                                         : HouseRateMaxForChecks(ReadView::SoFar, nHouseID, nHeight, nDays, nBid, nAsk);
     nSatsPerGram = kind == HouseRateKind::BID ? nBid : nAsk;
     if (!fHave || nSatsPerGram == 0)
         return state.DoS(0, false, REJECT_INVALID, strPrefix + "-no-rate");   // chain state: no ban
@@ -142,8 +147,9 @@ bool BoundHouseRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, HouseRa
 bool BoundDischargeRate(uint32_t nHouseID, uint64_t nRateNamed, int nHeight, CValidationState& state,
                         const std::string& strPrefix, uint64_t& nBidOut)
 {
+    OpRead(OpReadKind::INDEX, "BoundDischargeRate");
     uint64_t nBid = 0, nAsk = 0;
-    if (!HouseRateForChecks(nHouseID, nHeight, nBid, nAsk) || nBid == 0)
+    if (!HouseRateForChecks(ReadView::SoFar, nHouseID, nHeight, nBid, nAsk) || nBid == 0)
         return state.DoS(0, false, REJECT_INVALID, strPrefix + "-no-rate");
     if (g_nHouseRateTestOverride && nRateNamed == 0)
         nRateNamed = nBid;
@@ -173,8 +179,11 @@ bool VerifyReserveProofs(const uint256& houseID, uint32_t nAsOfHeight,
     const std::vector<AttestProof>& vProofs, const std::vector<CTxIn>& vin, int nHeight,
     const std::function<bool(const COutPoint&, Coin&)>& fnGetProofCoin,
     const std::function<bool(uint32_t, uint256&)>& fnGetBlockHash,
-    CAmount& amountOut, CValidationState& state, const std::string& prefix, bool fMempool)
+    CAmount& amountOut, CValidationState& state, const std::string& prefix, OpPath path,
+    HouseTillTokens* pvTokensOut, uint32_t nHouseID)
 {
+    OpRead(OpReadKind::SCAN, "VerifyReserveProofs");
+    const bool fMempool = (path != OpPath::BLOCK);   // the mempool's paths (ATMP, the sweep)
     // The proving tx must not consume the reserves it proves.
     std::set<COutPoint> setProof;
     for (const AttestProof& p : vProofs)
@@ -197,6 +206,8 @@ bool VerifyReserveProofs(const uint256& houseID, uint32_t nAsOfHeight,
         return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, prefix + "-asof-unknown");
 
     CAmount amountSum = 0;
+    std::map<uint256, unsigned __int128> mapTokens;   // D-2026-12-23-3: unfrozen units per counted token
+    HouseTokenCountMemo memoTokens;   // the clock once, each token's kind and charter entry once, for the whole set
     for (const AttestProof& p : vProofs) {
         Coin coin;
         if (!fnGetProofCoin(p.outpoint, coin) || coin.IsSpent())
@@ -214,11 +225,28 @@ bool VerifyReserveProofs(const uint256& houseID, uint32_t nAsOfHeight,
         // coins, but a P2PKH LP-share / deposit-receipt dust coin would slip
         // through and inflate the proven liquid till - so reject every tag
         // here rather than rely on the script coincidence.
-        if (coin.IsAssetColoured() || coin.fBill ||
-                coin.fBillEscrow || coin.fHouseEscrow || coin.fNote ||
-                coin.fDeposit || coin.fPoolEscrow || coin.fLpShare ||
-                coin.fCustody)
+        //
+        // D-2026-12-23-3 (draft 4 I), from the gold and USD switch (pvTokensOut set): a gold or USD token coin the house's
+        // charter names counts too, at its unfrozen units, never its carrier sats. A token coin that can't count (another
+        // kind, not chartered) is refused at 0 in the mempool, so a freeze or charter change landing mid-flight bans no
+        // honest peer; 100 in a block.
+        //
+        // A coin whose form isn't 0 (coins.h nCoinForm, reserved) is refused as tagged, whatever its tags, before the
+        // token branch: no other form has a meaning in this release, so it proves nothing.
+        if (coin.nCoinForm != COIN_FORM_V0)
             return state.DoS(100, false, REJECT_INVALID, prefix + "-coin-tagged");
+        const bool fOtherTag = coin.fBitAsset || coin.fBitAssetControl || coin.fBill || coin.fBillEscrow ||
+                               coin.fHouseEscrow || coin.fNote || coin.fDeposit || coin.fPoolEscrow || coin.fLpShare ||
+                               coin.fCustody;
+        const bool fToken = pvTokensOut != nullptr && coin.fIssued && !fOtherTag;
+        if (!fToken && (coin.IsAssetColoured() || fOtherTag))
+            return state.DoS(100, false, REJECT_INVALID, prefix + "-coin-tagged");
+        uint64_t nTokenUnits = 0;
+        if (fToken) {
+            std::string strWhy;
+            if (!HouseTokenCoinCountable(nHouseID, p.outpoint, coin, nHeight, nTokenUnits, strWhy, &memoTokens))
+                return state.DoS(fMempool ? 0 : 100, false, REJECT_INVALID, prefix + strWhy);
+        }
 
         // v1 script restriction: single-key P2PKH / P2WPKH matching the declared
         // key, which must sign the recency challenge.
@@ -232,7 +260,19 @@ bool VerifyReserveProofs(const uint256& houseID, uint32_t nAsOfHeight,
         if (!FbVerifyStrict(pub, challenge, p.vchSig))
             return state.DoS(100, false, REJECT_INVALID, prefix + "-proof-sig");
 
+        if (fToken) {
+            mapTokens[coin.assetID] += nTokenUnits;
+            continue;
+        }
         amountSum += coin.out.nValue;
+    }
+    if (pvTokensOut) {
+        // Each counted token is a live charter entry, so this holds already (MAX_CHARTER_TOKENS); kept as a bound.
+        if (mapTokens.size() > MAX_CHARTER_TOKENS)
+            return state.DoS(100, false, REJECT_INVALID, prefix + "-token-count");
+        pvTokensOut->clear();
+        for (const auto& t : mapTokens)
+            pvTokensOut->emplace_back(t.first, (uint64_t)std::min<unsigned __int128>(t.second, (unsigned __int128)MAX_MONEY));
     }
     amountOut = amountSum;
     return true;
@@ -260,14 +300,51 @@ std::vector<COutPoint> HouseEscrowOutpoints(const CHouse& house)
     return vOut;
 }
 
-bool ListEscrowChange(CHouse& house, const CTransaction& tx, uint32_t nOut, CValidationState& state)
+/** The length of the house's list nList as this op sees it: the block's earlier changes and this op's own prune in.
+ *  The cap reads it here alone. */
+static uint64_t EscrowListLength(const CHouse& house, uint8_t nList)
 {
-    // The change must carry value (D-2026-12-02-1, D-2026-12-02-2): a 0-value escrow change coin would grow the change
-    // list (+1 a block for a third party's zero-input claim) with nothing in it, so CLOSE and the settle, which must
-    // spend every listed coin, could be pushed past a standard tx.
-    if (nOut >= tx.vout.size() || tx.vout[nOut].nValue <= 0)
-        return state.DoS(100, false, REJECT_INVALID, "bad-escrow-change-zero");
-    house.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, COutPoint(tx.GetHash(), nOut));
+    return house.EscrowListCount(nList);
+}
+
+bool ApplyEscrowLists(CHouse& house, const CTransaction& tx, int nHeight, CValidationState& state)
+{
+    const uint8_t esc = GetOpRule(tx).escrow;
+    const bool fRules = FamilyRulesOn(nHeight);
+    // Prune: the coins tx spends leave the lists, one key read an input. RESERVE too from the switch: before it, a
+    // claim, CLOSE or the settle left a spent till coin listed (the walkers skip spent coins, so no verdict reads it).
+    if (esc & ESC_PRUNE) {
+        house.EscrowListRemoveSpent(HOUSE_ESCROW_LIST_CHANGE, tx);
+        if (fRules)
+            house.EscrowListRemoveSpent(HOUSE_ESCROW_LIST_RESERVE, tx);
+    }
+    if (!(esc & (ESC_ADD_CHANGE | ESC_ADD_RESERVE)))
+        return true;
+    // Add: every output the taggers tag house escrow joins the row's list, so an op that creates an escrow coin can't
+    // leave it off (D-2026-12-02-2). Each must carry value (D-2026-12-02-1): a 0-value coin would grow a list with
+    // nothing in it, so CLOSE and the settle, which must spend every listed coin, could be pushed past a standard tx.
+    // CHANGE has refused one all along; RESERVE (ops 10/11, RECOURSE's escrow form, DEFER's till) from the switch.
+    const uint8_t nList = (esc & ESC_ADD_CHANGE) ? HOUSE_ESCROW_LIST_CHANGE : HOUSE_ESCROW_LIST_RESERVE;
+    // Only the outputs an ADD op's escrow can sit at are tagged (ESC_ADD_VOUTS): a tag pass over every output would
+    // cost each such op its whole output count, which no output cap bounds.
+    std::vector<uint32_t> vPos;
+    for (uint32_t n = 0; n < ESC_ADD_VOUTS && n < tx.vout.size(); n++)
+        vPos.push_back(n);
+    const std::vector<Coin> vTag = FamilyOutputTagsAt(tx, vPos);
+    for (size_t k = 0; k < vPos.size(); k++) {
+        const uint32_t n = vPos[k];
+        if (!vTag[k].fHouseEscrow)
+            continue;
+        if (nList == HOUSE_ESCROW_LIST_CHANGE && tx.vout[n].nValue <= 0)
+            return state.DoS(100, false, REJECT_INVALID, "bad-escrow-change-zero");
+        if (nList == HOUSE_ESCROW_LIST_RESERVE && fRules && tx.vout[n].nValue < 1)
+            return state.DoS(100, false, REJECT_INVALID, "bad-escrow-reserve-zero");
+        // From the switch a list holds at most HOUSE_ESCROW_LIST_MAX coins (counted after this op's prune, above): an
+        // add to a full list waits for an ESCROW_MERGE or a spend of listed coins.
+        if (fRules && EscrowListLength(house, nList) >= HOUSE_ESCROW_LIST_MAX)
+            return state.DoS(100, false, REJECT_INVALID, "bad-escrow-list-full");
+        house.EscrowListAdd(nList, COutPoint(tx.GetHash(), n));
+    }
     return true;
 }
 
@@ -278,10 +355,30 @@ bool ListEscrowChange(CHouse& house, const CTransaction& tx, uint32_t nOut, CVal
  *  write generation) and reused by every probe until the tip moves: the first probe per tip pays the walk once. Only a
  *  record read from HouseDB with nothing staged uses it. Connect is uncached. */
 namespace {
+/** Both admission caches' keys cover what an entry was computed from, not just the house, the tip and the source: the
+ *  house record the caller passed (its stored fields and partner part as they now serialize: a caller that edited the
+ *  record first never gets an entry made from another record) and the resolver (the caller's path, which picks the coin
+ *  view its fnGetCoin reads: ATMP's mempool view, a sweep's), so two resolvers never share an entry. */
+typedef std::pair<uint32_t, uint8_t> AdmissionCacheKey;   // (house, resolver)
+uint256 AdmissionRecordDigest(const CHouse& house)
+{
+    CHashWriter hw(SER_DISK, CLIENT_VERSION);
+    hw << house;
+    const std::string strPartners = SerializeHousePartners(house);
+    hw.write(strPartners.data(), strPartners.size());
+    return hw.GetHash();
+}
+uint8_t AdmissionResolver()
+{
+    DamagePath path;
+    return DamageScope::CurrentPath(path) ? (uint8_t)((int)path + 1) : 0;
+}
+
 struct AdmissionPledges {
     uint256 hashTip;
     const HouseEscrowListSource* pSource = nullptr;
     uint64_t nGeneration = 0;
+    uint256 hashRecord;   // AdmissionRecordDigest
     std::unordered_set<COutPoint, SaltedOutpointHasher> setAll;   // every pledge outpoint (the input check: O(1))
     std::vector<std::pair<COutPoint, CAmount>> vLive;            // the live ones, in walk order, with their values
     std::unordered_set<COutPoint, SaltedOutpointHasher> setDead;  // the spent ones (carried to a descendant tip)
@@ -292,7 +389,7 @@ struct AdmissionPledges {
     std::unordered_set<COutPoint, SaltedOutpointHasher> setListed;
 };
 std::mutex g_csAdmissionPledges;
-std::map<uint32_t, std::shared_ptr<const AdmissionPledges>> g_mapAdmissionPledges;
+std::map<AdmissionCacheKey, std::shared_ptr<const AdmissionPledges>> g_mapAdmissionPledges;
 /** Is the block hashAncestor the tip pindexTip or one of its ancestors? Looked up by hash, so an entry outlives
  *  the block index it was made from (the unit tests unload it between cases). */
 bool TipHasAncestor(const CBlockIndex* pindexTip, const uint256& hashAncestor)
@@ -316,13 +413,13 @@ bool HouseRecordIsTips(const CHouse& house)
 }
 std::shared_ptr<const AdmissionPledges> HousePledgesAt(const CHouse& house,
                                                        const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                                                       bool fMempool)
+                                                       OpPath path)
 {
     auto p = std::make_shared<AdmissionPledges>();
     // HR2-4: not while the side DBs stand ahead of the coins tip (a crash's catch-up): the house record lists pledges
     // the coins tip doesn't hold yet, which the walk below would mark spent and carry to every later tip, so this
     // node's pool would refuse the house's honest CLOSEs and settles until a restart
-    const bool fCache = fMempool && HouseRecordIsTips(house) && !g_fSideDBsAheadOfCoins;
+    const bool fCache = path != OpPath::BLOCK && HouseRecordIsTips(house) && !g_fSideDBsAheadOfCoins;
     const CBlockIndex* pindexTip = nullptr;
     if (fCache) {
         // Every admission caller holds cs_main (ATMP; EvictStaleHouseNoteOps asserts it), so the tip read here is the
@@ -334,16 +431,18 @@ std::shared_ptr<const AdmissionPledges> HousePledgesAt(const CHouse& house,
     }
     const bool fCacheable = fCache && !p->hashTip.IsNull();
     std::shared_ptr<const AdmissionPledges> pPrev;   // this house's entry at an ancestor of the tip, if any
+    const AdmissionCacheKey key(house.nHouseID, AdmissionResolver());
     if (fCacheable) {
         p->pSource = house.pEscrowSource;
         p->nGeneration = house.pEscrowSource->WriteGeneration();
+        p->hashRecord = AdmissionRecordDigest(house);
         std::shared_ptr<const AdmissionPledges> pOlder;
         {
             std::lock_guard<std::mutex> lock(g_csAdmissionPledges);
-            const auto it = g_mapAdmissionPledges.find(house.nHouseID);
+            const auto it = g_mapAdmissionPledges.find(key);
             if (it != g_mapAdmissionPledges.end()) {
                 if (it->second->hashTip == p->hashTip && it->second->pSource == p->pSource &&
-                        it->second->nGeneration == p->nGeneration)
+                        it->second->nGeneration == p->nGeneration && it->second->hashRecord == p->hashRecord)
                     return it->second;
                 if (it->second->hashTip != p->hashTip && it->second->pSource == p->pSource)
                     pOlder = it->second;
@@ -356,6 +455,8 @@ std::shared_ptr<const AdmissionPledges> HousePledgesAt(const CHouse& house,
     // An outpoint spent at an ancestor of the tip is spent at the tip (nothing recreates an outpoint), so that tip's
     // spent set is carried forward and only the rest is looked up; a prober who skipped blocks keeps it. Full walk
     // after a reorg (the entry's tip off the tip's chain).
+    // A probe (damage.h): an entry walked over a damaged read is never stored; the damage still reaches the caller.
+    DamageScope probe(DamagePath::Probe);
     for (const HousePartner& partner : house.vPartner)
         for (const COutPoint& out : partner.vOutPledge) {
             p->setAll.insert(out);
@@ -375,7 +476,8 @@ std::shared_ptr<const AdmissionPledges> HousePledgesAt(const CHouse& house,
             house.EscrowListForEach(nList, [&p](const COutPoint& out) { p->setListed.insert(out); return true; });
         p->fListed = true;
     }
-    if (fCacheable) {
+    const bool fProbeDamaged = probe.Damaged();
+    if (fCacheable && !fProbeDamaged) {
         std::lock_guard<std::mutex> lock(g_csAdmissionPledges);
         // Bounded: entries from tips off this tip's chain go first (entries at its ancestors stay, since they can be
         // carried; one entry a house either way), then everything if the outpoints held still pass the cap.
@@ -391,7 +493,7 @@ std::shared_ptr<const AdmissionPledges> HousePledgesAt(const CHouse& house,
         }
         if (nHeld + p->setAll.size() * 2 + p->setListed.size() > ADMISSION_PLEDGES_MAX_OUTPOINTS)
             g_mapAdmissionPledges.clear();
-        g_mapAdmissionPledges[house.nHouseID] = p;
+        g_mapAdmissionPledges[key] = p;
     }
     return p;
 }
@@ -399,19 +501,23 @@ std::shared_ptr<const AdmissionPledges> HousePledgesAt(const CHouse& house,
 
 bool HouseTxSpendsEveryLiveEscrow(const CHouse& house, const CTransaction& tx,
                                   const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                                  CAmount& amountLive, std::string& strReject, bool fRefuseUnlisted, bool fMempool)
+                                  CAmount& amountLive, std::string& strReject, bool fRefuseUnlisted, OpPath path,
+                                  bool fListsOnly)
 {
+    OpRead(OpReadKind::SCAN, "HouseTxSpendsEveryLiveEscrow");
     // The pledge lists are bounded (MAX_HOUSE_PARTNERS x MAX_HOUSE_PLEDGE_OUTPOINTS); the escrow lists are keys. At
-    // admission the pledges come from the per-tip cache (above).
-    const std::shared_ptr<const AdmissionPledges> pPledges = HousePledgesAt(house, fnGetCoin, fMempool);
+    // admission the pledges come from the per-tip cache (above). fListsOnly (WINDDOWN) reads no pledge: a pledge input
+    // is then unlisted, and no pledge need be spent.
+    const std::shared_ptr<const AdmissionPledges> pPledges = fListsOnly ? nullptr : HousePledgesAt(house, fnGetCoin, path);
     std::set<COutPoint> setVin;
     for (const CTxIn& in : tx.vin) {
         setVin.insert(in.prevout);
         Coin coin;
-        if (fRefuseUnlisted && fnGetCoin(in.prevout, coin) && coin.fHouseEscrow && !pPledges->setAll.count(in.prevout) &&
-                (pPledges->fListed ? !pPledges->setListed.count(in.prevout)
-                                   : !house.EscrowListed(HOUSE_ESCROW_LIST_CHANGE, in.prevout) &&
-                                     !house.EscrowListed(HOUSE_ESCROW_LIST_RESERVE, in.prevout))) {
+        if (fRefuseUnlisted && fnGetCoin(in.prevout, coin) && coin.fHouseEscrow &&
+                (!pPledges || !pPledges->setAll.count(in.prevout)) &&
+                ((pPledges && pPledges->fListed) ? !pPledges->setListed.count(in.prevout)
+                                                  : !house.EscrowListed(HOUSE_ESCROW_LIST_CHANGE, in.prevout) &&
+                                                    !house.EscrowListed(HOUSE_ESCROW_LIST_RESERVE, in.prevout))) {
             strReject = "unlisted-escrow";   // its value would count toward nothing and leave as change
             return false;
         }
@@ -434,6 +540,8 @@ bool HouseTxSpendsEveryLiveEscrow(const CHouse& house, const CTransaction& tx,
             strReject = "incomplete";
             return false;
         }
+    if (!pPledges)
+        return true;
     for (const std::pair<COutPoint, CAmount>& p : pPledges->vLive) {
         if (!setVin.count(p.first)) {
             strReject = "incomplete";
@@ -464,14 +572,16 @@ static CAmount HouseLiveEscrowPot(const CHouse& house,
  *  The invariant this relies on: minted + pending swaps + live shortfall grows ONLY through
  *  MINT and DISCOUNT, which check here. Every other path moves units between the terms (a SWAP takes notes out of
  *  nMintedUnits into pending; a settled-short swap moves pending into the shortfall ledger) or shrinks them (REDEEM,
- *  retirements, a shortfall ageing past its lapse), never adds.
+ *  retirements, a shortfall ageing past its lapse), never adds. The deposits term grows only through ORIGINATE,
+ *  which checks here from the family rules' switch (FamilyRulesOn); below it, N + D + the batch stays in money range.
  *  A future op that adds to any term must check here too. */
 bool HouseIssueFitsMoneyRange(const CHouse& house, uint64_t nIssue, int nHeight)
 {
     const Consensus::GramParams& gp = Params().GetConsensus().GramAt(nHeight);
     const unsigned __int128 nSum = (unsigned __int128)house.nMintedUnits + nIssue + house.nDepositUnits +
-        HousePendingSwapUnitsForChecks(house.nHouseID) +
-        HouseLiveShortfallMgForChecks(house.nHouseID, ClockAtHeight(nHeight), (int64_t)gp.nShortfallLapseSecs / 600);
+        HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID) +
+        HouseLiveShortfallMgForChecks(ReadView::BlockStart, house.nHouseID, ClockAtHeight(nHeight)
+                .ValueOr(CLOCK_IF_UNKNOWN), (int64_t)gp.nShortfallLapseSecs / 600);
     return nSum <= (unsigned __int128)MAX_MONEY;
 }
 
@@ -481,28 +591,20 @@ bool HouseIssueFitsMoneyRange(const CHouse& house, uint64_t nIssue, int nHeight)
  *  after the failure E (SWAP refuses an insolvent house), so every swap pending then has its deadline within
  *  nSwapDeadlineSecs of E's active time. Hold the snapshot until none is pending or that span has passed (rounded up to
  *  clock blocks: ClockAtHeight floors active time to 600 s); past it SWAP_DONE refuses (bad-note-swap-late) and only
- *  SWAP_CLAIM remains, so the snapshot is order-free. E = 0 (only an "unreachable" branch of HouseInsolventSince at the
- *  snapshot sites) fails open: holding would freeze the pot for good, since SWAP_CLAIM is held too. Called only where
- *  the snapshot is taken (status not yet INSOLVENT). */
-bool InsolvencySwapsSettled(const CHouse& house, int nHeight)
+ *  SWAP_CLAIM remains, so the snapshot is order-free. E = 0 (only an "unreachable" branch of E at the snapshot sites)
+ *  fails open: holding would freeze the pot for good, since SWAP_CLAIM is held too. Called only where the snapshot is
+ *  taken (status not yet INSOLVENT). The pending units are read first, so E is read only when a swap is pending. */
+Readout<bool> HouseSwapsSettled(const HouseClock& clock, const CHouse& house)
 {
-    if (HousePendingSwapUnitsForChecks(house.nHouseID) == 0)
-        return true;
-    const uint32_t nE = HouseInsolventSince(house, nHeight);
-    if (nE == 0)
-        return true;
-    // E's entry covers every swap pending at E only while no later entry shortened the deadline; the schedule
-    // never does (a creditbind unit test pins it per network).
-    const Consensus::GramParams& gp = Params().GetConsensus().GramAt((int)nE);
-    const int64_t nDeadlineClock = ((int64_t)gp.nSwapDeadlineSecs + 599) / 600;
-    return ClockSince(nE, nHeight) > nDeadlineClock;
+    return HouseSwapsSettledGiven(clock, HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID),
+                                  &ClockActiveOfBlockSoFar);
 }
 
 /** Materialize insolvency on the house record (called by the FIRST waterfall
  * op - a note CLAIM, or a residual settle for a zero-liability house). The
  * pot/units snapshot fixes the pro-rata denominator forever; the height stamp
  * records the block that took it (the failure windows' E when the derivation
- * no longer yields one: HouseWindowE). */
+ * no longer yields one: HouseClock::WindowE). */
 /** At admission, a free CLAIM probe at an insolvent house whose snapshot isn't taken yet would run
  *  MaterializeInsolvency: every listed escrow coin walked, up to 91 rate-day reads, the whole shortfall ledger. At
  *  admission all of it reads only the tip: the lists are the tip's keys, every listed coin is confirmed, the mempool
@@ -515,6 +617,7 @@ struct AdmissionSnapshot {
     uint256 hashTip;
     const HouseEscrowListSource* pSource = nullptr;
     uint64_t nGeneration = 0;
+    uint256 hashRecord;   // AdmissionRecordDigest (above), of the record before the snapshot is set in it
     int nHeight = 0;
     bool fOk = false;
     uint64_t nSatsPerGram = 0, nGoldMg = 0, nUnits = 0, nDepositPrincipal = 0;
@@ -525,7 +628,7 @@ struct AdmissionSnapshot {
     std::vector<CAmount> vParLive;      // HR3-2: per partner, the late money (amountInsolventPar)
 };
 std::mutex g_csAdmissionSnapshot;
-std::map<uint32_t, AdmissionSnapshot> g_mapAdmissionSnapshot;
+std::map<AdmissionCacheKey, AdmissionSnapshot> g_mapAdmissionSnapshot;
 bool HouseHasStagedEscrow(const CHouse& house)
 {
     for (const HouseEscrowList& l : house.escrowList)
@@ -535,14 +638,28 @@ bool HouseHasStagedEscrow(const CHouse& house)
 }
 } // namespace
 
-static bool MaterializeInsolvencyUncached(CHouse& house, int nHeight,
+static bool MaterializeInsolvencyUncached(CHouse& house, const HouseClock& clock, int nHeight,
                                          const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin);
 
-bool MaterializeInsolvency(CHouse& house, int nHeight,
-                                  const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin, bool fMempool)
+Readout<int64_t> ClockActiveOfBlockSoFar(uint32_t nHeight)
 {
-    if (!fMempool || !house.pEscrowSource || HouseHasStagedEscrow(house))
-        return MaterializeInsolvencyUncached(house, nHeight, fnGetCoin);
+    return ClockActiveOfBlockForChecks(ReadView::SoFar, nHeight);
+}
+
+bool MaterializeInsolvency(CHouse& house, int nHeight,
+                                  const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin, OpPath path)
+{
+    const HouseClock clock = DeriveHouseClock(house, nHeight);
+    return MaterializeInsolvency(house, clock, nHeight, fnGetCoin, path);
+}
+
+bool MaterializeInsolvency(CHouse& house, const HouseClock& clock, int nHeight,
+                           const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin, OpPath path)
+{
+    OpRead(OpReadKind::SCAN, "MaterializeInsolvency");
+    assert(clock.Height() == nHeight && clock.Inputs() == HouseClockInputsOf(house));
+    if (path == OpPath::BLOCK || !house.pEscrowSource || HouseHasStagedEscrow(house))
+        return MaterializeInsolvencyUncached(house, clock, nHeight, fnGetCoin);
     uint256 hashTip;
     {
         LOCK(cs_main);
@@ -550,15 +667,17 @@ bool MaterializeInsolvency(CHouse& house, int nHeight,
             hashTip = chainActive.Tip()->GetBlockHash();
     }
     if (hashTip.IsNull())
-        return MaterializeInsolvencyUncached(house, nHeight, fnGetCoin);
+        return MaterializeInsolvencyUncached(house, clock, nHeight, fnGetCoin);
     const uint64_t nGeneration = house.pEscrowSource->WriteGeneration();
+    const uint256 hashRecord = AdmissionRecordDigest(house);
+    const AdmissionCacheKey key(house.nHouseID, AdmissionResolver());
     {
         std::lock_guard<std::mutex> lock(g_csAdmissionSnapshot);
-        const auto it = g_mapAdmissionSnapshot.find(house.nHouseID);
+        const auto it = g_mapAdmissionSnapshot.find(key);
         if (it != g_mapAdmissionSnapshot.end()) {
             const AdmissionSnapshot& e = it->second;
             if (e.hashTip == hashTip && e.pSource == house.pEscrowSource && e.nGeneration == nGeneration &&
-                    e.nHeight == nHeight && e.vPledgeLive.size() == house.vPartner.size() &&
+                    e.hashRecord == hashRecord && e.nHeight == nHeight && e.vPledgeLive.size() == house.vPartner.size() &&
                     e.vParLive.size() == house.vPartner.size()) {
                 if (!e.fOk)
                     return false;
@@ -570,8 +689,9 @@ bool MaterializeInsolvency(CHouse& house, int nHeight,
                 house.amountInsolventPot = e.pot;
                 house.nInsolventDepositPrincipal = e.nDepositPrincipal;
                 for (size_t i = 0; i < house.vPartner.size(); i++) {
-                    house.vPartner[i].amountInsolventPledge = e.vPledgeLive[i];
-                    house.vPartner[i].amountInsolventPar = e.vParLive[i];
+                    HousePartner& p = house.vPartner.Edit(i);
+                    p.amountInsolventPledge = e.vPledgeLive[i];
+                    p.amountInsolventPar = e.vParLive[i];
                 }
                 return true;
             }
@@ -581,8 +701,17 @@ bool MaterializeInsolvency(CHouse& house, int nHeight,
     e.hashTip = hashTip;
     e.pSource = house.pEscrowSource;
     e.nGeneration = nGeneration;
+    e.hashRecord = hashRecord;
     e.nHeight = nHeight;
-    e.fOk = MaterializeInsolvencyUncached(house, nHeight, fnGetCoin);
+    bool fDamaged = false;
+    {
+        // A probe (damage.h): a snapshot computed over a damaged read is never stored, so a refusal it caused doesn't
+        // outlive the damage; the damage still reaches the caller's scope. E may have been read before the probe opened
+        // (the op's clock keeps it): an Unknown E is damage the probe can't see, so it counts here too.
+        DamageScope probe(DamagePath::Probe);
+        e.fOk = MaterializeInsolvencyUncached(house, clock, nHeight, fnGetCoin);
+        fDamaged = probe.Damaged() || !clock.E().IsKnown();
+    }
     e.nSatsPerGram = house.nInsolventSatsPerGram;
     e.nGoldMg = house.nInsolventGoldMg;
     e.status = house.status;
@@ -594,6 +723,8 @@ bool MaterializeInsolvency(CHouse& house, int nHeight,
         e.vPledgeLive.push_back(p.amountInsolventPledge);
         e.vParLive.push_back(p.amountInsolventPar);
     }
+    if (fDamaged)
+        return e.fOk;
     std::lock_guard<std::mutex> lock(g_csAdmissionSnapshot);
     // Bounded: entries from other tips go, then everything past 4,096 houses (each entry holds at
     // most MAX_HOUSE_PARTNERS amounts).
@@ -601,22 +732,24 @@ bool MaterializeInsolvency(CHouse& house, int nHeight,
         it = it->second.hashTip != hashTip ? g_mapAdmissionSnapshot.erase(it) : std::next(it);
     if (g_mapAdmissionSnapshot.size() > 4096)
         g_mapAdmissionSnapshot.clear();
-    g_mapAdmissionSnapshot[house.nHouseID] = e;
+    g_mapAdmissionSnapshot[key] = e;
     return e.fOk;
 }
 
-static bool MaterializeInsolvencyUncached(CHouse& house, int nHeight,
+static bool MaterializeInsolvencyUncached(CHouse& house, const HouseClock& clock, int nHeight,
                                          const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin)
 {
     // The snapshot values every gram claim at the house's highest bid of the 90 days before failure (D-2026-11-07-1;
     // GOLD_B.md §6) (not 30: an insider would only need to lowball for a month to shrink every claim). A house that
     // never posted a rate never issued (issuing needs a fresh rate), so there is always one.
-    const uint32_t nE = HouseInsolventSince(house, nHeight);   // before the status changes (E, the failure)
+    // E (as the failure anchor) and S from the clock made before the status changes (E, the failure).
+    const int nAnchor = HouseFailureAnchor(clock).ValueOr(ANCHOR_IF_UNKNOWN);
     const uint32_t nEpisodeStart = HouseFailingEpisodeStart(house, nHeight);   // HR3-2's S, from stored fields
     // The 90 days end at the failure E, not at the first claim (a window running on past E would lose the highs and
     // could fall to a cut bid).
     uint64_t nSatsPerGram = 0, nAskUnused = 0;
-    if (nHeight < 1 || !HouseRateMaxAtForChecks(house.nHouseID, nE ? (int)nE : nHeight, 90, nSatsPerGram, nAskUnused) ||
+    if (nHeight < 1 ||
+            !HouseRateMaxAtForChecks(ReadView::SoFar, house.nHouseID, nAnchor, 90, nSatsPerGram, nAskUnused).ValueOr(false) ||
             nSatsPerGram == 0)
         return false;
     house.nInsolventSatsPerGram = nSatsPerGram;
@@ -627,53 +760,80 @@ static bool MaterializeInsolvencyUncached(CHouse& house, int nHeight,
     // circulation, the house still owes them) and the shortfalls it paid within the lapse before it failed (E).
     {
         const Consensus::GramParams& gpW = Params().GetConsensus().GramAt(nHeight);
-        const uint64_t nPending = HousePendingSwapUnitsForChecks(house.nHouseID);
-        const uint64_t nShortfall = HouseLiveShortfallMgForChecks(house.nHouseID, ClockAtHeight(nE ? (int)nE : nHeight),
+        const uint64_t nPending = HousePendingSwapUnitsForChecks(ReadView::BlockStart, house.nHouseID);
+        const uint64_t nShortfall = HouseLiveShortfallMgForChecks(ReadView::BlockStart, house.nHouseID, ClockAtHeight(nAnchor)
+                .ValueOr(CLOCK_IF_UNKNOWN),
                                                                   (int64_t)gpW.nShortfallLapseSecs / 600);
         house.nInsolventUnits = (uint64_t)std::min<unsigned __int128>(
             (unsigned __int128)house.nMintedUnits + nPending + nShortfall, (unsigned __int128)MAX_MONEY);
     }
     house.amountInsolventPot = HouseLiveEscrowPot(house, fnGetCoin);
-    // Freeze the JUNIOR deposit tranche denominator. The deposit pot
-    // is DERIVED at claim time as max(0, pot - nInsolventUnits) - the residual the
-    // note par-cap leaves - so deposits are strictly junior to notes and provably
-    // cannot touch the senior note par tranche, and partners are junior to both.
+    // Freeze the JUNIOR deposit tranche denominator. The deposit pot is DERIVED at claim time as the pot less what the
+    // notes' par needs in value, amountInsolventPot - SeniorSatsReserved(nInsolventUnits, ...) (validation_deposit.cpp's
+    // CLAIM; the gold first, the rest in sECX at the snapshot price, rounded up) - the residual the note par-cap leaves
+    // - so deposits are strictly junior to notes and provably cannot touch the senior note par tranche, and partners
+    // are junior to both.
     house.nInsolventDepositPrincipal = house.nDepositUnits;
 
     // Freeze each partner's LIVE escrow contribution as their residual weight:
     // a partner who legitimately reclaimed (tail expired, cap
     // consistent) has an empty vOutPledge and therefore weighs zero - their
-    // capital is not in the pot, so they take no residual from it. The first
-    // waterfall op runs before any claim change exists, so the per-partner
-    // sum here equals amountInsolventPot exactly.
-    // HR3-2: split into the older money (the weight) and the late money (paid at par, HouseResidualShares).
-    for (HousePartner& p : house.vPartner)
-        HousePartnerLiveSplit(house, p, nEpisodeStart, fnGetCoin, p.amountInsolventPledge, p.amountInsolventPar);
+    // capital is not in the pot, so they take no residual from it. The partners' amounts (weight + par) sum to the
+    // live pledges only: the pot (HouseLiveEscrowPot) also holds the change and reserve lists' coins (escrow change,
+    // the locked till, repayments into escrow), so the sum is at most amountInsolventPot, and HouseResidualShares
+    // divides the residual by the partners' amounts, never by the pot.
+    // HR3-2: split into the older money (the weight) and the late money (paid at par, HouseResidualShares). A merged
+    // pledge coin whose parts don't sum to it is a damaged record (the split recorded it): no snapshot.
+    for (size_t i = 0; i < house.vPartner.size(); i++) {
+        HousePartner& p = house.vPartner.Edit(i);
+        if (!HousePartnerLiveSplit(house, p, nEpisodeStart, fnGetCoin, p.amountInsolventPledge, p.amountInsolventPar))
+            return false;
+    }
     return true;
 }
 
-void HousePartnerLiveSplit(const CHouse& house, const HousePartner& p, uint32_t nEpisodeStart,
+bool HousePartnerLiveSplit(const CHouse& house, const HousePartner& p, uint32_t nEpisodeStart,
                            const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
                            CAmount& amountWeight, CAmount& amountPar)
 {
-    // Every pledge coin is created by its REGISTER, ADMIT or TOPUP and nothing re-creates one (MERGE gathers only the
-    // change and reserve lists; RECLAIM, CLOSE and the settle only spend), so a coin's height is when its money came in.
+    // A pledge coin's height is when its money came in: REGISTER, ADMIT and TOPUP create pledge coins, and RECLAIM,
+    // CLOSE and the settle only spend them. A pledge MERGE re-creates one, a new coin at a new height, so its money's
+    // heights ride on the partner's record instead (outMerged's founding amount and parts, built by the MERGE from its
+    // inputs), and each part is tested here at the height it came in at, as the coin it came from was.
     // The REGISTER's own pledges (the founding capital) are never late: every founding partner signs the whole
     // declaration (bad-house-register-sig), so no one of them can time it against the others. Without this, every
     // house younger than the lookback (all of them, for L's first ~6 months on a chain) would have only late money,
     // and the split would fall back to pro rata by live pledge - HR3-2's dilution again.
     const uint64_t nLookback = nEpisodeStart != 0 ? HouseLateMoneyLookback(nEpisodeStart) : 0;
-    amountWeight = 0;
-    amountPar = 0;
+    CAmount nWeight = 0, nPar = 0;
     for (const COutPoint& out : p.vOutPledge) {
         Coin coin;
-        if (fnGetCoin(out, coin) && !coin.IsSpent() && coin.fHouseEscrow && coin.nHouseID == house.nHouseID) {
-            if (out.hash != house.txidRegister && HousePledgeCoinIsLate(coin.nHeight, nEpisodeStart, nLookback))
-                amountPar += coin.out.nValue;
-            else
-                amountWeight += coin.out.nValue;
+        if (!fnGetCoin(out, coin) || coin.IsSpent() || !coin.fHouseEscrow || coin.nHouseID != house.nHouseID)
+            continue;
+        if (!p.outMerged.IsNull() && out == p.outMerged) {
+            // The merged coin: its founding money is the weight, each part by its own height. The MERGE built the
+            // parts from its inputs and its output equals their sum, so on an intact record they sum to the coin.
+            CAmount nParts = p.amountMergedFounding, nPartPar = 0;
+            for (const CPledgePart& part : p.vMergedPart) {
+                nParts += part.amount;
+                if (HousePledgeCoinIsLate(part.nHeight, nEpisodeStart, nLookback))
+                    nPartPar += part.amount;
+            }
+            if (nParts != coin.out.nValue) {
+                DamageScope::Record("house pledge parts");
+                return false;
+            }
+            nPar += nPartPar;
+            nWeight += coin.out.nValue - nPartPar;
+        } else if (out.hash != house.txidRegister && HousePledgeCoinIsLate(coin.nHeight, nEpisodeStart, nLookback)) {
+            nPar += coin.out.nValue;
+        } else {
+            nWeight += coin.out.nValue;
         }
     }
+    amountWeight = nWeight;
+    amountPar = nPar;
+    return true;
 }
 
 /** Members-only houses: is keyid an active member of house nHouseID at nHeight? Reads only the CONFIRMED
@@ -694,9 +854,10 @@ static bool IsActiveHouseMember(uint32_t nHouseID, const uint160& keyid, int nHe
  * One pass over the outputs through the shared taggers (ApplyNoteCoinTags, ApplyBillCoinTags, the deposit receipt
  * layout), so any op that creates such outputs is covered by calling this. Pre-auth DEMAND and PROTEST re-issue into
  * custody pinned to the holder (exception 2) and do not call it; REDEEM, CLAIM and settle only burn. */
-bool CheckMembersOnlyOutputs(const CTransaction& tx, CValidationState& state, int nHeight, const CHouse& house,
+bool CheckMembersOnlyOutputs(const CTransaction& tx, CValidationState& state, int nHeight, const CHouseHeader& house,
                                     MembersOnlyMove move, const std::vector<unsigned char>* pvchSpender)
 {
+    OpRead(OpReadKind::SCAN, "CheckMembersOnlyOutputs");
     if (!house.IsMembersOnly())
         return true;
     const std::vector<uint160> vOwn = HouseOwnKeyIDs(house);
@@ -760,6 +921,18 @@ bool CheckMembersOnlyOutputs(const CTransaction& tx, CValidationState& state, in
     return true;
 }
 
+const char* ApprovalExpiryRefusal(uint32_t nExpiryHeight, int nHeight)
+{
+    if (!FamilyRulesOn(nHeight))
+        return nExpiryHeight != 0 ? "trailer-early" : nullptr;
+    if (nExpiryHeight == 0)
+        return "no-expiry";
+    if ((int64_t)nHeight > (int64_t)nExpiryHeight)
+        return "expired";
+    if ((uint64_t)nExpiryHeight > (uint64_t)nHeight + CREDIT_APPROVAL_MAX_BLOCKS)
+        return "expiry-far";
+    return nullptr;
+}
 
 /** Verify exactly nRequired approver signatures from ACTIVE partners over
  * sighash. Indices are strictly-ascending (shape-checked) and must point at

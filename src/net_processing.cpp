@@ -177,6 +177,10 @@ struct CNodeState {
     const CBlockIndex *pindexBestHeaderSent;
     //! Length of current-streak of unconnecting headers announcements
     int nUnconnectingHeaders;
+    //! Its last headers message stopped on a header we failed for our own reason (a self-check, or an L1 anchor our
+    //! L1 view orphaned) or on that header's child, so its announcements on that chain can't connect here; a headers
+    //! message that connects clears it. Learned again after a restart, from the reply to our first getheaders.
+    bool fHeadersStopOnOurFailure;
     //! Whether we've started headers synchronization with this peer.
     bool fSyncStarted;
     //! When to potentially disconnect peer for stalling headers download
@@ -267,6 +271,7 @@ struct CNodeState {
         pindexLastCommonBlock = nullptr;
         pindexBestHeaderSent = nullptr;
         nUnconnectingHeaders = 0;
+        fHeadersStopOnOurFailure = false;
         fSyncStarted = false;
         nHeadersSyncTimeout = 0;
         nStallingSince = 0;
@@ -647,6 +652,7 @@ bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats) {
     stats.nMisbehavior = state->nMisbehavior;
     stats.nSyncHeight = state->pindexBestKnownBlock ? state->pindexBestKnownBlock->nHeight : -1;
     stats.nCommonHeight = state->pindexLastCommonBlock ? state->pindexLastCommonBlock->nHeight : -1;
+    stats.nUnconnectingHeaders = state->nUnconnectingHeaders;
     for (const QueuedBlock& queue : state->vBlocksInFlight) {
         if (queue.pindex)
             stats.vHeightInFlight.push_back(queue.pindex->nHeight);
@@ -1398,6 +1404,13 @@ static void NoteStrandedHeader(NodeId nodeid, const CBlockHeader& header, const 
              nodeid, header.GetHash().ToString(), header.hashMainchainBlock.ToString(), state.GetRejectReason());
 }
 
+/** A header failed only for our own reason: one of our self-checks (SELF) or an L1 anchor our L1 view orphaned
+ *  (ORPHAN_L1). Its sender is not on an incompatible chain. */
+static bool IsOurOwnFailure(BlockFailKind kind)
+{
+    return kind == BlockFailKind::SELF || kind == BlockFailKind::ORPHAN_L1;
+}
+
 bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::vector<CBlockHeader>& headers, const CChainParams& chainparams, bool punish_duplicate_invalid)
 {
     const CNetMsgMaker msgMaker(pfrom->GetSendVersion());
@@ -1424,7 +1437,15 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
         // - Once a headers message is received that is valid and does connect,
         //   nUnconnectingHeaders gets reset back to 0.
         if (mapBlockIndex.find(headers[0].hashPrevBlock) == mapBlockIndex.end() && nCount < MAX_BLOCKS_TO_ANNOUNCE) {
-            nodestate->nUnconnectingHeaders++;
+            // Not counted while our own best header sits on a block our self-check or our L1 view failed: its child
+            // was refused (at 0) before it was stored, so no later announcement can connect, and an honest headers
+            // peer would be banned for our own state, which no peer's bytes can set. After a restart our best header
+            // is that block's parent (a failed header is never the best), so the peer's own flag carries it: its
+            // reply to our getheaders stopped on the block.
+            const bool fCountUnconnecting = !IsOurOwnFailure(FailedKind(pindexBestHeader)) &&
+                                            !nodestate->fHeadersStopOnOurFailure;
+            if (fCountUnconnecting)
+                nodestate->nUnconnectingHeaders++;
             connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::GETHEADERS, chainActive.GetLocator(pindexBestHeader), uint256()));
             LogPrint(BCLog::NET, "received header %s: missing prev block %s, sending getheaders (%d) to end (peer=%d, nUnconnectingHeaders=%d)\n",
                     headers[0].GetHash().ToString(),
@@ -1440,7 +1461,7 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
             // the last hour). A header it could not check was dropped, so the
             // peer's next ones cannot connect, and an honest peer would be
             // banned for our L1's lag (an enforcer resync can take hours).
-            if (nodestate->nUnconnectingHeaders % MAX_UNCONNECTING_HEADERS == 0 &&
+            if (fCountUnconnecting && nodestate->nUnconnectingHeaders % MAX_UNCONNECTING_HEADERS == 0 &&
                     GetTime() - g_nLastBmmUnknown > 3600) {
                 Misbehaving(pfrom->GetId(), 20);
             }
@@ -1477,8 +1498,10 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
             if (mi->second->nStatus & BLOCK_FAILED_MASK) {
                 LogPrint(BCLog::NET, "peer=%d: invalid header received (known invalid)\n", pfrom->GetId());
                 // CR1-11: a header failed only for an orphaned L1 anchor comes from a peer that hasn't seen the L1
-                // reorg yet; refuse it without a disconnect
-                if (punish_duplicate_invalid && !FailedOnlyForOrphanedL1(mi->second)) {
+                // reorg yet, and one failed only by a self-check of ours is our bug; refuse either without a disconnect
+                const bool fOurs = IsOurOwnFailure(FailedKind(mi->second));
+                State(pfrom->GetId())->fHeadersStopOnOurFailure = fOurs;
+                if (punish_duplicate_invalid && !fOurs) {
                     pfrom->fDisconnect = true;
                     connman->NoteInvalidHeaderPeer(pfrom);   // and don't redial it straight away
                 }
@@ -1501,7 +1524,16 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
             } else {
                 LogPrint(BCLog::NET, "peer=%d: invalid header received\n", pfrom->GetId());
             }
-            if (punish_duplicate_invalid && mapBlockIndex.find(first_invalid_header.GetHash()) != mapBlockIndex.end()) {
+            // Where the message stopped: a header we hold, failed, or a new one refused for its failed parent. Either
+            // failed for our own reason (a self-check, an orphaned L1 anchor) is no sign of an incompatible chain: an
+            // honest peer's reply to our first getheaders starts at our best header's parent, so it begins with the
+            // failed block itself
+            const BlockMap::const_iterator miInvalid = mapBlockIndex.find(first_invalid_header.GetHash());
+            const BlockMap::const_iterator miParent = mapBlockIndex.find(first_invalid_header.hashPrevBlock);
+            const bool fOurs = miInvalid != mapBlockIndex.end() ? IsOurOwnFailure(FailedKind(miInvalid->second))
+                             : miParent != mapBlockIndex.end() && IsOurOwnFailure(FailedKind(miParent->second));
+            State(pfrom->GetId())->fHeadersStopOnOurFailure = fOurs;
+            if (punish_duplicate_invalid && miInvalid != mapBlockIndex.end() && !fOurs) {
                 // Goal: don't allow outbound peers to use up our outbound
                 // connection slots if they are on incompatible chains.
                 //
@@ -1540,10 +1572,12 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
             return false;
         }
         // Not invalid, just not processed: the mainchain block cache could not be
-        // updated (mainchain unreachable). Nothing to punish - the peer will
-        // re-announce and we re-request once the mainchain answers again. Falling
+        // updated (mainchain unreachable), or a can't-tell answer (state.Error: the
+        // L1 can't tell yet, our release's switch, our clock). Nothing to punish -
+        // the peer will re-announce and we re-request once we can tell. Falling
         // through would dereference a null pindexLast.
-        LogPrint(BCLog::NET, "peer=%d: headers not processed (mainchain unavailable), will retry\n", pfrom->GetId());
+        LogPrint(BCLog::NET, "peer=%d: headers not processed (%s), will retry\n", pfrom->GetId(),
+                 state.GetRejectReason().empty() ? std::string("mainchain unavailable") : state.GetRejectReason());
         {
             LOCK(cs_main);
             NoteStrandedHeader(pfrom->GetId(), first_invalid_header, state);   // CR1-33
@@ -1558,6 +1592,7 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, const std::ve
             LogPrint(BCLog::NET, "peer=%d: resetting nUnconnectingHeaders (%d -> 0)\n", pfrom->GetId(), nodestate->nUnconnectingHeaders);
         }
         nodestate->nUnconnectingHeaders = 0;
+        nodestate->fHeadersStopOnOurFailure = false;
 
         assert(pindexLast);
         UpdateBlockAvailability(pfrom->GetId(), pindexLast->GetBlockHash());
@@ -2512,8 +2547,9 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 }
                 return true;
             }
-            // Mainchain unreachable (see the headers path): nothing processed, retry later
-            LogPrint(BCLog::NET, "peer=%d: cmpctblock header not processed (mainchain unavailable), will retry\n", pfrom->GetId());
+            // Mainchain unreachable, or can't tell (see the headers path): nothing processed, retry later
+            LogPrint(BCLog::NET, "peer=%d: cmpctblock header not processed (%s), will retry\n", pfrom->GetId(),
+                     state.GetRejectReason().empty() ? std::string("mainchain unavailable") : state.GetRejectReason());
             LOCK(cs_main);
             NoteStrandedHeader(pfrom->GetId(), cmpctblock.header, state);   // CR1-33
             return true;

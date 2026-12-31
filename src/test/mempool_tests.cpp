@@ -723,6 +723,7 @@ BOOST_AUTO_TEST_CASE(house_state_keys_ur3_8)
         {TRANSACTION_NOTE_VERSION, NOTE_OP_TOKEN_COLLECT}, {TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP},
         {TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP_PAY}, {TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP_PROTEST},
         {TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP_CLAIM},
+        {TRANSACTION_NOTE_VERSION, NOTE_OP_CLAIM_COLLECT},   // R5-9 (D-2026-12-24-4): the failed-house COLLECT
         {TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_ORIGINATE}, {TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_WITHDRAW},
         {TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_CLAIM}, {TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_PROTEST},
         {TRANSACTION_DEPOSIT_VERSION, DEPOSIT_OP_DISCHARGE},
@@ -766,7 +767,7 @@ BOOST_AUTO_TEST_CASE(house_state_keys_ur3_8)
     auto K = [](const CTransaction& tx) { return GetHouseStateKeys(tx); };
     const CTransaction demand = HouseOpTx(TRANSACTION_NOTE_VERSION, NOTE_OP_DEMAND, H);
     // TG-3 (security 11-27): a status reader conflicts with nothing. Stage 0 B1 made readers order-free at consensus
-    // (HouseAtBlockStart), so a DEMAND and any slot op on its house share a block; the reader arm, kept, let an
+    // (ReadHouse at BlockStart), so a DEMAND and any slot op on its house share a block; the reader arm, kept, let an
     // outbidding house op keep a holder's DEMAND out or evict it. (UR3-8 had made these pairs conflicts.)
     for (const CTransaction& s : {HouseOpTx(TRANSACTION_NOTE_VERSION, NOTE_OP_PROTEST, H),
                                   HouseOpTx(TRANSACTION_NOTE_VERSION, NOTE_OP_SWAP_PROTEST, H),
@@ -821,6 +822,7 @@ BOOST_AUTO_TEST_CASE(house_slot_protective_tg3)
     for (const CTransaction& tx : {HouseOpTx(TRANSACTION_HOUSE_VERSION, HOUSE_OP_TOPUP, H),
                                    HouseOpTx(TRANSACTION_HOUSE_VERSION, HOUSE_OP_ATTEST, H),
                                    HouseOpTx(TRANSACTION_HOUSE_VERSION, HOUSE_OP_CHARTER, H),
+                                   HouseOpTx(TRANSACTION_HOUSE_VERSION, HOUSE_OP_VAULT, H),     // GU-1
                                    HouseOpTx(TRANSACTION_HOUSE_VERSION, HOUSE_OP_MEMBER_ADD, H),
                                    HouseOpTx(TRANSACTION_HOUSE_VERSION, HOUSE_OP_EXIT, H),
                                    HouseOpTx(TRANSACTION_HOUSE_VERSION, HOUSE_OP_WINDDOWN, H),

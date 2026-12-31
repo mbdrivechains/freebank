@@ -14,6 +14,7 @@
 #include "consensus/merkle.h"
 #include "consensus/validation.h"
 #include "miner.h"
+#include "refusal_ban.h"
 #include "sidechain.h"
 #include "txdb.h"
 #include "units.h"
@@ -65,7 +66,7 @@ inline COutPoint FundCoinForTest(int n, CAmount nValue)
 /** A withdrawal transaction as CWallet::CreateWithdrawal lays it out: change
  *  (here OP_TRUE, so a child can spend it), the burn, the withdrawal object. */
 inline CTransactionRef MakeWithdrawalTx(const COutPoint& in, CAmount nIn, const std::string& strDest,
-                                 CAmount nPayout, CAmount nMainchainFee)
+                                 CAmount nPayout, CAmount nMainchainFee, const std::string& strRefund = "")
 {
     const CAmount nTxFee = 20000;
     CMutableTransaction mtx;
@@ -75,7 +76,7 @@ inline CTransactionRef MakeWithdrawalTx(const COutPoint& in, CAmount nIn, const 
     SidechainWithdrawal wt;
     wt.nSidechain = THIS_SIDECHAIN;
     wt.strDestination = strDest;
-    wt.strRefundDestination = "";
+    wt.strRefundDestination = strRefund;
     wt.amount = nPayout + nMainchainFee;
     wt.mainchainFee = nMainchainFee;
     wt.hashBlindTx = CTransaction(mtx).GetHash();
@@ -83,10 +84,23 @@ inline CTransactionRef MakeWithdrawalTx(const COutPoint& in, CAmount nIn, const 
     return MakeTransactionRef(std::move(mtx));
 }
 
+/** The score the block rule gives a block refused with strReason (ScoreRefusal on the block path, rulea_ban.md 3.2.4):
+ *  10 for an L1 or CORE10 reason, 0 for the closed ZERO list, 100 for any other. */
+inline int BlockRuleScoreForTest(const std::string& strReason)
+{
+    bool fKnown = false;
+    const BanClass c = RefusalBanClass(strReason, fKnown);
+    if (!fKnown)
+        return 100;
+    return c == BanClass::L1 || c == BanClass::CORE10 ? 10 : c == BanClass::ZERO ? 0 : 100;
+}
+
 /** What the node reports through CMainSignals::BlockChecked, per block hash
- *  ("" = valid). ConnectTip calls it synchronously with ConnectBlock's verdict. */
+ *  ("" = valid), and the score the relaying peer gets (-1: not invalid). ConnectTip calls it synchronously with
+ *  ConnectBlock's verdict. */
 struct BlockCheckedRecorder : public CValidationInterface {
     std::map<uint256, std::string> mapReason;
+    std::map<uint256, int> mapDoS;
     BlockCheckedRecorder() { RegisterValidationInterface(this); }
     ~BlockCheckedRecorder()
     {
@@ -98,10 +112,17 @@ struct BlockCheckedRecorder : public CValidationInterface {
         const auto it = mapReason.find(hash);
         return it == mapReason.end() ? "(never checked)" : it->second;
     }
+    int DoS(const uint256& hash) const
+    {
+        const auto it = mapDoS.find(hash);
+        return it == mapDoS.end() ? -1 : it->second;
+    }
 protected:
     void BlockChecked(const CBlock& block, const CValidationState& state) override
     {
         mapReason[block.GetHash()] = state.IsValid() ? "" : state.GetRejectReason();
+        int nDoS = 0;
+        mapDoS[block.GetHash()] = state.IsInvalid(nDoS) ? nDoS : -1;
     }
 };
 
@@ -114,8 +135,10 @@ struct SideDBScope {
     std::unique_ptr<HouseDB> house;
     std::unique_ptr<PoolDB> pool;
     std::unique_ptr<CUnitsDB> units;
+    bool fOuterClockIndex = false;   // the clock index was on the units DB this scope set aside
     SideDBScope()
     {
+        fOuterClockIndex = punitsdb && ClockIndexAttachedTo(*punitsdb);
         asset.swap(passettree);
         bill.swap(pbilltree);
         house.swap(phousetree);
@@ -137,6 +160,7 @@ struct SideDBScope {
             ppooltree.reset(new PoolDB(1 << 20, true /* fMemory */));
             punitsdb.reset(new CUnitsDB(1 << 20, true /* fMemory */));
         }
+        ClockIndexAttach(*punitsdb);   // as init attaches it: every read it serves is checked against the DB's
     }
     /** Erase every record of the five views (each in its own namespace on the shared DB). */
     static void EmptyView(CDBWrapper& db)
@@ -173,6 +197,8 @@ struct SideDBScope {
         phousetree.swap(house);
         ppooltree.swap(pool);
         punitsdb.swap(units);
+        if (fOuterClockIndex && punitsdb)
+            ClockIndexAttach(*punitsdb);   // reloaded from the DB as it is now (this scope's own detaches as it goes)
     }
 };
 

@@ -18,10 +18,15 @@ namespace Consensus {
 static constexpr int64_t LATER_RULES_TIME_MAIN = 1824940800;
 /** A later rule that never switches on (regtest's default). */
 static constexpr int64_t LATER_RULE_NEVER = std::numeric_limits<int64_t>::max();
+/** The gold and USD switch height's "never" (Params::nNativeTokenHeight): no block reaches it. */
+static constexpr int NATIVE_TOKEN_HEIGHT_NEVER = std::numeric_limits<int>::max();
+/** The family rules' switch height's "never" (Params::nFamilyRuleHeight): no block reaches it. */
+static constexpr int FAMILY_RULE_HEIGHT_NEVER = std::numeric_limits<int>::max();
 
-/** One step of the suspension-interest rate schedule: from block nHeight
- *  onward, demanded notes accrue at nBps basis points per year (simple, per
- *  block). */
+/** One step of the suspension-interest rate schedule: from clock block nHeight
+ *  onward (600 s of chain active time each, the clock the interest windows
+ *  count; not a block height), demanded notes accrue at nBps basis points per
+ *  year (simple, per clock block). */
 struct DeferInterestStep {
     uint32_t nHeight;
     uint32_t nBps;
@@ -29,7 +34,8 @@ struct DeferInterestStep {
 
 /** The figures of the gram-notes rules (docs-local/GOLD_USD_SCOPE.md). Fixed in consensus at switch-on; a later
  *  release changes a figure only from an announced height, as a new entry of Params::vGramSchedule, never as a CLI
- *  knob. */
+ *  knob. A second entry stops the pledge MERGE's tranche fold (HouseFoldRampedTranches), which is exact only while
+ *  nRampPeriodBlocks and the largest multiple never change: revisit the fold with it. */
 struct GramParams {
     int64_t nCreateFeeSats = 10000000;    // creating a token or a pool burns this much sECX (GOLD_B.md §7): 0.1 ECX,
                                           //   a fixed sats figure, since a gram figure would need a price.
@@ -125,10 +131,11 @@ struct Params {
      *  holder can put it on the stress cascade. Too small punishes honest
      *  downtime; too large lets a stonewaller idle. */
     uint32_t nDemandWindow;
-    /** Suspension interest: the rate demanded notes earn, as a HEIGHT SCHEDULE
-     *  so a later release can change it from a future height without rewriting
-     *  history. Entries are sorted by nHeight, the first is at height 0; block
-     *  b accrues at the rate of the last entry with nHeight <= b. ONE schedule
+    /** Suspension interest: the rate demanded notes earn, as a SCHEDULE in
+     *  clock blocks (NoteDeferralInterest) so a later release can change it from
+     *  a future clock block without rewriting history. Entries are sorted by
+     *  nHeight, the first is at 0; clock block b accrues at the rate of the last
+     *  entry with nHeight <= b. A new entry names a clock block, not a height. ONE schedule
      *  serves both clocks: the suspension queue (from the demand) and lapsed
      *  pre-auth demands (from window lapse). Same never-a-CLI-knob rule as
      *  nSettleCadence. */
@@ -191,6 +198,26 @@ struct Params {
      *  - nNotePoolTime: house note pools, tx version TRANSACTION_POOL_VERSION, every op (D-2026-10-31-8 item 9). */
     int64_t nDollarPoolTime;
     int64_t nNotePoolTime;
+    /** Gold and USD on FreeBank (D-2026-12-23-3, key rotation D-2026-12-23-4), built in pieces: until the build is
+     *  complete every one of its rules is inert behind this one switch height, NATIVE_TOKEN_HEIGHT_NEVER on every
+     *  public network, so a release or review copy cut mid-build carries no half-built rule. Read only through
+     *  NativeTokensOn (one comparison, no arithmetic on it anywhere). Regtest gates set it with -nativetokenheight. The
+     *  launch release fixes its switch-on like the other launch rules (D-2026-11-05-3); no later release sets it. */
+    int nNativeTokenHeight = NATIVE_TOKEN_HEIGHT_NEVER;
+    bool NativeTokensOn(int nHeight) const
+    {
+        return nNativeTokenHeight != NATIVE_TOKEN_HEIGHT_NEVER && nHeight >= nNativeTokenHeight;   // never means never
+    }
+    /** The family refactor's rule changes (FAMILY_REFACTOR_PLAN.md, approved 12-24): each fix that moves a block's verdict
+     *  applies from this height, with the rule it replaces kept for blocks below it. FAMILY_RULE_HEIGHT_NEVER on every
+     *  public network until the refactor's last package lands, so a copy cut mid-refactor carries no half-built rule.
+     *  Separate from nNativeTokenHeight, so gates can switch each alone. Read only through FamilyRulesOn. Regtest gates set
+     *  it with -familyruleheight. The launch release fixes it like the other launch rules (D-2026-11-05-3). */
+    int nFamilyRuleHeight = FAMILY_RULE_HEIGHT_NEVER;
+    bool FamilyRulesOn(int nHeight) const
+    {
+        return nFamilyRuleHeight != FAMILY_RULE_HEIGHT_NEVER && nHeight >= nFamilyRuleHeight;   // never means never
+    }
     /** Clocks in time (GOLD_B.md §6): the credit layer's windows count "clock blocks", 600 s each of chain active
      *  time (CChainClock), so sparse blocks don't stretch them. Regtest counts plain heights instead (true), so gates
      *  that mine N blocks keep working; the time path is covered by unit tests. */

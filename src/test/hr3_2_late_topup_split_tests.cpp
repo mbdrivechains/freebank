@@ -75,7 +75,7 @@
 
 bool TipCoin(const COutPoint& out, Coin& coin);   // validation.cpp (UR3-9): ATMP's confirmed-coin resolver
 bool MaterializeInsolvency(CHouse& house, int nHeight, const std::function<bool(const COutPoint&, Coin&)>& fnGetCoin,
-                           bool fMempool);   // validation_credit.cpp
+                           OpPath path);   // validation_credit.cpp
 
 namespace {
 
@@ -117,12 +117,12 @@ struct Hr32Setup : public TestChain100Setup {
     static int64_t s_nJump;
     /** Block 1 is GAP clock blocks before block 2 (a house registered long ago); heights from 2 on count as usual, plus
      *  the case's own jump if it set one. */
-    static int64_t SeasonedClock(int nHeight)
+    static Readout<int64_t> SeasonedClock(int nHeight)
     {
         static const int64_t GAP = (int64_t)HOUSE_CURE_SPACING_BLOCKS + 1000;   // past any L
         if (nHeight <= 1)
-            return (int64_t)std::max(nHeight, 0);
-        return (int64_t)nHeight + GAP + (s_nJumpAt != 0 && nHeight >= s_nJumpAt ? s_nJump : 0);
+            return Readout<int64_t>::Known((int64_t)std::max(nHeight, 0));
+        return Readout<int64_t>::Known((int64_t)nHeight + GAP + (s_nJumpAt != 0 && nHeight >= s_nJumpAt ? s_nJump : 0));
     }
     ~Hr32Setup()
     {
@@ -228,8 +228,8 @@ struct Hr32Setup : public TestChain100Setup {
                 p.vOutPledge.push_back(Escrow(nID, h.houseID, PLEDGE, nPledgeHeight));
             }
             p.amountPledge = PLEDGE;
-            h.vPartner.push_back(p);
-            h.vEscrowTranche.emplace_back(i++, PLEDGE, nPledgeHeight);
+            h.vPartner.Add(p);
+            h.vEscrowTranche.Edit().emplace_back(i++, PLEDGE, nPledgeHeight);
         }
         if (fOther)
             h.EscrowListAdd(HOUSE_ESCROW_LIST_CHANGE, Escrow(nID, h.houseID, OTHER));
@@ -334,7 +334,7 @@ struct Hr32Setup : public TestChain100Setup {
     static CHouse WithoutTopup(const CHouse& hNow, const CHouse& hBefore, uint32_t nPartner)
     {
         CHouse h = hNow;
-        h.vPartner[nPartner] = hBefore.vPartner[nPartner];
+        h.vPartner.Edit(nPartner) = hBefore.vPartner[nPartner];
         h.vEscrowTranche = hBefore.vEscrowTranche;
         return h;
     }
@@ -347,7 +347,7 @@ struct Hr32Setup : public TestChain100Setup {
     {
         LOCK(cs_main);
         Split s;
-        BOOST_REQUIRE(MaterializeInsolvency(h, nHeight, TipCoin, false));
+        BOOST_REQUIRE(MaterializeInsolvency(h, nHeight, TipCoin, OpPath::BLOCK));
         s.pot = h.amountInsolventPot;
         s.senior = SeniorSatsReserved(h.nInsolventUnits + h.nInsolventDepositPrincipal, h.nInsolventGoldMg,
                                       h.amountInsolventPot, h.nInsolventSatsPerGram);
@@ -466,13 +466,13 @@ BOOST_AUTO_TEST_CASE(hr3_2_b_topup_stays_late_after_the_protest_re_arms_more_tha
         BOOST_REQUIRE(phousetree->GetHouse(322, h));
         const bool fEpisode = h.fDeferInEpisode && HouseEpisodeCountersCurrent(h);
         BOOST_REQUIRE(h.ProtestLive() && fEpisode && h.nDeferEndedHeight == 0);
-        const int64_t nElapsed = ClockSince(h.nProtestHeight, (int)h.nDeferInvokedHeight);
+        const int64_t nElapsed = ClockSince(h.nProtestHeight, (int)h.nDeferInvokedHeight).Value();
         const uint64_t nLeft = (int64_t)HOUSE_STRESSED_WINDOW > nElapsed ? HOUSE_STRESSED_WINDOW - (uint64_t)nElapsed : 0;
         const uint64_t nFloor = std::min<uint64_t>(144, HOUSE_STRESSED_WINDOW);
         if (nLeft < nFloor)
             h.fEpisodeFloorUsed = 1;
         h.nCureLeft = (uint32_t)std::max<uint64_t>(std::max(nLeft, nFloor), 1);
-        h.nEpisodeDeferBlocks += (uint32_t)std::max<int64_t>(ClockSince(h.nDeferInvokedHeight, (int)R), 0);
+        h.nEpisodeDeferBlocks += (uint32_t)std::max<int64_t>(ClockSince(h.nDeferInvokedHeight, (int)R).Value(), 0);
         h.fDeferInEpisode = 0;
         h.nDeferCumBlocks += R - h.nDeferInvokedHeight;
         h.nDeferInvokedHeight = 0;
@@ -486,8 +486,8 @@ BOOST_AUTO_TEST_CASE(hr3_2_b_topup_stays_late_after_the_protest_re_arms_more_tha
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(hRead, (int)R + 1), HOUSE_STATUS_STRESSED);
         // The trap: the stress origin is now R, and the top-up lies more than L before it.
         BOOST_REQUIRE_EQUAL(HouseStressOrigin(hRead, (int)R + 1), R);
-        BOOST_REQUIRE_MESSAGE(ClockSince(T, (int)R) >= LookbackL(R), strprintf("HR3-2 leg 2 setup: the top-up should "
-                              "lie at least L (%d) clock blocks before R, not %d", LookbackL(R), ClockSince(T, (int)R)));
+        BOOST_REQUIRE_MESSAGE(ClockSince(T, (int)R).Value() >= LookbackL(R), strprintf("HR3-2 leg 2 setup: the top-up should "
+                              "lie at least L (%d) clock blocks before R, not %d", LookbackL(R), ClockSince(T, (int)R).Value()));
     }
     const CHouse hNow = Read(322);
     BOOST_REQUIRE_EQUAL(hNow.vPartner[1].amountPledge, PLEDGE + LATE);
@@ -577,7 +577,7 @@ BOOST_AUTO_TEST_CASE(hr3_2_e_founding_pledges_of_a_young_house_keep_their_weight
     {
         LOCK(cs_main);
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(Protest(325, S), (int)S + 1), HOUSE_STATUS_STRESSED);
-        BOOST_REQUIRE_MESSAGE(ClockSince(P, (int)S) < LookbackL(S), "HR3-2 leg 5 setup: the house should be younger than L");
+        BOOST_REQUIRE_MESSAGE(ClockSince(P, (int)S).Value() < LookbackL(S), "HR3-2 leg 5 setup: the house should be younger than L");
     }
     MineEmpty(4);
     const CHouse hBefore = Read(325);

@@ -167,8 +167,8 @@ struct GsC4Setup : public TestChain100Setup {
     /** Refactor 2: the block's one undo record (every side DB's before-images, units included). */
     bool HaveBlockRecord(const uint256& hash)
     {
-        std::string s;
-        return psidedbroot->ReadSerialized(SideDBUndoRecordKey(hash), s);
+        std::string s, strWhy;
+        return ReadSideDBUndoRecordBytes(*psidedbroot, hash, s, strWhy) == ReadResult::Found;
     }
     /** A digest of the whole units state (every key and value, the marker included), the undo records left out. */
     uint256 UnitsDigest()
@@ -228,7 +228,7 @@ struct GsC4Setup : public TestChain100Setup {
             p.status = HOUSE_PARTNER_ACTIVE;
             p.vOutPledge.push_back(Escrow(nHouse, h.houseID, 10 * COIN));
             p.amountPledge = 10 * COIN;
-            h.vPartner.push_back(p);
+            h.vPartner.Add(p);
             h.vchRedemptionDestPK = p.vchPubKey;
         }
         BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, h));
@@ -236,7 +236,7 @@ struct GsC4Setup : public TestChain100Setup {
         BOOST_REQUIRE(HouseCollectionDone(h, E + 1) && !HouseClosed(h));
 
         // k paid-short swaps, settled at the failure's clock (inside the lapse), and the house's ledger of them
-        const int64_t nClockE = ClockAtHeight(E);
+        const int64_t nClockE = ClockAtHeight(E).Value();
         std::vector<uint256> vLock;
         {
             CUnitsView v(punitsdb.get());
@@ -382,11 +382,10 @@ BOOST_AUTO_TEST_CASE(gs_c4_units_record_missing_inside_depth)
     const uint256 hashB = pB->GetBlockHash();
     // Refactor 2: block B's one undo record carries its units before-images with every other DB's; deleting it is the
     // analogue of the units record missing (no DB's undo of B can run).
-    const std::string strKeyB = SideDBUndoRecordKey(hashB);
     BOOST_REQUIRE_MESSAGE(HaveBlockRecord(hashB), "GS-C4 (5): setup: block B has no undo record to delete");
     {
         CDBBatch batch(*psidedbroot);
-        batch.EraseSerialized(strKeyB);
+        BOOST_REQUIRE(StageEraseSideDBUndoRecord(batch, *psidedbroot, hashB) > 0);
         BOOST_REQUIRE(psidedbroot->WriteBatch(batch, true));
     }
     BOOST_REQUIRE(!HaveBlockRecord(hashB));

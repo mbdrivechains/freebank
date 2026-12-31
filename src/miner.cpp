@@ -9,6 +9,7 @@
 
 #include <amount.h>
 #include <base58.h>
+#include <bill.h>
 #include <bmmcache.h>
 #include <chain.h>
 #include <chainparams.h>
@@ -19,9 +20,11 @@
 #include <creditbind.h>
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
+#include <damage.h>
 #include <deposit.h>
 #include <hash.h>
 #include <house.h>
+#include <houserate.h>
 #include <issued.h>
 #include <l1client.h>
 #include <validation.h>
@@ -45,6 +48,7 @@
 #include <wallet/fees.h>
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include <queue>
@@ -190,6 +194,7 @@ void BlockAssembler::resetBlock()
     setBlockWithdrawalIDs.clear();
     setBlockRateHouses.clear();
     setBlockTokenSlots.clear();
+    setBlockEscrowAddHouses.clear();
     fDeferRateOps = false;
     nRateReservedWeight = 0;
     nIssuedFailed = 0;
@@ -199,8 +204,12 @@ void BlockAssembler::resetBlock()
     nDepositReservedWeight = 0;
     nPackageWeightLimit = nBlockMaxWeight;   // set again once deposits are reserved (CreateNewBlockOnce)
     nBlockSigOpsCost = COINBASE_RESERVED_SIGOPS_COST;
+    pWalkMeter.reset();
+    pWalkUnitsTip.reset();
     nTxWeight = 0;
     nTxSigOpsCost = 0;
+    nBlockLegacySigOps = 0;
+    nBlockCheckUnits = 0;
     mapRefundPayout.clear();
     mapRefundChecked.clear();
     setBlockRefundIDs.clear();
@@ -354,11 +363,12 @@ static std::vector<SidechainDeposit> AskTemplateDeposits(const uint256& hashMain
         }
     }
     std::vector<SidechainDeposit> vDepositSorted;
+    L1BlockEventsMemo l1Events;
     for (const SidechainDeposit& d : vNew) {
         const COutPoint outpoint(d.dtx.GetHash(), d.nBurnIndex);
         CAmount nCredit = 0;
         std::string strWhy;
-        const L1Answer answer = CheckDepositWithL1(d, hashMainForDeposits, nCredit, strWhy);
+        const L1Answer answer = CheckDepositWithL1(d, hashMainForDeposits, nCredit, strWhy, &l1Events);
         if (answer != L1Answer::YES || nCredit != d.amtUserPayout) {
             LogPrintf("%s: deposit %s:%u left out of this block: %s\n", __func__, outpoint.hash.ToString(), outpoint.n,
                       answer != L1Answer::YES ? strWhy : strprintf("it credits %s, the L1 says %s",
@@ -490,7 +500,19 @@ static void PrefetchTemplateL1Inputs(TemplateL1Inputs& l1, const uint256& hashMa
     l1.fPrefetched = true;
 }
 
-bool BlockAssembler::RefundPayoutFor(CTxMemPool::txiter iter, RefundPayout& payout)
+static std::atomic<uint64_t> g_nRefundVerifies{0};   // tests
+static std::atomic<uint64_t> g_nRatePassVisits{0};   // tests
+static std::atomic<uint64_t> g_nInclusionLogWalks{0};   // tests
+uint64_t RefundVerifiesForTest() { return g_nRefundVerifies.load(); }
+uint64_t RatePassVisitsForTest() { return g_nRatePassVisits.load(); }
+uint64_t InclusionLogWalksForTest() { return g_nInclusionLogWalks.load(); }
+
+bool BlockAssembler::RefundFitsBlock(const uint256& id) const
+{
+    return !setBlockRefundIDs.count(id) && setBlockRefundIDs.size() < MAX_BLOCK_REFUNDS;
+}
+
+bool BlockAssembler::RefundPayoutFor(CTxMemPool::txiter iter, RefundPayout& payout, bool fBlockTests)
 {
     const uint256 txid = iter->GetTx().GetHash();
     auto c = mapRefundChecked.find(txid);
@@ -498,7 +520,7 @@ bool BlockAssembler::RefundPayoutFor(CTxMemPool::txiter iter, RefundPayout& payo
         if (!c->second)
             return false;
         payout = mapRefundPayout.at(txid);
-        return true;
+        return !fBlockTests || RefundFitsBlock(payout.id);
     }
     bool fOk = false;
     uint256 id;
@@ -510,18 +532,40 @@ bool BlockAssembler::RefundPayoutFor(CTxMemPool::txiter iter, RefundPayout& payo
             break;
         }
     }
+    // The id first, then the block's own tests (one payout per withdrawal, at most MAX_BLOCK_REFUNDS), then the verify:
+    // a second refund of a withdrawal the block already pays costs a decode, not a key recovery and a DB read.
+    if (fFound && !id.IsNull() && fBlockTests && !RefundFitsBlock(id))
+        return false;
     SidechainWithdrawal withdrawal;
-    if (fFound && !id.IsNull() && VerifyWithdrawalRefundRequest(id, vchSig, withdrawal)) {
-        payout.id = id;
-        payout.out = CTxOut(withdrawal.amount, GetScriptForDestination(DecodeDestination(withdrawal.strRefundDestination)));
-        mapRefundPayout[txid] = payout;
-        fOk = true;
+    if (fFound && !id.IsNull()) {
+        g_nRefundVerifies++;
+        if (VerifyWithdrawalRefundRequest(id, vchSig, withdrawal)) {
+            payout.id = id;
+            payout.out = CTxOut(withdrawal.amount, GetScriptForDestination(DecodeDestination(withdrawal.strRefundDestination)));
+            mapRefundPayout[txid] = payout;
+            fOk = true;
+        }
     }
     mapRefundChecked[txid] = fOk;
     return fOk;
 }
 
+/** The template's owner of damaged reads outside the per-package checks (the deposits, the pending bundle, the L1
+ *  commits): node-level records, so no template built on a damaged one is right. The node aborts, no template. The
+ *  package checks' Miner scopes and TestBlockValidity's own scope answer for themselves. */
 std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, bool fMineWitnessTx, bool fCheckBMM, const uint256& hashPrevBlockIn, CAmount* nFeesOut, const uint256& hashMainTip)
+{
+    DamageScope scope(DamagePath::TemplateCheck);
+    std::unique_ptr<CBlockTemplate> t = CreateNewBlockBody(scriptPubKeyIn, fCheckBMM, hashPrevBlockIn, nFeesOut, hashMainTip);
+    if (scope.Damaged()) {
+        CValidationState state;
+        DamageAbort(state);
+        return nullptr;
+    }
+    return t;
+}
+
+std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlockBody(const CScript& scriptPubKeyIn, bool fCheckBMM, const uint256& hashPrevBlockIn, CAmount* nFeesOut, const uint256& hashMainTip)
 {
     // TODO
     // Usually this is called via RefreshBMM of the SidechainPage. SidechainPage
@@ -547,6 +591,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     std::unique_ptr<CBlockTemplate> t;
     int nLogHeight = 0;
     bool fLogNoPool = false;
+    bool fLogTemplate = false;
     std::vector<uint256> vLogIn, vLogOut;
     std::vector<std::pair<uint256, std::string>> vLogDrops;
     {
@@ -567,21 +612,30 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
             CValidationState state;
             t = CreateNewBlockOnce(scriptPubKeyIn, hashPrevBlock, nFeesOut, hashMainTip, fCheckBMM, fNoMempoolTxs,
                                    fInvalid, state, l1);
+            // The template check read a damaged record and stopped the node: no template, and no tx blamed for it.
+            if (fInvalid && IsDamageAbort(state))
+                return nullptr;
             if (!fInvalid) {
-                // The inclusion log: what this template carries, and what it leaves in the pool.
+                // The inclusion log: what this template carries, and what it leaves in the pool. The left-out set (a
+                // walk of the whole pool) is collected only for a template the log doesn't already end with.
                 if (t) {
                     std::set<uint256> setIn;
                     for (size_t i = 1; i < t->block.vtx.size(); i++) {
                         vLogIn.push_back(t->block.vtx[i]->GetHash());
                         setIn.insert(vLogIn.back());
                     }
-                    vLogOut.reserve(mempool.mapTx.size());
-                    for (CTxMemPool::txiter mi = mempool.mapTx.begin(); mi != mempool.mapTx.end(); mi++)
-                        if (!setIn.count(mi->GetTx().GetHash()))
-                            vLogOut.push_back(mi->GetTx().GetHash());
                     fLogNoPool = fNoMempoolTxs;
                     CBlockIndex* pindexPrevLog = hashPrevBlock.IsNull() ? chainActive.Tip() : mapBlockIndex[hashPrevBlock];
                     nLogHeight = pindexPrevLog ? pindexPrevLog->nHeight + 1 : 0;
+                    fLogTemplate = !InclusionLogTemplateIsLast(nLogHeight, vLogIn,
+                                                               fLogNoPool ? "template-from-no-pool-txs" : "not-selected");
+                    if (fLogTemplate) {
+                        g_nInclusionLogWalks++;
+                        vLogOut.reserve(mempool.mapTx.size());
+                        for (CTxMemPool::txiter mi = mempool.mapTx.begin(); mi != mempool.mapTx.end(); mi++)
+                            if (!setIn.count(mi->GetTx().GetHash()))
+                                vLogOut.push_back(mi->GetTx().GetHash());
+                    }
                 }
                 break;
             }
@@ -610,7 +664,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     for (const auto& d : vLogDrops)
         InclusionLogDrop(d.first, d.second);
     if (t) {
-        InclusionLogTemplate(nLogHeight, vLogIn, vLogOut, fLogNoPool ? "template-from-no-pool-txs" : "not-selected");
+        if (fLogTemplate)
+            InclusionLogTemplate(nLogHeight, vLogIn, vLogOut, fLogNoPool ? "template-from-no-pool-txs" : "not-selected");
         if (g_fReplayLog) {   // -replaylog (validation.h): every template's txids in block order
             std::string strTxids;
             for (const uint256& h : vLogIn)
@@ -957,6 +1012,33 @@ bool BlockAssembler::TestPackage(uint64_t packageSize, int64_t packageSigOpsCost
     return true;
 }
 
+/** The house records at the tip: the block start of every template (ConnectBlock's fnHouseAtBlockStart). */
+static bool HouseAtTip(uint32_t nHouseID, CHouse& house)
+{
+    return phousetree && phousetree->GetHouse(nHouseID, house);
+}
+
+/** The bill records at the tip, as ConnectBlock's walk units read them. */
+static bool BillAtTip(uint32_t nBillID, CBill& bill)
+{
+    return pbilltree && pbilltree->GetBill(nBillID, bill);
+}
+
+BlockWalkMeter& BlockAssembler::WalkMeter()
+{
+    if (!pWalkMeter) {
+        pWalkUnitsTip = std::make_shared<CUnitsView>(punitsdb.get());
+        const std::shared_ptr<CUnitsView> pUnits = pWalkUnitsTip;
+        pWalkMeter = std::make_shared<BlockWalkMeter>(
+            nHeight, HouseAtTip, [pUnits](uint32_t nID) { return ShortfallLedgerEntries(*pUnits, nID); }, BillAtTip,
+            true, [pUnits](const COutPoint& out) {   // the frozen-units records at the tip
+                uint64_t nFrozen = 0;
+                return pUnits->Get(IssuedFrozenKey(out.hash, out.n), nFrozen);
+            });
+    }
+    return *pWalkMeter;
+}
+
 // Perform transaction-level checks before adding to block:
 // - transaction finality (locktime)
 // - premature witness (in case segwit transactions are added to mempool before
@@ -971,13 +1053,27 @@ bool BlockAssembler::TestPackage(uint64_t packageSize, int64_t packageSigOpsCost
  *  changes pending or the live shortfall without a slot (SWAP, PAY and CLAIM take one; EXPIRE only fixes nBidT), and
  *  of their readers only the spread is not monotone in DONE's direction (caps, par eligibility, the recovery floor and
  *  the refusal of a new SWAP while a REDEEM would owe the spread all loosen as pending falls). */
-static bool IsLastPassOp(const CTransaction& tx)
+bool IsLastPassOp(const CTransaction& tx)
 {
+    // The rate pass reaches only the ops in the mempool's rate-walk index (IsRateWalkOp): an op added here goes there
+    // too, and CTxMemPool::check() fails the regtest gates on a pooled one that isn't.
     uint32_t nHouse = 0;
     bool fSetKey = false;
     if (HouseRateOpOf(tx, nHouse, fSetKey))
         return true;
     return tx.nVersion == TRANSACTION_NOTE_VERSION && tx.nNoteOp == NOTE_OP_SWAP_DONE;
+}
+
+/** The house whose escrow list tx's op adds to (an ADD row: its house slot is the list's house), if it is one. */
+static bool EscrowListAddHouse(const CTransaction& tx, uint32_t& nHouseID)
+{
+    if (!(GetOpRule(tx).escrow & (ESC_ADD_CHANGE | ESC_ADD_RESERVE)))
+        return false;
+    std::vector<uint32_t> vHouse;
+    if (!GetHouseSlotSet(tx, vHouse) || vHouse.size() != 1)
+        return false;
+    nHouseID = vHouse[0];
+    return true;
 }
 
 bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& package)
@@ -1003,7 +1099,43 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
     std::set<uint32_t> setPackageRateHouses;
     const bool fRateGuard = gArgs.GetBoolArg("-rateopguard", true);   // -rateopguard=0: regtest, the block-rule gate
     std::set<uint256> setPackageTokenSlots;
+    const bool fListCap = FamilyRulesOn(nHeight);
+    std::set<uint32_t> setPackageEscrowAddHouses;
+    // From the family rules' switch, the block's legacy signature operations stay within MAX_BLOCK_LEGACY_SIGOPS
+    // (ConnectBlock's per-block budget): a package that would pass it waits for a later block. Each pooled tx is within
+    // MAX_TX_LEGACY_SIGOPS (ATMP), so each fits a block on its own after its ancestors.
+    if (FamilyRulesOn(nHeight)) {
+        unsigned int nPackageLegacySigOps = 0;
+        for (const CTxMemPool::txiter it : package)
+            nPackageLegacySigOps += it->GetLegacySigOps();
+        if (nBlockLegacySigOps + nPackageLegacySigOps > MAX_BLOCK_LEGACY_SIGOPS)
+            return false;
+    }
+    // From the family rules' switch, a package that would take the block past its walk units (ConnectBlock's
+    // bad-blk-walk-units) or past its signature-check count (block cost, part 3: bad-blk-sigchecks, the checks and
+    // UNITS_WALK a walk unit within MAX_BLOCK_CHECK_UNITS) waits. Walk units are charged as ConnectBlock charges them:
+    // from the house records at the tip, the block's start. Each pooled tx is within MAX_TX_CHECK_UNITS (ATMP).
+    if (FamilyRulesOn(nHeight)) {
+        BlockWalkMeter::Pending pending;   // the houses the package's earlier transactions name or rewrite records of
+        uint64_t nWalkUnits = 0, nPackageCheckUnits = 0;
+        for (const CTxMemPool::txiter it : package) {
+            const uint64_t n = WalkMeter().Units(it->GetTx(), pending);
+            if (n > MAX_BLOCK_WALK_UNITS - WalkMeter().Total() - nWalkUnits)
+                return false;
+            nWalkUnits += n;
+            nPackageCheckUnits += it->GetCheckUnits();
+        }
+        if (nBlockCheckUnits + nPackageCheckUnits + UNITS_WALK * (WalkMeter().Total() + nWalkUnits) >
+                MAX_BLOCK_CHECK_UNITS)
+            return false;
+    }
     for (const CTxMemPool::txiter it : package) {
+        // From the switch, one escrow-list add per house per block (setBlockEscrowAddHouses): a second waits for the
+        // next block, where the sweep has judged it against the new tip's list.
+        uint32_t nAddHouse = 0;
+        if (fListCap && EscrowListAddHouse(it->GetTx(), nAddHouse) &&
+                (setBlockEscrowAddHouses.count(nAddHouse) || !setPackageEscrowAddHouses.insert(nAddHouse).second))
+            return false;
         // One op per token slot per block (CheckBlockCreditSlots); a package taking a slot the template
         // (or the package itself) already holds waits for the next block.
         {
@@ -1042,6 +1174,12 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
             return false;
         if (!fCreditBinding && IsCreditBindingVersion(it->GetTx().nVersion))
             return false;
+        // D-2026-12-23-9: a demand confirms only within 12 blocks of its S. The stale sweep evicts one that has passed
+        // its window at the tip change; this skip holds whatever path the pool took, so it never fails the template.
+        uint32_t nBidHeight = 0;
+        if (DemandTxBidHeight(it->GetTx(), nBidHeight) &&
+                DemandBidHeightRefusal(nBidHeight, nHeight, NativeTokensOn(nHeight)) != nullptr)
+            return false;
         std::string strUnpayable;
         if (fWithdrawalGuard && TxHasUnpayableWithdrawal(it->GetTx(), strUnpayable)) {
             LogPrintf("%s: skipping unpayable withdrawal %s (%s)\n", __func__, it->GetTx().GetHash().ToString(), strUnpayable);
@@ -1064,6 +1202,21 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
 }
 
 bool BlockAssembler::TestPackageIssued(const std::vector<CTxMemPool::txiter>& sortedEntries)
+{
+    // The block assembler owns this package's reads: a damaged one skips the package, blaming and evicting nothing.
+    DamageScope scope(DamagePath::Miner);
+    TestDamagePoint("miner", nHeight);
+    const bool fOk = TestPackageIssuedReads(sortedEntries);
+    if (scope.Damaged()) {
+        static std::atomic<bool> fLogged{false};
+        if (!fLogged.exchange(true))
+            LogPrintf("%s: a damaged record was read checking a package; skipped it\n", __func__);
+        return false;
+    }
+    return fOk;
+}
+
+bool BlockAssembler::TestPackageIssuedReads(const std::vector<CTxMemPool::txiter>& sortedEntries)
 {
     // ATMP checks an issued op against the
     // confirmed units state only, so two pooled ops can each be valid and still not both fit one block: two MINTs past
@@ -1095,13 +1248,17 @@ bool BlockAssembler::TestPackageIssued(const std::vector<CTxMemPool::txiter>& so
         if (tx.nVersion != TRANSACTION_TOKEN_VERSION)
             continue;
         CValidationState state;
-        if (!ConnectIssuedTx(tx, *pTemplateCoins, *pTemplateUnits, nHeight, state)) {
+        if (!ConnectIssuedTx(tx, *pTemplateCoins, *pTemplateUnits, nHeight, state, OpPath::BLOCK)) {
             pTemplateUnits->RollBackJournal();
             if (++nIssuedFailed <= 10)   // the first few per template; the count says the rest
                 LogPrintf("%s: skipping %s: its issued op doesn't follow the template's (%s)\n", __func__,
                           tx.GetHash().ToString(), FormatStateMessage(state));
             return false;
         }
+    }
+    if (DamageScope::PeekDamaged()) {   // the template's state never moves on a damaged read
+        pTemplateUnits->RollBackJournal();
+        return false;
     }
     pTemplateUnits->CommitJournal();
     return true;
@@ -1126,6 +1283,13 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
         TokenSlotKeys(iter->GetTx(), vSlotKeys);   // one op per token slot per block
         setBlockTokenSlots.insert(vSlotKeys.begin(), vSlotKeys.end());
     }
+    {
+        uint32_t nAddHouse = 0;
+        if (EscrowListAddHouse(iter->GetTx(), nAddHouse))
+            setBlockEscrowAddHouses.insert(nAddHouse);
+    }
+    if (FamilyRulesOn(nHeight))
+        WalkMeter().Add(iter->GetTx());
     pblocktemplate->vTxFees.push_back(iter->GetFee());
     pblocktemplate->vTxSigOpsCost.push_back(iter->GetSigOpCost());
     nBlockWeight += iter->GetTxWeight();
@@ -1144,6 +1308,8 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     ++nBlockTx;
     nBlockSigOpsCost += iter->GetSigOpCost();
     nTxSigOpsCost += iter->GetSigOpCost();
+    nBlockLegacySigOps += iter->GetLegacySigOps();
+    nBlockCheckUnits += iter->GetCheckUnits();
     nFees += iter->GetFee();
     inBlock.insert(iter);
 
@@ -1208,6 +1374,13 @@ void BlockAssembler::SortForBlock(const CTxMemPool::setEntries& package, CTxMemP
     std::sort(sortedEntries.begin(), sortedEntries.end(), CompareTxIterByAncestorCount());
 }
 
+uint64_t ClockLaneMaxWeight(uint64_t nBlockWeight, uint64_t nPackageWeightLimit)
+{
+    // (nPackageWeightLimit >= nBlockWeight today: deposits leave at least half the room; against nBlockMaxWeight this
+    // underflowed once deposits passed get_block_template's 300,000 cap. Below it the lane is empty, not wrapped.)
+    return nBlockWeight + (nPackageWeightLimit > nBlockWeight ? (nPackageWeightLimit - nBlockWeight) / 2 : 0);
+}
+
 bool IsClockTx(const CTransaction& tx)
 {
     // The clock lane's ops are the op table's (consensus_ops.cpp): the note and deposit ops that run on a deadline or a
@@ -1231,9 +1404,7 @@ void BlockAssembler::addClockTxs(int &nPackagesSelected)
     });
 
     // Half the block at most: the fee-rate pass keeps room for everything else.
-    // (nPackageWeightLimit >= nBlockWeight here: deposits leave at least half the room; against nBlockMaxWeight this
-    // underflowed once deposits passed get_block_template's 300,000 cap)
-    const uint64_t nClockMaxWeight = nBlockWeight + (nPackageWeightLimit - nBlockWeight) / 2;
+    const uint64_t nClockMaxWeight = ClockLaneMaxWeight(nBlockWeight, nPackageWeightLimit);
     uint64_t nNoLimit = std::numeric_limits<uint64_t>::max();
     std::string dummy;
     for (CTxMemPool::txiter iter : vClock) {
@@ -1282,7 +1453,8 @@ void BlockAssembler::ReserveRateWeight()
     // ops' own weight, at most RATE_PASS_MAX_RESERVED_WEIGHT, out of the packages' share.
     // The pooled SWAP_DONEs share this room (IsLastPassOp).
     uint64_t nWeight = 0;
-    for (CTxMemPool::txiter it = mempool.mapTx.begin(); it != mempool.mapTx.end(); ++it) {
+    for (const CTxMemPool::txiter it : mempool.RateAndStampedOps()) {   // by index, not a walk of mapTx
+        g_nRatePassVisits++;
         if (IsLastPassOp(it->GetTx()))
             nWeight += WITNESS_SCALE_FACTOR * it->GetTxSize();
         if (nWeight >= RATE_PASS_MAX_RESERVED_WEIGHT)
@@ -1305,7 +1477,8 @@ void BlockAssembler::addRateTxs(int &nPackagesSelected)
     // rate ops and the DONEs don't read each other's writes (a DONE reads its swap record and the clock), so their
     // order within this pass is the fee rate's.
     std::vector<CTxMemPool::txiter> vRate;
-    for (CTxMemPool::txiter it = mempool.mapTx.begin(); it != mempool.mapTx.end(); ++it) {
+    for (const CTxMemPool::txiter it : mempool.RateAndStampedOps()) {   // by index, not a walk of mapTx
+        g_nRatePassVisits++;
         if (!inBlock.count(it) && IsLastPassOp(it->GetTx()))
             vRate.push_back(it);
     }
@@ -1456,8 +1629,7 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
         // (the pool can hold two refunds for one id), at most MAX_BLOCK_REFUNDS a block.
         if (iter->IsWithdrawalRefund() && !fUsingModified && fIncludeRefunds) {
             RefundPayout payout;
-            if (!RefundPayoutFor(iter, payout) || setBlockRefundIDs.count(payout.id) ||
-                    setBlockRefundIDs.size() >= MAX_BLOCK_REFUNDS)
+            if (!RefundPayoutFor(iter, payout, true))
                 continue;   // mi has moved past it
             packageSize += ::GetSerializeSize(payout.out, SER_NETWORK, PROTOCOL_VERSION);
             packageSigOpsCost += CoinbaseOutputSigOpsCost(payout.out);
@@ -1755,7 +1927,7 @@ bool BlockAssembler::GenerateBMMBlock(CBlock& block, std::string& strError, CAmo
 
 namespace {
 std::mutex g_inclusionMutex;
-std::deque<std::pair<UniValue, size_t>> g_inclusionRecent;   // with each entry's size in bytes
+std::deque<std::string> g_inclusionRecent;   // each entry's JSON line (no newline), so the byte cap counts what is held
 size_t g_inclusionRecentBytes = 0;
 uint256 g_inclusionLastTemplate;
 // Bounded in count and in bytes (MP1-1); the file is rotated to inclusion.log.1 past INCLUSION_LOG_FILE_MAX bytes
@@ -1768,13 +1940,14 @@ static const size_t INCLUSION_LOG_LEFT_OUT_LISTED = 100;
 void InclusionLogWrite(UniValue entry)
 {
     entry.pushKV("time", GetTime());
-    const std::string strLine = entry.write() + "\n";
+    std::string strEntry = entry.write();
+    const std::string strLine = strEntry + "\n";
     std::lock_guard<std::mutex> lock(g_inclusionMutex);
-    g_inclusionRecent.push_back(std::make_pair(entry, strLine.size()));
-    g_inclusionRecentBytes += strLine.size();
+    g_inclusionRecentBytes += strEntry.size();
+    g_inclusionRecent.push_back(std::move(strEntry));
     while (g_inclusionRecent.size() > INCLUSION_LOG_KEEP ||
            (g_inclusionRecent.size() > 1 && g_inclusionRecentBytes > INCLUSION_LOG_KEEP_BYTES)) {
-        g_inclusionRecentBytes -= g_inclusionRecent.front().second;
+        g_inclusionRecentBytes -= g_inclusionRecent.front().size();
         g_inclusionRecent.pop_front();
     }
     const fs::path path = GetDataDir() / "inclusion.log";
@@ -1791,26 +1964,40 @@ void InclusionLogWrite(UniValue entry)
         fclose(file);
     }
 }
+/** A template's key in the log: its height, the txids it carries in order, and the left-out reason */
+uint256 InclusionLogTemplateKey(int nHeight, const std::vector<uint256>& vIncluded, const std::string& strReason)
+{
+    CHashWriter hw(SER_GETHASH, 0);
+    hw << nHeight << (uint64_t)vIncluded.size();
+    for (const uint256& h : vIncluded)
+        hw << h;
+    hw << strReason;
+    return hw.GetHash();
+}
 } // namespace
+
+bool InclusionLogTemplateIsLast(int nHeight, const std::vector<uint256>& vIncluded, const std::string& strReason)
+{
+    const uint256 hSet = InclusionLogTemplateKey(nHeight, vIncluded, strReason);
+    std::lock_guard<std::mutex> lock(g_inclusionMutex);
+    return hSet == g_inclusionLastTemplate;
+}
 
 void InclusionLogTemplate(int nHeight, const std::vector<uint256>& vIncluded, const std::vector<uint256>& vLeftOut,
                           const std::string& strReason)
 {
-    // Logged when the template's height or transaction sets change, not on every BMM refresh. The left-out set is
-    // logged as its count and a digest (the sorted txids), with the first INCLUSION_LOG_LEFT_OUT_LISTED listed
-    // (MP1-1: a full list per template grew without bound with the pool).
+    // Logged when the template's height or carried set changes, not on every BMM refresh; a change in the left-out set
+    // alone is not logged (finding it takes a walk of the whole pool under LOCK2 on every refresh), so a tx left out
+    // while the template stays the same shows in the next entry. The left-out set is logged as its count and a digest
+    // (the sorted txids), with the first INCLUSION_LOG_LEFT_OUT_LISTED listed (MP1-1: a full list per template grew
+    // without bound with the pool).
     std::vector<uint256> vSorted(vLeftOut);
     std::sort(vSorted.begin(), vSorted.end());
     CHashWriter hwOut(SER_GETHASH, 0);
     for (const uint256& h : vSorted)
         hwOut << h;
     const uint256 hashLeftOut = hwOut.GetHash();
-    CHashWriter hw(SER_GETHASH, 0);
-    hw << nHeight << (uint64_t)vIncluded.size();
-    for (const uint256& h : vIncluded)
-        hw << h;
-    hw << (uint64_t)vLeftOut.size() << hashLeftOut << strReason;
-    const uint256 hSet = hw.GetHash();
+    const uint256 hSet = InclusionLogTemplateKey(nHeight, vIncluded, strReason);
     {
         std::lock_guard<std::mutex> lock(g_inclusionMutex);
         if (hSet == g_inclusionLastTemplate)
@@ -1847,12 +2034,24 @@ void InclusionLogDrop(const uint256& txid, const std::string& strReason)
     InclusionLogWrite(e);
 }
 
+std::pair<size_t, size_t> InclusionLogRecentBytesForTest()
+{
+    std::lock_guard<std::mutex> lock(g_inclusionMutex);
+    size_t nHeld = 0;
+    for (const std::string& str : g_inclusionRecent)
+        nHeld += str.size();
+    return std::make_pair(g_inclusionRecentBytes, nHeld);
+}
+
 UniValue InclusionLogRecent(size_t nMax)
 {
     std::lock_guard<std::mutex> lock(g_inclusionMutex);
     UniValue arr(UniValue::VARR);
     const size_t nFrom = g_inclusionRecent.size() > nMax ? g_inclusionRecent.size() - nMax : 0;
-    for (size_t i = nFrom; i < g_inclusionRecent.size(); i++)
-        arr.push_back(g_inclusionRecent[i].first);
+    for (size_t i = nFrom; i < g_inclusionRecent.size(); i++) {
+        UniValue entry;
+        if (entry.read(g_inclusionRecent[i]))   // written by InclusionLogWrite, so it always parses
+            arr.push_back(entry);
+    }
     return arr;
 }

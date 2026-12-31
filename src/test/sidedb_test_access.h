@@ -35,6 +35,42 @@ struct SideDBTestAccess {
     {
         return CommitSideDBOutsideBlock(db, batch, "test", fSync);
     }
+    /** A block's undo record in db replaced by strRecord's bytes (in chunks, as a block's commit stores it). */
+    static bool WriteUndoRecordBytes(CDBWrapper& db, const uint256& hashBlock, const std::string& strRecord)
+    {
+        CDBBatch batch(db);
+        StageSideDBUndoRecordBytes(batch, db, hashBlock, strRecord);
+        return CommitSideDBOutsideBlock(db, batch, "test", true);
+    }
+    static bool WriteUndoRecord(CDBWrapper& db, const uint256& hashBlock, const SideDBBlockUndo& undo)
+    {
+        CDataStream ss(SER_DISK, CLIENT_VERSION);
+        ss << undo;
+        return WriteUndoRecordBytes(db, hashBlock, std::string(ss.begin(), ss.end()));
+    }
+    /** Every chunk of a block's undo record in db erased. */
+    static bool EraseUndoRecord(CDBWrapper& db, const uint256& hashBlock)
+    {
+        CDBBatch batch(db);
+        StageEraseSideDBUndoRecord(batch, db, hashBlock);
+        return CommitSideDBOutsideBlock(db, batch, "test", true);
+    }
+
+    /** House nHouseID's partner record replaced by strRecord's bytes (in chunks, as a block's commit stores it). */
+    static bool WritePartnersBytes(HouseDB& db, uint32_t nHouseID, const std::string& strRecord)
+    {
+        CDBBatch batch(db);
+        StageEraseSideDBChunks(batch, db, HouseDB::PartnersRecordKey(nHouseID));
+        StageSideDBChunks(batch, HouseDB::PartnersRecordKey(nHouseID), strRecord);
+        return CommitSideDBOutsideBlock(db, batch, "test", true);
+    }
+    /** Every chunk of house nHouseID's partner record erased. */
+    static bool ErasePartners(HouseDB& db, uint32_t nHouseID)
+    {
+        CDBBatch batch(db);
+        StageEraseSideDBChunks(batch, db, HouseDB::PartnersRecordKey(nHouseID));
+        return CommitSideDBOutsideBlock(db, batch, "test", true);
+    }
 
     // CSidechainTreeDB
     static bool WriteBlockEffects(CSidechainTreeDB& db, const std::vector<SidechainWithdrawal>& vWithdrawalUpdate,
@@ -48,6 +84,23 @@ struct SideDBTestAccess {
         return db.WriteBlockEffects(vWithdrawalUpdate, vBundleMark, vObject, hashBlock, vShortfall, vPaidL1, pHashPrune);
     }
     static bool WriteBestBlock(CSidechainTreeDB& db, const uint256& hashBlock) { return db.WriteBestBlock(hashBlock); }
+    /** The highest recorded deposit's mark kept at hashBlock (false: none) */
+    static bool HighMarkAt(const CSidechainTreeDB& db, const uint256& hashBlock, DepositHighMark& mark)
+    {
+        const DepositHighMark* p = db.HighMarkAt(hashBlock);
+        if (p)
+            mark = *p;
+        return p != nullptr;
+    }
+    static size_t HighMarkEntries(const CSidechainTreeDB& db) { return db.m_mapHighMark.size(); }
+    static size_t HighMarkBound() { return CSidechainTreeDB::HIGH_MARK_BLOCKS; }
+    static uint64_t HighMarksEvicted(const CSidechainTreeDB& db) { return db.m_nHighMarksEvicted; }
+    /** As a new process finds it: no marks kept */
+    static void ForgetHighMarks(CSidechainTreeDB& db)
+    {
+        db.m_mapHighMark.clear();
+        db.m_deqHighMark.clear();
+    }
     static bool WriteWithdrawalUpdate(CSidechainTreeDB& db, const std::vector<SidechainWithdrawal>& v) { return db.WriteWithdrawalUpdate(v); }
     static bool WriteWithdrawalBundleUpdate(CSidechainTreeDB& db, const SidechainWithdrawalBundle& b) { return db.WriteWithdrawalBundleUpdate(b); }
 
@@ -115,5 +168,23 @@ struct SideDBTestAccess {
     }
     static bool UndoBlock(CUnitsDB& db, const uint256& hashBlock, const uint256& hashPrev) { return db.UndoBlock(hashBlock, hashPrev); }
 };
+
+/** The writers the wallet's tests need (src/wallet/test is outside src/test, so the sidedb writers check keeps
+ *  SideDBTestAccess out of it): set up a house record, bill records, and a units block's changes, before the code under
+ *  test runs. */
+namespace sidedb_test {
+inline bool WriteHouseRecord(HouseDB& db, const CHouse& house) { return SideDBTestAccess::WriteHouse(db, house); }
+/** Token and failed-house claim records (TokenEffects) as a connected block writes them, with no house record. */
+inline bool WriteTokenRecords(HouseDB& db, const TokenEffects& tokens, const uint256& hashBlock)
+{
+    return SideDBTestAccess::WriteBlockEffects(db, std::vector<CHouse>(), nullptr, hashBlock, nullptr, &tokens);
+}
+inline bool WriteBillRecords(BillDB& db, const std::vector<CBill>& vBill) { return SideDBTestAccess::WriteBills(db, vBill); }
+inline bool WriteUnitsChanges(CUnitsDB& db, const std::map<UnitsKey, UnitsSlot>& mapChange,
+                              const std::map<UnitsKey, UnitsSlot>& mapBefore, const uint256& hashBlock)
+{
+    return SideDBTestAccess::WriteBlock(db, mapChange, mapBefore, hashBlock);
+}
+} // namespace sidedb_test
 
 #endif // FREEBANK_TEST_SIDEDB_TEST_ACCESS_H

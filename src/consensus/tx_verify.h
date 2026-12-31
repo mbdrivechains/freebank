@@ -14,6 +14,7 @@ class CBlockIndex;
 class CCoinsViewCache;
 class CTransaction;
 class CValidationState;
+class Coin;
 
 /** Transaction validation functions */
 
@@ -29,6 +30,22 @@ namespace Consensus {
  */
 bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee);
 } // namespace Consensus
+
+/**
+ * True iff every input of tx that spends a family OP_TRUE coin (a house, bill or pool escrow, a note pre-auth or
+ * custody, a token pool or the mutual fund: IsGoldUnpayableScript and not unspendable) has an empty scriptSig. Such a
+ * coin needs no signature, so any push there is a third party's: a new txid with the same effects, orphaning the
+ * children. Reads the coins only (no params, no height): the callers apply it from the family rules' switch.
+ * Preconditions: inputs holds every coin tx spends (after CheckTxInputs).
+ */
+bool FamilyOpTrueScriptSigsEmpty(const CTransaction& tx, const CCoinsViewCache& inputs);
+
+/** The demand terms a deposit DEMAND or PROTEST, or a note DEMAND (an upgrade) or PROTEST, restates from the coin it
+ *  spends: AddCoins re-tags the re-issue from the payload, so the payload must say what the coin carries (its terms,
+ *  its demand tag). coin is a deposit receipt the tx spends, or any note coin it spends (a note DEMAND's or PROTEST's
+ *  inputs carry one tag, CheckTxInputs). CheckTxInputs holds these pins; the contextual checks call this too, so the
+ *  mempool's tip sweep, which re-runs only those, evicts a child whose coin a reorg re-tagged. True for any other op. */
+bool CheckDemandTermsPinned(const CTransaction& tx, const Coin& coin, CValidationState& state);
 
 /** Auxiliary functions for transaction validation (ideally should not be exposed) */
 

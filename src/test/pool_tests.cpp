@@ -23,6 +23,7 @@
 #include <functional>
 
 #include <boost/test/unit_test.hpp>
+#include <consensus_ops.h>   // RULE-A S6's stage counts
 #include <test/sidedb_test_access.h>
 
 // Contextual pool-op validator (validation.cpp, external linkage; not in a
@@ -31,7 +32,7 @@
 bool CheckPoolOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                         const std::function<bool(uint32_t, CPool&)>& fnGetPool,
                         const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                        CPool& poolOut, CHouse& houseOut, bool& fHouseChanged, bool& fPoolRetired, bool fMempool = false);
+                        CPool& poolOut, CHouse& houseOut, bool& fHouseChanged, bool& fPoolRetired, OpPath path);
 
 // Gram-notes release: house note pools are closed while one producer is the only one (D-2026-10-31-8 item 9); no
 // forks (D-2026-11-05-3): they open by themselves at nNotePoolTime. These tests exercise the pool rules, so they open
@@ -1371,7 +1372,7 @@ static CHouse MakeOpenPoolHouse(uint32_t nHouseID, const CKey& key)
     p.vchPubKey = std::vector<unsigned char>(pub.begin(), pub.end());
     p.amountPledge = 100 * COIN;
     p.status = HOUSE_PARTNER_ACTIVE;
-    house.vPartner.push_back(p);
+    house.vPartner.Add(p);
     return house;
 }
 
@@ -1393,7 +1394,7 @@ static void CheckPoolRefusalScores(const CMutableTransaction& mtx, int nHeight,
         CValidationState state; CPool poolOut; CHouse houseOut;
         bool fHouseChanged = false, fPoolRetired = false;
         BOOST_CHECK(!CheckPoolOperation(CTransaction(mtx), state, nHeight, fnGetPool, fnGetHouse, poolOut, houseOut,
-                                        fHouseChanged, fPoolRetired, fMempool));
+                                        fHouseChanged, fPoolRetired, fMempool ? OpPath::ATMP : OpPath::BLOCK));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), strReason);
         int nDoS = -1;
         BOOST_CHECK(state.IsInvalid(nDoS));
@@ -1411,7 +1412,7 @@ static std::string PoolCtxReject(const CMutableTransaction& mtx, int nHeight,
     CHouse houseOut;
     bool fHouseChanged = false, fPoolRetired = false;
     if (CheckPoolOperation(CTransaction(mtx), state, nHeight, fnGetPool, fnGetHouse,
-                           poolOut, houseOut, fHouseChanged, fPoolRetired))
+                           poolOut, houseOut, fHouseChanged, fPoolRetired, OpPath::BLOCK))
         return "OK";
     return state.GetRejectReason();
 }
@@ -1428,7 +1429,7 @@ static std::string PoolCtxRetire(const CMutableTransaction& mtx, int nHeight,
     bool fHouseChanged = false;
     fPoolRetired = false;
     if (CheckPoolOperation(CTransaction(mtx), state, nHeight, fnGetPool, fnGetHouse,
-                           poolOut, houseOut, fHouseChanged, fPoolRetired))
+                           poolOut, houseOut, fHouseChanged, fPoolRetired, OpPath::BLOCK))
         return "OK";
     return state.GetRejectReason();
 }
@@ -1604,14 +1605,21 @@ BOOST_AUTO_TEST_CASE(pool_contextual_add_remove_swap)
     };
     BOOST_CHECK_EQUAL(PoolCtxReject(mtxA, 1100, fnGetMoved, fnNoHouse, poolOut), "bad-pool-priors-mismatch");
 
-    // Wrong custody outpoint: same tags, not THE canonical coin.
+    // Wrong custody outpoint: same tags, not THE canonical coin (signed over it: RULE-A S6 checks the signature
+    // first).
     CMutableTransaction mtxWrong = mtxA;
     mtxWrong.vin[0] = CTxIn(COutPoint(uint256S("0xbeef"), 0));
+    {
+        PoolAddLiq a = add;
+        a.vchProviderSig =
+            SignHash(userKey, PoolAddLiqSigHash(C1With(mtxWrong, &CMutableTransaction::vchPoolPayload, a)));
+        mtxWrong.vchPoolPayload = EncodePoolPayload(a);
+    }
     BOOST_CHECK_EQUAL(PoolCtxReject(mtxWrong, 1100, fnGetPool, fnNoHouse, poolOut), "bad-pool-wrong-escrow-outpoint");
 
     // Provider sig must bind the payload (flip a field after signing).
     PoolAddLiq addLie = add;
-    addLie.nLpMinted = 99;   // formula-consistent? No - but sig check runs first on decode? (contextual order: priors, outpoints, then sig)
+    addLie.nLpMinted = 99;   // the signature is checked first (RULE-A S6), before the priors and the outpoints
     CMutableTransaction mtxLie = mtxA;
     mtxLie.vchPoolPayload = EncodePoolPayload(addLie);
     BOOST_CHECK_EQUAL(PoolCtxReject(mtxLie, 1100, fnGetPool, fnNoHouse, poolOut), "bad-pool-add-sig");
@@ -1799,6 +1807,9 @@ BOOST_AUTO_TEST_CASE(pool_contextual_retire)
     {
         PoolRetire r = mn; r.nFeeBps = 31;
         CMutableTransaction bad = buildRetire(r);
+        r.vApproverSig = {SignHash(partnerKey, PoolRetireSigHash(C1With(bad, &CMutableTransaction::vchPoolPayload, r),
+                                                                 uint256S("f00d")))};
+        bad.vchPoolPayload = EncodePoolPayload(r);
         BOOST_CHECK_EQUAL(PoolCtxRetire(bad, 1100, fnGetPool, fnGetHouse, houseOut, fRetired), "bad-pool-retire-priors-mismatch");
     }
 
@@ -1809,14 +1820,21 @@ BOOST_AUTO_TEST_CASE(pool_contextual_retire)
         auto fnAbove = [&](uint32_t nID, CPool& p){ if (nID != 7) return false; p = poolAbove; return true; };
         PoolRetire r = mn; r.nPriorLpSupply = POOL_MIN_LIQUIDITY + 1;
         CMutableTransaction bad = buildRetire(r);
+        r.vApproverSig = {SignHash(partnerKey, PoolRetireSigHash(C1With(bad, &CMutableTransaction::vchPoolPayload, r),
+                                                                 uint256S("f00d")))};
+        bad.vchPoolPayload = EncodePoolPayload(r);
         BOOST_CHECK_EQUAL(PoolCtxRetire(bad, 1100, fnAbove, fnGetHouse, houseOut, fRetired), "bad-pool-retire-not-floor");
     }
 
-    // Custody outpoint mismatch (vin[0] is not the record's outNote); the outpoint
-    // check runs before auth.
+    // Custody outpoint mismatch (vin[0] is not the record's outNote), signed over it: the outpoint check runs after
+    // the approvers (RULE-A S6).
     {
         CMutableTransaction bad = mtx;
         bad.vin[0] = CTxIn(COutPoint(uint256S("0xbeef"), 1));
+        PoolRetire r = mn;
+        r.vApproverSig = {SignHash(partnerKey, PoolRetireSigHash(C1With(bad, &CMutableTransaction::vchPoolPayload, r),
+                                                                 uint256S("f00d")))};
+        bad.vchPoolPayload = EncodePoolPayload(r);
         BOOST_CHECK_EQUAL(PoolCtxRetire(bad, 1100, fnGetPool, fnGetHouse, houseOut, fRetired), "bad-pool-wrong-escrow-outpoint");
     }
 
@@ -1864,7 +1882,7 @@ BOOST_AUTO_TEST_CASE(pool_contextual_retire)
     // A SETTLED trigger partner may not fire the single-partner path.
     {
         CHouse h = houseInsolvent;
-        h.vPartner[0].status = HOUSE_PARTNER_SETTLED;
+        h.vPartner.Edit(0).status = HOUSE_PARTNER_SETTLED;
         auto fnSettled = [&](uint32_t nID, CHouse& hh){ if (nID != 7) return false; hh = h; return true; };
         BOOST_CHECK_EQUAL(PoolCtxRetire(spTx, 1100, fnGetPool, fnSettled, houseOut, fRetired), "bad-pool-retire-trigger-settled");
     }
@@ -1884,6 +1902,518 @@ BOOST_FIXTURE_TEST_CASE(later_rule_on_median_time, TestingSetup)
     BOOST_CHECK(!LaterRuleOn(Consensus::LATER_RULE_NEVER, 1)); // never
     // Main's time is the end of Michael's bidding.
     BOOST_CHECK_EQUAL(Consensus::LATER_RULES_TIME_MAIN, 1824940800);
+}
+
+// RULE-A S9 (TR1-6): ApplyPoolCoinTags takes a per-tx cache, so AddCoins and the mempool view's tagging at admission
+// decode a pool tx's payload once for all its outputs, not once per output; the tags are the uncached ones. Each op the
+// tagger decodes (CREATE, ADD_LIQ, REMOVE_LIQ, both SWAP directions), padded with 200 plain outputs.
+BOOST_AUTO_TEST_CASE(rulea_s9_pool_tags_decode_once_per_tx)
+{
+    const std::vector<unsigned char> vchPub = PoolFreshPubKey();
+    auto fnOp = [](uint8_t nOp, const std::vector<unsigned char>& vchPayload) {
+        CMutableTransaction m;
+        m.nVersion = TRANSACTION_POOL_VERSION;
+        m.nPoolOp = nOp;
+        AddDummyInputs(m, 2);
+        m.vchPoolPayload = vchPayload;
+        return m;
+    };
+    std::vector<CMutableTransaction> vTx;
+    {
+        PoolCreate c;
+        CMutableTransaction m = ValidCreateTx(c);
+        c.nNoteChangeUnits = 250;
+        m.vchPoolPayload = EncodePoolPayload(c);
+        vTx.push_back(m);
+    }
+    {
+        PoolAddLiq a;
+        a.nPoolID = 7;
+        a.nPriorNoteReserve = 4000;
+        a.nAddNoteUnits = 100;
+        a.nLpMinted = 90;
+        a.nNoteChangeUnits = 3;
+        vTx.push_back(fnOp(POOL_OP_ADD_LIQ, EncodePoolPayload(a)));
+    }
+    {
+        PoolRemoveLiq r;
+        r.nPoolID = 7;
+        r.nPriorNoteReserve = 4000;
+        r.nNoteOut = 100;
+        r.amountBtxOut = 100;
+        r.nLpChangeUnits = 5;
+        vTx.push_back(fnOp(POOL_OP_REMOVE_LIQ, EncodePoolPayload(r)));
+    }
+    for (const uint8_t nDir : {POOL_SWAP_NOTE_TO_BTX, POOL_SWAP_BTX_TO_NOTE}) {
+        PoolSwap w;
+        w.nPoolID = 7;
+        w.nDirection = nDir;
+        w.nPriorNoteReserve = 4000;
+        w.nAmountIn = 10;
+        w.nAmountOut = 9;
+        w.nNoteChangeUnits = nDir == POOL_SWAP_NOTE_TO_BTX ? 2 : 0;
+        vTx.push_back(fnOp(POOL_OP_SWAP, EncodePoolPayload(w)));
+    }
+    for (CMutableTransaction& m : vTx) {
+        while (m.vout.size() < 5)
+            m.vout.emplace_back(POOL_DUST_VALUE, PoolScriptForPubKey(vchPub));
+        for (int k = 0; k < 200; k++)
+            m.vout.emplace_back(1000, PoolScriptForPubKey(vchPub));
+        const CTransaction tx(m);
+        BOOST_TEST_MESSAGE("pool op " << (int)tx.nPoolOp);
+
+        // Uncached (the default, as before): one decode per output.
+        uint64_t n0 = PoolTagDecodesForTest();
+        std::vector<Coin> vPlain(tx.vout.size());
+        for (uint32_t n = 0; n < tx.vout.size(); n++)
+            ApplyPoolCoinTags(tx, n, vPlain[n]);
+        BOOST_CHECK_EQUAL(PoolTagDecodesForTest() - n0, tx.vout.size());
+
+        // AddCoins: one.
+        CCoinsView base;
+        CCoinsViewCache cache(&base);
+        n0 = PoolTagDecodesForTest();
+        AddCoins(cache, tx, 100);
+        BOOST_CHECK_EQUAL(PoolTagDecodesForTest() - n0, 1u);
+
+        // The mempool tags a FreeBank tx's outputs once, at admission: one.
+        CTxMemPool pool;
+        TestMemPoolEntryHelper entry;
+        n0 = PoolTagDecodesForTest();
+        {
+            LOCK(pool.cs);
+            pool.addUnchecked(tx.GetHash(), entry.FromTx(tx));
+        }
+        BOOST_CHECK_EQUAL(PoolTagDecodesForTest() - n0, 1u);
+        CCoinsViewMemPool viewPool(&base, pool);
+
+        size_t nTagged = 0;
+        for (uint32_t n = 0; n < tx.vout.size(); n++) {
+            const Coin& cConnect = cache.AccessCoin(COutPoint(tx.GetHash(), n));
+            Coin cPool;
+            BOOST_REQUIRE(viewPool.GetCoin(COutPoint(tx.GetHash(), n), cPool));
+            for (const Coin* c : {&cConnect, (const Coin*)&cPool}) {
+                BOOST_CHECK_EQUAL(c->fNote, vPlain[n].fNote);
+                BOOST_CHECK_EQUAL(c->nNoteUnits, vPlain[n].nNoteUnits);
+                BOOST_CHECK_EQUAL(c->nHouseID, vPlain[n].nHouseID);
+                BOOST_CHECK_EQUAL(c->fPoolEscrow, vPlain[n].fPoolEscrow);
+                BOOST_CHECK_EQUAL(c->fLpShare, vPlain[n].fLpShare);
+                BOOST_CHECK_EQUAL(c->nLpUnits, vPlain[n].nLpUnits);
+            }
+            if (vPlain[n].fNote || vPlain[n].fPoolEscrow || vPlain[n].fLpShare)
+                nTagged++;
+        }
+        BOOST_CHECK_MESSAGE(nTagged >= 3, "the payload decoded: the custody pair and a payout at least, got " << nTagged);
+        BOOST_CHECK(nTagged <= 5);   // no padding output tagged
+    }
+}
+
+// ===========================================================================
+// RULE-A S6 (gateway docs/freebank/fr1/rulea_ban.md 3.1.6): a pool op verifies its authorizer before it reads the
+// pool record or its house's status. Each pair fails two checks: the authorizer's, reported now, and the moved check,
+// which still refuses alone. The resolvers tag their reads as the dispatch sites' do, so the stage counts are a node's.
+namespace {
+struct S6PoolScene {
+    const CMutableTransaction* pTx;
+    const CPool* pPool;     // nullptr: no pool
+    const CHouse* pHouse;   // nullptr: no house
+};
+struct S6PoolVerdict {
+    std::string strReason;
+    int nDoS = -1;
+    OpStageCounts counts{};
+};
+S6PoolVerdict S6RunPool(const S6PoolScene& sc, int nHeight, OpPath path)
+{
+    auto fnGetPool = [&](uint32_t nID, CPool& p) {
+        OpRead(OpReadKind::INDEX, "fnGetPool");
+        if (!sc.pPool || nID != sc.pPool->nPoolID)
+            return false;
+        p = *sc.pPool;
+        return true;
+    };
+    auto fnGetHouse = [&](uint32_t nID, CHouse& h) {
+        OpRead(OpReadKind::KEY, "fnGetHouse");
+        if (!sc.pHouse || nID != sc.pHouse->nHouseID)
+            return false;
+        h = *sc.pHouse;
+        return true;
+    };
+    CValidationState state;
+    CPool poolOut;
+    CHouse houseOut;
+    bool fHouseChanged = false, fPoolRetired = false;
+    S6PoolVerdict v;
+    const bool fOk = CheckPoolOperation(CTransaction(*sc.pTx), state, nHeight, fnGetPool, fnGetHouse, poolOut,
+                                        houseOut, fHouseChanged, fPoolRetired, path);
+    v.strReason = fOk ? "" : state.GetRejectReason();
+    state.IsInvalid(v.nDoS);
+    v.counts = OpStageLast();
+    return v;
+}
+bool S6PoolNoEarlyReads(const OpStageCounts& c)
+{
+    for (const OpStage st : {OpStage::BYTES, OpStage::AUTH})
+        for (const OpReadKind k : {OpReadKind::INDEX, OpReadKind::SCAN})
+            if (c.n[(int)st][(int)k] != 0)
+                return false;
+    return true;
+}
+void S6PoolPair(const std::string& strCase, const S6PoolScene& both, const S6PoolScene& second,
+                const std::string& strFirst, const std::string& strDisplaced, OpStage stageFirst = OpStage::AUTH)
+{
+    for (const OpPath path : {OpPath::BLOCK, OpPath::ATMP}) {
+        const S6PoolVerdict v = S6RunPool(both, 1100, path);
+        const std::string strWhat = "S6 " + strCase + (path == OpPath::BLOCK ? " (block)" : " (mempool)");
+        BOOST_CHECK_MESSAGE(v.strReason == strFirst, strWhat + ": refused " + v.strReason + ", want " + strFirst +
+                            " (before S6: " + strDisplaced + ")");
+        BOOST_CHECK_MESSAGE(v.counts.refusedAt == stageFirst, strWhat + ": not refused in its stage");
+        BOOST_CHECK_MESSAGE(v.nDoS == (path == OpPath::BLOCK ? 100 : 0),
+                            strWhat + ": scores " + std::to_string(v.nDoS));
+        BOOST_CHECK_MESSAGE(S6PoolNoEarlyReads(v.counts), strWhat + ": an index or scan read before AUTH ended");
+    }
+    const S6PoolVerdict v2 = S6RunPool(second, 1100, OpPath::BLOCK);
+    BOOST_CHECK_MESSAGE(v2.strReason == strDisplaced, "S6 " + strCase + ": the moved check alone must refuse " +
+                        strDisplaced + ", got " + v2.strReason);
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(rulea_s6_pool_reasons_follow_the_authorizer)
+{
+    CKey partnerKey, otherKey, userKey, redeemKey;
+    partnerKey.MakeNewKey(true);
+    otherKey.MakeNewKey(true);
+    userKey.MakeNewKey(true);
+    redeemKey.MakeNewKey(true);
+    const CPubKey userPub = userKey.GetPubKey(), redeemPub = redeemKey.GetPubKey();
+    const std::vector<unsigned char> userPubV(userPub.begin(), userPub.end());
+    const std::vector<unsigned char> redeemPubV(redeemPub.begin(), redeemPub.end());
+
+    // CREATE at house 7: approvers, then the creator's signature, before one-pool-per-house and the house's status.
+    const CHouse houseOpen = MakeOpenPoolHouse(7, partnerKey);
+    CHouse houseStressed = houseOpen;
+    houseStressed.nProtestOpen = 1;     // a live protest stresses it
+    houseStressed.nProtestHeight = 1000;
+    PoolCreate create;
+    create.nPoolID = 7;
+    create.nFeeBps = POOL_FEE_BPS_DEFAULT;
+    create.nInitNoteUnits = 4000;
+    create.amountInitBtx = 4000;
+    create.vchCreatorPubKey = userPubV;
+    CMutableTransaction mtxCreate;
+    mtxCreate.nVersion = TRANSACTION_POOL_VERSION;
+    mtxCreate.nPoolOp = POOL_OP_CREATE;
+    AddDummyInputs(mtxCreate, 2);
+    mtxCreate.vout.emplace_back(POOL_DUST_VALUE, PoolEscrowScript(7));
+    mtxCreate.vout.emplace_back(4000, PoolEscrowScript(7));
+    mtxCreate.vout.emplace_back(POOL_DUST_VALUE, PoolScriptForPubKey(userPubV));
+    const uint256 sighashCreate =
+        PoolCreateSigHash(C1With(mtxCreate, &CMutableTransaction::vchPoolPayload, create), houseOpen.houseID);
+    create.vchCreatorSig = SignHash(userKey, sighashCreate);
+    create.vApproverIndex = {0};
+    create.vApproverSig = {SignHash(partnerKey, sighashCreate)};
+    mtxCreate.vchPoolPayload = EncodePoolPayload(create);
+    CMutableTransaction mtxCreateBadApprover = mtxCreate, mtxCreateBadCreator = mtxCreate;
+    {
+        PoolCreate c = create;
+        c.vApproverSig = {SignHash(otherKey, sighashCreate)};
+        mtxCreateBadApprover.vchPoolPayload = EncodePoolPayload(c);
+        c = create;
+        c.vchCreatorSig = SignHash(otherKey, sighashCreate);
+        mtxCreateBadCreator.vchPoolPayload = EncodePoolPayload(c);
+    }
+    CPool poolThere;
+    poolThere.nPoolID = 7;
+    BOOST_CHECK_EQUAL(S6RunPool({&mtxCreate, nullptr, &houseOpen}, 1100, OpPath::BLOCK).strReason, "");
+    S6PoolPair("CREATE approvers / pool exists", {&mtxCreateBadApprover, &poolThere, &houseOpen},
+               {&mtxCreate, &poolThere, &houseOpen}, "bad-pool-create-approver", "bad-pool-already-exists");
+    S6PoolPair("CREATE creator / pool exists", {&mtxCreateBadCreator, &poolThere, &houseOpen},
+               {&mtxCreate, &poolThere, &houseOpen}, "bad-pool-create-creator-sig", "bad-pool-already-exists");
+    S6PoolPair("CREATE approvers / house stressed", {&mtxCreateBadApprover, nullptr, &houseStressed},
+               {&mtxCreate, nullptr, &houseStressed}, "bad-pool-create-approver", "bad-pool-create-house-not-open");
+
+    // RETIRE of a pool at house 7: the house, the underflow and the authorizer, then the trigger's status and the
+    // pool.
+    CPool poolFloor;
+    poolFloor.nPoolID = 7;
+    poolFloor.nFeeBps = 30;
+    poolFloor.nNoteReserve = 5000;
+    poolFloor.amountBtxReserve = 5000;
+    poolFloor.nLpSupply = POOL_MIN_LIQUIDITY;
+    poolFloor.outNote = COutPoint(uint256S("0xe0"), 0);
+    poolFloor.outBtx = COutPoint(uint256S("0xe1"), 0);
+    poolFloor.nCreateHeight = 500;
+    CPool poolAbove = poolFloor;   // one issued LP share still out
+    poolAbove.nLpSupply = POOL_MIN_LIQUIDITY + 1;
+    CHouse houseRetire = houseOpen;
+    houseRetire.nMintedUnits = 5000;
+    houseRetire.vchRedemptionDestPK = redeemPubV;
+    auto buildRetire = [&](const PoolRetire& r) {
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_POOL_VERSION;
+        mtx.nPoolOp = POOL_OP_RETIRE;
+        mtx.vin.push_back(CTxIn(poolFloor.outNote));
+        mtx.vin.push_back(CTxIn(poolFloor.outBtx));
+        mtx.vin.push_back(CTxIn(COutPoint(uint256S("0xf0"), 0)));
+        mtx.vout.emplace_back(5000, PoolScriptForPubKey(redeemPubV));
+        mtx.vchPoolPayload = EncodePoolPayload(r);
+        return mtx;
+    };
+    auto signedRetire = [&](PoolRetire r, const CKey& key, bool fTrigger) {
+        const uint256 sighash = PoolRetireSigHash(C1With(buildRetire(r), &CMutableTransaction::vchPoolPayload, r),
+                                                  houseRetire.houseID);
+        if (fTrigger) {
+            r.nTriggerPartnerIndex = 0;
+            r.vchTriggerSig = SignHash(key, sighash);
+        } else {
+            r.vApproverIndex = {0};
+            r.vApproverSig = {SignHash(key, sighash)};
+        }
+        return buildRetire(r);
+    };
+    PoolRetire ret;
+    ret.nPoolID = 7;
+    ret.nPriorNoteReserve = 5000;
+    ret.amountPriorBtxReserve = 5000;
+    ret.nPriorLpSupply = POOL_MIN_LIQUIDITY + 1;   // the record's: priors match, the floor doesn't
+    ret.nFeeBps = 30;
+    ret.nCreateHeight = 500;
+    const CMutableTransaction mtxRetireGood = signedRetire(ret, partnerKey, false);
+    const CMutableTransaction mtxRetireBad = signedRetire(ret, otherKey, false);
+    S6PoolPair("RETIRE approvers / not at the floor", {&mtxRetireBad, &poolAbove, &houseRetire},
+               {&mtxRetireGood, &poolAbove, &houseRetire}, "bad-pool-retire-approver", "bad-pool-retire-not-floor");
+    S6PoolPair("RETIRE approvers / no pool", {&mtxRetireBad, nullptr, &houseRetire},
+               {&mtxRetireGood, nullptr, &houseRetire}, "bad-pool-retire-approver", "bad-pool-unknown-pool");
+    ret.nPriorLpSupply = POOL_MIN_LIQUIDITY;
+    const CMutableTransaction mtxTriggerGood = signedRetire(ret, partnerKey, true);
+    const CMutableTransaction mtxTriggerBad = signedRetire(ret, otherKey, true);
+    S6PoolPair("RETIRE trigger signature / house not insolvent", {&mtxTriggerBad, &poolFloor, &houseRetire},
+               {&mtxTriggerGood, &poolFloor, &houseRetire}, "bad-pool-retire-trigger-sig",
+               "bad-pool-retire-trigger-not-insolvent");
+    CHouse houseInsolvent = houseRetire;
+    houseInsolvent.status = HOUSE_STATUS_INSOLVENT;
+    BOOST_CHECK_EQUAL(S6RunPool({&mtxTriggerGood, &poolFloor, &houseInsolvent}, 1100, OpPath::BLOCK).strReason, "");
+
+    // ADD_LIQ and SWAP: the provider's or trader's signature (it reads nothing) before the pool's priors.
+    CPool pool;
+    pool.nPoolID = 7;
+    pool.nFeeBps = 30;
+    pool.nNoteReserve = 100000;
+    pool.amountBtxReserve = 100000;
+    pool.nLpSupply = 100000;
+    pool.outNote = COutPoint(uint256S("0xe0"), 0);
+    pool.outBtx = COutPoint(uint256S("0xe1"), 0);
+    pool.nCreateHeight = 500;
+    CPool poolMoved = pool;
+    poolMoved.nNoteReserve = 100001;
+    PoolAddLiq add;
+    add.nPoolID = 7;
+    add.nPriorNoteReserve = 100000;
+    add.amountPriorBtxReserve = 100000;
+    add.nPriorLpSupply = 100000;
+    add.nAddNoteUnits = 100;
+    add.amountAddBtx = 100;
+    add.nLpMinted = 100;
+    add.vchProviderPubKey = userPubV;
+    CMutableTransaction mtxAdd;
+    mtxAdd.nVersion = TRANSACTION_POOL_VERSION;
+    mtxAdd.nPoolOp = POOL_OP_ADD_LIQ;
+    mtxAdd.vin.push_back(CTxIn(pool.outNote));
+    mtxAdd.vin.push_back(CTxIn(pool.outBtx));
+    mtxAdd.vin.push_back(CTxIn(COutPoint(uint256S("0xf0"), 0)));
+    mtxAdd.vout.emplace_back(POOL_DUST_VALUE, PoolEscrowScript(7));
+    mtxAdd.vout.emplace_back(100100, PoolEscrowScript(7));
+    mtxAdd.vout.emplace_back(POOL_DUST_VALUE, PoolScriptForPubKey(userPubV));
+    const uint256 sighashAdd = PoolAddLiqSigHash(C1With(mtxAdd, &CMutableTransaction::vchPoolPayload, add));
+    CMutableTransaction mtxAddBad = mtxAdd;
+    add.vchProviderSig = SignHash(otherKey, sighashAdd);
+    mtxAddBad.vchPoolPayload = EncodePoolPayload(add);
+    add.vchProviderSig = SignHash(userKey, sighashAdd);
+    mtxAdd.vchPoolPayload = EncodePoolPayload(add);
+    BOOST_CHECK_EQUAL(S6RunPool({&mtxAdd, &pool, nullptr}, 1100, OpPath::BLOCK).strReason, "");
+    S6PoolPair("ADD_LIQ signature / priors", {&mtxAddBad, &poolMoved, nullptr}, {&mtxAdd, &poolMoved, nullptr},
+               "bad-pool-add-sig", "bad-pool-priors-mismatch");
+    S6PoolPair("ADD_LIQ signature / no pool", {&mtxAddBad, nullptr, nullptr}, {&mtxAdd, nullptr, nullptr},
+               "bad-pool-add-sig", "bad-pool-unknown-pool");
+    PoolSwap swap;
+    swap.nPoolID = 7;
+    swap.nPriorNoteReserve = 100000;
+    swap.amountPriorBtxReserve = 100000;
+    swap.nPriorLpSupply = 100000;
+    swap.nDirection = POOL_SWAP_NOTE_TO_BTX;
+    swap.nAmountIn = 1000;
+    BOOST_REQUIRE(PoolSwapOut(swap.nAmountIn, pool.nNoteReserve, (uint64_t)pool.amountBtxReserve, pool.nFeeBps,
+                              swap.nAmountOut));
+    swap.nMinOut = swap.nAmountOut;
+    swap.vchTraderPubKey = userPubV;
+    CMutableTransaction mtxSwap;
+    mtxSwap.nVersion = TRANSACTION_POOL_VERSION;
+    mtxSwap.nPoolOp = POOL_OP_SWAP;
+    mtxSwap.vin.push_back(CTxIn(pool.outNote));
+    mtxSwap.vin.push_back(CTxIn(pool.outBtx));
+    mtxSwap.vin.push_back(CTxIn(COutPoint(uint256S("0xf1"), 0)));
+    mtxSwap.vout.emplace_back(POOL_DUST_VALUE, PoolEscrowScript(7));
+    mtxSwap.vout.emplace_back(100000 - (CAmount)swap.nAmountOut, PoolEscrowScript(7));
+    mtxSwap.vout.emplace_back((CAmount)swap.nAmountOut, PoolScriptForPubKey(userPubV));
+    const uint256 sighashSwap = PoolSwapSigHash(C1With(mtxSwap, &CMutableTransaction::vchPoolPayload, swap));
+    CMutableTransaction mtxSwapBad = mtxSwap;
+    swap.vchTraderSig = SignHash(otherKey, sighashSwap);
+    mtxSwapBad.vchPoolPayload = EncodePoolPayload(swap);
+    swap.vchTraderSig = SignHash(userKey, sighashSwap);
+    mtxSwap.vchPoolPayload = EncodePoolPayload(swap);
+    BOOST_CHECK_EQUAL(S6RunPool({&mtxSwap, &pool, nullptr}, 1100, OpPath::BLOCK).strReason, "");
+    S6PoolPair("SWAP signature / priors", {&mtxSwapBad, &poolMoved, nullptr}, {&mtxSwap, &poolMoved, nullptr},
+               "bad-pool-swap-sig", "bad-pool-priors-mismatch");
+
+    // S6's declared rows the pairs above leave out (s6-s4-declared.txt names this case on every pool row).
+    // CREATE: the house's own checks before one-pool-per-house; the creator before the house's status.
+    CHouse houseMembers = houseOpen;
+    houseMembers.nFlags |= HOUSE_FLAG_MEMBERS_ONLY;
+    S6PoolPair("CREATE no house / pool exists", {&mtxCreate, &poolThere, nullptr}, {&mtxCreate, &poolThere, &houseOpen},
+               "bad-pool-unknown-house", "bad-pool-already-exists");
+    S6PoolPair("CREATE members-only house / pool exists", {&mtxCreate, &poolThere, &houseMembers},
+               {&mtxCreate, &poolThere, &houseOpen}, "bad-pool-members-only-house", "bad-pool-already-exists");
+    S6PoolPair("CREATE creator / house stressed", {&mtxCreateBadCreator, nullptr, &houseStressed},
+               {&mtxCreate, nullptr, &houseStressed}, "bad-pool-create-creator-sig", "bad-pool-create-house-not-open");
+    // ADD_LIQ, REMOVE_LIQ and SWAP: the signature before each of the pool's three checks.
+    CPool poolElsewhere = pool;   // the record's custody pair is another one
+    poolElsewhere.outNote = COutPoint(uint256S("0xe9"), 0);
+    PoolRemoveLiq rem;
+    rem.nPoolID = 7;
+    rem.nPriorNoteReserve = 100000;
+    rem.amountPriorBtxReserve = 100000;
+    rem.nPriorLpSupply = 100000;
+    rem.nBurnLp = 100;
+    rem.nNoteOut = 100;
+    rem.amountBtxOut = 100;
+    rem.vchProviderPubKey = userPubV;
+    CMutableTransaction mtxRemove;
+    mtxRemove.nVersion = TRANSACTION_POOL_VERSION;
+    mtxRemove.nPoolOp = POOL_OP_REMOVE_LIQ;
+    mtxRemove.vin.push_back(CTxIn(pool.outNote));
+    mtxRemove.vin.push_back(CTxIn(pool.outBtx));
+    mtxRemove.vin.push_back(CTxIn(COutPoint(uint256S("0xf2"), 0)));
+    mtxRemove.vout.emplace_back(POOL_DUST_VALUE, PoolEscrowScript(7));
+    mtxRemove.vout.emplace_back(99900, PoolEscrowScript(7));
+    mtxRemove.vout.emplace_back(POOL_DUST_VALUE, PoolScriptForPubKey(userPubV));
+    mtxRemove.vout.emplace_back(100, PoolScriptForPubKey(userPubV));
+    const uint256 sighashRemove = PoolRemoveLiqSigHash(C1With(mtxRemove, &CMutableTransaction::vchPoolPayload, rem));
+    CMutableTransaction mtxRemoveBad = mtxRemove;
+    rem.vchProviderSig = SignHash(otherKey, sighashRemove);
+    mtxRemoveBad.vchPoolPayload = EncodePoolPayload(rem);
+    rem.vchProviderSig = SignHash(userKey, sighashRemove);
+    mtxRemove.vchPoolPayload = EncodePoolPayload(rem);
+    const struct {
+        const char* pszOp;
+        const CMutableTransaction* pGood;
+        const CMutableTransaction* pBad;
+        const char* pszSig;
+    } vSigned[] = {{"ADD_LIQ", &mtxAdd, &mtxAddBad, "bad-pool-add-sig"},
+                     {"REMOVE_LIQ", &mtxRemove, &mtxRemoveBad, "bad-pool-remove-sig"},
+                     {"SWAP", &mtxSwap, &mtxSwapBad, "bad-pool-swap-sig"}};
+    const struct { const char* pszWhat; const CPool* pPool; const char* pszReason; } vPoolFault[] = {
+        {"no pool", nullptr, "bad-pool-unknown-pool"},
+        {"priors", &poolMoved, "bad-pool-priors-mismatch"},
+        {"custody pair", &poolElsewhere, "bad-pool-wrong-escrow-outpoint"}};
+    for (const auto& op : vSigned)
+        for (const auto& f : vPoolFault)
+            S6PoolPair(std::string(op.pszOp) + " signature / " + f.pszWhat, {op.pBad, f.pPool, nullptr},
+                       {op.pGood, f.pPool, nullptr}, op.pszSig, f.pszReason);
+
+    // RETIRE: every declared row, one tx each. A case is the pool, the house and the payload's form; each mutation
+    // fails one check alone; a row's tx carries both of its mutations.
+    struct RetireCase {
+        CPool pool;
+        bool fPool = true;
+        CHouse house;
+        bool fHouse = true;
+        PoolRetire ret;
+        bool fTrigger = false;
+        uint32_t nTriggerIndex = 0;
+        bool fOtherKey = false;
+    };
+    RetireCase base;
+    base.pool = poolFloor;
+    base.house = houseRetire;
+    base.ret = ret;   // the floor's priors (POOL_MIN_LIQUIDITY)
+    auto buildCase = [&](const RetireCase& c) {
+        PoolRetire r = c.ret;
+        const uint256 sighash = PoolRetireSigHash(C1With(buildRetire(r), &CMutableTransaction::vchPoolPayload, r),
+                                                  houseRetire.houseID);
+        const CKey& key = c.fOtherKey ? otherKey : partnerKey;
+        if (c.fTrigger) {
+            r.nTriggerPartnerIndex = c.nTriggerIndex;
+            r.vchTriggerSig = SignHash(key, sighash);
+        } else {
+            r.vApproverIndex = {0};
+            r.vApproverSig = {SignHash(key, sighash)};
+        }
+        return buildRetire(r);
+    };
+    struct RetireMut {
+        std::string strReason;
+        std::function<void(RetireCase&)> fn;
+        OpStage stage;
+    };
+    const std::vector<RetireMut> vRetireMut = {
+        {"bad-pool-unknown-pool", [](RetireCase& c) { c.fPool = false; }, OpStage::GUARD},
+        {"bad-pool-retire-priors-mismatch", [](RetireCase& c) { c.pool.nFeeBps = 31; }, OpStage::GUARD},
+        {"bad-pool-retire-not-floor", [](RetireCase& c) {
+             c.pool.nLpSupply = POOL_MIN_LIQUIDITY + 1;   // an issued share still out, the priors naming it
+             c.ret.nPriorLpSupply = POOL_MIN_LIQUIDITY + 1; }, OpStage::GUARD},
+        {"bad-pool-wrong-escrow-outpoint", [](RetireCase& c) { c.pool.outNote = COutPoint(uint256S("0xe9"), 0); },
+         OpStage::GUARD},
+        {"bad-pool-retire-trigger-not-insolvent", [](RetireCase& c) { c.fTrigger = true; }, OpStage::GUARD},
+        {"bad-pool-unknown-house", [](RetireCase& c) { c.fHouse = false; }, OpStage::AUTH},
+        {"bad-pool-retire-underflow", [](RetireCase& c) { c.house.nMintedUnits = 4999; }, OpStage::AUTH},
+        {"bad-pool-retire-trigger-partner", [](RetireCase& c) { c.fTrigger = true; c.nTriggerIndex = 5; },
+         OpStage::AUTH},
+        {"bad-pool-retire-trigger-settled", [](RetireCase& c) {
+             c.fTrigger = true;
+             c.house.vPartner.Edit(0).status = HOUSE_PARTNER_SETTLED; }, OpStage::AUTH},
+        {"bad-pool-retire-trigger-sig", [](RetireCase& c) { c.fTrigger = true; c.fOtherKey = true; }, OpStage::AUTH},
+        {"bad-pool-retire-approver", [](RetireCase& c) { c.fOtherKey = true; }, OpStage::AUTH},
+    };
+    auto findMut = [&](const std::string& str) -> const RetireMut& {
+        for (const RetireMut& m : vRetireMut)
+            if (m.strReason == str)
+                return m;
+        BOOST_FAIL("no RETIRE mutation " + str);
+        return vRetireMut[0];
+    };
+    const CMutableTransaction mtxBase = buildCase(base);   // the base connects
+    BOOST_CHECK_EQUAL(S6RunPool({&mtxBase, &base.pool, &base.house}, 1100, OpPath::BLOCK).strReason, "");
+    for (const RetireMut& m : vRetireMut) {
+        RetireCase c = base;
+        m.fn(c);
+        const CMutableTransaction mtx = buildCase(c);
+        BOOST_CHECK_MESSAGE(S6RunPool({&mtx, c.fPool ? &c.pool : nullptr, c.fHouse ? &c.house : nullptr}, 1100,
+                                      OpPath::BLOCK).strReason == m.strReason, "S6 RETIRE mutation " + m.strReason +
+                            " alone");
+    }
+    auto retireRow = [&](const std::string& strFirst, const std::string& strSecond) {
+        const RetireMut& mOld = findMut(strFirst);
+        const RetireMut& mNew = findMut(strSecond);
+        RetireCase both = base, alone = base;
+        mOld.fn(both);
+        mNew.fn(both);
+        mOld.fn(alone);
+        const CMutableTransaction mtxBoth = buildCase(both), mtxAlone = buildCase(alone);
+        S6PoolPair("RETIRE row " + strFirst + " -> " + strSecond,
+                   {&mtxBoth, both.fPool ? &both.pool : nullptr, both.fHouse ? &both.house : nullptr},
+                   {&mtxAlone, alone.fPool ? &alone.pool : nullptr, alone.fHouse ? &alone.house : nullptr}, strSecond,
+                   strFirst, mNew.stage);
+    };
+    for (const char* pszOld : {"bad-pool-unknown-pool", "bad-pool-retire-priors-mismatch", "bad-pool-retire-not-floor",
+                               "bad-pool-wrong-escrow-outpoint"})
+        for (const char* pszNew : {"bad-pool-unknown-house", "bad-pool-retire-underflow",
+                                   "bad-pool-retire-trigger-not-insolvent", "bad-pool-retire-trigger-partner",
+                                   "bad-pool-retire-trigger-settled", "bad-pool-retire-trigger-sig",
+                                   "bad-pool-retire-approver"})
+            retireRow(pszOld, pszNew);
+    for (const char* pszNew : {"bad-pool-retire-trigger-partner", "bad-pool-retire-trigger-settled",
+                               "bad-pool-retire-trigger-sig"})
+        retireRow("bad-pool-retire-trigger-not-insolvent", pszNew);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

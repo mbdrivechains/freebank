@@ -15,7 +15,7 @@
 #include <coins.h>
 #include <consensus/params.h>   // GramParams (SA-W1)
 #include <houserate.h>        // per-house rates in a test view (SA-W1)
-#include <issued.h>           // UnitsCheckScope (SA-W1)
+#include <issued.h>           // ReadViewScope (SA-W1)
 #include <units.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
@@ -38,7 +38,7 @@
 // gates can be exercised directly with real ECDSA (the pool_tests pattern).
 bool CheckSettleOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                           const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                          CHouse& houseAOut, CHouse& houseBOut, bool fMempool = false);
+                          CHouse& houseAOut, CHouse& houseBOut, OpPath path);
 
 // The shared overflow envelope must stay shared (settle.h documents equality).
 static_assert(SETTLE_MAX_UNITS == POOL_MAX_AMOUNT,
@@ -67,7 +67,7 @@ static uint256 C1SettleXSigHash(const SettleExchange& x, const uint256& hp, cons
     return SettleExchangeSigHash(C1With(m, &CMutableTransaction::vchSettlePayload, x), SettleHousesID({uint256(), uint256()}));
 }
 
-BOOST_FIXTURE_TEST_SUITE(settle_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(settle_tests, CsMainTestingSetup)
 
 static SettleExchange FilledExchange()
 {
@@ -633,7 +633,7 @@ static CHouse MakeSettleHouse(uint32_t id, const std::vector<std::vector<unsigne
         HousePartner p;
         p.vchPubKey = pk;
         p.amountPledge = 100000;
-        h.vPartner.push_back(p);
+        h.vPartner.Add(p);
     }
     h.nMintedUnits = nMinted;
     h.amountLastAttestReserves = amountReserves;
@@ -730,7 +730,7 @@ static std::string SettleOpReject(const CMutableTransaction& mtx,
     };
     CValidationState state;
     CHouse outA, outB;
-    if (!CheckSettleOperation(CTransaction(mtx), state, nHeight, fnGetHouse, outA, outB))
+    if (!CheckSettleOperation(CTransaction(mtx), state, nHeight, fnGetHouse, outA, outB, OpPath::BLOCK))
         return state.GetRejectReason();
     if (pOutA) *pOutA = outA;
     if (pOutB) *pOutB = outB;
@@ -921,7 +921,7 @@ BOOST_AUTO_TEST_CASE(sa_w1_exchange_band_is_narrow)
     for (const Case& c : cases) {
         CUnitsView units(nullptr);
         SW1Post(units, {{1, c.nBidA, c.nAskA}, {2, c.nBidB, c.nAskB}}, H);
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         SettleExchange x;
         const CMutableTransaction mtx = BuildSignedSettle(x, hA, hB, apprA, apprB, presA, presB, 1);
         const std::string r = SettleOpReject(mtx, houses, H);
@@ -975,13 +975,13 @@ BOOST_AUTO_TEST_CASE(sw7_mode0_exchange_band_is_narrow)
     for (const Case& c : cases) {
         CUnitsView units(nullptr);
         SW1Post(units, {{1, 1000, 1000}, {2, c.nRateB, c.nRateB}}, H);
-        UnitsCheckScope scope(&units);
+        ReadViewScope scope(&units);
         SettleExchange x;
         const CMutableTransaction mtx = BuildSignedSettle(x, hA, hB, apprA, apprB, presA, presB, 0);
         BOOST_REQUIRE_EQUAL(x.nMode, 0);
         CValidationState state;
         CHouse outA, outB;
-        const bool fOk = CheckSettleOperation(CTransaction(mtx), state, H, fnGetHouse, outA, outB);
+        const bool fOk = CheckSettleOperation(CTransaction(mtx), state, H, fnGetHouse, outA, outB, OpPath::BLOCK);
         int nDoS = -1;
         state.IsInvalid(nDoS);
         if (c.fValid) {
@@ -1094,6 +1094,94 @@ BOOST_AUTO_TEST_CASE(exchange_shape_payload_is_bounded_at_max_settle_payload)
     m.vchSettlePayload = Encode(withApprovers(MAX_HOUSE_PARTNERS));
     BOOST_CHECK_GT(m.vchSettlePayload.size(), 2 * MAX_SETTLE_PAYLOAD);
     BOOST_CHECK_EQUAL(ShapeReject(m), "bad-settle-payload-size");
+}
+
+// FR-1 package 1, ARITH step A3, NT1-5: when the houses' band is exact (bid = ask) and |dU| times the rate is not a
+// whole number of thousands, no whole residual is in the band, so no mode-1 exchange settles at that rate. From the
+// family rules' switch the band runs to the whole sat, the lower edge's floor to the upper edge's ceiling. Below it,
+// today's.
+namespace {
+struct FamilyRuleHeight {
+    explicit FamilyRuleHeight(int nHeight) { UpdateFamilyRuleHeight(nHeight); }
+    ~FamilyRuleHeight() { UpdateFamilyRuleHeight(Consensus::FAMILY_RULE_HEIGHT_NEVER); }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(nt1_5_an_exact_band_holds_a_whole_sat_residual)
+{
+    for (const bool fWide : {false, true}) {
+        const std::string strWide = fWide ? " (wide)" : " (exact)";
+        // |dU| = 15,001 mg at bid = ask = 1,001 sats per gram: 15,016.001 sats. Only the wide band holds a whole one.
+        BOOST_CHECK_MESSAGE(!SettleResidualInBand(15001, 0, 1, 15015, 1001, 1001, fWide),
+                            "a sat below the floor" + strWide);
+        BOOST_CHECK_MESSAGE(SettleResidualInBand(15001, 0, 1, 15016, 1001, 1001, fWide) == fWide,
+                            "the floor" + strWide);
+        BOOST_CHECK_MESSAGE(SettleResidualInBand(15001, 0, 1, 15017, 1001, 1001, fWide) == fWide,
+                            "the ceiling" + strWide);
+        BOOST_CHECK_MESSAGE(!SettleResidualInBand(15001, 0, 1, 15018, 1001, 1001, fWide),
+                            "a sat above the ceiling" + strWide);
+        // Whole edges: the wide band is the exact one.
+        BOOST_CHECK(SettleResidualInBand(15000, 0, 1, 15000, 1000, 1000, fWide));
+        BOOST_CHECK(!SettleResidualInBand(15000, 0, 1, 14999, 1000, 1000, fWide));
+        BOOST_CHECK(!SettleResidualInBand(15000, 0, 1, 15001, 1000, 1000, fWide));
+        // A band with width: |dU| = 1,001 mg at [995, 1005] is [995.995, 1006.005] sats; to the whole sat [995, 1007].
+        BOOST_CHECK(SettleResidualInBand(1001, 0, 1, 996, 995, 1005, fWide));
+        BOOST_CHECK(SettleResidualInBand(1001, 0, 1, 1006, 995, 1005, fWide));
+        BOOST_CHECK(SettleResidualInBand(1001, 0, 1, 995, 995, 1005, fWide) == fWide);
+        BOOST_CHECK(SettleResidualInBand(1001, 0, 1, 1007, 995, 1005, fWide) == fWide);
+        BOOST_CHECK(!SettleResidualInBand(1001, 0, 1, 994, 995, 1005, fWide));
+        BOOST_CHECK(!SettleResidualInBand(1001, 0, 1, 1008, 995, 1005, fWide));
+        // The envelope, the floor and the modes are unchanged.
+        BOOST_CHECK(!SettleResidualInBand(SETTLE_MAX_UNITS, 0, 1, MAX_MONEY, 1000, 1000, fWide));
+        BOOST_CHECK(SettleResidualInBand((uint64_t)MAX_MONEY, 0, 1, MAX_MONEY, 1000, 1000, fWide));
+        BOOST_CHECK(!SettleResidualInBand(2000, 0, 1, SETTLE_MIN_RESIDUAL_SATS - 1, 272, 273, fWide));
+        BOOST_CHECK(!SettleResidualInBand(50000, 50000, 1, 0, 1000, 1000, fWide));
+        BOOST_CHECK(SettleResidualInBand(50000, 50000, 0, 0, 1000, 1000, fWide));
+    }
+
+    // The exchange (op 1): the vectors' exchange with one more mg of A's notes, |dU| = 15,001 mg, both houses at
+    // bid = ask = 1,001 sats per gram.
+    CKey kA1; kA1.MakeNewKey(true);
+    CKey kB1; kB1.MakeNewKey(true);
+    CKey kB2; kB2.MakeNewKey(true);
+    CKey presA; presA.MakeNewKey(true);
+    CKey presB; presB.MakeNewKey(true);
+    CKey redA; redA.MakeNewKey(true);
+    CKey redB; redB.MakeNewKey(true);
+    const std::vector<CKey> apprA{kA1};
+    const std::vector<CKey> apprB{kB1, kB2};
+    const int H = 1100;
+    const CHouse hA = MakeSettleHouse(1, {PK(kA1)}, 1, 1200000, 150000, 1000, PK(redA));
+    const CHouse hB = MakeSettleHouse(2, {PK(kB1), PK(kB2)}, 2, 900000, 100000, 1000, PK(redB));
+    const std::map<uint32_t, CHouse> houses{{1, hA}, {2, hB}};
+    const uint64_t nOverridePrev = g_nHouseRateTestOverride;
+    g_nHouseRateTestOverride = 0;              // the houses' own rates
+    {
+        CUnitsView units(nullptr);
+        SW1Post(units, {{1, 1001, 1001}, {2, 1001, 1001}}, H);
+        ReadViewScope scope(&units);
+        auto Exchange = [&](CAmount amountResidual) {
+            SettleExchange x;
+            CMutableTransaction mtx = BuildSignedSettle(x, hA, hB, apprA, apprB, presA, presB, 1);
+            x.nUnitsANotes = 60001;
+            x.amountResidual = amountResidual;
+            mtx.vout[0].nValue = amountResidual;
+            ResignSettle(mtx, x, apprA, apprB, presA, presB);
+            return SettleOpReject(mtx, houses, H);
+        };
+        BOOST_CHECK_EQUAL(Exchange(15016), "bad-settle-band");
+        BOOST_CHECK_EQUAL(Exchange(15017), "bad-settle-band");
+        {
+            FamilyRuleHeight sw(H + 1);        // a switch above the block: today's
+            BOOST_CHECK_EQUAL(Exchange(15016), "bad-settle-band");
+        }
+        FamilyRuleHeight sw(H);
+        BOOST_CHECK_EQUAL(Exchange(15016), "OK");
+        BOOST_CHECK_EQUAL(Exchange(15017), "OK");
+        BOOST_CHECK_EQUAL(Exchange(15015), "bad-settle-band");
+        BOOST_CHECK_EQUAL(Exchange(15018), "bad-settle-band");
+    }
+    g_nHouseRateTestOverride = nOverridePrev;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

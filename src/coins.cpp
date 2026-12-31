@@ -90,80 +90,107 @@ void CCoinsViewCache::AddCoin(const COutPoint &outpoint, Coin&& coin, bool possi
     cachedCoinsUsage += it->second.coin.DynamicMemoryUsage();
 }
 
+namespace {
+/** The taggers' payload caches for one transaction (D-2026-11-11-3): the bill, note, house, deposit and pool taggers
+ *  decode the op's payload once for the whole transaction, not once per output (that would cost outputs x payload:
+ *  thousands of plain outputs on a valid note op). Same tags. */
+struct OutputTagCaches {
+    BillTagCache bill;
+    NoteTagCache note;
+    HouseTagCache house;
+    DepositTagCache deposit;
+    PoolTagCache pool;
+};
+
+/** The coin AddCoins makes of output i of tx, with every tag it gives it: the one per-output decision AddCoins and
+ *  TaggedOutputCoins share. */
+Coin TaggedOutputCoin(const CTransaction& tx, size_t i, int nHeight, bool fCoinbase, const AssetTags& assetTags,
+                      uint32_t nBillID, uint32_t nHouseID, OutputTagCaches& caches)
+{
+    // Bill transactions tag the title / escrow outputs. Bill txs cannot
+    // spend asset-colored inputs (bad-bill-asset-input), so they always
+    // take this branch.
+    bool fBillTx = tx.nVersion == TRANSACTION_BILL_VERSION && nBillID != 0;
+
+    // House transactions tag escrow outputs, which ones from the shared payload-pure rule (IsHouseEscrowOutput:
+    // REGISTER's pledges at vout[0..N-1], the escrow output of TOPUP, ADMIT, DEFER and ESCROW_MERGE at vout[0]).
+    // House txs cannot spend asset-colored inputs (bad-house-colored-input), so they always take this branch.
+    bool fHouseTx = tx.nVersion == TRANSACTION_HOUSE_VERSION && nHouseID != 0;
+
+    // Note transactions tag their outputs via the shared payload-pure
+    // tagger (ApplyNoteCoinTags, below): no threaded id, so connect ==
+    // rollforward == the mempool view.
+
+    // Term-deposit receipts self-tag from the payload, exactly like notes (the shared ApplyDepositCoinTags, below) -
+    // no threaded dense id, so connect == rollforward == the mempool view. ORIGINATE stamps origination = THIS
+    // block's height across the whole batch; TRANSFER carries the payload's origination (== the spent receipt's,
+    // enforced by tx_verify) so the receipt keeps its birth height and clock.
+
+    // Asset colour: decided by ComputeAssetTags; an asset tx is
+    // a genesis or a plain-version transfer, so no tagger below applies
+    // to it (coloured inputs are refused in every FreeBank op version).
+    const uint8_t nAssetOut = assetTags.Get(i);
+    const bool fAsset = nAssetOut == ASSET_OUT_UNITS;
+    const bool fControl = nAssetOut == ASSET_OUT_CONTROL;
+    Coin coin(tx.vout[i], nHeight, fCoinbase, fAsset, fControl, (fAsset || fControl) ? assetTags.assetID : uint256());
+
+    // The shared payload-pure tagger decides WHICH v11 outputs are
+    // tagged and how - one decision point, so the mempool view, the
+    // wallet's funding skip and the wallet's note collector cannot
+    // drift from consensus. It leaves the dense bill id at 0 (it does
+    // not exist until the issuing tx connects); the threaded id is
+    // stamped on immediately below.
+    if (tx.nVersion == TRANSACTION_BILL_VERSION) {
+        ApplyBillCoinTags(tx, i, coin, &caches.bill);
+        if (fBillTx && (coin.fBill || coin.fBillEscrow))
+            coin.nBillID = nBillID;
+    }
+
+    if (fHouseTx && IsHouseEscrowOutput(tx, i, &caches.house))
+        coin.SetHouseEscrow(nHouseID);
+
+    ApplyNoteCoinTags(tx, i, coin, true /* fConnected */, (uint32_t)nHeight, &caches.note);
+
+    ApplyDepositCoinTags(tx, i, coin, true /* fConnected */, (uint32_t)nHeight, &caches.deposit);
+
+    // Pool outputs self-tag from the payload via the single
+    // shared tagger - connect == rollforward == mempool by construction.
+    ApplyPoolCoinTags(tx, i, coin, &caches.pool);
+
+    // Issued-token units self-tag from the annex, the same way.
+    ApplyIssuedCoinTags(tx, i, coin);
+    // A token pool op's custody pair (vout[0] token, vout[1] sats; the shape check pinned the script) is
+    // escrow: the pool script is anyone-can-spend, the custody tag its protection.
+    if (tx.nVersion == TRANSACTION_TOKEN_VERSION && IsIssuedPoolOp(tx.nIssuedOp) && i < 2)
+        coin.SetCustody();
+
+    return coin;
+}
+} // namespace
+
 void AddCoins(CCoinsViewCache& cache, const CTransaction &tx, int nHeight, const AssetTags& assetTags, uint32_t nBillID, uint32_t nHouseID, bool check) {
     bool fCoinbase = tx.IsCoinBase();
     const uint256& txid = tx.GetHash();
-
-    {
-        // Bill transactions tag the title / escrow outputs. Bill txs cannot
-        // spend asset-colored inputs (bad-bill-asset-input), so they always
-        // take this branch.
-        bool fBillTx = tx.nVersion == TRANSACTION_BILL_VERSION && nBillID != 0;
-
-        // House transactions tag escrow outputs, which ones from the shared payload-pure rule (IsHouseEscrowOutput:
-        // REGISTER's pledges at vout[0..N-1], the escrow output of TOPUP, ADMIT, DEFER and ESCROW_MERGE at vout[0]).
-        // House txs cannot spend asset-colored inputs (bad-house-colored-input), so they always take this branch.
-        bool fHouseTx = tx.nVersion == TRANSACTION_HOUSE_VERSION && nHouseID != 0;
-
-        // Note transactions tag their outputs via the shared payload-pure
-        // tagger (ApplyNoteCoinTags, below): no threaded id, so connect ==
-        // rollforward == the mempool view.
-
-        // Term-deposit receipts self-tag from the payload, exactly like notes (the shared ApplyDepositCoinTags, below) -
-        // no threaded dense id, so connect == rollforward == the mempool view. ORIGINATE stamps origination = THIS
-        // block's height across the whole batch; TRANSFER carries the payload's origination (== the spent receipt's,
-        // enforced by tx_verify) so the receipt keeps its birth height and clock.
-
-        // (D-2026-11-11-3) The bill, note, house and deposit taggers decode the op's payload once for the whole
-        // transaction, not once per output (that would cost outputs x payload: thousands of plain outputs on a valid
-        // note op). Same tags.
-        BillTagCache billTagCache;
-        NoteTagCache noteTagCache;
-        HouseTagCache houseTagCache;
-        DepositTagCache depositTagCache;
-        for (size_t i = 0; i < tx.vout.size(); ++i) {
-            // Asset colour: decided by ComputeAssetTags; an asset tx is
-            // a genesis or a plain-version transfer, so no tagger below applies
-            // to it (coloured inputs are refused in every FreeBank op version).
-            const uint8_t nAssetOut = assetTags.Get(i);
-            const bool fAsset = nAssetOut == ASSET_OUT_UNITS;
-            const bool fControl = nAssetOut == ASSET_OUT_CONTROL;
-            bool overwrite = check ? cache.HaveCoin(COutPoint(txid, i)) : fCoinbase;
-            Coin coin(tx.vout[i], nHeight, fCoinbase, fAsset, fControl, (fAsset || fControl) ? assetTags.assetID : uint256());
-
-            // The shared payload-pure tagger decides WHICH v11 outputs are
-            // tagged and how - one decision point, so the mempool view, the
-            // wallet's funding skip and the wallet's note collector cannot
-            // drift from consensus. It leaves the dense bill id at 0 (it does
-            // not exist until the issuing tx connects); the threaded id is
-            // stamped on immediately below.
-            if (tx.nVersion == TRANSACTION_BILL_VERSION) {
-                ApplyBillCoinTags(tx, i, coin, &billTagCache);
-                if (fBillTx && (coin.fBill || coin.fBillEscrow))
-                    coin.nBillID = nBillID;
-            }
-
-            if (fHouseTx && IsHouseEscrowOutput(tx, i, &houseTagCache))
-                coin.SetHouseEscrow(nHouseID);
-
-            ApplyNoteCoinTags(tx, i, coin, true /* fConnected */, (uint32_t)nHeight, &noteTagCache);
-
-            ApplyDepositCoinTags(tx, i, coin, true /* fConnected */, (uint32_t)nHeight, &depositTagCache);
-
-            // Pool outputs self-tag from the payload via the single
-            // shared tagger - connect == rollforward == mempool by construction.
-            ApplyPoolCoinTags(tx, i, coin);
-
-            // Issued-token units self-tag from the annex, the same way.
-            ApplyIssuedCoinTags(tx, i, coin);
-            // A token pool op's custody pair (vout[0] token, vout[1] sats; the shape check pinned the script) is
-            // escrow: the pool script is anyone-can-spend, the custody tag its protection.
-            if (tx.nVersion == TRANSACTION_TOKEN_VERSION && IsIssuedPoolOp(tx.nIssuedOp) && i < 2)
-                coin.SetCustody();
-
-            cache.AddCoin(COutPoint(txid, i), std::move(coin), overwrite);
-        }
+    OutputTagCaches caches;
+    for (size_t i = 0; i < tx.vout.size(); ++i) {
+        bool overwrite = check ? cache.HaveCoin(COutPoint(txid, i)) : fCoinbase;
+        cache.AddCoin(COutPoint(txid, i),
+                      TaggedOutputCoin(tx, i, nHeight, fCoinbase, assetTags, nBillID, nHouseID, caches), overwrite);
     }
+}
+
+std::vector<Coin> TaggedOutputCoins(const CTransaction& tx, const std::vector<uint32_t>& vPos, int nHeight,
+                                    const AssetTags& assetTags, uint32_t nBillID, uint32_t nHouseID)
+{
+    const bool fCoinbase = tx.IsCoinBase();
+    OutputTagCaches caches;
+    std::vector<Coin> v;
+    v.reserve(vPos.size());
+    for (const uint32_t i : vPos) {
+        assert(i < tx.vout.size());
+        v.push_back(TaggedOutputCoin(tx, i, nHeight, fCoinbase, assetTags, nBillID, nHouseID, caches));
+    }
+    return v;
 }
 
 bool CCoinsViewCache::SpendCoin(const COutPoint &outpoint, Coin* moveout) {

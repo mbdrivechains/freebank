@@ -21,6 +21,7 @@
 #include <consensus/params.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>
 #include <core_io.h>
 #include <cuckoocache.h>
 #include <hash.h>
@@ -95,9 +96,13 @@
 bool CheckPoolOperation(const CTransaction& tx, CValidationState& state, int nHeight,
                         const std::function<bool(uint32_t, CPool&)>& fnGetPool,
                         const std::function<bool(uint32_t, CHouse&)>& fnGetHouse,
-                        CPool& poolOut, CHouse& houseOut, bool& fHouseChanged, bool& fPoolRetired, bool fMempool)
+                        CPool& poolOut, CHouse& houseOut, bool& fHouseChanged, bool& fPoolRetired, OpPath path)
 {
-    const MempoolRefusalScoresZero scoreZero(state, fMempool);   // no ban on the mempool path
+    const MempoolRefusalScoresZero scoreZero(state, path);   // no ban on the mempool's paths
+    // RULE-A's stages (consensus_ops.h): each arm decodes in BYTES, reads its house and verifies its authorizer in AUTH
+    // (Authorized()), reads the pool record and the house's status in GUARD. The provider's or trader's signature of a
+    // liquidity op or a swap reads nothing, so it comes before the pool.
+    OpStages stages(tx, path);
     fHouseChanged = false;
     fPoolRetired = false;
     // House note pools are closed while one producer is the only one (D-2026-10-31-8 item 9); no forks
@@ -111,32 +116,37 @@ bool CheckPoolOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!DecodePoolPayload(tx.vchPoolPayload, create))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-create-payload");
 
-        // One pool per house, forever (nPoolID == nHouseID).
-        CPool poolExisting;
-        if (fnGetPool(create.nPoolID, poolExisting))
-            return state.DoS(100, false, REJECT_INVALID, "bad-pool-already-exists");
-
+        stages.Enter(OpStage::AUTH);
         CHouse house;
-        if (!HouseAtBlockStart(create.nPoolID, house, fnGetHouse))   // as of the block's start; writes nothing
+        // as of the block's start; writes nothing
+        if (!ReadHouse(ReadView::BlockStart, create.nPoolID, house, fnGetHouse))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-unknown-house");
         // No pool for a members-only house (a redeem-only house is members-only too). Every later pool op needs the
         // pool, so this closes every pool and LP-share route.
         if (house.IsMembersOnly())
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-members-only-house");
-        // The house charters its own venue - only while effectively Open.
-        // Every LATER pool op is status-UNGATED.
-        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
-            return state.DoS(100, false, REJECT_INVALID, "bad-pool-create-house-not-open");
 
         const uint256 sighash = PoolCreateSigHash(tx, house.houseID);   // the house's permanent id
         if (!VerifyHouseApprovers(house, create.vApproverIndex, create.vApproverSig,
                 sighash, house.nThresholdM, state, "bad-pool-create-approver"))
             return false;
+        stages.Authorized();
         // The creator (who funds the seed and receives the LP coin) binds the
         // trailer to THIS tx; their note inputs' P2PKH scriptSigs authorize
         // the coins, this sig authorizes the pool semantics.
         if (!FbVerifyStrict(CPubKey(create.vchCreatorPubKey), sighash, create.vchCreatorSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-create-creator-sig");
+        stages.Authorized();
+
+        stages.Enter(OpStage::GUARD);
+        // One pool per house, forever (nPoolID == nHouseID).
+        CPool poolExisting;
+        if (fnGetPool(create.nPoolID, poolExisting))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-already-exists");
+        // The house charters its own venue - only while effectively Open.
+        // Every LATER pool op is status-UNGATED.
+        if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_OPEN)
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-create-house-not-open");
 
         if (!PoolCreateRecord(tx, create, nHeight, poolOut))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-create-seed");
@@ -148,6 +158,39 @@ bool CheckPoolOperation(const CTransaction& tx, CValidationState& state, int nHe
         if (!DecodePoolPayload(tx.vchPoolPayload, ret))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-payload");
 
+        stages.Enter(OpStage::AUTH);
+        CHouse house;
+        if (!fnGetHouse(ret.nPoolID, house))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-unknown-house");
+        // Burning the residual floor note-units is the ONE documented terminal
+        // exception to "pool ops never burn units": house.nMintedUnits -= X.
+        if (house.nMintedUnits < ret.nPriorNoteReserve)
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-underflow");
+
+        // Hybrid auth over the retire sighash. The single-partner path is accepted
+        // ONLY at effective Insolvent (checked after its signature, below) and mirrors the SETTLE trigger bar exactly
+        // (any non-settled partner may trigger) - so insolvency liveness never
+        // depends on assembling M-of-N. The M-of-N path is accepted at ANY
+        // effective status.
+        const uint256 sighash = PoolRetireSigHash(tx, house.houseID);   // the house's permanent id
+        if (!ret.vchTriggerSig.empty()) {
+            if (ret.nTriggerPartnerIndex >= house.vPartner.size())
+                return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-trigger-partner");
+            const HousePartner& partner = house.vPartner[ret.nTriggerPartnerIndex];
+            if (partner.status == HOUSE_PARTNER_SETTLED)
+                return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-trigger-settled");
+            if (!FbVerifyStrict(CPubKey(partner.vchPubKey), sighash, ret.vchTriggerSig))
+                return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-trigger-sig");
+        } else {
+            if (!VerifyHouseApprovers(house, ret.vApproverIndex, ret.vApproverSig,
+                    sighash, house.nThresholdM, state, "bad-pool-retire-approver"))
+                return false;
+        }
+        stages.Authorized();
+
+        stages.Enter(OpStage::GUARD);
+        if (!ret.vchTriggerSig.empty() && HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_INSOLVENT)
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-trigger-not-insolvent");
         CPool pool;
         if (!fnGetPool(ret.nPoolID, pool))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-unknown-pool");
@@ -168,36 +211,6 @@ bool CheckPoolOperation(const CTransaction& tx, CValidationState& state, int nHe
         // this pins identity to the record).
         if (tx.vin.size() < 2 || !(tx.vin[0].prevout == pool.outNote) || !(tx.vin[1].prevout == pool.outBtx))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-wrong-escrow-outpoint");
-
-        CHouse house;
-        if (!fnGetHouse(ret.nPoolID, house))
-            return state.DoS(100, false, REJECT_INVALID, "bad-pool-unknown-house");
-        // Burning the residual floor note-units is the ONE documented terminal
-        // exception to "pool ops never burn units": house.nMintedUnits -= X.
-        if (house.nMintedUnits < ret.nPriorNoteReserve)
-            return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-underflow");
-
-        // Hybrid auth over the retire sighash. The single-partner path is accepted
-        // ONLY at effective Insolvent and mirrors the SETTLE trigger bar exactly
-        // (any non-settled partner may trigger) - so insolvency liveness never
-        // depends on assembling M-of-N. The M-of-N path is accepted at ANY
-        // effective status.
-        const uint256 sighash = PoolRetireSigHash(tx, house.houseID);   // the house's permanent id
-        if (!ret.vchTriggerSig.empty()) {
-            if (HouseEffectiveStatus(house, nHeight) != HOUSE_STATUS_INSOLVENT)
-                return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-trigger-not-insolvent");
-            if (ret.nTriggerPartnerIndex >= house.vPartner.size())
-                return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-trigger-partner");
-            const HousePartner& partner = house.vPartner[ret.nTriggerPartnerIndex];
-            if (partner.status == HOUSE_PARTNER_SETTLED)
-                return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-trigger-settled");
-            if (!FbVerifyStrict(CPubKey(partner.vchPubKey), sighash, ret.vchTriggerSig))
-                return state.DoS(100, false, REJECT_INVALID, "bad-pool-retire-trigger-sig");
-        } else {
-            if (!VerifyHouseApprovers(house, ret.vApproverIndex, ret.vApproverSig,
-                    sighash, house.nThresholdM, state, "bad-pool-retire-approver"))
-                return false;
-        }
 
         // Force-pay the floor BTX to P2PKH(vchRedemptionDestPK) at vout[0], value
         // >= Y (the note-side dust + any plain fee inputs cover the rest). The
@@ -229,79 +242,80 @@ bool CheckPoolOperation(const CTransaction& tx, CValidationState& state, int nHe
         return true;
     }
 
-    // ADD_LIQ / REMOVE_LIQ / SWAP share the prior/custody discipline.
-    uint32_t nPoolID = 0;
-    uint64_t nPriorNote = 0;
-    CAmount amountPriorBtx = 0;
-    uint64_t nPriorLp = 0;
-    PoolAddLiq add;
-    PoolRemoveLiq rem;
-    PoolSwap swap;
+    // ADD_LIQ / REMOVE_LIQ / SWAP share the prior/custody discipline, after the provider's or trader's signature (it
+    // reads nothing). The payload's priors must equal the record byte-exact, so a replayed or displaced op fails. In a
+    // block fnGetPool reads the block's own updates, so a second op binding the first one's result would pass here:
+    // ConnectBlock's setPoolTouched (bad-pool-multiple-ops) is what keeps one op per pool per block, the anti-sandwich
+    // rule. The spent custody coins must be THE canonical pair the record tracks (tx_verify checked tags and
+    // positions; this pins identity).
+    auto fnPoolAtPriors = [&](uint32_t nPoolID, uint64_t nPriorNote, CAmount amountPriorBtx, uint64_t nPriorLp,
+                              CPool& pool) {
+        if (!fnGetPool(nPoolID, pool))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-unknown-pool");
+        if (pool.nNoteReserve != nPriorNote || pool.amountBtxReserve != amountPriorBtx || pool.nLpSupply != nPriorLp)
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-priors-mismatch");
+        if (tx.vin.size() < 2 || !(tx.vin[0].prevout == pool.outNote) || !(tx.vin[1].prevout == pool.outBtx))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-wrong-escrow-outpoint");
+        return true;
+    };
+    auto fnPoolOut = [&](CPool& pool) {
+        pool.outNote = COutPoint(tx.GetHash(), 0);
+        pool.outBtx = COutPoint(tx.GetHash(), 1);
+        poolOut = pool;
+        return true;
+    };
+
     if (tx.nPoolOp == POOL_OP_ADD_LIQ) {
+        PoolAddLiq add;
         if (!DecodePoolPayload(tx.vchPoolPayload, add))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-add-payload");
-        nPoolID = add.nPoolID;
-        nPriorNote = add.nPriorNoteReserve;
-        amountPriorBtx = add.amountPriorBtxReserve;
-        nPriorLp = add.nPriorLpSupply;
-    } else if (tx.nPoolOp == POOL_OP_REMOVE_LIQ) {
-        if (!DecodePoolPayload(tx.vchPoolPayload, rem))
-            return state.DoS(100, false, REJECT_INVALID, "bad-pool-remove-payload");
-        nPoolID = rem.nPoolID;
-        nPriorNote = rem.nPriorNoteReserve;
-        amountPriorBtx = rem.amountPriorBtxReserve;
-        nPriorLp = rem.nPriorLpSupply;
-    } else if (tx.nPoolOp == POOL_OP_SWAP) {
-        if (!DecodePoolPayload(tx.vchPoolPayload, swap))
-            return state.DoS(100, false, REJECT_INVALID, "bad-pool-swap-payload");
-        nPoolID = swap.nPoolID;
-        nPriorNote = swap.nPriorNoteReserve;
-        amountPriorBtx = swap.amountPriorBtxReserve;
-        nPriorLp = swap.nPriorLpSupply;
-    } else {
-        return state.DoS(100, false, REJECT_INVALID, "bad-pool-op");
-    }
-
-    CPool pool;
-    if (!fnGetPool(nPoolID, pool))
-        return state.DoS(100, false, REJECT_INVALID, "bad-pool-unknown-pool");
-
-    // The payload's priors must equal the record byte-exact, so a replayed or
-    // displaced op fails. In a block fnGetPool reads the block's own updates, so
-    // a second op binding the first one's result would pass here: ConnectBlock's
-    // setPoolTouched (bad-pool-multiple-ops) is what keeps one op per pool per
-    // block, the anti-sandwich rule.
-    if (pool.nNoteReserve != nPriorNote || pool.amountBtxReserve != amountPriorBtx ||
-            pool.nLpSupply != nPriorLp)
-        return state.DoS(100, false, REJECT_INVALID, "bad-pool-priors-mismatch");
-
-    // The spent custody coins must be THE canonical pair the record tracks
-    // (tx_verify checked tags and positions; this pins identity).
-    if (tx.vin.size() < 2 || !(tx.vin[0].prevout == pool.outNote) || !(tx.vin[1].prevout == pool.outBtx))
-        return state.DoS(100, false, REJECT_INVALID, "bad-pool-wrong-escrow-outpoint");
-
-    if (tx.nPoolOp == POOL_OP_ADD_LIQ) {
-        if (!FbVerifyStrict(CPubKey(add.vchProviderPubKey), PoolAddLiqSigHash(tx),
-                add.vchProviderSig))
+        stages.Enter(OpStage::AUTH);
+        if (!FbVerifyStrict(CPubKey(add.vchProviderPubKey), PoolAddLiqSigHash(tx), add.vchProviderSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-add-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+        CPool pool;
+        if (!fnPoolAtPriors(add.nPoolID, add.nPriorNoteReserve, add.amountPriorBtxReserve, add.nPriorLpSupply, pool))
+            return false;
         // The min-rule formula was verified context-free (payload-pure).
         pool.nNoteReserve += add.nAddNoteUnits;
         pool.amountBtxReserve += add.amountAddBtx;
         pool.nLpSupply += add.nLpMinted;
+        return fnPoolOut(pool);
     }
-    else if (tx.nPoolOp == POOL_OP_REMOVE_LIQ) {
-        if (!FbVerifyStrict(CPubKey(rem.vchProviderPubKey), PoolRemoveLiqSigHash(tx),
-                rem.vchProviderSig))
+
+    if (tx.nPoolOp == POOL_OP_REMOVE_LIQ) {
+        PoolRemoveLiq rem;
+        if (!DecodePoolPayload(tx.vchPoolPayload, rem))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-remove-payload");
+        stages.Enter(OpStage::AUTH);
+        if (!FbVerifyStrict(CPubKey(rem.vchProviderPubKey), PoolRemoveLiqSigHash(tx), rem.vchProviderSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-remove-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+        CPool pool;
+        if (!fnPoolAtPriors(rem.nPoolID, rem.nPriorNoteReserve, rem.amountPriorBtxReserve, rem.nPriorLpSupply, pool))
+            return false;
         // The redeem formula was verified context-free (payload-pure).
         pool.nNoteReserve -= rem.nNoteOut;
         pool.amountBtxReserve -= rem.amountBtxOut;
         pool.nLpSupply -= rem.nBurnLp;
+        return fnPoolOut(pool);
     }
-    else { // POOL_OP_SWAP
-        if (!FbVerifyStrict(CPubKey(swap.vchTraderPubKey), PoolSwapSigHash(tx),
-                swap.vchTraderSig))
+
+    if (tx.nPoolOp == POOL_OP_SWAP) {
+        PoolSwap swap;
+        if (!DecodePoolPayload(tx.vchPoolPayload, swap))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pool-swap-payload");
+        stages.Enter(OpStage::AUTH);
+        if (!FbVerifyStrict(CPubKey(swap.vchTraderPubKey), PoolSwapSigHash(tx), swap.vchTraderSig))
             return state.DoS(100, false, REJECT_INVALID, "bad-pool-swap-sig");
+        stages.Authorized();
+        stages.Enter(OpStage::GUARD);
+        CPool pool;
+        if (!fnPoolAtPriors(swap.nPoolID, swap.nPriorNoteReserve, swap.amountPriorBtxReserve, swap.nPriorLpSupply,
+                            pool))
+            return false;
         // The x*y=k formula needs the pool's STORED fee - the one check that
         // could not run context-free. minOut <= out was shape-enforced.
         uint64_t out = 0;
@@ -318,10 +332,8 @@ bool CheckPoolOperation(const CTransaction& tx, CValidationState& state, int nHe
             pool.nNoteReserve -= swap.nAmountOut;
             pool.amountBtxReserve += (CAmount)swap.nAmountIn;
         }
+        return fnPoolOut(pool);
     }
 
-    pool.outNote = COutPoint(tx.GetHash(), 0);
-    pool.outBtx = COutPoint(tx.GetHash(), 1);
-    poolOut = pool;
-    return true;
+    return state.DoS(100, false, REJECT_INVALID, "bad-pool-op");
 }

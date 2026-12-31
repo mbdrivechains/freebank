@@ -80,6 +80,7 @@ ThresholdState AbstractThresholdConditionChecker::GetStateFor(const CBlockIndex*
                 }
                 // We need to count
                 const CBlockIndex* pindexCount = pindexPrev;
+                if (g_pProofsHeaders) g_pProofsHeaders->Below(pindexCount, pindexCount->nHeight - nPeriod + 1, "VersionBits count");   // fbrules only (src/fbrules); null in freebankd
                 int count = 0;
                 for (int i = 0; i < nPeriod; i++) {
                     if (Condition(pindexCount, params)) {
@@ -127,6 +128,7 @@ BIP9Stats AbstractThresholdConditionChecker::GetStateStatisticsFor(const CBlockI
     // Count from current block to beginning of period
     int count = 0;
     const CBlockIndex* currentIndex = pindex;
+    if (g_pProofsHeaders) g_pProofsHeaders->Below(pindex, pindexEndOfPrevPeriod->nHeight, "VersionBits statistics");   // fbrules only (src/fbrules); null in freebankd
     while (pindexEndOfPrevPeriod->nHeight != currentIndex->nHeight){
         if (Condition(currentIndex, params))
             count++;

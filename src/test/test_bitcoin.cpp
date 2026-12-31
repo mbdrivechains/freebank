@@ -12,6 +12,7 @@
 #include <chainparams.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <consensus_ops.h>
 #include <crypto/sha256.h>
 #include <init.h>   // ShutdownRequested (the teardown check)
 #include <validation.h>
@@ -22,10 +23,42 @@
 #include <rpc/server.h>
 #include <rpc/register.h>
 #include <script/sigcache.h>
+#include <sidedb_records.h>
+#include <sync.h>
+#include <l1client.h>   // g_fMainchainFamilyKnown
+#include <txdb.h>   // the house record read guard
+#include <units.h>
+#include <util.h>
+#include <utilstrencodings.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <memory>
+
+namespace {
+/** Step 3-pre (RVD-8): every typed units read and write a unit test makes is checked against the key-type table
+ *  (sidedb_records.h); the fixture's teardown fails the test on a mismatch. */
+CCriticalSection cs_unitsTypes;
+std::vector<std::string> g_vUnitsTypeMismatch;
+void UnitsTypeCheck(const UnitsKey& key, const std::type_info& type)
+{
+    const std::type_info* pWant = key.v.empty() ? nullptr : UnitsValueTypeOf(key.v[0]);
+    if (pWant && (*pWant == typeid(void) || *pWant == type))
+        return;
+    LOCK(cs_unitsTypes);
+    if (g_vUnitsTypeMismatch.size() < 20)
+        g_vUnitsTypeMismatch.push_back(strprintf("units key %s read or written as %s, but its prefix holds %s",
+                                                 HexStr(key.v), type.name(), pWant ? pWant->name() : "(no type)"));
+}
+} // namespace
+
+bool UnitsTypeMismatchesTake(std::vector<std::string>& vOut)
+{
+    LOCK(cs_unitsTypes);
+    vOut.swap(g_vUnitsTypeMismatch);
+    g_vUnitsTypeMismatch.clear();
+    return !vOut.empty();
+}
 
 void CConnmanTest::AddNode(CNode& node)
 {
@@ -44,6 +77,10 @@ void CConnmanTest::ClearNodes()
 
 uint256 insecure_rand_seed = GetRandHash();
 FastRandomContext insecure_rand_ctx(insecure_rand_seed);
+/** The temp datadirs' names draw from their own context, seeded from the OS. A test may seed insecure_rand_ctx with a
+ *  constant (SeedInsecureRand(true)); names drawn from it after that were the same in every run, so two test_bitcoin
+ *  processes at the same test in the same second shared one datadir. */
+static FastRandomContext g_temp_path_rand_ctx;
 
 extern bool fPrintToConsole;
 extern void noui_connect();
@@ -59,6 +96,13 @@ BasicTestingSetup::BasicTestingSetup(const std::string& chainName)
         InitScriptExecutionCache();
         fPrintToDebugLog = false; // don't want to write to debug.log file
         fCheckBlockIndex = true;
+        g_fCheckStages = true;   // RULE-A's stage gate asserts in the unit tests, as on regtest
+        g_fMainchainFamilyKnown = true;   // the tests set the L1 family themselves (RegtestFamilyScope), no L1 probe
+        g_fnSideDBBatchCheck = &CheckSideDBWritesOnTable;   // and each side DB write is checked against the kinds' table
+        g_fHousePartnersChargeMissesKept = true;   // a house record read the block didn't charge fails its case
+        g_fCheckHouseHeaderReads = true;   // each header read against the whole record's
+        g_fCheckClockIndex = true;   // each read the clock index serves against the DB's (units.h)
+        g_fRecordStages = false;
         SelectParams(chainName);
         noui_connect();
         // Gram-notes release: the issuing caps count a house's gold vaults. The older unit tests build houses with
@@ -66,6 +110,7 @@ BasicTestingSetup::BasicTestingSetup(const std::string& chainName)
         // till cap 10 x attested reserves), so their boundaries keep their meaning.
         g_nHouseRateTestOverride = 1000;     // Gold B: every house's rate, bid and ask, is 1000 sats per gram
         g_fClockIsHeightForTests = true;      // Gold B: windows count blocks (the clock tests clear it)
+        g_fnUnitsTypeHook = &UnitsTypeCheck;
         g_fnCapitalForChecksTestOverride = [](const CHouse& house, int, CHouseCapital& cap) {
             const uint32_t nTierIdx = house.nTier <= MAX_HOUSE_TIER ? house.nTier : 0;
             cap.nEscrowMg = (uint64_t)((unsigned __int128)HOUSE_LAMBDA_X10[nTierIdx] * (uint64_t)house.ActiveEscrow() / 100);
@@ -79,6 +124,11 @@ BasicTestingSetup::~BasicTestingSetup()
         BOOST_CHECK_MESSAGE(!ShutdownRequested(), "the node asked to shut down (AbortNode? see the log) and the test "
                             "did not clear it");
         ClearTestShutdownRequest();
+        std::vector<std::string> vMismatch;
+        UnitsTypeMismatchesTake(vMismatch);
+        for (const std::string& str : vMismatch)
+            BOOST_ERROR(str);
+        g_fnUnitsTypeHook = nullptr;
         g_fnCapitalForChecksTestOverride = nullptr;
         g_nHouseRateTestOverride = 0;
         g_fClockIsHeightForTests = false;
@@ -88,13 +138,21 @@ BasicTestingSetup::~BasicTestingSetup()
 TestingSetup::TestingSetup(const std::string& chainName) : BasicTestingSetup(chainName)
 {
     const CChainParams& chainparams = Params();
+    {
+        std::vector<std::string> vOffTable;
+        SideDBWritesOffTableTake(vOffTable);   // none left from a case before
+        HousePartnersChargeMissesTake(vOffTable);
+    }
         // Ideally we'd move all the RPC tests to the functional testing framework
         // instead of unit tests, but for now we need these here.
 
         RegisterAllCoreRPCCommands(tableRPC);
         ClearDatadirCache();
-        pathTemp = fs::temp_directory_path() / strprintf("test_bitcoin_%lu_%i", (unsigned long)GetTime(), (int)(InsecureRandRange(100000)));
-        fs::create_directories(pathTemp);
+        // A directory of its own: create_directories is false for one that exists (another process drew the same).
+        do {
+            pathTemp = fs::temp_directory_path() / strprintf("test_bitcoin_%lu_%i", (unsigned long)GetTime(),
+                                                             (int)g_temp_path_rand_ctx.randrange(1 << 30));
+        } while (!fs::create_directories(pathTemp));
         gArgs.ForceSetArg("-datadir", pathTemp.string());
 
         // We have to run a scheduler thread to prevent ActivateBestChain
@@ -105,7 +163,14 @@ TestingSetup::TestingSetup(const std::string& chainName) : BasicTestingSetup(cha
         mempool.setSanityCheck(1.0);
         pblocktree.reset(new CBlockTreeDB(1 << 20, true));
         pcoinsdbview.reset(new CCoinsViewDB(1 << 23, true));
-        psidedbroot.reset(new CDBWrapper(GetDataDir() / "blocks" / "sidedb", 1 << 22, true /* fMemory */));
+        psidedbroot.reset(new CDBWrapper(GetDataDir() / "blocks" / "sidedb", 1 << 22, true /* fMemory */, false, false,
+                                         SIDEDB_WRITE_BUFFER_SIZE));
+        psidedbroot->MarkSideDB();   // as init marks it
+        {
+            size_t nUndo = 0, nPartners = 0;
+            std::string strChunkError;
+            BOOST_REQUIRE_MESSAGE(ConvertSideDBToChunks(*psidedbroot, nUndo, nPartners, strChunkError), strChunkError);   // as init
+        }
         psidechaintree.reset(new CSidechainTreeDB(*psidedbroot));
         pcoinsTip.reset(new CCoinsViewCache(pcoinsdbview.get()));
         if (!LoadGenesisBlock(chainparams)) {
@@ -127,6 +192,28 @@ TestingSetup::TestingSetup(const std::string& chainName) : BasicTestingSetup(cha
 
 TestingSetup::~TestingSetup()
 {
+        // Every side DB write the case's blocks, disconnects and start-up writers made is on the record kinds' table
+        // (sidedb_records.h): a key of no kind, a value over its kind's largest, or a value over a chunk stored whole
+        // with no exemption fails the case.
+        std::vector<std::string> vOffTable;
+        const uint64_t nOffTable = SideDBWritesOffTableTake(vOffTable);
+        BOOST_CHECK_MESSAGE(nOffTable == 0, strprintf("%u side DB writes off the record kinds' table", nOffTable));
+        for (const std::string& str : vOffTable)
+            BOOST_ERROR(str);
+        // Every house record read in a block's connect is of a house the block's walk units charged (the house record
+        // read guard, HousePartnersChargedScope).
+        std::vector<std::string> vMisses;
+        const uint64_t nMisses = HousePartnersChargeMissesTake(vMisses);
+        BOOST_CHECK_MESSAGE(nMisses == 0, strprintf("%u house record reads the blocks' walk units didn't charge", nMisses));
+        for (const std::string& str : vMisses)
+            BOOST_ERROR(str);
+        // And every bill record read there is of a bill they charged (BillsChargedScope).
+        std::vector<std::string> vBillMisses;
+        const uint64_t nBillMisses = BillChargeMissesTake(vBillMisses);
+        BOOST_CHECK_MESSAGE(nBillMisses == 0, strprintf("%u bill record reads the blocks' walk units didn't charge",
+                                                        nBillMisses));
+        for (const std::string& str : vBillMisses)
+            BOOST_ERROR(str);
         threadGroup.interrupt_all();
         threadGroup.join_all();
         GetMainSignals().FlushBackgroundCallbacks();

@@ -140,6 +140,27 @@ BOOST_AUTO_TEST_CASE(util_ParseParameters)
     BOOST_CHECK(testArgs.GetArgs("-ccc").size() == 2);
 }
 
+// IsArgNegated (GU-1 piece 0, security's nit 2): -nofoo and -foo=0 store the same value; only the first is negated, and
+// the last setting of a key decides.
+BOOST_AUTO_TEST_CASE(util_IsArgNegated)
+{
+    TestArgsManager testArgs;
+    const char *argv_test[] = {"-ignored", "-nofoo", "-bar=0", "-nobaz=0", "-noqux", "-qux=5", "-quux=1", "-noquux"};
+    testArgs.ParseParameters(8, (char**)argv_test);
+    BOOST_CHECK_EQUAL(testArgs.GetArg("-foo", ""), "0");
+    BOOST_CHECK(testArgs.IsArgNegated("-foo"));
+    BOOST_CHECK_EQUAL(testArgs.GetArg("-bar", ""), "0");
+    BOOST_CHECK(!testArgs.IsArgNegated("-bar"));
+    BOOST_CHECK_EQUAL(testArgs.GetArg("-baz", ""), "1");
+    BOOST_CHECK(testArgs.IsArgNegated("-baz"));
+    BOOST_CHECK_EQUAL(testArgs.GetArg("-qux", ""), "5");
+    BOOST_CHECK(!testArgs.IsArgNegated("-qux"));   // set again after the negation
+    BOOST_CHECK(testArgs.IsArgNegated("-quux"));    // negated after being set
+    BOOST_CHECK(!testArgs.IsArgNegated("-absent"));
+    testArgs.ParseParameters(1, (char**)argv_test);
+    BOOST_CHECK(!testArgs.IsArgNegated("-foo"));    // a new parse forgets
+}
+
 BOOST_AUTO_TEST_CASE(util_GetArg)
 {
     TestArgsManager testArgs;

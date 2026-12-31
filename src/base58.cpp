@@ -24,6 +24,9 @@
 // it. False = signet/testnet family (prefix 111, the default); true = the
 // mainchain reported chain=main (a forknet such as eCash alphanet, or mainnet).
 bool g_fMainchainMainFamily = false;
+// Set with it, once the L1 has answered: the start-up index check (CheckUnspentWithdrawalIndex) classes withdrawal rows
+// by the decode, so it runs only after this.
+bool g_fMainchainFamilyKnown = false;
 
 
 /** All alphanumeric characters except for "0", "I", "O", and "l" */

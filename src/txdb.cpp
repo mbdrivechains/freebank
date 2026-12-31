@@ -7,7 +7,10 @@
 
 #include <set>
 #include <clientversion.h>
+#include <crypto/common.h>   // ReadBE32: chunk indexes
 #include <crypto/sha256.h>   // HouseDB::HashRecordsByMeaning; the house cache sizes records
+#include <consensus_ops.h>   // g_fCheckStages: the house record read guard
+#include <damage.h>
 
 #include <bill.h>
 #include <house.h>
@@ -22,8 +25,14 @@
 #include <ui_interface.h>
 #include <init.h>
 #include <sync.h>
+#include <validation.h>   // cs_main, psidedbroot: the idle memtable switch
+#include <bmmcache.h>     // bmmCache: the L1 height of the highest recorded deposit (LastRecordedDepositPos)
+#include <l1client.h>     // g_fMainchainFamilyKnown: the unspent index's classes follow the L1 family
 
 #include <stdint.h>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #include <boost/thread.hpp>
 
@@ -51,6 +60,11 @@ static const char DB_DISK_FORMAT = 'V';
 // Set once at startup from the regtest-only -diskformatversion override; the
 // compiled-in value everywhere else.
 int nDiskFormatVersion = FREEBANK_DISK_FORMAT_VERSION;
+
+// The layout stamp, in the block index DB only (beside DB_DISK_FORMAT there; outside the 'b' entries LoadBlockIndexGuts
+// reads). Set once at startup from the regtest-only -disklayoutstamp override; the compiled-in value everywhere else.
+static const char DB_DISK_LAYOUT_STAMP = 'L';
+uint64_t nDiskLayoutStamp = FREEBANK_DISK_LAYOUT_STAMP;
 
 static const char DB_LAST_SIDECHAIN_DEPOSIT = 'x';
 static const char DB_LAST_SIDECHAIN_WITHDRAWAL_BUNDLE = 'w';
@@ -81,12 +95,17 @@ static const char DB_TOKEN_KEYSET = 'T';
 static const char DB_TOKEN_ISSUED = 'I';
 static const char DB_TOKEN_SPENT = 'S';
 static const char DB_TOKEN_CLAIM = 'L';
+// A failed house's two-step note and deposit claims (HouseDB, token.h CFailedClaim, D-2026-12-24-4):
+// (house id, outpoint) -> CFailedClaim.
+static const char DB_FAILED_CLAIM = 'Q';
 // One key per listed escrow outpoint, (house id, list, outpoint) -> 1; the house record
 // keeps each list's count, written in the same batch. Sorts after 'L' and before 'S', so the house and token scans'
 // breaks hold.
 static const char DB_HOUSE_ESCROW_LISTED = 'O';
 // House id -> the house's partner and tranche part (SerializeHousePartners), written only when its
-// bytes change, so a third party's touch of the house rewrites only the small 'D' record.
+// bytes change, so a third party's touch of the house rewrites only the small 'D' record. Stored in chunks
+// (SideDBChunkKey) under the record's key, 'P' and the id: a record past one LevelDB block never shares one with
+// its neighbours.
 static const char DB_HOUSE_PARTNERS = 'P';
 bool g_fCheckHousePartnersSkip = false;
 namespace {
@@ -120,6 +139,11 @@ static const char DB_SIDE_BEST_BLOCK = 'Z';
 // block of every key its WriteBlockEffects batch wrote. One per connected block in each of the three DBs (possibly
 // empty), written in that batch and erased by the block's disconnect. Sorts after every record key and the marker.
 static const char DB_SIDE_BLOCK_UNDO = 'u';
+// The shared side DB root's storage format record: 1 = each block's undo record and each house partner record in
+// chunks (SideDBChunkKey). Written by ConvertSideDBToChunks at start-up, after any record stored whole has been
+// converted.
+static const char DB_SIDE_CHUNK_FORMAT = 'V';
+static const uint32_t SIDEDB_CHUNK_FORMAT = 1;
 // In BillDB only, block hash -> SideDBBlockRedo, the newest connected block's final writes in house,
 // units and pool (at most one record). Written and erased past the recording, like the undo records.
 static const char DB_SIDE_BLOCK_REDO = 'r';
@@ -154,6 +178,111 @@ std::string SideDBMarkerKey()
     return std::string(1, DB_SIDE_BEST_BLOCK);
 }
 
+ReadResult ReadSideDBUndoRecordBytes(const CDBWrapper& db, const uint256& hashBlock, std::string& strRecord,
+                                     std::string& strWhy, uint32_t* pnChunks)
+{
+    return ReadSideDBUndoChunks(db, DB_SIDE_BLOCK_UNDO, hashBlock, strRecord, strWhy, pnChunks);
+}
+
+bool HaveSideDBUndoRecord(const CDBWrapper& db, const uint256& hashBlock)
+{
+    return HaveSideDBUndoChunks(db, DB_SIDE_BLOCK_UNDO, hashBlock);
+}
+
+void StageSideDBUndoRecordBytes(CDBBatch& batch, const CDBWrapper& db, const uint256& hashBlock,
+                                const std::string& strRecord)
+{
+    StageEraseSideDBUndoChunks(batch, db, DB_SIDE_BLOCK_UNDO, hashBlock);
+    StageSideDBUndoChunks(batch, DB_SIDE_BLOCK_UNDO, hashBlock, strRecord);
+}
+
+size_t StageEraseSideDBUndoRecord(CDBBatch& batch, const CDBWrapper& db, const uint256& hashBlock)
+{
+    return StageEraseSideDBUndoChunks(batch, db, DB_SIDE_BLOCK_UNDO, hashBlock);
+}
+
+bool ConvertSideDBToChunks(CDBWrapper& root, size_t& nUndo, size_t& nPartners, std::string& strError)
+{
+    nUndo = nPartners = 0;
+    uint32_t nFormat = 0;
+    const ReadResult r = root.ReadRecord(DB_SIDE_CHUNK_FORMAT, nFormat);
+    if (r == ReadResult::Unreadable) {
+        strError = "The side DB's format record doesn't read. Restart with -reindex.";
+        return false;
+    }
+    if (r == ReadResult::Found) {
+        if (nFormat == SIDEDB_CHUNK_FORMAT)
+            return true;
+        strError = strprintf("The side DB is in format %u, which this build doesn't know (a newer build wrote it). "
+                             "Restart with -reindex, or run that build.", nFormat);
+        return false;
+    }
+    // A record stored whole: the undo record's key, 'u' and the block hash, or the partner record's, the house
+    // namespace, 'P' and the house id, alone (a chunk's key is 4 bytes longer). Listed first, then each converted in a
+    // batch of its own (its key erased, its chunks written), so a run cut short leaves every record either whole or in
+    // chunks, and the next start converts the rest. The format record goes last.
+    struct Kind { std::string strStart; size_t nWholeKey; size_t* pn; };
+    const std::string strPartners = std::string(1, SIDEDB_NS_HOUSE) + std::string(1, DB_HOUSE_PARTNERS);
+    const std::vector<Kind> vKind = {
+        {std::string(1, DB_SIDE_BLOCK_UNDO), SideDBUndoRecordPrefix(DB_SIDE_BLOCK_UNDO, uint256()).size(), &nUndo},
+        {strPartners, strPartners.size() + 4, &nPartners},
+    };
+    for (const Kind& k : vKind) {
+        std::vector<std::string> vWhole;
+        {
+            std::unique_ptr<CDBIterator> it(root.NewIterator());
+            for (it->Seek(RawValue{k.strStart}); it->Valid(); it->Next()) {
+                std::string strKey;
+                it->GetRawKey(strKey);
+                if (strKey.compare(0, k.strStart.size(), k.strStart) != 0)
+                    break;
+                if (strKey.size() == k.nWholeKey)
+                    vWhole.push_back(strKey);
+            }
+        }
+        for (const std::string& strKey : vWhole) {
+            std::string strRecord;
+            if (!root.ReadSerialized(strKey, strRecord)) {
+                strError = "A side DB record vanished during its conversion to chunks. Restart with -reindex.";
+                return false;
+            }
+            CDBBatch batch(root);
+            batch.EraseSerialized(strKey);
+            StageSideDBChunks(batch, strKey, strRecord);
+            if (!CommitSideDBOutsideBlock(root, batch, "ConvertSideDBToChunks (start-up)", false)) {
+                strError = "A side DB record couldn't be converted to chunks (write failed).";
+                return false;
+            }
+            ++*k.pn;
+        }
+    }
+    CDBBatch batch(root);
+    batch.Write(DB_SIDE_CHUNK_FORMAT, SIDEDB_CHUNK_FORMAT);
+    if (!CommitSideDBOutsideBlock(root, batch, "ConvertSideDBToChunks (start-up)", true)) {
+        strError = "The side DB's format record couldn't be written.";
+        return false;
+    }
+    return true;
+}
+
+uint256 HashSharedSideDBRecords(CDBWrapper& root, size_t& nCount, const std::string& strViews, size_t* pnViews)
+{
+    // The format record is left out, so a DB before and after ConvertSideDBToChunks hashes alike; each undo record
+    // is hashed whole (its chunks put together), as it was stored before chunks.
+    uint32_t nFormat = 0;
+    std::pair<std::string, std::string> skipFormat;
+    const bool fFormat = root.ReadRecord(DB_SIDE_CHUNK_FORMAT, nFormat) == ReadResult::Found;
+    if (fFormat) {
+        CDataStream ssKey(SER_DISK, CLIENT_VERSION), ssValue(SER_DISK, CLIENT_VERSION);
+        ssKey << DB_SIDE_CHUNK_FORMAT;
+        ssValue << nFormat;
+        skipFormat = std::make_pair(std::string(ssKey.begin(), ssKey.end()), std::string(ssValue.begin(), ssValue.end()));
+    }
+    static const std::vector<SideDBChunkedKind> vChunked = {
+        {DB_SIDE_BLOCK_UNDO, SideDBUndoRecordPrefix(DB_SIDE_BLOCK_UNDO, uint256()).size()}};
+    return root.HashAllRecords(nCount, fFormat ? &skipFormat : nullptr, strViews, pnViews, &vChunked);
+}
+
 std::string SideDBWriteKinds(const std::vector<std::string>& vKeys)
 {
     std::set<unsigned char> setKinds;
@@ -170,53 +299,48 @@ std::string SideDBWriteKinds(const std::vector<std::string>& vKeys)
     return str;
 }
 
-static std::string UnspentWithdrawalIndexKeyRaw(const std::string& strSidechainNS, const std::string& strId)
+/** The bytes of a key of class nClass (relative to the sidechain DB), or 0 for no class. */
+static size_t UnspentClassKeyBytes(unsigned char nClass)
 {
-    std::string strKey = strSidechainNS;
-    strKey.push_back(DB_SIDECHAIN_UNSPENT_WITHDRAWAL);
-    strKey += strId;
-    return strKey;
+    switch (nClass) {
+    case UNSPENT_CLASS_REFUND: return 2 + DEPOSIT_REFUND_ORDER_BYTES + 32;
+    case UNSPENT_CLASS_USER: return 2 + 8 + 32;
+    case UNSPENT_CLASS_REFUSED: return 2 + 32;
+    }
+    return 0;
 }
 
-void StageUnspentWithdrawalIndexFixup(CDBBatch& batch, const SideDBBlockUndo& undo, const std::string& strSidechainNS)
+std::string UnspentWithdrawalKeyBytes(const SidechainWithdrawal& wt)
 {
-    // A withdrawal row's raw key: the namespace, its prefix, then the 32-byte id (a serialized (char, uint256) pair)
-    const size_t nKeySize = strSidechainNS.size() + 1 + 32;
-    CDataStream ssOne(SER_DISK, CLIENT_VERSION);
-    ssOne << (uint8_t)1;
-    const std::string strOne(ssOne.begin(), ssOne.end());
-    for (const SideDBBlockUndo::Before& b : undo.vBefore) {
-        if (b.strKey.size() != nKeySize || b.strKey.compare(0, strSidechainNS.size(), strSidechainNS) != 0 ||
-                b.strKey[strSidechainNS.size()] != DB_SIDECHAIN_WITHDRAWAL_OP)
-            continue;
-        const std::string strIndexKey = UnspentWithdrawalIndexKeyRaw(strSidechainNS, b.strKey.substr(strSidechainNS.size() + 1));
-        bool fUnspent = false;
-        if (b.fPresent) {
-            SidechainWithdrawal wt;
-            try {
-                CDataStream ss(b.strValue.data(), b.strValue.data() + b.strValue.size(), SER_DISK, CLIENT_VERSION);
-                ss >> wt;
-                fUnspent = wt.status == WITHDRAWAL_UNSPENT;
-            } catch (const std::exception& e) {
-                LogPrintf("%s: a restored withdrawal row doesn't decode (%s); its unspent-index entry is removed\n",
-                          __func__, e.what());
-            }
-        }
-        if (fUnspent)
-            batch.WriteSerialized(strIndexKey, strOne);
-        else
-            batch.EraseSerialized(strIndexKey);
+    const uint256 id = wt.GetID();
+    std::string str(1, DB_SIDECHAIN_UNSPENT_WITHDRAWAL);
+    if (WithdrawalPayoutRefused(wt)) {
+        str.push_back((char)UNSPENT_CLASS_REFUSED);
+    } else if (IsDepositRefund(wt)) {
+        str.push_back((char)UNSPENT_CLASS_REFUND);
+        str.append(wt.strRefundDestination, DEPOSIT_REFUND_TAG.size(), std::string::npos);
+    } else {
+        str.push_back((char)UNSPENT_CLASS_USER);
+        unsigned char chFee[8];
+        WriteBE64(chFee, ~(uint64_t)wt.mainchainFee);   // fee > 0 (else refused): fee descending
+        str.append((const char*)chFee, sizeof(chFee));
     }
+    str.append((const char*)id.begin(), id.size());
+    return str;
 }
 
 bool RestoreSideDBBlockUndo(CDBWrapper& db, const uint256& hashBlock, const uint256& hashParent, std::string& strError,
-                            const std::string* pstrAlsoErase, const std::vector<std::string>* pvAlsoMarkers,
-                            const std::string* pstrSidechainNS)
+                            const std::string* pstrAlsoErase, const std::vector<std::string>* pvAlsoMarkers)
 {
-    const std::string strRecordKey = SideDBUndoRecordKey(hashBlock);
-    std::string strRecord;
-    if (!db.ReadSerialized(strRecordKey, strRecord)) {
+    std::string strRecord, strWhy;
+    uint32_t nChunks = 0;
+    const ReadResult r = ReadSideDBUndoChunks(db, DB_SIDE_BLOCK_UNDO, hashBlock, strRecord, strWhy, &nChunks);
+    if (r == ReadResult::Absent) {
         strError = "is missing";
+        return false;
+    }
+    if (r == ReadResult::Unreadable) {
+        strError = strprintf("is unreadable (%s)", strWhy);
         return false;
     }
     SideDBBlockUndo undo;
@@ -240,9 +364,8 @@ bool RestoreSideDBBlockUndo(CDBWrapper& db, const uint256& hashBlock, const uint
         else
             batch.EraseSerialized(b.strKey);
     }
-    if (pstrSidechainNS)   // GS-C3 part 2: after the before-images, so the derived entry wins
-        StageUnspentWithdrawalIndexFixup(batch, undo, *pstrSidechainNS);
-    batch.EraseSerialized(strRecordKey);
+    for (uint32_t n = 0; n < nChunks; n++)
+        batch.EraseSerialized(SideDBUndoChunkKey(DB_SIDE_BLOCK_UNDO, hashBlock, n));
     if (pstrAlsoErase)
         batch.EraseSerialized(*pstrAlsoErase);
     CDataStream ssMarker(SER_DISK, CLIENT_VERSION);
@@ -278,7 +401,7 @@ static bool ApplySideDBBlockWrites(CDBWrapper& db, const SideDBBlockUndo& writes
     if (!batch.AddUndoRecord(DB_SIDE_BLOCK_UNDO, hashBlock, SideMarkerRawKey()))
         return error("%s: block %s writes a reserved %s key", __func__, hashBlock.ToString(), pszDB);
     if (pHashPrune)
-        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_UNDO, *pHashPrune));
+        StageEraseSideDBUndoChunks(batch, db, DB_SIDE_BLOCK_UNDO, *pHashPrune);   // past the record: not noted
     return CommitSideDBOutsideBlock(db, batch, "ApplySideDBBlockWrites (tests)", true);
 }
 
@@ -335,12 +458,26 @@ bool CommitSharedSideDBBatch(UndoRecordingBatch& batch, CDBWrapper& root, const 
     for (const std::string& strKey : vMarkers)
         batch.WriteSerialized(strKey, strMarker);
     batch.WriteSerialized(SideDBMarkerKey(), strMarker);
-    if (pHashPrune)
-        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_UNDO, *pHashPrune));
-    if (g_fTestFailSideDBCommit)
+    if (pHashPrune)   // every chunk of the record pHashPrune names (past the record: not noted)
+        StageEraseSideDBUndoChunks(batch, root, DB_SIDE_BLOCK_UNDO, *pHashPrune);
+    if (g_fTestFailSideDBCommit) {
+        if (g_fnSideDBCommitBefore) {
+            g_fnSideDBCommitBefore(root);
+            g_fnSideDBCommitted(root, batch, false);
+        }
         return error("%s: the test hook failed the commit of block %s", __func__, hashBlock.ToString());
+    }
     if (!CommitSideDBBlockWrites(root, batch, true))
         return false;
+    // -checkstages: a block batch of 1 MiB or more grows the memtable by at most its SideDBMemtableGrowthBound, 2% over
+    // for the skiplist nodes' random heights (the write buffer's burst bound, txdb.h)
+    const SideDBBlockWritesStats& w = g_sideDBLastBlockWrites;
+    if (g_fCheckStages && w.nBatchBytes >= (1 << 20) && w.nMemAfter >= w.nMemBefore &&
+        (uint64_t)(w.nMemAfter - w.nMemBefore) * 100 > SideDBMemtableGrowthBound(w.nBatchBytes, w.nEntries) * 102) {
+        LogPrintf("%s: block %s's batch of %u bytes in %u entries grew the memtable by %u (-checkstages)\n", __func__,
+                  hashBlock.ToString(), w.nBatchBytes, w.nEntries, w.nMemAfter - w.nMemBefore);
+        assert(!"a block's side DB batch grew the memtable past its SideDBMemtableGrowthBound (-checkstages)");
+    }
     for (CDBWrapper* db : vViews)
         if (db)
             db->OnBatchCommitted();
@@ -367,7 +504,12 @@ bool CheckSideDBViewMarkers(const CDBWrapper& root, const std::vector<std::strin
 
 bool GetSharedSideDBMarker(const CDBWrapper& root, uint256& hashBlock)
 {
-    return root.Read(DB_SIDE_BEST_BLOCK, hashBlock);
+    return GetSharedSideDBMarkerRecord(root, hashBlock) == ReadResult::Found;
+}
+
+ReadResult GetSharedSideDBMarkerRecord(const CDBWrapper& root, uint256& hashBlock)
+{
+    return root.ReadRecord(DB_SIDE_BEST_BLOCK, hashBlock);
 }
 
 bool WriteSharedSideDBMarker(CDBWrapper& root, const uint256& hashBlock)
@@ -377,7 +519,22 @@ bool WriteSharedSideDBMarker(CDBWrapper& root, const uint256& hashBlock)
 
 bool ReadSideDBBlockUndo(const CDBWrapper& db, const uint256& hashBlock, SideDBBlockUndo& undo)
 {
-    return db.Read(std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock), undo);
+    // As a point read of a side record: false when absent; false and recorded as damage when it doesn't read.
+    std::string strRecord, strWhy;
+    const ReadResult r = ReadSideDBUndoChunks(db, DB_SIDE_BLOCK_UNDO, hashBlock, strRecord, strWhy);
+    if (r == ReadResult::Absent)
+        return false;
+    try {
+        if (r != ReadResult::Found)
+            throw std::ios_base::failure(strWhy);
+        CDataStream ss(strRecord.data(), strRecord.data() + strRecord.size(), SER_DISK, CLIENT_VERSION);
+        ss >> undo;
+    } catch (const std::ios_base::failure&) {
+        if (db.IsSideDB())
+            DamageScope::Record("a side DB block undo record that doesn't read");
+        return false;
+    }
+    return true;
 }
 
 /** A capturing batch's notes as a write set, in key order (moved out, not copied: a house record can
@@ -425,7 +582,12 @@ CCoinsViewDB::CCoinsViewDB(size_t nCacheSize, bool fMemory, bool fWipe) : db(Get
 }
 
 bool CCoinsViewDB::GetCoin(const COutPoint &outpoint, Coin &coin) const {
-    return db.Read(CoinEntry(&outpoint), coin);
+    // A coin that doesn't decode is never "spent" (that would refuse a valid block as spending a missing input, mark
+    // it failed and ban its relayer): it throws, and CCoinsViewErrorCatcher stops the node.
+    const ReadResult r = db.ReadRecord(CoinEntry(&outpoint), coin);
+    if (r == ReadResult::Unreadable)
+        throw dbwrapper_error("Database entry unreadable (coin)");
+    return r == ReadResult::Found;
 }
 
 bool CCoinsViewDB::HaveCoin(const COutPoint &outpoint) const {
@@ -642,6 +804,14 @@ bool CBlockTreeDB::ReadDiskFormatVersion(int &nVersion) {
     return Read(DB_DISK_FORMAT, nVersion);
 }
 
+bool CBlockTreeDB::WriteDiskLayoutStamp(uint64_t nStamp) {
+    return Write(DB_DISK_LAYOUT_STAMP, nStamp);
+}
+
+bool CBlockTreeDB::ReadDiskLayoutStamp(uint64_t &nStamp) {
+    return Read(DB_DISK_LAYOUT_STAMP, nStamp);
+}
+
 bool CBlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, std::function<CBlockIndex*(const uint256&, const uint256&)> insertBlockIndex)
 {
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
@@ -655,6 +825,10 @@ bool CBlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, 
         if (pcursor->GetKey(key) && key.first == DB_BLOCK_INDEX) {
             CDiskBlockIndex diskindex;
             if (pcursor->GetValue(diskindex)) {
+                // The entry's header fields must hash to its key: one that doesn't is damage, never a block
+                if (diskindex.GetBlockHash() != key.second)
+                    return error("%s: entry %s hashes to %s", __func__, key.second.ToString(),
+                                 diskindex.GetBlockHash().ToString());
                 // Construct block index object
                 CBlockIndex* pindexNew = insertBlockIndex(diskindex.GetBlockHash(), diskindex.hashMainBlock);
                 pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev, uint256());
@@ -697,28 +871,32 @@ bool CSidechainTreeDB::WriteBlockEffects(const std::vector<SidechainWithdrawal>&
                                          const uint256* pHashPrune)
 {
     UndoRecordingBatch batch(*this);   // the block's undo record rides the same batch (refactor 1)
-    if (!StageBlockEffects(batch, vWithdrawalUpdate, vBundleMark, vObject, vShortfall, vPaidL1))
+    uint256 hashParent;
+    GetBestBlock(hashParent);
+    if (!StageBlockEffects(batch, hashBlock, hashParent, vWithdrawalUpdate, vBundleMark, vObject, vShortfall, vPaidL1))
         return false;
     batch.Write(DB_SIDE_BEST_BLOCK, hashBlock);
     if (!batch.AddUndoRecord(DB_SIDE_BLOCK_UNDO, hashBlock, SideMarkerRawKey()))
         return error("%s: block %s writes a reserved sidechain DB key", __func__, hashBlock.ToString());
     if (pHashPrune)
-        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_UNDO, *pHashPrune));
+        StageEraseSideDBUndoChunks(batch, *this, DB_SIDE_BLOCK_UNDO, *pHashPrune);   // past the record: not noted
     return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::WriteBlockEffects (tests)", true);
 }
 
-/** GS-C3 part 2: the unspent-index entry of a withdrawal row written into batch (the same batch, beside the row) */
+/** The unspent-index key of a withdrawal row written into batch (the same batch, beside the row): written if the row is
+ *  unspent, else erased. The key is the row's own (its fields fix it), so the erase names the key its write made. */
 template <typename Batch>
 static void StageUnspentWithdrawalIndex(Batch& batch, const SidechainWithdrawal& wt)
 {
-    const std::pair<char, uint256> key = std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, wt.GetID());
+    const RawSideKey key{UnspentWithdrawalKeyBytes(wt)};
     if (wt.status == WITHDRAWAL_UNSPENT)
         batch.Write(key, (uint8_t)1);
     else
         batch.Erase(key);
 }
 
-bool CSidechainTreeDB::StageBlockEffects(WriteSetBatch& batch, const std::vector<SidechainWithdrawal>& vWithdrawalUpdate,
+bool CSidechainTreeDB::StageBlockEffects(WriteSetBatch& batch, const uint256& hashBlock, const uint256& hashParent,
+                                         const std::vector<SidechainWithdrawal>& vWithdrawalUpdate,
                                          const std::vector<SidechainWithdrawalBundle>& vBundleMark,
                                          const std::vector<std::pair<uint256, const SidechainObj *> >& vObject,
                                          const std::vector<Shortfall>& vShortfall,
@@ -730,9 +908,11 @@ bool CSidechainTreeDB::StageBlockEffects(WriteSetBatch& batch, const std::vector
 
     // The block's counted unexpected payouts, and the running total
     if (!vShortfall.empty()) {
-        CAmount total = 0;
-        int64_t nEvents = 0;
-        GetShortfallTotal(total, nEvents);
+        const Readout<std::pair<CAmount, int64_t>> rTotal = GetShortfallTotal();
+        if (!rTotal.IsKnown())
+            return false;   // the total doesn't decode: never restart it at 0 (the block path aborts)
+        CAmount total = rTotal.Value().first;
+        int64_t nEvents = rTotal.Value().second;
         for (const Shortfall& sf : vShortfall) {
             batch.Write(std::make_pair(DB_SIDECHAIN_SHORTFALL, std::make_pair(sf.m6id, sf.hashL1Block)), sf.amount);
             total += sf.amount;   // each amount is in MoneyRange; the sum is exact so the undo is too
@@ -752,7 +932,12 @@ bool CSidechainTreeDB::StageBlockEffects(WriteSetBatch& batch, const std::vector
         batch.Write(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_BUNDLE_OP, bundle.tx.GetHash()), bundle);
         for (const uint256& id : bundle.vWithdrawalID) {
             SidechainWithdrawal withdrawal;
-            if (!GetWithdrawal(id, withdrawal)) {
+            const ReadResult r = ReadSidechainRecord(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, id), withdrawal);
+            if (r != ReadResult::Found) {
+                // The pending bundle was built from this DB's rows, and no code erases a withdrawal row outside the
+                // undo that restores the bundle too: absent is damage, as unreadable is (recorded by the read)
+                if (r == ReadResult::Absent)
+                    DamageScope::Record("a withdrawal row the pending bundle lists, missing");
                 LogPrintf("%s: Failed to read withdrawal of WithdrawalBundle from LDB!\n", __func__);
                 return false;
             }
@@ -791,7 +976,140 @@ bool CSidechainTreeDB::StageBlockEffects(WriteSetBatch& batch, const std::vector
             batch.Write(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, COutPoint(ptr->dtx.GetHash(), ptr->nBurnIndex)), ptr->GetID());
         }
     }
+    StageDepositHighMark(hashBlock, hashParent, vObject);
     return true;
+}
+
+static std::atomic<uint64_t> g_nDepositHighMarksDropped{0};
+static std::atomic<uint64_t> g_nDepositHighMarkRemakesSkipped{0};
+
+uint64_t DepositHighMarksDropped()
+{
+    return g_nDepositHighMarksDropped.load();
+}
+
+uint64_t DepositHighMarkRemakesSkipped()
+{
+    return g_nDepositHighMarkRemakesSkipped.load();
+}
+
+const DepositHighMark* CSidechainTreeDB::HighMarkAt(const uint256& hashBlock) const
+{
+    const auto it = m_mapHighMark.find(hashBlock);
+    return it != m_mapHighMark.end() ? &it->second.mark : nullptr;
+}
+
+void CSidechainTreeDB::SetHighMark(const uint256& hashBlock, const DepositHighMark& mark)
+{
+    const uint64_t nSeq = ++m_nHighMarkSeq;
+    m_mapHighMark[hashBlock] = HighMarkEntry{mark, nSeq};
+    m_deqHighMark.emplace_back(hashBlock, nSeq);
+    while (m_deqHighMark.size() > HIGH_MARK_BLOCKS) {
+        const auto it = m_mapHighMark.find(m_deqHighMark.front().first);
+        if (it != m_mapHighMark.end() && it->second.nSeq == m_deqHighMark.front().second) {
+            m_mapHighMark.erase(it);   // the oldest still set as then (one set again since stays)
+            m_nHighMarksEvicted++;
+        }
+        m_deqHighMark.pop_front();
+    }
+}
+
+void CSidechainTreeDB::EraseHighMark(const uint256& hashBlock)
+{
+    m_mapHighMark.erase(hashBlock);   // its order entry, if any, no longer matches and goes in its turn
+}
+
+bool CSidechainTreeDB::DepositHighMarkHolds(const DepositHighMark& mark)
+{
+    // The walk's own lookups: the row under its ID, the BMM cache's height of its L1 block
+    return Exists(std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, mark.id)) &&
+           bmmCache.GetMainchainBlockHeight(mark.hashL1) == mark.nHeight;
+}
+
+void CSidechainTreeDB::StageDepositHighMark(const uint256& hashBlock, const uint256& hashParent,
+                                            const std::vector<std::pair<uint256, const SidechainObj *> >& vObject)
+{
+    // The parent's mark, raised to the highest deposit the block records, when it holds and the cache knows each
+    // one's L1 block; a block that records none keeps it as it is (the rows are the parent's). Otherwise the block
+    // has none: a mark that doesn't hold may be below a recorded row (the cache moved), and a deposit whose L1 block
+    // the cache doesn't know may sit higher. LastRecordedDepositPos makes one again, from every row. The rows are read
+    // from this DB as the block found it, at the parent.
+    std::vector<const SidechainDeposit*> vDeposit;
+    for (const auto& item : vObject)
+        if (item.second->sidechainop == DB_SIDECHAIN_DEPOSIT_OP)
+            vDeposit.push_back((const SidechainDeposit*)item.second);
+    const DepositHighMark* pParent = HighMarkAt(hashParent);
+    uint256 hashAt;
+    if (!pParent || !GetBestBlock(hashAt) || hashAt != hashParent) {
+        EraseHighMark(hashBlock);
+        return;
+    }
+    DepositHighMark markNew = *pParent;
+    bool fKeep = vDeposit.empty() || DepositHighMarkHolds(markNew);
+    for (const SidechainDeposit* d : vDeposit) {
+        if (!fKeep)
+            break;
+        const int nHeight = bmmCache.GetMainchainBlockHeight(d->hashMainchainBlock);
+        if (nHeight < 0) {
+            fKeep = false;
+        } else if (nHeight > markNew.nHeight) {
+            markNew.id = d->GetID();
+            markNew.nHeight = nHeight;
+            markNew.hashL1 = d->hashMainchainBlock;
+        }
+    }
+    if (!fKeep) {
+        EraseHighMark(hashBlock);
+        g_nDepositHighMarksDropped++;
+    } else {
+        SetHighMark(hashBlock, markNew);
+    }
+}
+
+int CSidechainTreeDB::LastRecordedDepositPos(const uint256& hashTip, uint64_t* pnRowsRead)
+{
+    AssertLockHeld(cs_main);
+    uint256 hashAt;
+    const bool fAtTip = GetBestBlock(hashAt) && hashAt == hashTip;
+    const DepositHighMark* pMark = fAtTip ? HighMarkAt(hashTip) : nullptr;
+    if (pMark && DepositHighMarkHolds(*pMark))
+        return pMark->nHeight;
+    // The rows one at a time, none held: the highest L1 position is all the walk keeps
+    int nPos = -1;
+    uint64_t nUnplaced = 0;
+    DepositHighMark markNew;
+    const uint64_t nRows = ForEachDeposit([&](const SidechainDeposit& d) {
+        const int nHeight = bmmCache.GetMainchainBlockHeight(d.hashMainchainBlock);
+        if (nHeight < 0)
+            nUnplaced++;
+        if (nHeight > nPos) {
+            nPos = nHeight;
+            markNew.id = d.GetID();
+            markNew.nHeight = nHeight;
+            markNew.hashL1 = d.hashMainchainBlock;
+        }
+        return true;
+    });
+    if (pnRowsRead)
+        *pnRowsRead += nRows;
+    // Made again only from a read where the cache knew every row's L1 block (one it doesn't know may sit higher). On
+    // the live networks a recorded deposit's L1 block is outside the cache only for a while: before a sync, through a
+    // refill, or between an L1 reorg and the disconnect of the FreeBank blocks anchored above it.
+    if (nUnplaced > 0) {
+        g_nDepositHighMarkRemakesSkipped++;
+        LogPrintf("%s: %u deposit rows at L1 blocks the BMM cache doesn't place; the highest recorded deposit's mark "
+                  "is made once it does\n", __func__, nUnplaced);
+    }
+    if (!fAtTip) {
+        LogPrintf("%s: the sidechain DB stands at %s, not at %s; the highest recorded deposit's mark not kept\n",
+                  __func__, hashAt.ToString(), hashTip.ToString());
+        return nPos;
+    }
+    if (nUnplaced == 0 && nPos >= 0)
+        SetHighMark(hashTip, markNew);
+    else
+        EraseHighMark(hashTip);
+    return nPos;
 }
 
 bool CSidechainTreeDB::GetBestBlock(uint256& hashBlock)
@@ -918,67 +1236,179 @@ std::vector<SidechainWithdrawal> CSidechainTreeDB::GetWithdrawals(const uint8_t&
     return vWT;
 }
 
+static std::atomic<uint64_t> g_nUnspentWithdrawalRowsRead{0};
+
+uint64_t UnspentWithdrawalRowsRead()
+{
+    return g_nUnspentWithdrawalRowsRead.load();
+}
+
+void CSidechainTreeDB::ForEachUnspentWithdrawal(unsigned char nClass,
+                                                 const std::function<bool(const SidechainWithdrawal&)>& fn, size_t nSkip)
+{
+    const size_t nKeyBytes = UnspentClassKeyBytes(nClass);
+    if (!nKeyBytes)
+        return;
+    std::unique_ptr<CDBIterator> pcursor(NewIterator());
+    pcursor->Seek(RawSideKey{std::string{DB_SIDECHAIN_UNSPENT_WITHDRAWAL, (char)nClass}});
+    for (; pcursor->Valid(); pcursor->Next()) {
+        boost::this_thread::interruption_point();
+        std::string strKey;
+        pcursor->GetRawKey(strKey);
+        if (strKey.size() < 2 || strKey[0] != DB_SIDECHAIN_UNSPENT_WITHDRAWAL || (unsigned char)strKey[1] != nClass)
+            break;
+        // security's R2: a key of another length, a missing row, a row that isn't unspent or doesn't key to this key
+        // is damage: the index and the rows are written in one batch, and a datadir of another layout is refused
+        if (strKey.size() != nKeyBytes) {
+            DamageScope::Record("an unspent-withdrawal index key of the wrong length for its class");
+            LogPrintf("%s: index key %s has %u bytes, not %u\n", __func__, HexStr(strKey), strKey.size(), nKeyBytes);
+            return;
+        }
+        if (nSkip) {   // a key passed over: its row isn't read
+            nSkip--;
+            continue;
+        }
+        uint256 id;
+        memcpy(id.begin(), strKey.data() + strKey.size() - 32, 32);
+        SidechainWithdrawal wt;
+        const ReadResult r = ReadSidechainRecord(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, id), wt);
+        g_nUnspentWithdrawalRowsRead++;
+        if (r != ReadResult::Found) {
+            if (r == ReadResult::Absent)   // an unreadable row is recorded by the read
+                DamageScope::Record("a withdrawal row the unspent-withdrawal index names, missing");
+            LogPrintf("%s: unspent-index key %s has no withdrawal row\n", __func__, HexStr(strKey));
+            return;
+        }
+        if (wt.status != WITHDRAWAL_UNSPENT || UnspentWithdrawalKeyBytes(wt) != strKey) {
+            DamageScope::Record("a withdrawal row that doesn't match its unspent-withdrawal index key");
+            LogPrintf("%s: unspent-index key %s names a row with status %c and key %s\n", __func__, HexStr(strKey),
+                      wt.status, HexStr(UnspentWithdrawalKeyBytes(wt)));
+            return;
+        }
+        if (!fn(wt))
+            return;
+    }
+}
+
+uint64_t CSidechainTreeDB::CountUnspentWithdrawalKeys(unsigned char nClass, uint64_t nMax)
+{
+    uint64_t n = 0;
+    const size_t nKeyBytes = UnspentClassKeyBytes(nClass);
+    if (!nKeyBytes)
+        return 0;
+    std::unique_ptr<CDBIterator> pcursor(NewIterator());
+    pcursor->Seek(RawSideKey{std::string{DB_SIDECHAIN_UNSPENT_WITHDRAWAL, (char)nClass}});
+    for (; n < nMax && pcursor->Valid(); pcursor->Next()) {
+        std::string strKey;
+        pcursor->GetRawKey(strKey);
+        if (strKey.size() < 2 || strKey[0] != DB_SIDECHAIN_UNSPENT_WITHDRAWAL || (unsigned char)strKey[1] != nClass)
+            break;
+        if (strKey.size() != nKeyBytes) {   // as ForEachUnspentWithdrawal
+            DamageScope::Record("an unspent-withdrawal index key of the wrong length for its class");
+            LogPrintf("%s: index key %s has %u bytes, not %u\n", __func__, HexStr(strKey), strKey.size(), nKeyBytes);
+            break;
+        }
+        n++;
+    }
+    return n;
+}
+
+uint64_t CSidechainTreeDB::CountWaitingRefunds(uint64_t nMax)
+{
+    return CountUnspentWithdrawalKeys(UNSPENT_CLASS_REFUND, nMax);
+}
+
 std::vector<SidechainWithdrawal> CSidechainTreeDB::GetUnspentWithdrawals()
 {
     std::vector<SidechainWithdrawal> vWT;
-    std::unique_ptr<CDBIterator> pcursor(NewIterator());
-    pcursor->Seek(std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, uint256()));
-    while (pcursor->Valid()) {
-        boost::this_thread::interruption_point();
-        std::pair<char, uint256> key;
-        if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_UNSPENT_WITHDRAWAL)
-            break;
-        SidechainWithdrawal wt;
-        if (!ReadSidechain(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, key.second), wt)) {
-            // security's condition 3: never read as a default row
-            LogPrintf("%s: unspent-index entry %s has no withdrawal row; skipped\n", __func__, key.second.ToString());
-        } else if (wt.status != WITHDRAWAL_UNSPENT) {
-            LogPrintf("%s: unspent-index entry %s names a row with status %c; skipped\n", __func__,
-                      key.second.ToString(), wt.status);
-        } else {
+    for (unsigned char nClass : {UNSPENT_CLASS_REFUND, UNSPENT_CLASS_USER, UNSPENT_CLASS_REFUSED})
+        ForEachUnspentWithdrawal(nClass, [&](const SidechainWithdrawal& wt) {
             vWT.push_back(wt);
-        }
-        pcursor->Next();
-    }
+            return true;
+        });
     return vWT;
 }
 
 bool CSidechainTreeDB::CheckUnspentWithdrawalIndex()
 {
-    std::set<uint256> setRows;     // the rows' unspent ids, from the whole-row walk
-    for (const SidechainWithdrawal& wt : GetWithdrawals(THIS_SIDECHAIN))
-        if (wt.status == WITHDRAWAL_UNSPENT)
-            setRows.insert(wt.GetID());
-    std::set<uint256> setIndex;
+    // Streamed, with point reads, the writes in batches of SIDEDB_STARTUP_BATCH_BYTES, so memory
+    // doesn't grow with the rows ever made; a check cut short is finished by the next start (every start runs it
+    // before anything reads the index: init, before the replay, the block checks and the bundle builder)
+    // security's R4: a row's class (a bundle would pay it, or refuse it) depends on the L1 family's address decode
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST && !g_fMainchainFamilyKnown)
+        return error("%s: the L1 family isn't known yet: the index's classes depend on it", __func__);
+    size_t nRows = 0, nKeys = 0, nWritten = 0, nErased = 0;
+    CDBBatch batch(*this);
+    size_t nInBatch = 0;
+    const auto fnCommit = [&](bool fAll) {
+        if (nInBatch == 0 || (!fAll && batch.SizeEstimate() < SIDEDB_STARTUP_BATCH_BYTES))
+            return true;
+        if (DamageScope::PeekDamaged())   // never rebuild around an unreadable row (the start is refused)
+            return false;
+        if (!CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::CheckUnspentWithdrawalIndex (start-up)", fAll))
+            return false;
+        batch.Clear();
+        nInBatch = 0;
+        return true;
+    };
+    // 1. Each unspent row's key, written where it is missing
     {
         std::unique_ptr<CDBIterator> pcursor(NewIterator());
-        pcursor->Seek(std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, uint256()));
-        while (pcursor->Valid()) {
+        for (pcursor->Seek(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, uint256())); pcursor->Valid(); pcursor->Next()) {
             std::pair<char, uint256> key;
-            if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_UNSPENT_WITHDRAWAL)
+            if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_WITHDRAWAL_OP)
                 break;
-            setIndex.insert(key.second);
-            pcursor->Next();
+            SidechainWithdrawal wt;
+            if (!pcursor->GetSidechainValue(wt))
+                continue;   // recorded: nothing more is committed
+            if (wt.status != WITHDRAWAL_UNSPENT)
+                continue;
+            nRows++;
+            const RawSideKey keyIndex{UnspentWithdrawalKeyBytes(wt)};
+            if (!Exists(keyIndex)) {
+                batch.Write(keyIndex, (uint8_t)1);
+                nInBatch++;
+                nWritten++;
+                if (!fnCommit(false))
+                    return false;
+            }
         }
     }
-    if (setRows == setIndex)
-        return true;
-    size_t nMissing = 0, nExtra = 0;
-    for (const uint256& id : setRows)
-        nMissing += !setIndex.count(id);
-    for (const uint256& id : setIndex)
-        nExtra += !setRows.count(id);
-    LogPrintf("WARNING: %s: the unspent-withdrawal index differs from the withdrawal rows (%u unspent rows, %u index "
-              "entries: %u missing, %u extra); rebuilding it%s\n", __func__, setRows.size(), setIndex.size(), nMissing,
-              nExtra, setIndex.empty() ? " (a datadir from before the index)" : "");
-    CDBBatch batch(*this);
-    for (const uint256& id : setIndex)
-        if (!setRows.count(id))
-            batch.Erase(std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, id));
-    for (const uint256& id : setRows)
-        if (!setIndex.count(id))
-            batch.Write(std::make_pair(DB_SIDECHAIN_UNSPENT_WITHDRAWAL, id), (uint8_t)1);
-    return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::CheckUnspentWithdrawalIndex (start-up)", true);
+    if (DamageScope::PeekDamaged() || !fnCommit(true))   // an unreadable row: nothing more is written
+        return false;
+    // 2. Each key that doesn't name, by its id, an unspent row keying to it, erased
+    {
+        std::unique_ptr<CDBIterator> pcursor(NewIterator());
+        for (pcursor->Seek(RawSideKey{std::string(1, DB_SIDECHAIN_UNSPENT_WITHDRAWAL)}); pcursor->Valid();
+             pcursor->Next()) {
+            std::string strKey;
+            pcursor->GetRawKey(strKey);
+            if (strKey.empty() || strKey[0] != DB_SIDECHAIN_UNSPENT_WITHDRAWAL)
+                break;
+            nKeys++;
+            bool fGiven = false;
+            if (strKey.size() >= 2 && strKey.size() == UnspentClassKeyBytes((unsigned char)strKey[1])) {
+                uint256 id;
+                memcpy(id.begin(), strKey.data() + strKey.size() - 32, 32);
+                SidechainWithdrawal wt;
+                fGiven = ReadSidechainRecord(std::make_pair(DB_SIDECHAIN_WITHDRAWAL_OP, id), wt) == ReadResult::Found &&
+                         wt.status == WITHDRAWAL_UNSPENT && UnspentWithdrawalKeyBytes(wt) == strKey;
+            }
+            if (!fGiven) {
+                batch.Erase(RawSideKey{strKey});
+                nInBatch++;
+                nErased++;
+                if (!fnCommit(false))
+                    return false;
+            }
+        }
+    }
+    if (!fnCommit(true) || DamageScope::PeekDamaged())
+        return false;
+    if (nWritten || nErased)
+        LogPrintf("WARNING: %s: the unspent-withdrawal index differed from the withdrawal rows (%u unspent rows; %u keys "
+                  "written, %u erased of %u read); it matches now\n", __func__, nRows, nWritten, nErased, nKeys);
+    return true;
 }
 
 std::vector<SidechainWithdrawalBundle> CSidechainTreeDB::GetWithdrawalBundles(const uint8_t& nSidechain)
@@ -1015,9 +1445,15 @@ std::vector<SidechainWithdrawalBundle> CSidechainTreeDB::GetWithdrawalBundles(co
 
 std::vector<SidechainDeposit> CSidechainTreeDB::GetDeposits(const uint8_t& nSidechain)
 {
-    const char sidechainop = DB_SIDECHAIN_DEPOSIT_OP;
-
     std::vector<SidechainDeposit> vDeposit;
+    ForEachDeposit([&](const SidechainDeposit& deposit) { vDeposit.push_back(deposit); return true; });
+    return vDeposit;
+}
+
+uint64_t CSidechainTreeDB::ForEachDeposit(const std::function<bool(const SidechainDeposit&)>& fn)
+{
+    const char sidechainop = DB_SIDECHAIN_DEPOSIT_OP;
+    uint64_t nRows = 0;
 
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
     // Seek to this op's first row, keyed as the rows are ((prefix, uint256): a string key would sit behind its
@@ -1032,16 +1468,17 @@ std::vector<SidechainDeposit> CSidechainTreeDB::GetDeposits(const uint8_t& nSide
 
         std::pair<char, uint256> key;
         SidechainDeposit deposit;
+        nRows++;
         if (pcursor->GetKey(key) && key.first == sidechainop) {
             if (pcursor->GetSidechainValue(deposit))
-                // Only return the deposits(s) indexed by ID
-                if (key.second == deposit.GetID())
-                    vDeposit.push_back(deposit);
+                // Only the deposits(s) indexed by ID
+                if (key.second == deposit.GetID() && !fn(deposit))
+                    break;
         }
 
         pcursor->Next();
     }
-    return vDeposit;
+    return nRows;
 }
 
 bool CSidechainTreeDB::HaveDeposits()
@@ -1077,42 +1514,117 @@ bool CSidechainTreeDB::HaveDepositOutpoint(const COutPoint& outpoint)
     return Exists(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, outpoint));
 }
 
-bool CSidechainTreeDB::BuildDepositOutpointIndex()
+bool CSidechainTreeDB::BuildDepositOutpointIndex(size_t nChunkBytes, size_t nStopAfterChunks,
+                                                 DepositIndexRebuild* pStats)
 {
     // Rebuilt from the rows every time, not once: an older build run on this
     // DB in between writes and erases rows without index entries, and a stale
     // or missing entry would refuse a valid block or let a deposit be credited
-    // twice. One pass over the deposit rows.
-    CDBBatch batch(*this);
-    size_t nErased = 0, nRows = 0;
+    // twice. The index the rows give: each row stored under its own ID (the
+    // only key deposits are written under) has the entry of its L1 outpoint,
+    // naming it (two rows of one outpoint: the later ID's); no other entry.
+    // In three passes, the writes committed in batches of nChunkBytes, so the
+    // memory and the table they take don't grow with the count of rows; only
+    // the entries that differ are written. A rebuild cut short leaves an index
+    // the next start puts right: every start rebuilds it before anything reads
+    // it (init, before the replay, the block checks and the L1 sync).
+    // Refactor 2: a start-up rebuild, outside any block (the rows' index, the same on every node with the same rows).
+    const int64_t nStart = GetTimeMicros();
+    DepositIndexRebuild stats;
+    const auto fnOutpoint = [](const SidechainDeposit& d) { return COutPoint(d.dtx.GetHash(), d.nBurnIndex); };
+    // 1. Every row read, nothing written: never rebuild around an unreadable row (the start is refused)
     {
         std::unique_ptr<CDBIterator> pcursor(NewIterator());
-        pcursor->Seek(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, COutPoint(uint256(), 0)));
-        for (; pcursor->Valid(); pcursor->Next()) {
+        for (pcursor->Seek(std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, uint256())); pcursor->Valid(); pcursor->Next()) {
+            std::pair<char, uint256> key;
+            if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_DEPOSIT_OP)
+                break;
+            SidechainDeposit deposit;
+            if (pcursor->GetSidechainValue(deposit) && key.second == deposit.GetID())
+                stats.nRows++;
+        }
+    }
+    if (DamageScope::PeekDamaged())
+        return false;
+    CDBBatch batch(*this);
+    size_t nInBatch = 0;
+    std::map<COutPoint, uint256> mapBatch;   // the entries the batch writes, read before the DB's
+    bool fStopped = false;
+    const auto fnCommit = [&](bool fAll) {
+        if (fStopped || nInBatch == 0 || (!fAll && batch.SizeEstimate() < nChunkBytes))
+            return true;
+        stats.nBytes += batch.SizeEstimate();
+        if (!CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::BuildDepositOutpointIndex (start-up)", fAll))
+            return false;
+        batch.Clear();
+        nInBatch = 0;
+        mapBatch.clear();
+        stats.nChunks++;
+        fStopped = nStopAfterChunks > 0 && stats.nChunks >= nStopAfterChunks;
+        return true;
+    };
+    // 2. Each entry no row gives erased (a value that isn't a row ID, a row that is gone or stored under another
+    // key, or another outpoint's row); all committed before the writes, so no erase meets an entry just written
+    {
+        std::unique_ptr<CDBIterator> pcursor(NewIterator());
+        for (pcursor->Seek(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, COutPoint(uint256(), 0)));
+             pcursor->Valid() && !fStopped; pcursor->Next()) {
             std::pair<char, COutPoint> key;
             if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_DEPOSIT_OUTPOINT)
                 break;
-            batch.Erase(key);
-            nErased++;
+            stats.nEntriesBefore++;
+            uint256 id;
+            SidechainDeposit deposit;
+            const bool fGiven = pcursor->GetValueSize() == 32 && pcursor->GetValue(id) &&
+                                Read(std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, id), deposit) &&
+                                deposit.GetID() == id && fnOutpoint(deposit) == key.second;
+            if (!fGiven) {
+                batch.Erase(key);
+                nInBatch++;
+                stats.nErased++;
+                if (!fnCommit(false))
+                    return false;
+            }
         }
     }
-    // Every row stored under its own ID (the only key deposits are written
-    // under), from the first possible 'D' key to the last
-    std::unique_ptr<CDBIterator> pcursor(NewIterator());
-    pcursor->Seek(std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, uint256()));
-    for (; pcursor->Valid(); pcursor->Next()) {
-        std::pair<char, uint256> key;
-        if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_DEPOSIT_OP)
-            break;
-        SidechainDeposit deposit;
-        if (!pcursor->GetSidechainValue(deposit) || key.second != deposit.GetID())
-            continue;
-        batch.Write(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, COutPoint(deposit.dtx.GetHash(), deposit.nBurnIndex)), key.second);
-        nRows++;
+    if (!fnCommit(true))
+        return false;
+    // 3. Each row's entry written where it is missing or names an earlier row (rows go in ID order: a later ID of the
+    // outpoint is a row of it, after pass 2, and its entry stands)
+    {
+        std::unique_ptr<CDBIterator> pcursor(NewIterator());
+        for (pcursor->Seek(std::make_pair(DB_SIDECHAIN_DEPOSIT_OP, uint256())); pcursor->Valid() && !fStopped;
+             pcursor->Next()) {
+            std::pair<char, uint256> key;
+            if (!pcursor->GetKey(key) || key.first != DB_SIDECHAIN_DEPOSIT_OP)
+                break;
+            SidechainDeposit deposit;
+            if (!pcursor->GetSidechainValue(deposit) || key.second != deposit.GetID())
+                continue;
+            const COutPoint out = fnOutpoint(deposit);
+            const auto it = mapBatch.find(out);
+            uint256 idNow;
+            const bool fHas = it != mapBatch.end() ? (idNow = it->second, true)
+                                                   : Read(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, out), idNow);
+            if (fHas && !(idNow < key.second))
+                continue;
+            batch.Write(std::make_pair(DB_SIDECHAIN_DEPOSIT_OUTPOINT, out), key.second);
+            mapBatch[out] = key.second;
+            nInBatch++;
+            stats.nWritten++;
+            if (!fnCommit(false))
+                return false;
+        }
     }
-    LogPrintf("%s: indexed the L1 outpoints of %u deposit records (%u entries before)\n", __func__, nRows, nErased);
-    // Refactor 2: a start-up rebuild, outside any block (the rows' index, the same on every node with the same rows).
-    return CommitSideDBOutsideBlock(*this, batch, "CSidechainTreeDB::BuildDepositOutpointIndex (start-up)", true);
+    if (!fnCommit(true))
+        return false;
+    stats.nMicros = GetTimeMicros() - nStart;
+    LogPrintf("%s: the L1 outpoints of %u deposit records: %u entries before, %u erased, %u written, in %u batches of "
+              "%u bytes, %.2f ms%s\n", __func__, stats.nRows, stats.nEntriesBefore, stats.nErased, stats.nWritten,
+              stats.nChunks, stats.nBytes, stats.nMicros * 0.001, fStopped ? " (stopped, a test)" : "");
+    if (pStats)
+        *pStats = stats;
+    return true;
 }
 
 bool CSidechainTreeDB::GetLastDeposit(SidechainDeposit& deposit, bool* pfPointerSet)
@@ -1150,13 +1662,15 @@ bool CSidechainTreeDB::HaveShortfall(const uint256& m6id, const uint256& hashL1B
     return Exists(std::make_pair(DB_SIDECHAIN_SHORTFALL, std::make_pair(m6id, hashL1Block)));
 }
 
-void CSidechainTreeDB::GetShortfallTotal(CAmount& amount, int64_t& nEvents) const
+Readout<std::pair<CAmount, int64_t>> CSidechainTreeDB::GetShortfallTotal() const
 {
     std::pair<int64_t, int64_t> v(0, 0);
-    if (!Read(DB_SIDECHAIN_SHORTFALL_TOTAL, v))
-        v = std::make_pair(0, 0);
-    amount = (CAmount)v.first;
-    nEvents = v.second;
+    switch (ReadRecord(DB_SIDECHAIN_SHORTFALL_TOTAL, v)) {
+    case ReadResult::Absent: return Readout<std::pair<CAmount, int64_t>>::Known(std::make_pair((CAmount)0, (int64_t)0));
+    case ReadResult::Found: return Readout<std::pair<CAmount, int64_t>>::Known(std::make_pair((CAmount)v.first, v.second));
+    case ReadResult::Unreadable: break;   // recorded by ReadRecord
+    }
+    return Readout<std::pair<CAmount, int64_t>>::Unknown();
 }
 
 bool CSidechainTreeDB::GetLastWithdrawalBundleHash(uint256& hash)
@@ -1218,45 +1732,85 @@ HouseDB::HouseDB(size_t nCacheSize, bool fMemory, bool fWipe)
 
 HouseDB::HouseDB(CDBWrapper& root) : CSideDBView(root, SIDEDB_NS_HOUSE) { }
 
+void HouseDB::WriteHouseHeaderRecords(CDBBatch& batch, const CHouseHeader& header) const
+{
+    batch.Write(std::make_pair(DB_HOUSE, header.nHouseID), header);
+    batch.Write(std::make_pair(DB_HOUSE_HASH, header.houseID), header.nHouseID);
+    batch.Write(std::make_pair(DB_HOUSE_CLASS, header.strClassID), header.nHouseID);
+    // The lists' staged changes, one key each, in the record's batch (the counts with them).
+    for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++) {
+        for (const COutPoint& out : header.escrowList[nList].setAdded)
+            batch.Write(EscrowListedKey(header.nHouseID, nList, out), HOUSE_ESCROW_LISTED_VALUE);
+        for (const COutPoint& out : header.escrowList[nList].setRemoved)
+            batch.Erase(EscrowListedKey(header.nHouseID, nList, out));
+    }
+}
+
 bool HouseDB::WriteHouseRecords(CDBBatch& batch, const CHouse& house) const
 {
-    batch.Write(std::make_pair(DB_HOUSE, house.nHouseID), house);
     // The partner part only when its bytes differ from the bytes it was read with (those come only from this
-    // database's decode; any other CHouse has none and writes it).
-    const std::string strPartners = SerializeHousePartners(house);
-    if (!house.pPartnersRead || *house.pPartnersRead != strPartners) {
-        batch.Write(std::make_pair(DB_HOUSE_PARTNERS, house.nHouseID), RawValue{strPartners});
-    } else if (g_fCheckHousePartnersSkip) {
-        // Regtest: a skipped write must match LevelDB's bytes.
-        std::string strStored;
-        if (!ReadSerialized(SerializedKey(std::make_pair(DB_HOUSE_PARTNERS, house.nHouseID)), strStored) ||
-                strStored != strPartners) {
+    // database's decode; any other CHouse has none and writes it). A record whose lists nothing has changed since that
+    // read (Changed()) is those bytes, so it isn't serialized again; a changed one is serialized and compared.
+    const bool fUnchanged = house.pPartnersRead && !house.vPartner.Changed() && !house.vEscrowTranche.Changed();
+    const std::string strPrefix = PartnersRecordKey(house.nHouseID);
+    if (g_fCheckHousePartnersSkip && house.pPartnersRead) {
+        // Regtest: the kept bytes (a skipped write's, and the chunk count a rewrite erases from) are LevelDB's.
+        std::string strStored, strWhy;
+        if (ReadSideDBChunks(*this, strPrefix, strStored, strWhy) != ReadResult::Found ||
+                strStored != *house.pPartnersRead) {
             LogPrintf("ERROR: %s: house %u: the partner record's kept bytes differ from the database's\n", __func__,
                       house.nHouseID);
             return false;
         }
+        // Regtest: an unchanged record serializes to its kept bytes
+        if (fUnchanged && SerializeHousePartners(house) != *house.pPartnersRead) {
+            LogPrintf("ERROR: %s: house %u: an unchanged partner record's bytes differ from its kept bytes\n", __func__,
+                      house.nHouseID);
+            return false;
+        }
     }
-    batch.Write(std::make_pair(DB_HOUSE_HASH, house.houseID), house.nHouseID);
-    batch.Write(std::make_pair(DB_HOUSE_CLASS, house.strClassID), house.nHouseID);
-    // The lists' staged changes, one key each, in the record's batch (the counts with them).
-    for (uint8_t nList = HOUSE_ESCROW_LIST_CHANGE; nList <= HOUSE_ESCROW_LIST_RESERVE; nList++) {
-        for (const COutPoint& out : house.escrowList[nList].setAdded)
-            batch.Write(EscrowListedKey(house.nHouseID, nList, out), HOUSE_ESCROW_LISTED_VALUE);
-        for (const COutPoint& out : house.escrowList[nList].setRemoved)
-            batch.Erase(EscrowListedKey(house.nHouseID, nList, out));
+    const std::string strPartners = fUnchanged ? std::string() : SerializeHousePartners(house);
+    if (!fUnchanged && (!house.pPartnersRead || *house.pPartnersRead != strPartners)) {
+        // The chunks the record had and this one doesn't overwrite: from the kept bytes' length (this database's
+        // read: its chunk count follows from it), or every key under the record's when there are none
+        if (house.pPartnersRead) {
+            for (uint32_t n = SideDBChunkCount(strPartners.size()); n < SideDBChunkCount(house.pPartnersRead->size()); n++)
+                batch.EraseSerialized(SideDBChunkKey(strPrefix, n));
+        } else {
+            StageEraseSideDBChunks(batch, *this, strPrefix);
+        }
+        StageSideDBChunks(batch, strPrefix, strPartners);
     }
+    WriteHouseHeaderRecords(batch, house);
     return true;
+}
+
+std::string HouseDB::PartnersRecordKey(uint32_t nHouseID)
+{
+    return SerializedKey(std::make_pair(DB_HOUSE_PARTNERS, nHouseID));
+}
+
+std::vector<SideDBChunkedKind> HouseDB::ChunkedKinds() const
+{
+    return {{DB_HOUSE_PARTNERS, PartnersRecordKey(0).size()}};
 }
 
 bool HouseDB::ReadHousePartners(CHouse& house) const
 {
-    std::string strBytes;
-    if (!ReadSerialized(SerializedKey(std::make_pair(DB_HOUSE_PARTNERS, house.nHouseID)), strBytes) ||
-            !DeserializeHousePartners(strBytes, house)) {
-        LogPrintf("ERROR: %s: house %u: its partner record is missing or unreadable\n", __func__, house.nHouseID);
+    std::string strBytes, strWhy;
+    const ReadResult r = ReadSideDBChunks(*this, PartnersRecordKey(house.nHouseID), strBytes, strWhy);
+    if (r != ReadResult::Found || !DeserializeHousePartners(strBytes, house)) {
+        // Every house record is written with its partner record: missing (no chunk 0), unreadable chunks or a record
+        // that doesn't decode are each damage, never "no such house"
+        DamageScope::Record("a house partner record, missing or not decoding");
+        LogPrintf("ERROR: %s: house %u: its partner record is %s\n", __func__, house.nHouseID,
+                  r == ReadResult::Absent ? "missing" : r == ReadResult::Unreadable ? "unreadable (" + strWhy + ")"
+                                                                                    : "not decoding");
         return false;
     }
     house.pPartnersRead = std::make_shared<const std::string>(std::move(strBytes));
+    house.vPartner.MarkDecoded();   // the lists are those bytes until something changes them
+    house.vEscrowTranche.MarkDecoded();
     house.pEscrowSource = this;   // the lists are this database's keys
     return true;
 }
@@ -1345,13 +1899,16 @@ bool HouseDB::WriteBlockEffects(const std::vector<CHouse>& vHouse, const uint32_
            ApplyBlockWrites(writes, hashBestBlock, pHashPrune);
 }
 
-bool HouseDB::BlockEffectsWrites(const std::vector<CHouse>& vHouse, const uint32_t* pnLastID,
-                                 const HouseMemberEffects* pMembers, const TokenEffects* pTokens, SideDBBlockUndo& writes)
+bool HouseDB::BlockEffectsWrites(const std::vector<CHouse>& vHouse, const std::vector<CHouseHeader>& vHeader,
+                                 const uint32_t* pnLastID, const HouseMemberEffects* pMembers,
+                                 const TokenEffects* pTokens, SideDBBlockUndo& writes)
 {
     WriteSetBatch batch(*this);   // never written: it only notes each key's final value
     for (const CHouse& house : vHouse)
         if (!WriteHouseRecords(batch, house))
             return false;
+    for (const CHouseHeader& header : vHeader)   // houses the block changed only in their header: 'D' alone
+        WriteHouseHeaderRecords(batch, header);
     if (pnLastID)
         batch.Write(DB_HOUSE_LAST_ID, *pnLastID);
     if (pMembers) {
@@ -1378,6 +1935,8 @@ bool HouseDB::BlockEffectsWrites(const std::vector<CHouse>& vHouse, const uint32
             batch.Write(std::make_pair(DB_TOKEN_SPENT, kv.first), kv.second);
         for (const auto& kv : pTokens->mapClaim)
             batch.Write(std::make_pair(DB_TOKEN_CLAIM, kv.first), kv.second);
+        for (const auto& kv : pTokens->mapFailedClaim)
+            batch.Write(std::make_pair(DB_FAILED_CLAIM, kv.first), kv.second);
     }
     WriteSetOf(batch, writes);
     return true;
@@ -1401,7 +1960,7 @@ bool HouseDB::RestoreBlockUndo(const uint256& hashBlock, const uint256& hashPare
 
 bool HouseDB::GetBlockUndo(const uint256& hashBlock, SideDBBlockUndo& undo) const
 {
-    return Read(std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock), undo);
+    return ReadSideDBBlockUndo(*this, hashBlock, undo);
 }
 
 bool HouseDB::GetTokenKeyset(uint32_t nHouseID, uint64_t nKeysetID, CTokenKeyset& rec)
@@ -1422,6 +1981,11 @@ bool HouseDB::GetTokenSpent(uint32_t nHouseID, const uint256& y, CTokenMark& rec
 bool HouseDB::GetTokenClaim(uint32_t nHouseID, const uint256& y, CTokenClaim& rec)
 {
     return Read(std::make_pair(DB_TOKEN_CLAIM, std::make_pair(nHouseID, y)), rec);
+}
+
+bool HouseDB::GetFailedClaim(uint32_t nHouseID, const COutPoint& out, CFailedClaim& rec)
+{
+    return Read(std::make_pair(DB_FAILED_CLAIM, std::make_pair(nHouseID, out)), rec);
 }
 
 std::vector<std::pair<uint64_t, CTokenKeyset>> HouseDB::ListTokenKeysets(uint32_t nHouseID)
@@ -1451,6 +2015,24 @@ std::vector<std::pair<uint256, CTokenClaim>> HouseDB::ListTokenClaims(uint32_t n
         if (!pcursor->GetKey(key) || key.first != DB_TOKEN_CLAIM || key.second.first != nHouseID)
             break;
         CTokenClaim rec;
+        if (pcursor->GetValue(rec))
+            v.emplace_back(key.second.second, rec);
+        pcursor->Next();
+    }
+    return v;
+}
+
+std::vector<std::pair<COutPoint, CFailedClaim>> HouseDB::ListFailedClaims(uint32_t nHouseID, const COutPoint& start,
+                                                                         size_t nMax)
+{
+    std::vector<std::pair<COutPoint, CFailedClaim>> v;
+    std::unique_ptr<CDBIterator> pcursor(NewIterator());
+    pcursor->Seek(std::make_pair(DB_FAILED_CLAIM, std::make_pair(nHouseID, start)));
+    while (pcursor->Valid() && v.size() < nMax) {
+        std::pair<char, std::pair<uint32_t, COutPoint>> key;
+        if (!pcursor->GetKey(key) || key.first != DB_FAILED_CLAIM || key.second.first != nHouseID)
+            break;
+        CFailedClaim rec;
         if (pcursor->GetValue(rec))
             v.emplace_back(key.second.second, rec);
         pcursor->Next();
@@ -1527,7 +2109,11 @@ std::vector<CHouse> HouseDB::GetHouses()
 
 bool HouseDB::GetLastHouseID(uint32_t& nID)
 {
-    return Read(DB_HOUSE_LAST_ID, nID);
+    const ReadResult r = ReadRecord(DB_HOUSE_LAST_ID, nID);
+    // Absent is a real answer only before house 1 exists; after it, the IDs would restart at 1 and overwrite house 1
+    if (r == ReadResult::Absent && Exists(std::make_pair(DB_HOUSE, (uint32_t)1)))
+        DamageScope::Record("the last house id, missing while house 1 exists");
+    return r == ReadResult::Found;
 }
 
 bool HouseDB::WriteLastHouseID(const uint32_t nID)
@@ -1575,6 +2161,18 @@ uint256 HouseDB::HashRecordsByMeaning(size_t& nCount, const std::pair<std::strin
             continue;
         if (pSkipRecord && strKey == pSkipRecord->first && strValue == pSkipRecord->second)
             continue;
+        if (!strKey.empty() && strKey[0] == DB_HOUSE_PARTNERS) {
+            // A partner record's chunk: its key and a 4-byte index; the record counts once, at chunk 0
+            const size_t nRecordKey = PartnersRecordKey(0).size();
+            if (strKey.size() != nRecordKey + 4)
+                throw std::runtime_error("RF-7 form 4: a house DB key with prefix 'P' isn't a partner record chunk's");
+            if (ReadBE32((const unsigned char*)strKey.data() + nRecordKey) != 0)
+                continue;
+            strKey.resize(nRecordKey);
+            std::string strRecord, strWhy;
+            if (ReadSideDBChunks(*this, strKey, strRecord, strWhy) == ReadResult::Found)
+                strValue.swap(strRecord);
+        }
         if (!strKey.empty() && (strKey[0] == DB_HOUSE || strKey[0] == DB_HOUSE_PARTNERS)) {
             std::pair<char, uint32_t> key;
             try {
@@ -1601,11 +2199,7 @@ uint256 HouseDB::HashRecordsByMeaning(size_t& nCount, const std::pair<std::strin
                 ++*pnSkipped;
             continue;
         }
-        const uint64_t nKey = strKey.size(), nValue = strValue.size();
-        hasher.Write((const unsigned char*)&nKey, sizeof(nKey));
-        hasher.Write((const unsigned char*)strKey.data(), strKey.size());
-        hasher.Write((const unsigned char*)&nValue, sizeof(nValue));
-        hasher.Write((const unsigned char*)strValue.data(), strValue.size());
+        HashRecordBytes(hasher, strKey, strValue);
         nCount++;
     }
     for (const uint32_t nID : setPartnerID)
@@ -1621,8 +2215,171 @@ std::pair<std::string, std::string> HouseDB::LastIdZeroRecord()
     return RawRecord(DB_HOUSE_LAST_ID, uint32_t(0));
 }
 
+namespace {
+thread_local const std::set<uint32_t>* g_pHousePartnersCharged = nullptr;
+thread_local const char* g_pszHouseReadGuardContext = nullptr;
+std::atomic<uint64_t> g_nHousePartnersChargeMisses{0};
+std::mutex g_csHousePartnersMisses;
+std::set<uint32_t> g_setHousePartnersMissLogged;   // under g_csHousePartnersMisses, as the two below
+std::vector<std::string> g_vHousePartnersMissKept;
+uint64_t g_nHousePartnersMissKept = 0;
+
+void HousePartnersChargeCheck(uint32_t nID)
+{
+    const std::set<uint32_t>* const pCharged = g_pHousePartnersCharged;
+    if (!pCharged || pCharged->count(nID))
+        return;
+    g_nHousePartnersChargeMisses++;
+    const std::string strMsg = strprintf("block cost: a house record read of house %u, which the block's walk units "
+                                         "didn't charge (%s)", nID,
+                                         g_pszHouseReadGuardContext ? g_pszHouseReadGuardContext : "?");
+    std::lock_guard<std::mutex> lock(g_csHousePartnersMisses);
+    if (g_fCheckStages && g_fHousePartnersChargeMissesKept) {
+        if (g_vHousePartnersMissKept.size() < 20)
+            g_vHousePartnersMissKept.push_back(strMsg);
+        g_nHousePartnersMissKept++;
+    } else if (g_fCheckStages) {
+        LogPrintf("%s\n", strMsg);
+        fprintf(stderr, "%s\n", strMsg.c_str());
+        assert(!"a house record read outside the block's charged houses (-checkstages)");
+    }
+    if (g_setHousePartnersMissLogged.size() < 4096 && g_setHousePartnersMissLogged.insert(nID).second)
+        LogPrintf("%s (logged once a house)\n", strMsg);
+}
+} // namespace
+
+std::atomic<bool> g_fHousePartnersChargeMissesKept{false};
+
+namespace {
+thread_local const std::set<uint32_t>* g_pBillsCharged = nullptr;
+std::atomic<uint64_t> g_nBillChargeMisses{0};
+std::mutex g_csBillMisses;
+std::set<uint32_t> g_setBillMissLogged;   // under g_csBillMisses, as the two below
+std::vector<std::string> g_vBillMissKept;
+uint64_t g_nBillMissKept = 0;
+
+void BillChargeCheck(uint32_t nID)
+{
+    const std::set<uint32_t>* const pCharged = g_pBillsCharged;
+    if (!pCharged || pCharged->count(nID))
+        return;
+    g_nBillChargeMisses++;
+    const std::string strMsg = strprintf("block cost: a bill record read of bill %u, which the block's walk units "
+                                         "didn't charge (%s)", nID,
+                                         g_pszHouseReadGuardContext ? g_pszHouseReadGuardContext : "?");
+    std::lock_guard<std::mutex> lock(g_csBillMisses);
+    if (g_fCheckStages && g_fHousePartnersChargeMissesKept) {
+        if (g_vBillMissKept.size() < 20)
+            g_vBillMissKept.push_back(strMsg);
+        g_nBillMissKept++;
+    } else if (g_fCheckStages) {
+        LogPrintf("%s\n", strMsg);
+        fprintf(stderr, "%s\n", strMsg.c_str());
+        assert(!"a bill record read outside the block's charged bills (-checkstages)");
+    }
+    if (g_setBillMissLogged.size() < 4096 && g_setBillMissLogged.insert(nID).second)
+        LogPrintf("%s (logged once a bill)\n", strMsg);
+}
+} // namespace
+
+BillsChargedScope::BillsChargedScope(const std::set<uint32_t>* pCharged) : pPrev(g_pBillsCharged)
+{
+    g_pBillsCharged = pCharged;
+}
+BillsChargedScope::~BillsChargedScope()
+{
+    g_pBillsCharged = pPrev;
+}
+uint64_t BillChargeMisses()
+{
+    return g_nBillChargeMisses;
+}
+uint64_t BillChargeMissesTake(std::vector<std::string>& vOut)
+{
+    std::lock_guard<std::mutex> lock(g_csBillMisses);
+    vOut.swap(g_vBillMissKept);
+    g_vBillMissKept.clear();
+    const uint64_t n = g_nBillMissKept;
+    g_nBillMissKept = 0;
+    return n;
+}
+
+HousePartnersChargedScope::HousePartnersChargedScope(const std::set<uint32_t>* pCharged) : pPrev(g_pHousePartnersCharged)
+{
+    g_pHousePartnersCharged = pCharged;
+}
+HousePartnersChargedScope::~HousePartnersChargedScope()
+{
+    g_pHousePartnersCharged = pPrev;
+}
+void SetHouseReadGuardContext(const char* pszContext)
+{
+    g_pszHouseReadGuardContext = pszContext;
+}
+uint64_t HousePartnersChargeMisses()
+{
+    return g_nHousePartnersChargeMisses;
+}
+uint64_t HousePartnersChargeMissesTake(std::vector<std::string>& vOut)
+{
+    std::lock_guard<std::mutex> lock(g_csHousePartnersMisses);
+    vOut.swap(g_vHousePartnersMissKept);
+    g_vHousePartnersMissKept.clear();
+    const uint64_t n = g_nHousePartnersMissKept;
+    g_nHousePartnersMissKept = 0;
+    return n;
+}
+
+std::atomic<bool> g_fCheckHouseHeaderReads{false};
+
+void CheckHouseHeaderRead(uint32_t nID, bool fFound, const CHouseHeader& header,
+                          const std::function<bool(CHouse&)>& fnWhole, const char* pszWhere)
+{
+    if (!g_fCheckHouseHeaderReads)
+        return;
+    CHouse whole;
+    bool fWhole;
+    {
+        HousePartnersChargedScope noGuard(nullptr);   // the check's own read
+        fWhole = fnWhole(whole);
+    }
+    bool fSame = fWhole == fFound;
+    if (fSame && fFound) {
+        CDataStream ssHeader(SER_DISK, CLIENT_VERSION), ssWhole(SER_DISK, CLIENT_VERSION);
+        ssHeader << header;
+        ssWhole << static_cast<const CHouseHeader&>(whole);
+        fSame = ssHeader.str() == ssWhole.str();
+    }
+    if (!fSame) {
+        const std::string strMsg = strprintf("house %u: the header read (%s) differs from the whole record's (%s), %s",
+                                             nID, fFound ? "found" : "none", fWhole ? "found" : "none", pszWhere);
+        LogPrintf("ERROR: %s\n", strMsg);
+        fprintf(stderr, "%s\n", strMsg.c_str());
+        assert(!"a house header read differs from the whole record's (-checkstages)");
+    }
+}
+
+bool HouseDB::GetHouseHeader(const uint32_t nID, CHouseHeader& header) const
+{
+    {
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        const auto it = m_cache.find(nID);
+        if (it != m_cache.end()) {
+            header = it->second.house;   // its header part
+            header.pEscrowSource = this;
+            header.nStageBase = 0;
+            return true;
+        }
+    }
+    if (!Read(std::make_pair(DB_HOUSE, nID), header))
+        return false;
+    header.pEscrowSource = this;   // the lists are this database's keys
+    return true;
+}
+
 bool HouseDB::GetHouse(const uint32_t nID, CHouse& house)
 {
+    HousePartnersChargeCheck(nID);
     // The cache of decoded records.
     {
         std::lock_guard<std::mutex> lock(m_cacheMutex);
@@ -1733,7 +2490,7 @@ bool BillDB::WriteBlockEffects(const std::vector<CBill>& vBill, const std::vecto
     if (!batch.AddUndoRecord(DB_SIDE_BLOCK_UNDO, hashBestBlock, SideMarkerRawKey()))
         return error("%s: block %s writes a reserved bill key", __func__, hashBestBlock.ToString());
     if (pHashPrune)
-        batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_UNDO, *pHashPrune));
+        StageEraseSideDBUndoChunks(batch, *this, DB_SIDE_BLOCK_UNDO, *pHashPrune);   // past the record: not noted
     if (pHashRedoErase)
         batch.EraseBookkeeping(std::make_pair(DB_SIDE_BLOCK_REDO, *pHashRedoErase));
     if (pRedo)
@@ -1766,7 +2523,7 @@ void BillDB::StageBlockEffects(WriteSetBatch& batch, const std::vector<CBill>& v
 
 bool BillDB::GetBlockUndo(const uint256& hashBlock, SideDBBlockUndo& undo) const
 {
-    return Read(std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock), undo);
+    return ReadSideDBBlockUndo(*this, hashBlock, undo);
 }
 
 bool BillDB::RestoreBlockUndo(const uint256& hashBlock, const uint256& hashParent, std::string& strError)
@@ -1850,10 +2607,11 @@ std::vector<CBill> BillDB::GetBills()
 
 bool BillDB::GetLastBillID(uint32_t& nID)
 {
-    if (!Read(DB_BILL_LAST_ID, nID))
-        return false;
-
-    return true;
+    const ReadResult r = ReadRecord(DB_BILL_LAST_ID, nID);
+    // Absent is a real answer only before bill 1 exists; after it, the IDs would restart at 1 and overwrite bill 1
+    if (r == ReadResult::Absent && Exists(std::make_pair(DB_BILL, (uint32_t)1)))
+        DamageScope::Record("the last bill id, missing while bill 1 exists");
+    return r == ReadResult::Found;
 }
 
 bool BillDB::WriteLastBillID(const uint32_t nID)
@@ -1870,6 +2628,7 @@ std::pair<std::string, std::string> BillDB::LastIdZeroRecord()
 
 bool BillDB::GetBill(const uint32_t nID, CBill& bill)
 {
+    BillChargeCheck(nID);
     return Read(std::make_pair(DB_BILL, nID), bill);
 }
 
@@ -1913,7 +2672,7 @@ bool PoolDB::ApplyBlockWrites(const SideDBBlockUndo& writes, const uint256& hash
 
 bool PoolDB::GetBlockUndo(const uint256& hashBlock, SideDBBlockUndo& undo) const
 {
-    return Read(std::make_pair(DB_SIDE_BLOCK_UNDO, hashBlock), undo);
+    return ReadSideDBBlockUndo(*this, hashBlock, undo);
 }
 
 bool PoolDB::GetBestBlock(uint256& hashBlock)
@@ -2084,4 +2843,116 @@ bool CCoinsViewDB::Upgrade() {
     uiInterface.ShowProgress("", 100, false);
     LogPrintf("[%s].\n", ShutdownRequested() ? "CANCELLED" : "DONE");
     return !ShutdownRequested();
+}
+
+namespace {
+/** The idle switch's thread and what it is handed (all under m). */
+struct SideDBIdleThread {
+    std::mutex m;
+    std::condition_variable cv;
+    std::thread thread;
+    bool fRunning = false;
+    bool fStop = false;
+    CDBWrapper* pdb = nullptr;   // the switch handed over, until it ends or is dropped
+    SideDBIdleDue due;           // its counts, put back if it is dropped
+    SideDBIdleSwitchTimes times;
+};
+SideDBIdleThread g_sideDBIdle;
+
+void ThreadSideDBIdle()
+{
+    RenameThread("freebank-sidedbidle");
+    std::unique_lock<std::mutex> lock(g_sideDBIdle.m);
+    while (true) {
+        g_sideDBIdle.cv.wait(lock, [] { return g_sideDBIdle.fStop || g_sideDBIdle.pdb; });
+        if (g_sideDBIdle.fStop)
+            return;
+        CDBWrapper* pdb = g_sideDBIdle.pdb;
+        const SideDBIdleDue due = g_sideDBIdle.due;
+        lock.unlock();
+        // Checked again as it begins: dropped (and due again at the scheduler's next call) if a block has committed
+        // since it was handed over, or cs_main is held (a block may be connecting)
+        bool fBegin = false;
+        {
+            TRY_LOCK(cs_main, lockMain);
+            fBegin = lockMain && !SideDBCommittedSince(*pdb, due.nLastCommitMicros);
+            if (!fBegin)
+                SideDBIdleSwitchUndue(*pdb, due);
+        }
+        lock.lock();
+        if (!fBegin) {
+            g_sideDBIdle.times.nDropped++;
+            g_sideDBIdle.pdb = nullptr;
+            continue;
+        }
+        g_sideDBIdle.times.nBegin = GetTimeMicros();
+        g_sideDBIdle.times.nEnd = 0;
+        lock.unlock();
+        const int64_t nMicros = SwitchAndCompactSideDBLevelZero(*pdb, SideDBMarkerKey());
+        LogPrint(BCLog::BENCH, "Side DB idle switch (the memtable written out, level 0 compacted): %.2fms\n",
+                 nMicros * 0.001);
+        lock.lock();
+        g_sideDBIdle.times.nEnd = GetTimeMicros();
+        g_sideDBIdle.times.nEnded++;
+        g_sideDBIdle.pdb = nullptr;
+    }
+}
+} // namespace
+
+void StartSideDBIdleThread()
+{
+    std::lock_guard<std::mutex> lock(g_sideDBIdle.m);
+    if (g_sideDBIdle.fRunning)
+        return;
+    g_sideDBIdle.fStop = false;
+    g_sideDBIdle.pdb = nullptr;
+    g_sideDBIdle.thread = std::thread(&ThreadSideDBIdle);
+    g_sideDBIdle.fRunning = true;
+}
+
+void StopSideDBIdleThread()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_sideDBIdle.m);
+        if (!g_sideDBIdle.fRunning)
+            return;
+        g_sideDBIdle.fStop = true;
+    }
+    g_sideDBIdle.cv.notify_all();
+    g_sideDBIdle.thread.join();   // a switch under way ends first
+    std::lock_guard<std::mutex> lock(g_sideDBIdle.m);
+    g_sideDBIdle.fRunning = false;
+    g_sideDBIdle.pdb = nullptr;
+}
+
+bool HandSideDBIdleSwitch(CDBWrapper& db, size_t nMinBytes, int64_t nIdleMicros, int64_t nApartMicros)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_sideDBIdle.m);
+        if (!g_sideDBIdle.fRunning || g_sideDBIdle.fStop || g_sideDBIdle.pdb)
+            return false;
+        if (!SideDBIdleSwitchDue(db, nMinBytes, nIdleMicros, nApartMicros, &g_sideDBIdle.due))
+            return false;
+        g_sideDBIdle.pdb = &db;
+    }
+    g_sideDBIdle.cv.notify_all();
+    return true;
+}
+
+SideDBIdleSwitchTimes SideDBIdleSwitchLast()
+{
+    std::lock_guard<std::mutex> lock(g_sideDBIdle.m);
+    SideDBIdleSwitchTimes times = g_sideDBIdle.times;
+    times.fBusy = g_sideDBIdle.pdb != nullptr;
+    return times;
+}
+
+bool SideDBIdleSwitch()
+{
+    // psidedbroot outlives the thread's switch: Shutdown stops the thread before it closes the side DB
+    TRY_LOCK(cs_main, lockMain);
+    if (!lockMain || !psidedbroot)
+        return false;
+    return HandSideDBIdleSwitch(*psidedbroot, SIDEDB_IDLE_SWITCH_MIN_BYTES, SIDEDB_IDLE_SWITCH_IDLE_MICROS,
+                                SIDEDB_IDLE_SWITCH_APART_MICROS);
 }

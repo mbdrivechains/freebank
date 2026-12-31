@@ -99,8 +99,10 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
 bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs);
 /** FreeBank script-family outputs carry their own family's consensus tag, and a FreeBank op's dust is a tagged base.
  *  Run after the inputs are known (no per-output tagging for a tx with made-up inputs). */
-/** nPinnedPayouts: the leading outputs consensus pins to exact values (CheckHouseOperation's count for a CLOSE or a
- *  residual settle), which skip the dust rule */
+/** nPinnedPayouts: the leading outputs consensus pins to exact values (CheckHouseOperation's count for a CLOSE, a
+ *  residual settle or, from the family rules' switch, a WINDDOWN's CHANGE shares; CheckFailedClaimCollect's for a
+ *  failed-house COLLECT and CheckTokenOperation's for a TOKEN_COLLECT, at least what each claim is owed), which skip the
+ *  dust rule */
 bool AreFreeBankOutputsStandard(const CTransaction& tx, std::string& reason, size_t nPinnedPayouts = 0);
     /**
      * Check if the transaction is over standard P2WSH resources limit:

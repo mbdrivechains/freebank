@@ -6,6 +6,7 @@
 #define BITCOIN_DBWRAPPER_H
 
 #include <clientversion.h>
+#include <damage.h>
 #include <fs.h>
 #include <serialize.h>
 #include <streams.h>
@@ -17,7 +18,10 @@
 #include <leveldb/db.h>
 #include <leveldb/write_batch.h>
 
+#include <atomic>
+#include <memory>
 #include <cassert>
+#include <ios>
 #include <map>
 #include <set>
 #include <string>
@@ -27,6 +31,10 @@
 static const size_t DBWRAPPER_PREALLOC_KEY_SIZE = 64;
 static const size_t DBWRAPPER_PREALLOC_VALUE_SIZE = 1024;
 
+/** DAMAGED rule (readview_damaged.md §3a-2): a point read's answer. Absent is a real answer ("no such record");
+ *  Unreadable is a record whose bytes don't decode, which on a side DB is damage. */
+enum class ReadResult { Found, Absent, Unreadable };
+
 class dbwrapper_error : public std::runtime_error
 {
 public:
@@ -34,6 +42,19 @@ public:
 };
 
 class CDBWrapper;
+struct SideDBIdleDue;
+class CSHA256;
+
+/** Feeds one record to a record hash (HashAllRecords, txdb.cpp HashRecordsByMeaning): the key's length, the key, the
+ *  value's length and the value, each length as 8 bytes little-endian, so every host hashes the same bytes. */
+void HashRecordBytes(CSHA256& hasher, const std::string& strKey, const std::string& strValue);
+
+/** A kind of record stored in chunks (SideDBChunkKey): its key's first byte, and its key's length (the chunks'
+ *  prefix), relative to its DB. */
+struct SideDBChunkedKind {
+    char chKind;
+    size_t nPrefixBytes;
+};
 
 /** These should be considered an implementation detail of the specific database.
  */
@@ -68,6 +89,7 @@ private:
     CDataStream ssValue;
 
     size_t size_estimate;
+    size_t n_entries = 0;
 
 public:
     //! Raw (serialized) key -> (present, raw serialized value before obfuscation; empty when erased).
@@ -97,6 +119,7 @@ public:
     {
         batch.Clear();
         size_estimate = 0;
+        n_entries = 0;
     }
 
     template <typename K, typename V>
@@ -124,6 +147,7 @@ public:
         // - byte[]: value
         // The formula below assumes the key and value are both less than 16k.
         size_estimate += 3 + (slKey.size() > 127) + slKey.size() + (slValue.size() > 127) + slValue.size();
+        n_entries++;
         ssKey.clear();
         ssValue.clear();
     }
@@ -145,6 +169,7 @@ public:
         // - byte[]: key
         // The formula below assumes the key is less than 16kB.
         size_estimate += 2 + (slKey.size() > 127) + slKey.size();
+        n_entries++;
         ssKey.clear();
     }
 
@@ -161,6 +186,7 @@ public:
         leveldb::Slice slValue(ssValue.data(), ssValue.size());
         batch.Put(slKey, slValue);
         size_estimate += 3 + (slKey.size() > 127) + slKey.size() + (slValue.size() > 127) + slValue.size();
+        n_entries++;
         ssValue.clear();
     }
 
@@ -173,9 +199,18 @@ public:
         leveldb::Slice slKey(strFull.data(), strFull.size());
         batch.Delete(slKey);
         size_estimate += 2 + (slKey.size() > 127) + slKey.size();
+        n_entries++;
     }
 
     size_t SizeEstimate() const { return size_estimate; }
+    //! The writes and erases in the batch, each one entry in LevelDB's memtable.
+    size_t Entries() const { return n_entries; }
+    /** Each key this batch writes, raw (as LevelDB gets it: its DB's namespace first), with its value's size in bytes,
+     *  in the order written; erases left out. */
+    std::vector<std::pair<std::string, size_t>> Puts() const;
+    /** Each key this batch writes or erases that starts with strPrefix, raw (its DB's namespace first), in the order
+     *  written. */
+    std::vector<std::string> KeysWithPrefix(const std::string& strPrefix) const;
 };
 
 class CDBIterator
@@ -221,36 +256,40 @@ public:
         return true;
     }
 
+    /** False if the value doesn't decode as V; on a side DB that is also recorded as damage in the reader's scope
+     *  (damage.h), so a scan that skips the row still reaches its owner. Only a decoder error (std::ios_base::failure)
+     *  is damage; anything else (an allocation failure) propagates. */
     template<typename V> bool GetValue(V& value) {
         leveldb::Slice slValue = piter->value();
         try {
             CDataStream ssValue(slValue.data(), slValue.data() + slValue.size(), SER_DISK, CLIENT_VERSION);
             ssValue.Xor(dbwrapper_private::GetObfuscateKey(parent));
             ssValue >> value;
-        } catch (const std::exception&) {
+        } catch (const std::ios_base::failure&) {
+            RecordUndecodable();
             return false;
         }
         return true;
     }
 
-    template<typename V> bool GetSidechainValue(V& value) {
-        leveldb::Slice slValue = piter->value();
-        try {
-            CDataStream ssValue(slValue.data(), slValue.data() + slValue.size(), SER_DISK, CLIENT_VERSION);
-            ssValue.Xor(dbwrapper_private::GetObfuscateKey(parent));
-            ssValue >> value;
-        } catch (const std::exception&) {
-            return false;
-        }
-        return true;
-    }
+    template<typename V> bool GetSidechainValue(V& value) { return GetValue(value); }
 
     unsigned int GetValueSize() {
         return piter->value().size();
     }
 
+private:
+    void RecordUndecodable() const;
+public:
+
     /** (Regtest getsidedbhashes) The key's raw bytes and the value's de-obfuscated bytes, as every node agrees on
      *  them (the obfuscation key differs per node). */
+    /** The key's raw bytes (relative to the namespace). */
+    void GetRawKey(std::string& strKey) {
+        leveldb::Slice slKey = piter->key();
+        strKey.assign(slKey.data() + m_strNS.size(), slKey.size() - m_strNS.size());
+    }
+
     void GetRawKeyValue(std::string& strKey, std::string& strValue) {
         leveldb::Slice slKey = piter->key(), slValue = piter->value();
         strKey.assign(slKey.data() + m_strNS.size(), slKey.size() - m_strNS.size());
@@ -298,7 +337,23 @@ private:
     //! Refactor 2 (security's change 2): set on a side DB view (CSideDBView): its own WriteBatch is refused, and its
     //! writes commit through the root by one of the two named paths below.
     bool m_fNoOwnCommit = false;
+    //! DAMAGED rule: a side DB (every CSideDBView, and the shared side DB root, MarkSideDB): a value that doesn't decode
+    //! is recorded as damage in the reader's scope (damage.h). Core's DBs (coins, block index) record nothing.
+    bool m_fSideDB = false;
+    //! Records an undecodable value as damage, on a side DB only.
+    void RecordUndecodable() const;
+    //! The memtable growth bound (SideDBMemtableGrowthBound) of the commits since the last idle switch, block commits
+    //! and the others (SideDBIdleSwitchDue), when the last block commit ended and when the last idle switch was due
+    //! (GetTimeMicros).
+    std::atomic<size_t> m_nBlockBytesSinceSwitch{0};
+    std::atomic<int64_t> m_nLastBlockCommitMicros{0};
+    std::atomic<int64_t> m_nLastIdleSwitchMicros{0};
     friend bool CommitSideDBBlockWrites(CDBWrapper& db, CDBBatch& batch, bool fSync);
+    friend bool SideDBIdleSwitchDue(CDBWrapper& db, size_t nMinBytes, int64_t nIdleMicros, int64_t nApartMicros,
+                                    SideDBIdleDue* pDue);
+    friend bool SideDBCommittedSince(const CDBWrapper& db, int64_t nCommitMicros);
+    friend void SideDBIdleSwitchUndue(CDBWrapper& db, const SideDBIdleDue& due);
+    friend int64_t SwitchAndCompactSideDBLevelZero(CDBWrapper& db, const std::string& strKey);
     friend bool CommitSideDBOutsideBlock(CDBWrapper& db, CDBBatch& batch, const char* pszName, bool fSync);
 
     //! a key used for optional XOR-obfuscation of the database
@@ -317,14 +372,26 @@ protected:
     void RefuseOwnCommits() { m_fNoOwnCommit = !m_fOwnsDB; }
 
 public:
+    /** DAMAGED rule: this DB holds side DB records (CSideDBView's constructors; init's shared side DB root), so a value
+     *  that doesn't decode is damage (m_fSideDB). */
+    void MarkSideDB() { m_fSideDB = true; }
+    bool IsSideDB() const { return m_fSideDB; }
+
+public:
     /** (Regtest getsidedbhashes) SHA256 over every (key, value) record in key order - the key raw, the value
      *  de-obfuscated - leaving out the obfuscation key's own record; nCount gets the number of records hashed. Two nodes
      *  holding the same state get the same hash. Reads LevelDB only. pSkipRecord, if set,
      *  is one more record to leave out, matched on its raw key and value both (getsidedbhashes lastid_by_meaning
      *  passes a last-id record holding 0). Records whose raw key starts with a byte in strSkipPrefixes are left
-     *  out too, and counted in *pnSkipped. */
+     *  out too, and counted in *pnSkipped. The records stored in chunks (SideDBChunkKey) of the kinds in *pChunked
+     *  (null: ChunkedKinds()) are each hashed as one record, its key (the chunks' prefix) and its whole bytes, as a
+     *  record stored whole would be, and left out and counted as one (a chunk 0 that doesn't read is hashed as its own
+     *  bytes; the other chunks aren't hashed or counted). */
     uint256 HashAllRecords(size_t& nCount, const std::pair<std::string, std::string>* pSkipRecord = nullptr,
-                           const std::string& strSkipPrefixes = std::string(), size_t* pnSkipped = nullptr);
+                           const std::string& strSkipPrefixes = std::string(), size_t* pnSkipped = nullptr,
+                           const std::vector<SideDBChunkedKind>* pChunked = nullptr);
+    /** The kinds of this DB's records stored in chunks (none; the house DB's partner records). */
+    virtual std::vector<SideDBChunkedKind> ChunkedKinds() const { return {}; }
 
     /** The value LevelDB holds for a raw (serialized) key, de-obfuscated, as Write() serialized it.
      *  False if there is no record. Reads LevelDB only, never a cache. */
@@ -337,11 +404,17 @@ public:
      * @param[in] fWipe       If true, remove all existing data.
      * @param[in] obfuscate   If true, store data obfuscated via simple XOR. If false, XOR
      *                        with a zero'd byte array.
+     * @param[in] nWriteBufferSize  LevelDB's write buffer: how large its memtable grows before it is written to a
+     *                        level-0 table. 0: nCacheSize / 4.
      */
-    CDBWrapper(const fs::path& path, size_t nCacheSize, bool fMemory = false, bool fWipe = false, bool obfuscate = false);
+    CDBWrapper(const fs::path& path, size_t nCacheSize, bool fMemory = false, bool fWipe = false, bool obfuscate = false,
+               size_t nWriteBufferSize = 0);
     /** Refactor 2: a view on root's LevelDB in namespace chNamespace (root must have no namespace of its own and must
      *  outlive the view). */
     CDBWrapper(CDBWrapper& root, char chNamespace);
+    /** fbrules only: a root over a database the caller made (src/fbrules' replay database). No files, no env, and the
+     *  no-op obfuscation key, read from nowhere. Views over it work as over any root. */
+    explicit CDBWrapper(std::unique_ptr<leveldb::DB> pdbIn);
     virtual ~CDBWrapper();
     /** Refactor 2 (security's change 5): called on every view after a batch that may have written it commits
      *  (CommitSharedSideDBBatch), so each cache of decoded records is dropped in one place. */
@@ -353,8 +426,12 @@ public:
     //! True if other writes to the same LevelDB (a view of this root, the root of this view, or this DB itself).
     bool SharesDB(const CDBWrapper& other) const { return pdb == other.pdb; }
 
+    /** A point read's three answers (readview_damaged.md §3a-2): Absent (no such key: a real answer), Found, or
+     *  Unreadable (the bytes pass LevelDB's checksum but don't decode as V). On a side DB an Unreadable is also recorded
+     *  as damage in the reader's scope (damage.h). Only a decoder error (std::ios_base::failure) is Unreadable; anything
+     *  else (an allocation failure) propagates, and a LevelDB error other than not-found throws, as before. */
     template <typename K, typename V>
-    bool Read(const K& key, V& value) const
+    FB_NODISCARD ReadResult ReadRecord(const K& key, V& value) const
     {
         CDataStream ssKey(SER_DISK, CLIENT_VERSION);
         ssKey.reserve(DBWRAPPER_PREALLOC_KEY_SIZE);
@@ -366,7 +443,7 @@ public:
         leveldb::Status status = pdb->Get(readoptions, slKey, &strValue);
         if (!status.ok()) {
             if (status.IsNotFound())
-                return false;
+                return ReadResult::Absent;
             LogPrintf("LevelDB read failure: %s\n", status.ToString());
             dbwrapper_private::HandleError(status);
         }
@@ -374,37 +451,30 @@ public:
             CDataStream ssValue(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
             ssValue.Xor(obfuscate_key);
             ssValue >> value;
-        } catch (const std::exception&) {
-            return false;
+        } catch (const std::ios_base::failure&) {
+            RecordUndecodable();
+            return ReadResult::Unreadable;
         }
-        return true;
+        return ReadResult::Found;
+    }
+
+    /** True only if Found (ReadRecord): an Unreadable value reads false here too, and is recorded on a side DB. */
+    template <typename K, typename V>
+    bool Read(const K& key, V& value) const
+    {
+        return ReadRecord(key, value) == ReadResult::Found;
+    }
+
+    template <typename K, typename V>
+    FB_NODISCARD ReadResult ReadSidechainRecord(const K& key, V& value) const
+    {
+        return ReadRecord(key, value);
     }
 
     template <typename K, typename V>
     bool ReadSidechain(const K& key, V& value) const
     {
-        CDataStream ssKey(SER_DISK, CLIENT_VERSION);
-        ssKey.reserve(DBWRAPPER_PREALLOC_KEY_SIZE);
-        ssKey.write(m_strNS.data(), m_strNS.size());
-        ssKey << key;
-        leveldb::Slice slKey(&ssKey[0], ssKey.size());
-
-        std::string strValue;
-        leveldb::Status status = pdb->Get(readoptions, slKey, &strValue);
-        if (!status.ok()) {
-            if (status.IsNotFound())
-                return false;
-            LogPrintf("LevelDB read failure: %s\n", status.ToString());
-            dbwrapper_private::HandleError(status);
-        }
-        try {
-            CDataStream ssValue(strValue.data(), strValue.data() + strValue.size(), SER_DISK, CLIENT_VERSION);
-            ssValue.Xor(obfuscate_key);
-            ssValue >> value;
-        } catch (const std::exception&) {
-            return false;
-        }
-        return true;
+        return ReadRecord(key, value) == ReadResult::Found;
     }
 
     template <typename K, typename V>
@@ -459,7 +529,7 @@ public:
         return WriteBatch(batch, true);
     }
 
-    CDBIterator *NewIterator()
+    CDBIterator *NewIterator() const
     {
         return new CDBIterator(*this, pdb->NewIterator(iteroptions));
     }
@@ -468,6 +538,13 @@ public:
      * Return true if the database managed by this class contains no entries.
      */
     bool IsEmpty();
+
+    /** LevelDB's estimate of the memory it holds (leveldb.approximate-memory-usage): its block cache in use and its
+     *  memtables (the one taking writes and the one being written to a level-0 table). 0 if LevelDB doesn't give it. */
+    size_t DynamicMemoryUsage() const;
+
+    /** LevelDB's property strName (DB::GetProperty), false if LevelDB doesn't give it. */
+    bool GetProperty(const std::string& strName, std::string& strValue) const;
 
     template<typename K>
     size_t EstimateSize(const K& key_begin, const K& key_end) const
@@ -626,8 +703,8 @@ class CSideDBView : public CDBWrapper
 {
 public:
     CSideDBView(const fs::path& path, size_t nCacheSize, bool fMemory = false, bool fWipe = false, bool obfuscate = false)
-        : CDBWrapper(path, nCacheSize, fMemory, fWipe, obfuscate) { }
-    CSideDBView(CDBWrapper& root, char chNamespace) : CDBWrapper(root, chNamespace) { RefuseOwnCommits(); }
+        : CDBWrapper(path, nCacheSize, fMemory, fWipe, obfuscate) { MarkSideDB(); }
+    CSideDBView(CDBWrapper& root, char chNamespace) : CDBWrapper(root, chNamespace) { RefuseOwnCommits(); MarkSideDB(); }
 
 private:
     using CDBWrapper::Write;
@@ -651,9 +728,132 @@ public:
  *  through db's root (db itself for a DB of its own). txdb.cpp only (test/refactor/sidedb_writers_check.py). */
 bool CommitSideDBBlockWrites(CDBWrapper& db, CDBBatch& batch, bool fSync);
 
+/** A memtable entry's bytes past its batch bytes (CDBBatch::SizeEstimate's count): the 8-byte sequence and type tag
+ *  with its length's varint, the skiplist node (16 bytes and 8 for each level past the first: 18.7 at the mean height,
+ *  a level in four), and the aligned node's slop, about 3.5. */
+static const uint64_t SIDEDB_MEMTABLE_ENTRY_BYTES = 31;
+/** The most a batch of nBytes (CDBBatch::SizeEstimate) in nEntries entries (CDBBatch::Entries) grows LevelDB's
+ *  memtable: its bytes and its entries' SIDEDB_MEMTABLE_ENTRY_BYTES, and a third more for the arena: an allocation of
+ *  1 KiB or less that doesn't fit the arena's 4 KiB block takes a new block, the old one's rest unused (under 1 KiB of
+ *  4), and a larger one gets a block of its own. */
+inline uint64_t SideDBMemtableGrowthBound(uint64_t nBytes, uint64_t nEntries)
+{
+    return (nBytes + SIDEDB_MEMTABLE_ENTRY_BYTES * nEntries) * 4 / 3;
+}
+
+/** The last CommitSideDBBlockWrites: its batch's bytes (CDBBatch::SizeEstimate) and entries (CDBBatch::Entries), and
+ *  LevelDB's memory estimate just before and just after its write (the difference is the memtable's growth). Written
+ *  under cs_main; read by the block cost cases. */
+struct SideDBBlockWritesStats {
+    size_t nBatchBytes = 0;
+    size_t nEntries = 0;
+    size_t nMemBefore = 0;
+    size_t nMemAfter = 0;
+};
+extern SideDBBlockWritesStats g_sideDBLastBlockWrites;
+
+/** The side DB's idle switch, so a memtable's level-0 write and the compactions after it run between blocks, not inside
+ *  a later block's commit or reads. Due once the commits through db's root since the last may have grown the memtable
+ *  by nMinBytes (their SideDBMemtableGrowthBound), no block commit has ended for nIdleMicros (and, if they may have
+ *  filled the whole write buffer, for nApartMicros, so a switch LevelDB made itself has been written out), and the last
+ *  is nApartMicros old; a due switch is counted as made, the counts it reset in *pDue. The caller holds cs_main, so no
+ *  block is connecting. */
+struct SideDBIdleDue {
+    size_t nBytes = 0;              //!< the commits' memtable growth bound since the last
+    int64_t nLastCommitMicros = 0;  //!< when the last block commit ended
+    int64_t nLastSwitchMicros = 0;  //!< when the last was due
+};
+bool SideDBIdleSwitchDue(CDBWrapper& db, size_t nMinBytes, int64_t nIdleMicros, int64_t nApartMicros,
+                         SideDBIdleDue* pDue = nullptr);
+/** Whether a block commit through db's root has ended since nCommitMicros (SideDBIdleDue::nLastCommitMicros). */
+bool SideDBCommittedSince(const CDBWrapper& db, int64_t nCommitMicros);
+/** A due switch not made after all: due's counts put back, so it is due again at once. */
+void SideDBIdleSwitchUndue(CDBWrapper& db, const SideDBIdleDue& due);
+
+/** The idle switch itself: LevelDB's CompactRange over the one raw key strKey (a key every block writes), which writes
+ *  the memtable out, compacts every level-0 table into level 1, then at each level below the one table holding that key
+ *  into the next; the size compactions that leaves follow in LevelDB's background. Without cs_main: it waits for that
+ *  work. Returns its time in microseconds. */
+int64_t SwitchAndCompactSideDBLevelZero(CDBWrapper& db, const std::string& strKey);
+
 /** Refactor 2: a side DB write outside any block (a start-up index rebuild, the version record, a test's setup), named
  *  by pszName. Refused (false, logged) while a block's batch is open (SideDBBlockBatch). Commits through db's root, then
  *  calls db.OnBatchCommitted(). The DB layer and the tests only, each name on the writers check's list. */
 bool CommitSideDBOutsideBlock(CDBWrapper& db, CDBBatch& batch, const char* pszName, bool fSync);
+
+/** -checkstages (regtest, and the unit tests): when set, called with each batch CommitSideDBBlockWrites applies (a
+ *  block's commit, a disconnect) and each start-up writer's (a CommitSideDBOutsideBlock name ending "(start-up)"),
+ *  before it's written; db is the DB it's written to (the root), pszWhat names it. Null: no check. */
+typedef void (*SideDBBatchCheckFn)(const CDBWrapper& db, const CDBBatch& batch, const char* pszWhat);
+extern SideDBBatchCheckFn g_fnSideDBBatchCheck;
+
+/** Each batch CommitSideDBBlockWrites or CommitSideDBOutsideBlock applies: g_fnSideDBCommitBefore just before its
+ *  write, g_fnSideDBCommitted once the write has returned (fWritten: true) or failed (false: it returned false or threw;
+ *  called before the throw goes on). Every Before has its After, on the same thread. The test hook
+ *  g_fTestFailSideDBCommit calls both for the block batch it stops (false). db is the root. Null: none (the clock index
+ *  sets both while attached, units.h). */
+typedef void (*SideDBCommitBeforeFn)(const CDBWrapper& db);
+typedef void (*SideDBCommittedFn)(const CDBWrapper& db, const CDBBatch& batch, bool fWritten);
+extern SideDBCommitBeforeFn g_fnSideDBCommitBefore;
+extern SideDBCommittedFn g_fnSideDBCommitted;
+
+/** Some side DB records are stored in chunks: a block's undo record (under its prefix and the block hash) and a
+ *  house's partner record (under 'P' and the house id). Each chunk is under the record's key (its prefix) and a 4-byte
+ *  big-endian chunk index, each value at most SIDEDB_CHUNK_BYTES: no such value is larger than about one LevelDB block
+ *  (4 KiB), so a read of a record keyed beside one checks at most about two blocks' bytes, in every table file,
+ *  compacted or not. Chunk 0 starts with a head of SIDEDB_CHUNK_HEAD_BYTES: a version byte (1), the chunk count (4
+ *  bytes) and the record's length (8 bytes), both little-endian. The record's serialized bytes follow, across the
+ *  chunks in index order. A reader checks the count and the length, so a missing or an extra chunk is an error, never
+ *  a shorter record. A record always has chunk 0 (an empty record is one chunk), and its chunk count follows from its
+ *  length (SideDBChunkCount). */
+static const size_t SIDEDB_CHUNK_BYTES = 4096;
+static const size_t SIDEDB_CHUNK_HEAD_BYTES = 13;
+
+/** One chunk of a chunked record as stored: its bytes (chunk 0's start with the head). The record kinds' type. */
+struct SideDBChunk {
+    std::string strBytes;
+    template <typename Stream>
+    void Serialize(Stream& s) const { s.write(strBytes.data(), strBytes.size()); }
+    template <typename Stream>
+    void Unserialize(Stream& s)
+    {
+        if (s.size() > SIDEDB_CHUNK_BYTES)
+            throw std::ios_base::failure("SideDBChunk: over the chunk size");
+        strBytes.resize(s.size());
+        if (!strBytes.empty())
+            s.read(&strBytes[0], strBytes.size());
+    }
+};
+
+/** The chunks a record of nRecordBytes is stored in. */
+uint32_t SideDBChunkCount(size_t nRecordBytes);
+/** Chunk nChunk's raw key: the record's key strPrefix (raw, relative to its DB), then nChunk big-endian. */
+std::string SideDBChunkKey(const std::string& strPrefix, uint32_t nChunk);
+/** strRecord (a record's serialized bytes) as chunks under strPrefix, written into batch (raw keys relative to the
+ *  batch's own DB). The caller erases any chunk of a record already there that this one doesn't overwrite. */
+void StageSideDBChunks(CDBBatch& batch, const std::string& strPrefix, const std::string& strRecord);
+/** The record's serialized bytes, put together from its chunks. Absent: no chunk 0 (no record). Unreadable (strWhy
+ *  says why): a chunk 0 whose head doesn't parse, a chunk out of index order or of the wrong key length, a chunk value
+ *  over SIDEDB_CHUNK_BYTES, fewer or more chunks than the head counts, or bytes summing to another length than it
+ *  names, or a count other than its length's (SideDBChunkCount). pnChunks: the count read. */
+ReadResult ReadSideDBChunks(const CDBWrapper& db, const std::string& strPrefix, std::string& strRecord,
+                            std::string& strWhy, uint32_t* pnChunks = nullptr);
+/** Does the record's chunk 0 exist (one point read)? False: no record (as ReadSideDBChunks' Absent). */
+bool HaveSideDBChunks(const CDBWrapper& db, const std::string& strPrefix);
+/** Every key under strPrefix (the record's chunks, the record stored whole from before chunks, and any other key under
+ *  it, which a read finds unreadable) erased in batch, found by a scan of db; the number erased (0: no record). */
+size_t StageEraseSideDBChunks(CDBBatch& batch, const CDBWrapper& db, const std::string& strPrefix);
+
+/** The raw key every chunk of a block's undo record starts with (chPrefix, then the hash's 32 bytes), relative to its
+ *  DB. */
+std::string SideDBUndoRecordPrefix(char chPrefix, const uint256& hashBlock);
+/** A block undo record's chunk nChunk's raw key (SideDBChunkKey of SideDBUndoRecordPrefix). */
+std::string SideDBUndoChunkKey(char chPrefix, const uint256& hashBlock, uint32_t nChunk);
+/** The chunk calls above for a block's undo record, keyed by its prefix and the block hash. */
+void StageSideDBUndoChunks(CDBBatch& batch, char chPrefix, const uint256& hashBlock, const std::string& strRecord);
+ReadResult ReadSideDBUndoChunks(const CDBWrapper& db, char chPrefix, const uint256& hashBlock, std::string& strRecord,
+                                std::string& strWhy, uint32_t* pnChunks = nullptr);
+bool HaveSideDBUndoChunks(const CDBWrapper& db, char chPrefix, const uint256& hashBlock);
+size_t StageEraseSideDBUndoChunks(CDBBatch& batch, const CDBWrapper& db, char chPrefix, const uint256& hashBlock);
 
 #endif // BITCOIN_DBWRAPPER_H

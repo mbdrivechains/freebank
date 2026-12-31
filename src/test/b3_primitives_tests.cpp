@@ -233,7 +233,7 @@ BOOST_AUTO_TEST_CASE(chouse_v9_reads_v8_and_rewrites_byte_identical)
     p.vchPubKey = Bytes("02aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899");
     p.amountPledge = 50 * COIN;
     p.status = HOUSE_PARTNER_ACTIVE;
-    h.vPartner.push_back(p);
+    h.vPartner.Add(p);
 
     // Fresh v9 record with protest state at defaults.
     BOOST_CHECK_EQUAL(h.nProtestOpen, 0u);
@@ -342,12 +342,13 @@ void AddNoteOutputs(CMutableTransaction& mtx, size_t n)
 }
 
 // T-b3: a pre-auth re-issue (DEMAND with fPreAuth, PROTEST) moves the coins
-// onto the consensus-custody script - shape requires custody-SHAPED there.
+// onto the consensus-custody script - shape requires custody-SHAPED there, in
+// the form that carries a demand id (any id: shape reads only the form).
 void AddNoteCustodyOutputs(CMutableTransaction& mtx, size_t n)
 {
     const std::vector<unsigned char> pk(33, 0x02);
     for (size_t i = 0; i < n; i++)
-        mtx.vout.push_back(CTxOut(NOTE_DUST_VALUE, NotePreAuthScript(pk)));
+        mtx.vout.push_back(CTxOut(NOTE_DUST_VALUE, NoteDemandCustodyScript(pk, uint256S("de3a"))));
 }
 
 NoteDemand BaseDemand(bool fPreAuth)
@@ -396,7 +397,8 @@ BOOST_AUTO_TEST_CASE(shape_protest_is_in_range_and_reserved_ops_are_not)
         BOOST_CHECK_EQUAL(ShapeReject(bad), op == NOTE_OP_LOCK ? "bad-note-lock-payload" : "bad-note-unlock-payload");
     }
     // v0.2.21: 9-12 are the token claim ops (their own payload rejects); Gold B: 13-18 the swap ops (18 SWAP_CLAIM, the
-    // waterfall); 19 is out of range - widening the ceiling must not widen it twice
+    // waterfall); R5-9 (D-2026-12-24-4): 19 the claim registration, 20 the claim COLLECT; 21 is out of range - widening
+    // the ceiling must not widen it twice
     CMutableTransaction nine = NoteTx(9);
     SetNotePayload(nine, p);
     BOOST_CHECK_EQUAL(ShapeReject(nine), "bad-token-keyset-payload");
@@ -406,7 +408,13 @@ BOOST_AUTO_TEST_CASE(shape_protest_is_in_range_and_reserved_ops_are_not)
     CMutableTransaction claim = NoteTx(NOTE_OP_SWAP_CLAIM);
     SetNotePayload(claim, p);
     BOOST_CHECK_EQUAL(ShapeReject(claim), "bad-note-swap-claim-payload");
-    CMutableTransaction past = NoteTx(NOTE_OP_SWAP_CLAIM + 1);
+    CMutableTransaction reg = NoteTx(NOTE_OP_CLAIM_REGISTER);
+    SetNotePayload(reg, p);
+    BOOST_CHECK_EQUAL(ShapeReject(reg), "bad-claim-register-payload");
+    CMutableTransaction col = NoteTx(NOTE_OP_CLAIM_COLLECT);
+    SetNotePayload(col, p);
+    BOOST_CHECK_EQUAL(ShapeReject(col), "bad-note-collect-payload");
+    CMutableTransaction past = NoteTx(NOTE_OP_CLAIM_COLLECT + 1);
     SetNotePayload(past, p);
     BOOST_CHECK_EQUAL(ShapeReject(past), "bad-note-op");
 }
@@ -473,7 +481,8 @@ BOOST_AUTO_TEST_CASE(shape_preauth_fields_are_all_or_nothing)
         AddNoteCustodyOutputs(mtx, 1);
         BOOST_CHECK_EQUAL(ShapeReject(mtx), "bad-note-demand-preauth-sig");
     }
-    // the mode byte is 0..2 (v0.2.18: 2 = pre-auth queue); 3 is rejected
+    // the mode byte is 0..2 (v0.2.18: 2 = pre-auth queue), and 3..4 with a token choice (GU-1, draft 4 A: 3 with no
+    // well-formed choice is refused); 5 is rejected
     {
         NoteDemand d = BaseDemand(true);
         d.fPreAuth = NOTE_DEMAND_MODE_PREAUTH_QUEUE;
@@ -485,7 +494,12 @@ BOOST_AUTO_TEST_CASE(shape_preauth_fields_are_all_or_nothing)
         CMutableTransaction mtx3 = NoteTx(NOTE_OP_DEMAND);
         SetNotePayload(mtx3, d);
         AddNoteCustodyOutputs(mtx3, 1);
-        BOOST_CHECK_EQUAL(ShapeReject(mtx3), "bad-note-demand-flag");
+        BOOST_CHECK_EQUAL(ShapeReject(mtx3), "bad-note-demand-choice");
+        d.fPreAuth = 5;
+        CMutableTransaction mtx5 = NoteTx(NOTE_OP_DEMAND);
+        SetNotePayload(mtx5, d);
+        AddNoteCustodyOutputs(mtx5, 1);
+        BOOST_CHECK_EQUAL(ShapeReject(mtx5), "bad-note-demand-flag");
     }
     // an unbounded payout script is a per-discharge comparison cost
     {

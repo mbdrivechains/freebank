@@ -27,6 +27,7 @@
 #include <note.h>
 #include <script/sign.h>
 #include <script/standard.h>
+#include <test/family_rule_scope.h>
 #include <test/sidechain_test_util.h>
 #include <test/test_bitcoin.h>
 #include <test/sidedb_test_access.h>
@@ -527,14 +528,14 @@ BOOST_AUTO_TEST_CASE(order_swap_done_and_redeem)
     {
         LOCK(cs_main);
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_STRESSED);
-        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(nHouse), W);
+        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(ReadView::BlockStart, nHouse), W);
         BOOST_REQUIRE_EQUAL(GoldTillRatioBps(house, H), 133U);
         amountSpread = GoldBrassageAmount(house, H, U);
         BOOST_REQUIRE_EQUAL(amountSpread, 80);
         CUnitsView vDone(punitsdb.get());
         SwapSettle(vDone, hashLock, SWAP_DONE, 0, 0);
-        UnitsCheckScope scopeDone(&vDone);
-        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(nHouse), 0U);
+        ReadViewScope scopeDone(&vDone);
+        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(ReadView::BlockStart, nHouse), 0U);
         BOOST_REQUIRE_EQUAL(GoldTillRatioBps(house, H), 200U);
         BOOST_REQUIRE_EQUAL(GoldBrassageAmount(house, H, U), 0);
     }
@@ -683,17 +684,17 @@ BOOST_AUTO_TEST_CASE(order_swap_pay_and_redeem)
     {
         LOCK(cs_main);
         BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, H), HOUSE_STATUS_STRESSED);
-        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(nHouse), W);
-        BOOST_REQUIRE_EQUAL(HouseLiveShortfallMgForChecks(nHouse, ClockAtHeight(H), nLapse), 0U);
+        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(ReadView::BlockStart, nHouse), W);
+        BOOST_REQUIRE_EQUAL(HouseLiveShortfallMgForChecks(ReadView::BlockStart, nHouse, ClockAtHeight(H).Value(), nLapse), 0U);
         BOOST_REQUIRE_EQUAL(GoldTillRatioBps(house, H), 144U);
         amountSpread = GoldBrassageAmount(house, H, U);
         BOOST_REQUIRE_EQUAL(amountSpread, 56);
         CUnitsView vPaid(punitsdb.get());
         SwapFixBidT(vPaid, hashLock, (uint32_t)H);
-        SwapSettle(vPaid, hashLock, SWAP_PAID, 1000, clock.nMonoTime, ClockAtHeight(H), nLapse);
-        UnitsCheckScope scopePaid(&vPaid);
-        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(nHouse), 0U);
-        BOOST_REQUIRE_EQUAL(HouseLiveShortfallMgForChecks(nHouse, ClockAtHeight(H), nLapse), 8334U);
+        SwapSettle(vPaid, hashLock, SWAP_PAID, 1000, clock.nMonoTime, ClockAtHeight(H).Value(), nLapse);
+        ReadViewScope scopePaid(&vPaid);
+        BOOST_REQUIRE_EQUAL(HousePendingSwapUnitsForChecks(ReadView::BlockStart, nHouse), 0U);
+        BOOST_REQUIRE_EQUAL(HouseLiveShortfallMgForChecks(ReadView::BlockStart, nHouse, ClockAtHeight(H).Value(), nLapse), 8334U);
         BOOST_REQUIRE_EQUAL(GoldTillRatioBps(house, H), 200U);
         BOOST_REQUIRE_EQUAL(GoldBrassageAmount(house, H, U), 0);
     }
@@ -727,7 +728,7 @@ BOOST_AUTO_TEST_CASE(order_swap_pay_and_redeem)
         BOOST_REQUIRE(v.Get(SwapKey(hashLock), r));
         const Coin& coinPot = pcoinsTip->AccessCoin(COutPoint(txRedeem->GetHash(), 1));
         return strprintf("minted %u mg, pending swaps %u mg, live shortfall %u mg, swap %s, spread to the pot %s, holder %s",
-                         h.nMintedUnits, HousePendingSwapUnits(v, nHouse), HouseLiveShortfallMg(v, nHouse, ClockAtHeight(H), nLapse),
+                         h.nMintedUnits, HousePendingSwapUnits(v, nHouse), HouseLiveShortfallMg(v, nHouse, ClockAtHeight(H).Value(), nLapse),
                          r.nStatus == SWAP_PAID ? "paid" : "open",
                          coinPot.IsSpent() ? std::string("none") : strprintf("%d sats", coinPot.out.nValue),
                          pcoinsTip->HaveCoin(COutPoint(txRedeem->GetHash(), 0)) ? "paid" : "unpaid");
@@ -782,7 +783,7 @@ BOOST_AUTO_TEST_CASE(order_defer_and_demand)
         HousePartner p;
         p.vchPubKey.assign(pubPartner.begin(), pubPartner.end());
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     {
         LOCK(cs_main);
@@ -1180,7 +1181,7 @@ BOOST_AUTO_TEST_CASE(cr1_1_payout_commit_real_shortfall_in_an_ordinary_tx)
 // HR1-1 (houses max run 1 #1; testing 2026-12-03; security: Medium). Rule B (family B): an
 // ESCROW_MERGE and a RECOURSE in escrow form on the same Deferred house in one block. MERGE takes no house slot
 // (D-2026-12-02-1) but ConnectBlock still stages its record (mapHouseUpdate); the RECOURSE takes the slot, builds the
-// house from HouseAtBlockStart (validation_bill.cpp, "As of the block's start") and replaces the staged record.
+// house from ReadHouse at BlockStart (validation_bill.cpp, "As of the block's start") and replaces the staged record.
 //   [MERGE, RECOURSE]: the merge's list edit is lost: the merged coin M is on no list and the two coins it spent stay
 //   listed (a CLOSE refuses M as unlisted, the residual settle hands it to a partner: HR1-2).
 //   [RECOURSE, MERGE]: the MERGE builds on the staged record: the reserve list is {C, M}.
@@ -1205,7 +1206,7 @@ BOOST_AUTO_TEST_CASE(hr1_1_merge_and_escrow_form_recourse_on_one_house)
         HousePartner p;
         p.vchPubKey = pub(keyPartner);
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     const COutPoint r1(uint256S("c1e1"), 0), r2(uint256S("c1e2"), 0);
     const CAmount v1 = 5000, v2 = 3000;
@@ -1338,7 +1339,7 @@ BOOST_AUTO_TEST_CASE(hr1_1_merge_and_defer_on_one_house)
         HousePartner p;
         p.vchPubKey.assign(pubPartner.begin(), pubPartner.end());
         p.status = HOUSE_PARTNER_ACTIVE;
-        house.vPartner.push_back(p);
+        house.vPartner.Add(p);
     }
     const COutPoint r1(uint256S("c2e1"), 0), r2(uint256S("c2e2"), 0);
     const CAmount v1 = 7000, v2 = 2000;
@@ -1515,6 +1516,280 @@ BOOST_AUTO_TEST_CASE(hr1_1_merge_and_redeem_spread_on_one_house)
                             "; [REDEEM, MERGE] " + Said(r.second.strVerdict) +
                             (r.second.strVerdict.empty() ? " -> change " + r.second.strSnapshot : std::string()) +
                             "; want " + strWant + " in both");
+}
+
+// GU1-P3-c (READ-VIEW): a CHARTER ADD of a native gold token and a DEMAND whose token choice names it, in one block, both
+// orders. The DEMAND reads the charter as of the block's start (DemandChoiceAllowedForChecks at BlockStart), so both
+// orders refuse it the same way: the token is no entry yet (bad-note-demand-choice-token). Read so far, [ADD, DEMAND]
+// would find the entry this block added and refuse it as young, and [DEMAND, ADD] would find none. Controls: the
+// CHARTER ADD connects alone, and the same DEMAND connects alone once the entry stands at the block's start, 31 days old.
+namespace {
+struct NativeTokensScope {
+    const int nBefore;
+    NativeTokensScope() : nBefore(Params().GetConsensus().nNativeTokenHeight) { UpdateNativeTokenHeight(0); }
+    ~NativeTokensScope() { UpdateNativeTokenHeight(nBefore); }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(gu1_p3_c_charter_add_and_choice_demand_in_both_orders)
+{
+    OrderChain chain;
+    OrderTestLog log;
+    const NativeTokensScope native;
+    BOOST_REQUIRE_MESSAGE(chain.Mine({}).empty(), "setup: empty block 1");
+    BOOST_REQUIRE_MESSAGE(chain.Mine({}).empty(), "setup: empty block 2");
+    const int nTip = TipForTest()->nHeight;
+
+    CKey keyPartner, keyHolder;
+    keyPartner.MakeNewKey(true);
+    keyHolder.MakeNewKey(true);
+    const CPubKey pubPartner = keyPartner.GetPubKey(), pubHolder = keyHolder.GetPubKey();
+    const std::vector<unsigned char> vchHolder(pubHolder.begin(), pubHolder.end());
+
+    const uint32_t nHouse = 11;
+    const uint64_t N = 100000, U = 10000;   // mg: notes out, the demand
+    CHouse house = StressedHouseForTest(nHouse, uint256S("63c0"), "gu1p3c", N, 50000, nTip);
+    house.nProtestOpen = 0;   // Open: no protest running
+    house.nProtestHeight = 0;
+    house.nProtestDemandHeight = 0;
+    {
+        HousePartner p;
+        p.vchPubKey.assign(pubPartner.begin(), pubPartner.end());
+        p.status = HOUSE_PARTNER_ACTIVE;
+        house.vPartner.Add(p);
+    }
+    const uint256 token = uint256S("63c7");
+    CChainClock clock;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(SideDBTestAccess::WriteHouse(*phousetree, house));
+        BOOST_REQUIRE(SideDBTestAccess::WriteLastHouseID(*phousetree, nHouse));
+        BOOST_REQUIRE_EQUAL(HouseEffectiveStatus(house, nTip + 1), HOUSE_STATUS_OPEN);
+        BOOST_REQUIRE(GetChainClock(CUnitsView(punitsdb.get()), clock));   // the clock the pair's block reads
+    }
+    WriteUnitsAtTip([&](CUnitsView& v) {
+        CIssuedToken t;
+        t.tokenID = token;
+        t.nKind = ISSUED_KIND_GOLD_MG;
+        t.strTicker = "GU1P3C";
+        v.Put(IssuedTokenKey(token), t);
+    });
+
+    // The CHARTER ADD: the token as a native entry of the house, partner 0 approving (M = 1).
+    CMutableTransaction mtxAdd;
+    mtxAdd.nVersion = TRANSACTION_HOUSE_VERSION;
+    mtxAdd.nHouseOp = HOUSE_OP_CHARTER;
+    mtxAdd.vin.push_back(CTxIn(FundCoinForTest(9601, 1 * COIN)));
+    mtxAdd.vout.push_back(CTxOut(1 * COIN - 20000, CScript() << OP_TRUE));
+    {
+        HouseCharter ch;
+        ch.nHouseID = nHouse;
+        ch.nKind = HOUSE_CHARTER_ADD;
+        ch.nChainID = CHARTER_CHAIN_NATIVE;
+        ch.vchContract.assign(token.begin(), token.end());
+        ch.nRelated = HOUSE_RELATED_NO;
+        ch.houseID = house.houseID;
+        ch.nPrevSeq = 0;
+        mtxAdd.vchHousePayload = OrderEnc(ch);   // the approvers sign the finished tx without their signatures
+        std::vector<unsigned char> vchSig;
+        BOOST_REQUIRE(keyPartner.Sign(HouseCharterSigHash(CTransaction(mtxAdd)), vchSig));
+        ch.vApproverIndex.push_back(0);
+        ch.vApproverSig.push_back(vchSig);
+        mtxAdd.vchHousePayload = OrderEnc(ch);
+    }
+    const CTransactionRef txAdd = MakeTransactionRef(mtxAdd);
+
+    // The DEMAND (mode 3: pre-auth with a choice) naming the token, its bid height the tip; the note input signed last.
+    DemandTokenChoice choice;
+    choice.nKind = ISSUED_KIND_GOLD_MG;
+    choice.vTokenID.push_back(token);
+    const COutPoint noteIn = NoteCoinForTest(uint256S("63a7"), nHouse, U, vchHolder);
+    CMutableTransaction mtxDemand;
+    mtxDemand.nVersion = TRANSACTION_NOTE_VERSION;
+    mtxDemand.nNoteOp = NOTE_OP_DEMAND;
+    mtxDemand.vin.push_back(CTxIn(noteIn));
+    mtxDemand.vin.push_back(CTxIn(FundCoinForTest(9602, 1 * COIN)));
+    {
+        NoteDemand dem;
+        dem.nHouseID = nHouse;
+        dem.vUnits.push_back(U);
+        dem.vchHolderPubKey = vchHolder;
+        dem.fPreAuth = NOTE_DEMAND_MODE_PREAUTH_CHOICE;
+        dem.choice = choice;
+        dem.nBidHeight = (uint32_t)nTip;
+        const CScript scriptPayout = GetScriptForDestination(pubHolder.GetID());
+        dem.vchPayoutScript.assign(scriptPayout.begin(), scriptPayout.end());
+        const uint256 demandId = NoteDemandId(CTransaction(mtxDemand), dem.vUnits, dem.vchPayoutScript, choice,
+                                              dem.nBidHeight);
+        mtxDemand.vout.push_back(CTxOut(NOTE_DUST_VALUE, NoteDemandCustodyScript(vchHolder, demandId)));
+        mtxDemand.vout.push_back(CTxOut(1 * COIN - 20000, CScript() << OP_TRUE));
+        BOOST_REQUIRE(keyHolder.Sign(NotePreAuthSigHash(nHouse, dem.vUnits, dem.vchPayoutScript, demandId, choice),
+                                     dem.vchPreAuthSig));
+        mtxDemand.vchNotePayload = OrderEnc(dem);   // first: the whole-tx digest reads the payload
+        BOOST_REQUIRE(keyHolder.Sign(DemandDigestAny(&NoteDemandSigHash, nHouse, dem.vUnits, mtxDemand), dem.vchHolderSig));
+        mtxDemand.vchNotePayload = OrderEnc(dem);
+        CBasicKeyStore keystore;
+        keystore.AddKey(keyHolder);
+        BOOST_REQUIRE(SignSignature(keystore, NoteScriptForPubKey(vchHolder), mtxDemand, 0, NOTE_DUST_VALUE, SIGHASH_ALL));
+    }
+    const CTransactionRef txDemand = MakeTransactionRef(mtxDemand);
+
+    // Controls (each tx set is mined once: the same set on the same parent would be the same block). The entry at the
+    // block's start, 31 days old: the DEMAND connects alone. Then no entry: the ADD connects alone.
+    const auto fnEntryAtStart = [&](bool fPut) {
+        WriteUnitsAtTip([&](CUnitsView& v) {
+            if (!fPut) {
+                v.Erase(HouseCharterKey(nHouse));
+                return;
+            }
+            CHouseCharter charter;
+            CCharterToken e;
+            e.nChainID = CHARTER_CHAIN_NATIVE;
+            e.vchContract.assign(token.begin(), token.end());
+            e.nAddedTime = clock.nMonoTime - DEMAND_CHOICE_CHARTER_AGE_SECS - 86400;
+            charter.vToken.push_back(e);
+            v.Put(HouseCharterKey(nHouse), charter);
+        });
+    };
+    fnEntryAtStart(true);
+    BOOST_REQUIRE_EQUAL(Said(chain.Mine({txDemand})), "connected");
+    chain.Undo();
+    fnEntryAtStart(false);
+    BOOST_REQUIRE_EQUAL(Said(chain.Mine({txAdd})), "connected");
+    chain.Undo();
+
+    const auto r = chain.BothOrders(txAdd, txDemand, [] { return std::string(); });
+    BOOST_CHECK_EQUAL(Said(r.first.strVerdict), "refused (bad-note-demand-choice-token)");    // [ADD, DEMAND]
+    BOOST_CHECK_EQUAL(Said(r.second.strVerdict), "refused (bad-note-demand-choice-token)");   // [DEMAND, ADD]
+}
+
+// FR-1 RULE-A S10 (R5-14; security's SB-B1): from the family rules' switch a bill's chain holds at most
+// BILL_ENDORSE_MAX_LINKS (46) links. Can one block take a bill from 45 links to 47? No: a block holds one op per bill
+// (CheckBlockCreditSlots, "bad-blk-bill-slot", over the whole block before any tx connects, with or without the
+// switch), so the cap always reads the bill as the block found it. Through ConnectBlock (OrderChain's template), a bill
+// at 45 links; ENDORSE A spends the title (link 46), ENDORSE B spends A's title (link 47), each paying the 47th link's
+// fee floor:
+// - A and B in one block: refused "bad-blk-bill-slot" (100), the switch never and from the switch alike;
+// - A, then B in the next block: the switch never, both connect (47 links, as before); from the switch, B is refused
+//   "bad-bill-endorse-chain-full" (100) and the chain stays at 46.
+// (The pool never holds A and B together either: B spends a pooled bill title, unconfirmed-credit-parent.)
+BOOST_AUTO_TEST_CASE(rulea_s10_two_endorses_of_one_bill_never_reach_47_links)
+{
+    OrderChain chain;
+    CKey key0, key1, key2;
+    key0.MakeNewKey(true); key1.MakeNewKey(true); key2.MakeNewKey(true);
+    auto pub = [](const CKey& k) { const CPubKey p = k.GetPubKey(); return std::vector<unsigned char>(p.begin(), p.end()); };
+    CBasicKeyStore keystore;
+    keystore.AddKey(key0);
+    keystore.AddKey(key1);
+
+    const COutPoint title(uint256S("b10e"), 0);
+    CBill bill;
+    bill.nBillID = 1;
+    bill.billID = uint256S("b10b");
+    bill.amount = 10000;
+    bill.amountEscrow = 4000;
+    bill.nIssuedHeight = 1;
+    bill.nMaturityHeight = 100000;
+    bill.vchDrawerPubKey = pub(key2);
+    bill.vchAcceptorPubKey = pub(key2);
+    bill.vchHolderPubKey = pub(key0);
+    bill.nRefHouseID = 5;
+    bill.nOwnerHouseID = 0;
+    bill.status = BILL_STATUS_ACTIVE;
+    bill.outEscrow = COutPoint(uint256S("b10f"), 0);
+    bill.outTitle = title;
+    BillEndorsement pad;   // the chain so far: 45 links, the last to key0
+    pad.vchFrom = pub(key2);
+    pad.vchTo = pub(key0);
+    pad.nAtHeight = 1;
+    bill.vEndorsement.assign(BILL_ENDORSE_MAX_LINKS - 1, pad);
+    BOOST_REQUIRE(SideDBTestAccess::WriteBills(*pbilltree, {bill}));
+    BOOST_REQUIRE(SideDBTestAccess::WriteLastBillID(*pbilltree, 1));
+    int nTip = 0;
+    {
+        LOCK(cs_main);
+        Coin c(CTxOut(BILL_TITLE_VALUE, BillScriptForPubKey(pub(key0))), 1, false, false, false, uint256());
+        c.SetBill(false, bill.nBillID);
+        pcoinsTip->AddCoin(title, std::move(c), false);
+        nTip = chainActive.Height();
+    }
+
+    // The holder (from) endorses to to, over link nIndex, spending the title at in and a fund coin that pays the floor.
+    const CAmount nFee = BillEndorseFeeFloor(BILL_ENDORSE_MAX_LINKS + 1);
+    BOOST_REQUIRE_EQUAL(nFee, BillEndorseFeeFloor(BILL_ENDORSE_MAX_LINKS));
+    auto endorse = [&](const CKey& from, const CKey& to, uint32_t nIndex, const COutPoint& in,
+                       int nFund) -> CTransactionRef {
+        const CAmount nFundValue = nFee + 1 * COIN;
+        const COutPoint fund = FundCoinForTest(nFund, nFundValue);
+        BillEndorse e;
+        e.nBillID = 1;
+        e.endorsement.vchFrom = pub(from);
+        e.endorsement.vchTo = pub(to);
+        e.endorsement.nAtHeight = (uint32_t)nTip;   // within BILL_ENDORSE_HEIGHT_SLACK of both blocks below
+        BOOST_REQUIRE(from.Sign(BillEndorseSigHash(bill.billID, e.endorsement.vchFrom, e.endorsement.vchTo,
+                                                   (uint32_t)nTip, nIndex), e.endorsement.vchSig));
+        CMutableTransaction mtx;
+        mtx.nVersion = TRANSACTION_BILL_VERSION;
+        mtx.nBillOp = BILL_OP_ENDORSE;
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << e;
+        mtx.vchBillPayload.assign(ss.begin(), ss.end());
+        mtx.vin.push_back(CTxIn(in));
+        mtx.vin.push_back(CTxIn(fund));
+        mtx.vout.push_back(CTxOut(BILL_TITLE_VALUE, BillScriptForPubKey(pub(to))));
+        mtx.vout.push_back(CTxOut(nFundValue - nFee, CScript() << OP_TRUE));
+        BOOST_REQUIRE(SignSignature(keystore, BillScriptForPubKey(pub(from)), mtx, 0, BILL_TITLE_VALUE, SIGHASH_ALL));
+        return MakeTransactionRef(mtx);
+    };
+    const uint32_t n45 = (uint32_t)BILL_ENDORSE_MAX_LINKS - 1;
+    const CTransactionRef txA = endorse(key0, key1, n45, title, 9351);                            // link 46
+    const CTransactionRef txB = endorse(key1, key2, n45 + 1, COutPoint(txA->GetHash(), 0), 9352);  // link 47
+    auto links = [&]() -> size_t {
+        CBill b;
+        BOOST_REQUIRE(pbilltree->GetBill(1, b));
+        return b.vEndorsement.size();
+    };
+    // A block on the tip with vtx: "" (connected, the new tip) or "<reason> <score>". Each block's time is one second
+    // past the last's, so no block repeats one the test already connected, refused or undid.
+    int nBump = 0;
+    auto mine = [&](const std::vector<CTransactionRef>& vtx) -> std::string {
+        CBlock block = *chain.Block(vtx);
+        block.nTime += nBump++;
+        const std::shared_ptr<const CBlock> pblock = std::make_shared<const CBlock>(block);
+        ProcessBlockWithoutMainchain(pblock);
+        const std::string strReason = chain.checked.Reason(pblock->GetHash());
+        if (strReason.empty()) {
+            BOOST_REQUIRE(TipForTest()->GetBlockHash() == pblock->GetHash());
+            return strReason;
+        }
+        BOOST_CHECK(TipForTest()->GetBlockHash() != pblock->GetHash());
+        return strReason + " " + std::to_string(chain.checked.DoS(pblock->GetHash()));
+    };
+
+    // Today's rule (the switch never).
+    {
+        FamilyRuleScope never(Consensus::FAMILY_RULE_HEIGHT_NEVER);
+        BOOST_CHECK_EQUAL(mine({txA, txB}), "bad-blk-bill-slot 100");   // one op per bill per block
+        BOOST_CHECK_EQUAL(links(), BILL_ENDORSE_MAX_LINKS - 1);
+        BOOST_REQUIRE_EQUAL(mine({txA}), "");
+        BOOST_REQUIRE_EQUAL(mine({txB}), "");                           // no cap: the chain reaches 47
+        BOOST_CHECK_EQUAL(links(), BILL_ENDORSE_MAX_LINKS + 1);
+        chain.Undo();
+        chain.Undo();
+        BOOST_REQUIRE_EQUAL(links(), BILL_ENDORSE_MAX_LINKS - 1);
+    }
+
+    // From the switch (the next block on).
+    FamilyRuleScope sw(nTip + 1);
+    BOOST_CHECK_EQUAL(mine({txA, txB}), "bad-blk-bill-slot 100");       // the slot, before any tx reads the bill
+    BOOST_CHECK_EQUAL(links(), BILL_ENDORSE_MAX_LINKS - 1);
+    BOOST_REQUIRE_EQUAL(mine({txA}), "");                               // the 46th link
+    BOOST_CHECK_EQUAL(links(), BILL_ENDORSE_MAX_LINKS);
+    BOOST_CHECK_EQUAL(mine({txB}), "bad-bill-endorse-chain-full 100");  // the 47th, a block later
+    BOOST_CHECK_EQUAL(links(), BILL_ENDORSE_MAX_LINKS);
+    chain.Undo();
+    BOOST_CHECK_EQUAL(links(), BILL_ENDORSE_MAX_LINKS - 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

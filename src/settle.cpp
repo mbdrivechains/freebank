@@ -42,7 +42,8 @@ uint256 SettleExchangeSigHash(const CTransaction& tx, const uint256& housesID)
 }
 
 bool SettleResidualInBand(uint64_t nUnitsANotes, uint64_t nUnitsBNotes,
-                          uint8_t nMode, CAmount amountResidual, uint64_t nLoSatsPerGram, uint64_t nHiSatsPerGram)
+                          uint8_t nMode, CAmount amountResidual, uint64_t nLoSatsPerGram, uint64_t nHiSatsPerGram,
+                          bool fWide)
 {
     // Hard-bound the envelope regardless of caller discipline.
     if (nUnitsANotes > SETTLE_MAX_UNITS || nUnitsBNotes > SETTLE_MAX_UNITS)
@@ -69,6 +70,8 @@ bool SettleResidualInBand(uint64_t nUnitsANotes, uint64_t nUnitsBNotes,
     const unsigned __int128 lo = (unsigned __int128)dU * nLoSatsPerGram;
     const unsigned __int128 hi = (unsigned __int128)dU * nHiSatsPerGram;
     const unsigned __int128 res = (unsigned __int128)(uint64_t)amountResidual * 1000;
+    if (fWide)   // the family rules: to the whole sat, the lower edge's floor to the upper edge's ceiling
+        return lo <= res + 999 && res <= hi + 999;
     return lo <= res && res <= hi;
 }
 

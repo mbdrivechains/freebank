@@ -8,6 +8,7 @@
 #include <amount.h>
 #include <consensus/params.h>
 #include <house.h>            // AttestProof (the reserve proof a MINT carries)
+#include <issued.h>           // DemandTokenChoice (draft 4 A)
 #include <pubkey.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
@@ -79,7 +80,17 @@ static const uint8_t NOTE_OP_SWAP_EXPIRE   = 17;
 // entitlement, from the escrow pot, to the swap's payout script. Anyone may post it: the amount is fixed, so no grief.
 static const uint8_t NOTE_OP_SWAP_CLAIM    = 18;
 inline bool IsNoteSwapOp(uint8_t nOp) { return nOp >= NOTE_OP_SWAP && nOp <= NOTE_OP_SWAP_CLAIM; }
+// D-2026-12-24-4 (switch-on): at a failed house a holder registers a claim (FailedClaimRegister, token.h), burning its
+// notes of the house; a later COLLECT pays registered claims from the escrow. No house slot: any number register in a
+// block, and their count is added to the house at the block's end.
+static const uint8_t NOTE_OP_CLAIM_REGISTER  = 19;
+// D-2026-12-24-4: anyone pays up to 100 registered claims of one failed house (FailedClaimCollect, token.h) from its
+// escrow, at the snapshot's fixed amounts. Takes the house's slot; reads only confirmed claim records.
+static const uint8_t NOTE_OP_CLAIM_COLLECT   = 20;
 static const uint64_t NOTE_SWAP_MIN_MG = 10000;   // the smallest swap: 10 g (an Ethereum delivery costs gas)
+// From the family rules' switch a demanded note payment of at least 1 g rounds its interest up and the spread it bears
+// down; a smaller one the other way (NoteDemandRoundsUp). A pre-authorised demand under 1 g is a single coin.
+static const uint64_t NOTE_DEMAND_ROUND_UP_MIN_MG = 1000;
 
 // PRE-AUTH MARKER: the HIGH BIT of the coin's nDemandHeight, NOT a new Coin
 // field. A new bool would change the Coin serialization => a disk-format bump
@@ -119,6 +130,24 @@ static const uint32_t NOTE_DEMAND_TAG_BITS = NOTE_DEMAND_PREAUTH_BIT | NOTE_DEMA
 static const uint8_t NOTE_DEMAND_MODE_PLAIN = 0;          // Deferred only; holder-signed redeem only
 static const uint8_t NOTE_DEMAND_MODE_PREAUTH = 1;        // the formal demand, Open/Stressed only
 static const uint8_t NOTE_DEMAND_MODE_PREAUTH_QUEUE = 2;  // pre-auth filed at Deferred, or an upgrade of a plain one
+// Draft 4 A (D-2026-12-23-3), from the gold and USD switch: modes 1 and 2 with the holder's token choice
+// (NoteDemand::choice, serialized only for these two, so a mode 0-2 payload keeps its bytes). Each is its base mode in
+// every other rule (status, tag, custody). A choice rides only a fresh demand: an upgrade must be mode 2 (tx_verify).
+static const uint8_t NOTE_DEMAND_MODE_PREAUTH_CHOICE = 3;
+static const uint8_t NOTE_DEMAND_MODE_PREAUTH_QUEUE_CHOICE = 4;
+inline bool NoteDemandModeHasChoice(uint8_t nMode)
+{
+    return nMode == NOTE_DEMAND_MODE_PREAUTH_CHOICE || nMode == NOTE_DEMAND_MODE_PREAUTH_QUEUE_CHOICE;
+}
+/** The mode a demand is in every rule but the choice: 3 is 1, 4 is 2, the others themselves. */
+inline uint8_t NoteDemandBaseMode(uint8_t nMode)
+{
+    if (nMode == NOTE_DEMAND_MODE_PREAUTH_CHOICE)
+        return NOTE_DEMAND_MODE_PREAUTH;
+    if (nMode == NOTE_DEMAND_MODE_PREAUTH_QUEUE_CHOICE)
+        return NOTE_DEMAND_MODE_PREAUTH_QUEUE;
+    return nMode;
+}
 // CONSENSUS CUSTODY. The house must be able to discharge a pre-auth demand
 // UNILATERALLY, but note coins are real P2PKH: the house cannot produce the
 // holder's scriptSig, so a pre-auth demand's re-issued coins CANNOT stay on the
@@ -142,8 +171,9 @@ inline bool NoteDemandAccruesFromDemand(uint32_t nTag)
 {
     return !NoteDemandIsPreAuth(nTag) || NoteDemandIsQueue(nTag);
 }
-inline uint32_t NoteDemandTag(uint32_t nHeight, uint8_t nMode)
+inline uint32_t NoteDemandTag(uint32_t nHeight, uint8_t nModeIn)
 {
+    const uint8_t nMode = NoteDemandBaseMode(nModeIn);   // a choice demand is tagged as its base mode
     if (nMode == NOTE_DEMAND_MODE_PREAUTH)
         return nHeight | NOTE_DEMAND_PREAUTH_BIT;
     if (nMode == NOTE_DEMAND_MODE_PREAUTH_QUEUE)
@@ -271,8 +301,16 @@ struct NoteDemand {
     // present to sign.
     std::vector<unsigned char> vchPayoutScript;
     std::vector<unsigned char> vchPreAuthSig;
+    // Modes 3 and 4 only (draft 4 A): the token kind the holder asks for and the charter tokens it accepts. In the
+    // demand id and the pre-auth digest (NoteDemandId, NotePreAuthSigHash).
+    DemandTokenChoice choice;
+    // D-2026-12-23-9, every mode from the gold and USD switch (never before it): S, the height whose bid the holder saw.
+    // The demand confirms only at S <= h <= S + 11 (issued.h DEMAND_PRICE_WINDOW_BLOCKS). A trailer
+    // (SerBidHeightTrailer), in the demand id when present (so in the pre-auth digest, which signs the id) and in the
+    // holder's NoteDemandSigHash; 0 is none.
+    uint32_t nBidHeight;
 
-    NoteDemand() : nHouseID(0), fPreAuth(0), nPriorDemandHeight(0) {}
+    NoteDemand() : nHouseID(0), fPreAuth(0), nPriorDemandHeight(0), nBidHeight(0) {}
 
     ADD_SERIALIZE_METHODS
 
@@ -286,6 +324,9 @@ struct NoteDemand {
         READWRITE(nPriorDemandHeight);
         READWRITE(vchPayoutScript);
         READWRITE(vchPreAuthSig);
+        if (NoteDemandModeHasChoice(fPreAuth))   // the mode is read first: the choice follows from it, never the size
+            READWRITE(choice);
+        SerBidHeightTrailer(s, nBidHeight, ser_action);
     }
 };
 
@@ -423,6 +464,11 @@ struct NoteDischargeEntry {
     }
 };
 
+/** NoteRedeem::fPreAuthDischarge values: 0 a holder-signed redeem, 1 the house-alone discharge, 2 the discharge with
+ *  each entry's token choice restated (from the gold and USD switch). */
+static const uint8_t NOTE_DISCHARGE_PREAUTH = 1;
+static const uint8_t NOTE_DISCHARGE_CHOICE = 2;
+
 /** The most demands one discharge retires (D-2026-12-18-1). A house can change its state once a block and holders
  *  can file any number of demands, so with one demand per discharge a backlog lapses. 400 entries of the smallest
  *  demand (one coin, a P2PKH payout) fill about the standard transaction weight, so the house's batch always relays. */
@@ -460,6 +506,9 @@ struct NoteRedeem {
     // 1 => the house executes standing authorisations ALONE, one per entry of vDischarge (1 to
     // MAX_NOTE_DISCHARGE_ENTRIES, demand ids strictly ascending): no holder signs this transaction. Each entry is paid
     // at least its own floor at its own output.
+    // 2 (draft 4 A and G; D-2026-12-23-3), from the gold and USD switch: the same, with each entry's token choice
+    // restated (vDischargeChoice) and the issued annex allowed, so the house can pay a choice demand in the tokens it
+    // named. A choice demand's pre-auth verifies only with its choice restated, so only this form discharges one.
     uint8_t fPreAuthDischarge;
     std::vector<NoteDischargeEntry> vDischarge;
     // ---- the rate (GOLD_USD_SCOPE.md step 6) -----------------------------------
@@ -467,6 +516,8 @@ struct NoteRedeem {
     // effect and pays each entry at the higher of it and the bid recorded at that entry's demand (BoundDischargeRate).
     // 0 = none: a holder-signed redemption at a house that owes no spread, which the holder's signature alone protects.
     uint64_t nRateNamed;
+    // fPreAuthDischarge 2 only: entry k's choice as its DEMAND stated it (nKind 0: that demand made none), one per entry.
+    std::vector<DemandTokenChoice> vDischargeChoice;
 
     NoteRedeem() : nHouseID(0), fBrassage(0), fPreAuthDischarge(0), nRateNamed(0) {}
 
@@ -481,6 +532,8 @@ struct NoteRedeem {
         READWRITE(fPreAuthDischarge);
         READWRITE(vDischarge);
         READWRITE(nRateNamed);
+        if (fPreAuthDischarge == NOTE_DISCHARGE_CHOICE)   // the flag is read first: the choices follow from it
+            READWRITE(vDischargeChoice);
     }
 };
 
@@ -561,7 +614,9 @@ uint256 NoteHashPrevouts(const CTransaction& tx);
  *  the inputs alone a replaced DEMAND over the same inputs would have the confirmed one's id, so the replaced one's
  *  pre-auth signature would discharge the confirmed demand's coins to the payout the holder had replaced. */
 uint256 NoteDemandId(const CTransaction& tx, const std::vector<uint64_t>& vUnits,
-                     const std::vector<unsigned char>& vchPayoutScript);
+                     const std::vector<unsigned char>& vchPayoutScript,
+                     const DemandTokenChoice& choice = DemandTokenChoice(),   // in the preimage only when set (draft 4 A)
+                     uint32_t nBidHeight = 0);   // S, in the preimage only when set (D-2026-12-23-9)
 
 uint256 NoteMintSigHash(const CTransaction& tx, const uint256& houseID);   // CreditTxSigHash, with the house id
 uint256 NoteTransferSigHash(const CTransaction& tx);   // CreditTxSigHash
@@ -570,8 +625,24 @@ uint256 NoteRedeemSigHash(const CTransaction& tx);     // CreditTxSigHash
  *  whole transaction except the signatures, bound to the house's permanent id. */
 uint256 NoteDischargeHouseSigHash(const CTransaction& tx, const uint256& houseID);
 uint256 NoteClaimSigHash(const CTransaction& tx);      // CreditTxSigHash
+uint256 NoteClaimRegisterSigHash(const CTransaction& tx);   // CreditTxSigHash (D-2026-12-24-4)
+struct FailedClaimRegister;
+/** A claim registration's context-free shape, the note and deposit forms alike (D-2026-12-24-4): the payload's fields
+ *  (a holder key, a house-payable payout script of at most 34 bytes, TOKEN_CLAIM's fee terms with a house-payable
+ *  relayer script, a signature's size), vout[0] a bare OP_RETURN burning at least FAILED_CLAIM_REGISTER_BURN, and no
+ *  later output unspendable or a family script. fNote picks the reasons' prefix ("bad-claim-register-" or
+ *  "bad-deposit-claim-register-"). */
+bool CheckFailedClaimRegisterShape(const CTransaction& tx, const FailedClaimRegister& reg, bool fNote,
+                                   CValidationState& state);
+struct CFailedClaim;
+/** What a COLLECT pays one registered claim, before the relayer's share (D-2026-12-24-4): the one-step claims' own
+ *  formulas over the insolvency snapshot. A note claim: ClaimSatsEntitlement over the pot and the snapshot units, as
+ *  the note CLAIM. A deposit claim: the junior pot (the pot less SeniorSatsReserved) over the snapshot principal, as the
+ *  deposit CLAIM. No gold on FreeBank. 0 for any other kind. */
+CAmount FailedClaimEntitlement(const CHouseHeader& house, const CFailedClaim& rec);
 /** NOTE_OP_SWAP payload (leading nHouseID, the slot convention). The holder (vchHolderPubKey, owning every
- *  note input) signs NoteSwapSigHash. nRateNamed: the house's bid in effect (the swap's bid at demand). */
+ *  note input) signs NoteSwapSigHash. nRateNamed: a floor on the house's bid in effect (D-2026-11-27-2 (7)); the
+ *  swap's bid at demand is the bid in effect. */
 struct NoteSwap {
     uint32_t nHouseID;
     uint64_t nUnits;                          // mg handed in: the note inputs' sum, >= NOTE_SWAP_MIN_MG
@@ -617,9 +688,11 @@ struct NoteSwapDone {
         READWRITE(vchPreimage);
     }
 };
-/** NOTE_OP_SWAP_PAY: the house's bid in effect named (the payment is at the lower of it and the swap's bid at demand once
- *  the deadline has passed); fWasProtested restates whether the swap stood protested (connect checks it against the
- *  swap record, and lowers the house's protest count when it is set). Anyone may pay. */
+/** NOTE_OP_SWAP_PAY: names the house's bid in effect, which only gates freshness (exactly; from the family rules'
+ *  switch, as a floor). The payment is at SwapPayRate: the swap's bid at demand, and from the deadline the lower of it
+ *  and the bid at the deadline (from the rate history, not the named bid). fWasProtested restates whether the swap
+ *  stood protested (connect checks it against the swap record, and lowers the house's protest count when it is set).
+ *  Anyone may pay. */
 struct NoteSwapPay {
     uint32_t nHouseID;
     uint256 hashLock;
@@ -637,7 +710,9 @@ struct NoteSwapPay {
         READWRITE(fWasProtested);
     }
 };
-/** NOTE_OP_SWAP_EXPIRE: the house's bid in effect named; it becomes the swap's bid at T_f. Anyone. */
+/** NOTE_OP_SWAP_EXPIRE: fixes the swap's bid at T_f, the highest bid in effect in the window ending at the deadline
+ *  (from the rate history). The named bid in effect only gates freshness (exactly; from the family rules' switch, as a
+ *  floor). Anyone. */
 struct NoteSwapExpire {
     uint32_t nHouseID;
     uint256 hashLock;
@@ -702,7 +777,8 @@ uint256 NoteDemandSigHash(const CTransaction& tx);   // CreditTxSigHash
  * and binds the payout SCRIPT rather than a transaction's outputs - the
  * discharge that satisfies it does not exist yet when this is signed. */
 uint256 NotePreAuthSigHash(uint32_t nHouseID, const std::vector<uint64_t>& vUnits,
-                           const std::vector<unsigned char>& vchPayoutScript, const uint256& demandId);
+                           const std::vector<unsigned char>& vchPayoutScript, const uint256& demandId,
+                           const DemandTokenChoice& choice = DemandTokenChoice());   // bound only when set (draft 4 A)
 uint256 NoteProtestSigHash(const CTransaction& tx);  // CreditTxSigHash: it protests only the coins it spends
 /** The token records. Both are CreditTxSigHash with the house's permanent id: every prevout (tx-unique: approvals
  * can't be replayed onto a second, differently-funded tx) and every output. The holder and the house's approvers
@@ -723,40 +799,15 @@ uint32_t DeferInterestBpsAt(const std::vector<Consensus::DeferInterestStep>& vSc
  * 128-bit intermediate; clamped to MAX_MONEY. Returns the INTEREST only. */
 CAmount NoteDeferralInterest(uint64_t nUnits, uint32_t nFrom, uint32_t nTo,
                              const std::vector<Consensus::DeferInterestStep>& vSchedule);
+/** The bps x blocks NoteDeferralInterest sums over [nFrom, nTo) before its one division (0 when nTo <= nFrom). */
+unsigned __int128 NoteDeferralBpsBlocks(uint32_t nFrom, uint32_t nTo,
+                                        const std::vector<Consensus::DeferInterestStep>& vSchedule);
 
-/** The accrual window [nStartOut, nEndOut) a DEMANDED note owes interest over
- * when it is paid (redeemed) at nPayHeight.
- *
- *   start = D            for a queue demand (plain, or pre-auth with the queue
- *                        marker), D = demand height
- *         = D + W        for a formal pre-auth demand (from window lapse)
- *   end   = E            if ALL of: the house is NOT suspended at payment
- *                        (nDeferInvokedHeight == 0), its latest reopen E =
- *                        nDeferEndedHeight is set and E >= D (the reopen came
- *                        after the demand), and nPayHeight <= E + W (paid within
- *                        the demand window after that reopen);
- *         = E + W        for a queue demand when the first three hold but
- *                        nPayHeight > E + W;
- *         = nPayHeight   otherwise - the note accrues until it is PAID.
- *   W = nDemandWindow. Interest is owed on max(0, end - start) blocks.
- *
- * Why this is robust across repeated episodes although nDeferEndedHeight is
- * overwritten by every reopen: the cap uses only the LATEST reopen, and only
- * when the house is open and paying within W of it. A note demanded in
- * episode 1 and paid during episode 2 (house suspended) accrues to payment; a
- * formal demand paid more than W after the latest reopen accrues to payment, a
- * queue demand to E + W; a note paid within W of the latest reopen accrues to
- * that reopen. The accrual is
- * therefore continuous from start to the point the house last made payment
- * possible-and-timely: a reopen-then-resuspend can never freeze it. No new
- * state - derived from stored heights only. */
-void NoteDemandAccrualWindow(const CHouse& house, uint32_t nDemandTag, uint32_t nPayHeight,
-                             uint32_t nDemandWindow, uint32_t& nStartOut, uint32_t& nEndOut);
-
-/** Interest owed on nUnits of a demanded note (tag nDemandTag; 0 = not
- * demanded -> 0) paid at nPayHeight: NoteDemandAccrualWindow + the schedule. */
-CAmount NoteDemandInterest(const CHouse& house, uint32_t nDemandTag, uint64_t nUnits,
-                           uint32_t nPayHeight, const Consensus::Params& consensus);
+/** From the family rules' switch (and in the wallets' builders at every height): whether a demanded note payment
+ * rounds its interest up and the spread it bears down. A discharge entry is measured by its demand's signed total (the
+ * house can't take a demand under 1 g by paying it in pieces, nor the holder raise it), a plain REDEEM by the units it
+ * redeems. */
+inline bool NoteDemandRoundsUp(uint64_t nMeasureMg) { return nMeasureMg >= NOTE_DEMAND_ROUND_UP_MIN_MG; }
 
 /** The sECX a claim of nUnits mg takes from a failed house's pot when it also takes
  *  nGoldMg of gold - its pro-rata share of the (tranche) pot, floor(nUnits x amountPot / nSnapshotUnits), but no more than

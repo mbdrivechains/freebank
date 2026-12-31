@@ -297,4 +297,63 @@ BOOST_AUTO_TEST_CASE(asset_metadata_signed_A2)
     BOOST_CHECK(SignatureHash(code, m, 0, nNone, 1000, SIGVERSION_BASE) != SignatureHash(code, g, 0, nNone, 1000, SIGVERSION_BASE));
 }
 
+/** cp as UTF-8 (cp a scalar value, no surrogate). */
+static std::string Utf8(uint32_t cp)
+{
+    std::string s;
+    if (cp < 0x80) {
+        s += (char)cp;
+    } else if (cp < 0x800) {
+        s += (char)(0xC0 | (cp >> 6));
+        s += (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        s += (char)(0xE0 | (cp >> 12));
+        s += (char)(0x80 | ((cp >> 6) & 0x3F));
+        s += (char)(0x80 | (cp & 0x3F));
+    } else {
+        s += (char)(0xF0 | (cp >> 18));
+        s += (char)(0x80 | ((cp >> 12) & 0x3F));
+        s += (char)(0x80 | ((cp >> 6) & 0x3F));
+        s += (char)(0x80 | (cp & 0x3F));
+    }
+    return s;
+}
+
+// TK1-5 (family refactor OP-3, optable.md 3.1d): from the family rules' switch a genesis's headline also holds no code
+// point of the generated table (asset_headline_table.h, Unicode 18.0.0). The old rule stays the context-free check.
+BOOST_AUTO_TEST_CASE(op3_tk1_5_headline_table)
+{
+    // The design's four, which the old list missed, and U+2800: valid under the old rule, refused by the table.
+    for (const uint32_t cp : {0x00A0u, 0x1680u, 0x180Fu, 0x1BCA0u, 0x2800u}) {
+        const std::string s = "1" + Utf8(cp) + "unit";
+        BOOST_CHECK_MESSAGE(IsValidAssetHeadline(s), strprintf("U+%04X: refused by the old rule", cp));
+        BOOST_CHECK_MESSAGE(!IsAssetHeadlineClearOfTable(s), strprintf("U+%04X: not in the table", cp));
+    }
+    BOOST_CHECK(IsAssetHeadlineClearOfTable(""));
+    BOOST_CHECK(IsAssetHeadlineClearOfTable("1 unit = 1 mg"));
+    BOOST_CHECK(IsAssetHeadlineClearOfTable("\xC3\xA9tain \xE2\x82\xAC"));   // é, €
+    BOOST_CHECK(IsAssetHeadlineClearOfTable(Utf8(0xEFFFD)));                // the last code point the table leaves
+    // Strict UTF-8 only, as the old rule.
+    for (const char* psz : {"\xC0\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\xE2\x82"})
+        BOOST_CHECK(!IsAssetHeadlineClearOfTable(psz));
+    // The table holds the old list: every code point the old rule refuses, the table refuses. And it refuses nothing
+    // else of plain ASCII but the controls.
+    unsigned nOld = 0, nTable = 0, nMissed = 0;
+    for (uint32_t cp = 0; cp <= 0x10FFFF; cp++) {
+        if (cp >= 0xD800 && cp <= 0xDFFF)
+            continue;
+        const std::string s = Utf8(cp);
+        const bool fOld = !IsValidAssetHeadline(s), fTable = !IsAssetHeadlineClearOfTable(s);
+        nOld += fOld;
+        nTable += fTable;
+        if (fOld && !fTable && nMissed++ < 5)
+            BOOST_ERROR(strprintf("U+%04X: refused by the old rule, not by the table", cp));
+        if (cp >= 0x20 && cp < 0x7F)
+            BOOST_CHECK_MESSAGE(!fTable, strprintf("U+%04X: printable ASCII refused by the table", cp));
+    }
+    BOOST_CHECK_EQUAL(nMissed, 0U);
+    BOOST_CHECK(nTable > nOld);
+    BOOST_TEST_MESSAGE(strprintf("headline table: %u code points refused (the old rule: %u)", nTable, nOld));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

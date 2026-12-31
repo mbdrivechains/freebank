@@ -165,7 +165,7 @@ BOOST_AUTO_TEST_CASE(members_active_rule)
     CHouse house;
     HousePartner p;
     p.vchPubKey = NewPubKey();
-    house.vPartner.push_back(p);
+    house.vPartner.Add(p);
     house.vchRedemptionDestPK = NewPubKey();
     // own keys: only the redemption destination (a partner's key is not an implicit member, review F1/F2)
     const std::vector<uint160> vOwn = HouseOwnKeyIDs(house);
