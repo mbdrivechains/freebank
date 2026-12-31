@@ -3916,7 +3916,8 @@ BOOST_AUTO_TEST_CASE(r59_close_waits_for_every_claim)
     // No token claim can share a block with CLOSE: the token window ends first, on every network.
     for (const std::string& net : {CBaseChainParams::MAIN, CBaseChainParams::BETA, CBaseChainParams::EASYNET,
                                    CBaseChainParams::REGTEST}) {
-        const Consensus::Params& c = CreateChainParams(net)->GetConsensus();
+        const std::unique_ptr<CChainParams> params = CreateChainParams(net);   // held: the reference below points into it
+        const Consensus::Params& c = params->GetConsensus();
         BOOST_CHECK_MESSAGE(c.nTokenClaimWindow < c.nInsolventClaimWindow, net + ": the token window outlasts CLOSE's");
     }
 }

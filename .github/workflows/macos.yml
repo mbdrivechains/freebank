@@ -45,13 +45,17 @@ jobs:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Source
-        # A tag push's checkout makes the tag a lightweight ref, which share/genbuild.sh's git describe skips, so the
-        # binaries say v<x.y.z>.0-<commit>. A manual run fetches the annotated tag, and the stamp would be the bare tag
-        # name: make it lightweight too, so a manual build of a tag is stamped as the tag's own run is (v1.2.10's arm64).
+        # share/genbuild.sh's git describe finds an annotated tag at HEAD and stamps the bare tag name (v1.2.12), which
+        # the package step can't read; with a lightweight tag the binaries say v<x.y.z>.0-<commit>. Both a manual run
+        # (input tag) and a tag push's own checkout (since v1.2.12's run) fetch the annotated tag, so make it
+        # lightweight in either case.
         env:
           TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ -n "$TAG" ]; then git tag -f "$TAG" HEAD; fi
+          if [ -n "$TAG" ]; then git tag -f "$TAG" HEAD
+          elif [ "$REF_TYPE" = tag ]; then git tag -f "$REF_NAME" HEAD; fi
           git log -1 --format='building %H (%D)'
 
       - name: Install build dependencies

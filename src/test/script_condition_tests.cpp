@@ -73,7 +73,14 @@ void AddShallowToken(FastRandomContext& rng, CScript& s)
         s << vOp[rng.randrange(vOp.size())];
         break;
     }
-    default: s << valtype(rng.randrange(4) + 1, (unsigned char)rng.randrange(256)); break;
+    default: {
+        // The byte is drawn before the length, in separate statements: a call's arguments are evaluated in an
+        // order the compiler picks, so drawing both inside one call gives a different corpus on clang than on gcc.
+        const unsigned char ch = rng.randrange(256);
+        const uint64_t nLen = rng.randrange(4) + 1;
+        s << valtype(nLen, ch);
+        break;
+    }
     }
 }
 
