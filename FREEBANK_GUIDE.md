@@ -723,6 +723,15 @@ $FB gethouse $H1                          # mintedunits down by 1,000,000; $W2 n
   from the escrow pot: `claimnote $H <units> 0.001`. The first claim materialises the
   snapshot (`insolventpot`, `insolventunits`). Partners recover any residual afterwards
   with `reclaimpledge`.
+- **Two-step claims under the family rules** (on easynet from v1.2.13; `getblockchaininfo` shows
+  `familyruleheight`, null where they are not on): `claimnote $H <units> 0.001` only *registers* the
+  claim. It burns the notes, names a payout address (its 5th argument, default a new address of
+  this wallet) and returns the claim's key, `"claim": "txid:n"`. `collectclaims $H` then pays up to
+  100 registered claims, oldest first, each at the snapshot's fixed amount. Anyone may send it, and
+  its sender pays the fee, so a relayer can collect for you: `claimnote`'s 6th and 7th arguments give
+  its share in basis points and its address. `getfailedclaims $H` lists the registered claims, which
+  are paid, and when registrations end (`windowcloses`). A registration after that is refused. The
+  house can't close while a claim registered in time is unpaid.
 - Read: `listmynotes` → per house `units`, `demanded_units`, `redeemable`, `demandable`,
   `house_status` (a single letter here — `o/s/d/i/w`; `gethouse` gives the full word).
   In v0.2.25 `redeemable` says only that the house is redeeming, not that this wallet can.
@@ -777,6 +786,9 @@ $FB transferdeposit  $H 40000000 0.001              # whole receipt to a fresh k
 $FB withdrawdeposit  $H 40000000 0.001              # refused before maturity; after it pays principal + accrued
 $FB claimdeposit     $H 40000000 0.001              # in insolvency: after noteholders, capped at principal
 ```
+
+Under the family rules (on easynet from v1.2.13) `claimdeposit` registers the claim, as
+`claimnote` does (4.4), with the same payout and relayer arguments, and `collectclaims $H` pays it.
 
 Notes and deposits share one cap: N + D ≤ λ·E. Deposits are never redeemable early (early
 liquidity means selling the receipt) and are junior to notes in the waterfall.
@@ -1023,6 +1035,8 @@ $W swapprotest <H>                    # anyone, a day after the deadline if stil
 - At a failed house the escrow and sECX go pro rata by grams to the most senior rank with open claims, each claim
   reduced at the house's highest bid in the 90 days before it failed. Notes first (`claimnote`), with pending swaps
   and live shortfalls (`swapclaim <H>`); deposits after. The partners get nothing while any gram claim is open.
+- Under the family rules (on easynet from v1.2.13) note and deposit claims are paid in two steps: `claimnote` or
+  `claimdeposit` registers, `collectclaims` pays (4.4).
 
 **What v1.2.0 removed:** the price feed and reporters, gold tokens on FreeBank (issuer bonds, gold vaults, backing
 reports, `movetill`, `pledgegold`, `gethousegold`), equity proofs (`proveequity`) and the dormant exit to ECX reserves.
@@ -1922,6 +1936,10 @@ the v1.0.x rules.*
   that uses a new operation, and where a release only made a rule stricter (v0.2.19) it would
   accept blocks the network refuses. Upgrade every node you rely on. The README's Robustness
   section lists each release.
+- **v1.2.13 writes disk format 8.** A data directory written by an earlier build is refused at start-up
+  with a message naming `-reindex` (or a fresh start); it isn't converted. On easynet v1.2.13 starts a new
+  chain anyway: start from an empty `easynet` data directory. Allow 60 GB or more of headroom for the
+  ledger's undo data.
 - **Restarts:** from v0.2.17 a hard stop (a crash, `kill -9`) needs no `-reindex`, and from
   v0.2.23 neither does a power cut after new blocks or right after a reorg: the node replays what it
   had not saved.
@@ -2068,7 +2086,10 @@ arguments (default 0.001 coin). "Wallet" RPCs run in a wallet (`-rpcwallet=<name
 | `attesthouse` | wallet | `id [fee] [allowzero]` | 4.1, 7.1 |
 | `listhouses` · `gethouse` | node | `gethouse id` | 4.1 |
 | `mintnote` | wallet | `houseid units [fee] [address]` | 4.4 |
-| `redeemnote` · `claimnote` | wallet | `houseid units [fee]` | 4.4 |
+| `redeemnote` | wallet | `houseid units [fee]` | 4.4 |
+| `claimnote` | wallet | `houseid units [fee] [clearbills] [payoutaddress] [feebps] [relayeraddress] [fromaddress]` | 4.4 |
+| `collectclaims` | wallet | `houseid [["txid:n",...]] [fee] [clearbills]` | 4.4 |
+| `getfailedclaims` | node | `houseid ["txid:n" start] [count]` | 4.4 |
 | `transfernote` | wallet | `houseid units [fee] [toaddress] [fromaddress]` | 4.4 |
 | `demandnote` | wallet | `houseid units [fee] [payoutaddress] [plain]` | 4.4, 4.5 |
 | `upgradedemand` | wallet | `houseid units [fee] [payoutaddress]` | 4.5 |
@@ -2078,7 +2099,8 @@ arguments (default 0.001 coin). "Wallet" RPCs run in a wallet (`-rpcwallet=<name
 | `listmynotes` | wallet | — | 4.4 |
 | `originatedeposit` | wallet | `houseid principal ratebps maturityheight [fee] [address]` | 4.6 |
 | `transferdeposit` | wallet | `houseid principal [fee] [address]` | 4.6 |
-| `withdrawdeposit` · `claimdeposit` | wallet | `houseid principal [fee]` | 4.6 |
+| `withdrawdeposit` | wallet | `houseid principal [fee]` | 4.6 |
+| `claimdeposit` | wallet | `houseid principal [fee] [clearbills] [payoutaddress] [feebps] [relayeraddress] [fromaddress]` | 4.6 |
 | `dischargedeposit` | wallet | `txid` or `["txid",...] [fee]` | 7.2 |
 | `createpool` | wallet | `houseid noteunits btxsats [feebps] [fee]` | 4.7 |
 | `swapnote` | wallet | `poolid direction amountin minout [fee]` | 4.7 |
