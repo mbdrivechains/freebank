@@ -350,9 +350,9 @@ BOOST_AUTO_TEST_CASE(binding_height_per_network)
     BOOST_CHECK(easynet->GetConsensus().CreditBindingActive(0));
     // ...and credits treasury changes only from its deposit start (L1 2,058 for the v1.2.2 restart; 1,676 at v1.2.0,
     // 1,100 at v1.1.0); every other network from the start. Building the params also checks easynet's genesis hash.
-    BOOST_CHECK_EQUAL(easynet->GetConsensus().nDepositStartL1Height, 9069);   // v1.2.12 restart
-    BOOST_CHECK(easynet->GetConsensus().hashGenesisBlock == uint256S("0x75964d14ae8f7301712077de7508478d220128731cc042f926431e92650a2530"));
-    BOOST_CHECK_EQUAL(easynet->MessageStart()[3], 0x12);   // a fresh chain's magic (v1.2.12, D-2026-11-23-1)
+    BOOST_CHECK_EQUAL(easynet->GetConsensus().nDepositStartL1Height, 9069);   // v1.2.12 restart, kept by v1.2.13
+    BOOST_CHECK(easynet->GetConsensus().hashGenesisBlock == uint256S("0x3d164131a561ec57da37d24821d6572a5c1d021bbeec1c9bbf02e85193af4ced"));
+    BOOST_CHECK_EQUAL(easynet->MessageStart()[3], 0x13);   // a fresh chain's magic (v1.2.13, D-2026-11-23-1)
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().nDepositStartL1Height, 0);
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().nDepositStartL1Height, 0);
 }
@@ -724,6 +724,34 @@ BOOST_AUTO_TEST_CASE(gu_note_token_choices_are_bound)
     BOOST_CHECK(rA == Expected(NOTE_OP_REDEEM, 1, Enc(rForm)));
     r.vDischargeChoice.assign(r.vDischarge.size(), b);
     BOOST_CHECK(Bind(Credit(TRANSACTION_NOTE_VERSION, NOTE_OP_REDEEM, Enc(r))) != rA);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// Every network's genesis is a valid block, and a fresh node (an empty data directory) connects it as its tip.
+BOOST_AUTO_TEST_SUITE(genesis_tests)
+
+BOOST_AUTO_TEST_CASE(every_network_genesis_connects)
+{
+    for (const std::string& net : {CBaseChainParams::MAIN, CBaseChainParams::BETA, CBaseChainParams::EASYNET,
+                                   CBaseChainParams::REGTEST}) {
+        {
+            BasicTestingSetup basic(net);
+            const CBlock& genesis = Params().GenesisBlock();
+            BOOST_REQUIRE_EQUAL(genesis.vtx.size(), 1U);
+            const size_t nScriptSig = genesis.vtx[0]->vin[0].scriptSig.size();
+            BOOST_CHECK_MESSAGE(nScriptSig >= 2 && nScriptSig <= 100,
+                                strprintf("%s: the genesis coinbase's scriptSig is %u bytes", net, nScriptSig));
+            CValidationState state;
+            const bool fValid = CheckBlock(genesis, state, Params().GetConsensus(), true, false);   // before the message reads state
+            BOOST_REQUIRE_MESSAGE(fValid, net + ": the genesis fails CheckBlock: " + FormatStateMessage(state));
+        }
+        TestingSetup node(net);   // loads the genesis and connects it, as a fresh node's start does
+        LOCK(cs_main);
+        BOOST_REQUIRE_MESSAGE(chainActive.Tip() != nullptr, net + ": no tip");
+        BOOST_CHECK_EQUAL(chainActive.Height(), 0);
+        BOOST_CHECK_MESSAGE(chainActive.Tip()->GetBlockHash() == Params().GetConsensus().hashGenesisBlock, net + ": the tip isn't the genesis");
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

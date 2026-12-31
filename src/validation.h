@@ -1330,7 +1330,7 @@ static const int MAIN_BLOCK_CACHE_PIN_MIN_VERSION = 22500;
 //! version; a file that requires less (v1.2.3 and older, and builds whose bid
 //! was the merkle root) keeps its withdrawal-bundle and deposit entries but
 //! loses its verified-BMM ones, so those blocks are checked again.
-static const int BMM_CACHE_S5X2_MIN_VERSION = 1021200;
+static const int BMM_CACHE_S5X2_MIN_VERSION = 1021300;
 
 void DumpMainBlockCache();
 

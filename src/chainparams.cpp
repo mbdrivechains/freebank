@@ -357,14 +357,15 @@ public:
         pchMessageStart[0] = 0xfb;
         pchMessageStart[1] = 0x4b;
         pchMessageStart[2] = 0xea;
-        pchMessageStart[3] = 0x12;   // the chain of easynet genesis 15 (D-2026-11-23-1)
+        pchMessageStart[3] = 0x13;   // the chain of easynet genesis 16 (D-2026-11-23-1)
         nDefaultPort = 28455;
 
-        genesis = CreateGenesisBlock("FreeBank easynet genesis 15: v1.2.12 family refactor, refund series, easynet slot 130, 2026-12-30",
+        // The text keeps the coinbase's scriptSig within CheckBlock's 2-100 bytes (9 bytes go before the text).
+        genesis = CreateGenesisBlock("FreeBank easynet genesis 16: v1.2.13 family rules, easynet slot 130, 2026-12-30",
                                      CScript() << OP_RETURN,
                                      1798653600, 1, 0);   // 2026-12-30 18:00Z: before every L1 block it will use
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0x75964d14ae8f7301712077de7508478d220128731cc042f926431e92650a2530"));
+        assert(consensus.hashGenesisBlock == uint256S("0x3d164131a561ec57da37d24821d6572a5c1d021bbeec1c9bbf02e85193af4ced"));
         // The fresh chain binds credit signatures from genesis.
         consensus.nCreditBindingHeight = 0;
         // ...and credits only treasury changes from L1 block 9,069 (the L1 tip + 1 when this chain was cut): what the
