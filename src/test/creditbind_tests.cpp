@@ -27,6 +27,7 @@
 #include <streams.h>
 #include <token.h>
 #include <txmempool.h>
+#include <utiltime.h>
 #include <validation.h>
 #include <version.h>
 
@@ -733,11 +734,19 @@ BOOST_AUTO_TEST_SUITE(genesis_tests)
 
 BOOST_AUTO_TEST_CASE(every_network_genesis_connects)
 {
+    // The clock is set 30 days past each genesis while its node runs: a genesis under a day old (easynet's, on its
+    // release day) would end initial block download, and IsInitialBlockDownload() latches that for the whole process,
+    // changing every later case.
+    struct MockTimeReset {
+        ~MockTimeReset() { SetMockTime(0); }
+    } mockTimeReset;
     for (const std::string& net : {CBaseChainParams::MAIN, CBaseChainParams::BETA, CBaseChainParams::EASYNET,
                                    CBaseChainParams::REGTEST}) {
+        int64_t nGenesisTime = 0;
         {
             BasicTestingSetup basic(net);
             const CBlock& genesis = Params().GenesisBlock();
+            nGenesisTime = genesis.GetBlockTime();
             BOOST_REQUIRE_EQUAL(genesis.vtx.size(), 1U);
             const size_t nScriptSig = genesis.vtx[0]->vin[0].scriptSig.size();
             BOOST_CHECK_MESSAGE(nScriptSig >= 2 && nScriptSig <= 100,
@@ -746,11 +755,16 @@ BOOST_AUTO_TEST_CASE(every_network_genesis_connects)
             const bool fValid = CheckBlock(genesis, state, Params().GetConsensus(), true, false);   // before the message reads state
             BOOST_REQUIRE_MESSAGE(fValid, net + ": the genesis fails CheckBlock: " + FormatStateMessage(state));
         }
-        TestingSetup node(net);   // loads the genesis and connects it, as a fresh node's start does
-        LOCK(cs_main);
-        BOOST_REQUIRE_MESSAGE(chainActive.Tip() != nullptr, net + ": no tip");
-        BOOST_CHECK_EQUAL(chainActive.Height(), 0);
-        BOOST_CHECK_MESSAGE(chainActive.Tip()->GetBlockHash() == Params().GetConsensus().hashGenesisBlock, net + ": the tip isn't the genesis");
+        SetMockTime(nGenesisTime + 30 * 24 * 60 * 60);
+        {
+            TestingSetup node(net);   // loads the genesis and connects it, as a fresh node's start does
+            LOCK(cs_main);
+            BOOST_REQUIRE_MESSAGE(chainActive.Tip() != nullptr, net + ": no tip");
+            BOOST_CHECK_EQUAL(chainActive.Height(), 0);
+            BOOST_CHECK_MESSAGE(chainActive.Tip()->GetBlockHash() == Params().GetConsensus().hashGenesisBlock, net + ": the tip isn't the genesis");
+            BOOST_CHECK_MESSAGE(IsInitialBlockDownload(), net + ": the node left initial block download");
+        }
+        SetMockTime(0);
     }
 }
 
