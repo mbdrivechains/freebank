@@ -6371,23 +6371,19 @@ static uint64_t WalletGoldCap(const CHouse& house, int nHeight, bool fTill, CAmo
     return (unsigned __int128)nCap > nOwed ? nCap - (uint64_t)nOwed : 0;
 }
 
-/** From the gold and USD switch (D-2026-12-23-3, draft 4 F and I): reserve proofs for this wallet's gold and USD token
- *  coins the house's charter names, the most units first, at most nMax, appended to vProofsOut; their unfrozen units
- *  per token go to vTokensOut. The tests consensus applies (HouseTokenCoinCountable, owned as of nAsOfHeight, a
- *  P2PKH / P2WPKH script of a key this wallet holds). Token coins never fund a tx, so the caller's fee pool is
- *  untouched. */
-static bool WalletTokenReserveProofs(CWallet* pwallet, const CHouse& house, uint32_t nAsOfHeight, const uint256& hashAsOf,
-                                     int nNextH, size_t nMax, std::vector<AttestProof>& vProofsOut,
-                                     HouseTillTokens& vTokensOut, std::string& strFail)
+/** From the gold and USD switch (D-2026-12-23-3, draft 4 F and I): this wallet's gold and USD token coins the house's
+ *  charter names, with the tests consensus applies (HouseTokenCoinCountable, owned as of nAsOfHeight, a P2PKH / P2WPKH
+ *  script of a key this wallet holds), ranked by the value the till gives each (most mg first), so a coin's raw units
+ *  never outrank another token's counted value. A coin the till values at 0 (USD with no USD ask) is left out. */
+static void WalletTokenProofCands(CWallet* pwallet, const CHouse& house, uint32_t nAsOfHeight, int nNextH,
+                                  std::vector<WalletTokenProofCand>& vCandOut)
 {
     AssertLockHeld(cs_main);
-    vTokensOut.clear();
-    if (!NativeTokensOn(nNextH) || nMax == 0)
-        return true;
+    vCandOut.clear();
+    if (!NativeTokensOn(nNextH))
+        return;
     std::vector<CIssuedWalletCoin> vCoins;
     pwallet->ListIssuedCoins(uint256(), vCoins);
-    struct TokenCand { COutPoint outpoint; CKeyID keyid; uint256 tokenID; uint64_t nUnits; };
-    std::vector<TokenCand> vCand;
     HouseTokenCountMemo memoTokens;   // one house, one height: the reads consensus shares across a proof set
     for (const CIssuedWalletCoin& t : vCoins) {
         if (t.nDepth < 1)
@@ -6416,13 +6412,34 @@ static bool WalletTokenReserveProofs(CWallet* pwallet, const CHouse& house, uint
         CKey probe;
         if (!pwallet->GetKey(keyid, probe))
             continue;
-        vCand.push_back(TokenCand{t.outpoint, keyid, t.tokenID, nUnits});
+        vCandOut.push_back(WalletTokenProofCand{t.outpoint, keyid, t.tokenID, nUnits, 0});
     }
-    std::sort(vCand.begin(), vCand.end(), [](const TokenCand& a, const TokenCand& b) { return a.nUnits > b.nUnits; });
-    if (vCand.size() > nMax)
-        vCand.resize(nMax);
+    // Each coin's value as the till counts its token (one call: the charter, the clock and the USD ask read once)
+    HouseTillTokens vEach;
+    vEach.reserve(vCandOut.size());
+    for (const WalletTokenProofCand& c : vCandOut)
+        vEach.emplace_back(c.tokenID, c.nUnits);
+    const std::vector<uint64_t> vValue = HouseTokenTillValues(house, nNextH, vEach);
+    for (size_t i = 0; i < vCandOut.size() && i < vValue.size(); i++)
+        vCandOut[i].nValueMg = vValue[i];
+    vCandOut.erase(std::remove_if(vCandOut.begin(), vCandOut.end(),
+                                  [](const WalletTokenProofCand& c) { return c.nValueMg == 0; }), vCandOut.end());
+    std::sort(vCandOut.begin(), vCandOut.end(), [](const WalletTokenProofCand& a, const WalletTokenProofCand& b) {
+        if (a.nValueMg != b.nValueMg) return a.nValueMg > b.nValueMg;
+        if (a.nUnits != b.nUnits) return a.nUnits > b.nUnits;
+        return a.outpoint < b.outpoint;
+    });
+}
+
+/** Signs a reserve proof for each of vCand, appended to vProofsOut; their unfrozen units per token go to vTokensOut. Token
+ *  coins never fund a tx, so the caller's fee pool is untouched. */
+static bool WalletSignTokenProofs(CWallet* pwallet, const CHouse& house, uint32_t nAsOfHeight, const uint256& hashAsOf,
+                                  const std::vector<WalletTokenProofCand>& vCand, std::vector<AttestProof>& vProofsOut,
+                                  HouseTillTokens& vTokensOut, std::string& strFail)
+{
+    vTokensOut.clear();
     std::map<uint256, unsigned __int128> mapUnits;
-    for (const TokenCand& c : vCand) {
+    for (const WalletTokenProofCand& c : vCand) {
         CKey key;
         if (!pwallet->GetKey(c.keyid, key)) { strFail = "Lost a reserve key mid-build!"; return false; }
         AttestProof proof;
@@ -6439,6 +6456,60 @@ static bool WalletTokenReserveProofs(CWallet* pwallet, const CHouse& house, uint
     for (const auto& u : mapUnits)
         vTokensOut.emplace_back(u.first, (uint64_t)std::min<unsigned __int128>(u.second, (unsigned __int128)MAX_MONEY));
     return true;
+}
+
+/** Reserve proofs for the nMax most valuable of this wallet's gold and USD token coins the house's charter names
+ *  (WalletTokenProofCands' order), appended to vProofsOut; their unfrozen units per token go to vTokensOut. */
+static bool WalletTokenReserveProofs(CWallet* pwallet, const CHouse& house, uint32_t nAsOfHeight, const uint256& hashAsOf,
+                                     int nNextH, size_t nMax, std::vector<AttestProof>& vProofsOut,
+                                     HouseTillTokens& vTokensOut, std::string& strFail)
+{
+    AssertLockHeld(cs_main);
+    vTokensOut.clear();
+    if (!NativeTokensOn(nNextH) || nMax == 0)
+        return true;
+    std::vector<WalletTokenProofCand> vCand;
+    WalletTokenProofCands(pwallet, house, nAsOfHeight, nNextH, vCand);
+    if (vCand.size() > nMax)
+        vCand.resize(nMax);
+    return WalletSignTokenProofs(pwallet, house, nAsOfHeight, hashAsOf, vCand, vProofsOut, vTokensOut, strFail);
+}
+
+/** wallet.h */
+size_t AttestTokenSlots(const std::vector<CAmount>& vSecxSats, const std::vector<WalletTokenProofCand>& vTokenCands,
+                               uint64_t nAskMax)
+{
+    const size_t nTokMax = std::min(vTokenCands.size(), (size_t)(MAX_ATTEST_PROOFS / 2));
+    size_t nSecx = std::min(vSecxSats.size(), (size_t)MAX_ATTEST_PROOFS);
+    size_t nTok = std::min(nTokMax, (size_t)MAX_ATTEST_PROOFS - nSecx);
+    if (nAskMax == 0)
+        return nTok;   // no ask: no till to weigh (the caller's own checks refuse what consensus would)
+    auto fnMg = [nAskMax](unsigned __int128 nSats) {
+        const unsigned __int128 n = nSats * 1000 / nAskMax;   // rounded down, as consensus values the till
+        return n > (unsigned __int128)MAX_MONEY ? (uint64_t)MAX_MONEY : (uint64_t)n;
+    };
+    auto fnTill = [&](size_t nS, size_t nT) {
+        unsigned __int128 nSats = 0;
+        for (size_t i = 0; i < nS; i++)
+            nSats += (uint64_t)std::max<CAmount>(vSecxSats[i], 0);
+        std::map<uint256, unsigned __int128> mapTok;   // K's half rule is per token, so sum each token's coins first
+        for (size_t i = 0; i < nT; i++)
+            mapTok[vTokenCands[i].tokenID] += vTokenCands[i].nValueMg;
+        std::vector<uint64_t> vPerToken;
+        for (const auto& t : mapTok)
+            vPerToken.push_back((uint64_t)std::min<unsigned __int128>(t.second, (unsigned __int128)MAX_MONEY));
+        return TillWithTokensMg(fnMg(nSats), TillTokenHalfSum(vPerToken));
+    };
+    uint64_t nTill = fnTill(nSecx, nTok);
+    while (nTok < nTokMax && nSecx > 0) {
+        if (vTokenCands[nTok].nValueMg <= fnMg((uint64_t)std::max<CAmount>(vSecxSats[nSecx - 1], 0)))
+            break;   // the next token counts for no more than the smallest sECX coin it would push out
+        const uint64_t nTillNext = fnTill(nSecx - 1, nTok + 1);
+        if (nTillNext <= nTill)
+            break;
+        nSecx--; nTok++; nTill = nTillNext;
+    }
+    return nTok;
 }
 
 bool CWallet::MintNote(std::string& strFail, uint256& txidOut, uint32_t nHouseID, uint64_t nUnits, const CAmount& nFee, const CScript& scriptRecipient)
@@ -15903,14 +15974,29 @@ bool CWallet::AttestHouse(std::string& strFail, uint256& txidOut, const uint32_t
     // From the gold and USD switch the house's gold and USD token coins its charter names are proved too (D-2026-12-23-3,
     // draft 4 F and I), in up to half the proof slots; consensus records their units beside the sECX. They never fund
     // the fee, and they don't count in amountReserves (the sECX alone).
+    // The slots are split by AttestTokenSlots: the sECX first, a token coin in an sECX coin's slot only when it counts
+    // for more.
     std::vector<AttestProof> vTokenProofs;
     HouseTillTokens vTillTokens;
-    if (!WalletTokenReserveProofs(this, house, nAsOfHeight, hashAsOf, nNextHeight, MAX_ATTEST_PROOFS / 2, vTokenProofs,
-                                  vTillTokens, strFail))
-        return false;
     // Largest first; the proof list is capped, so attest the deepest value
     std::sort(vCandidate.begin(), vCandidate.end(),
         [](const ReserveCandidate& a, const ReserveCandidate& b) { return a.txout.nValue > b.txout.nValue; });
+    if (NativeTokensOn(nNextHeight)) {
+        std::vector<WalletTokenProofCand> vTokenCands;
+        WalletTokenProofCands(this, house, nAsOfHeight, nNextHeight, vTokenCands);
+        if (!vTokenCands.empty()) {
+            uint64_t nBidMax = 0, nAskMax = 0;
+            if (!HouseRateMaxForChecks(ReadView::SoFar, nHouseID, nNextHeight, 30, nBidMax, nAskMax))
+                nAskMax = 0;
+            std::vector<CAmount> vSecxSats;
+            vSecxSats.reserve(vCandidate.size());
+            for (const ReserveCandidate& c : vCandidate)
+                vSecxSats.push_back(c.txout.nValue);
+            vTokenCands.resize(AttestTokenSlots(vSecxSats, vTokenCands, nAskMax));
+        }
+        if (!WalletSignTokenProofs(this, house, nAsOfHeight, hashAsOf, vTokenCands, vTokenProofs, vTillTokens, strFail))
+            return false;
+    }
     if (vCandidate.size() > MAX_ATTEST_PROOFS - vTokenProofs.size())
         vCandidate.resize(MAX_ATTEST_PROOFS - vTokenProofs.size());
 

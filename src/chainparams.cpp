@@ -170,7 +170,7 @@ public:
         // it, easynet sets its own.
         consensus.nDollarPoolTime = Consensus::LATER_RULES_TIME_MAIN;
         consensus.nNotePoolTime = Consensus::LATER_RULES_TIME_MAIN;
-        consensus.nNativeTokenHeight = Consensus::NATIVE_TOKEN_HEIGHT_NEVER;   // gold and USD: inert until the build is complete
+        consensus.nNativeTokenHeight = Consensus::NATIVE_TOKEN_HEIGHT_NEVER;   // gold and USD: never here; main's launch release sets its height (D-2027-01-01-1)
         consensus.nFamilyRuleHeight = Consensus::FAMILY_RULE_HEIGHT_NEVER;     // family rules: inert until the refactor is complete
         consensus.nDepositStartL1Height = 0;
         consensus.nDeferSilenceWindow = 4032;  // ~4 weeks after 2 missed cadences
@@ -357,26 +357,26 @@ public:
         pchMessageStart[0] = 0xfb;
         pchMessageStart[1] = 0x4b;
         pchMessageStart[2] = 0xea;
-        pchMessageStart[3] = 0x13;   // the chain of easynet genesis 16 (D-2026-11-23-1)
+        pchMessageStart[3] = 0x14;   // the chain of easynet genesis 17 (D-2026-11-23-1)
         nDefaultPort = 28455;
 
         // The text keeps the coinbase's scriptSig within CheckBlock's 2-100 bytes (9 bytes go before the text).
-        genesis = CreateGenesisBlock("FreeBank easynet genesis 16: v1.2.13 family rules, easynet slot 130, 2026-12-30",
+        genesis = CreateGenesisBlock("FreeBank easynet genesis 17: v1.2.14 gold and USD, easynet slot 130, 2027-01-01",
                                      CScript() << OP_RETURN,
-                                     1798653600, 1, 0);   // 2026-12-30 18:00Z: before every L1 block it will use
+                                     1798783200, 1, 0);   // 2027-01-01 06:00Z: before every L1 block it will use
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0x3d164131a561ec57da37d24821d6572a5c1d021bbeec1c9bbf02e85193af4ced"));
+        assert(consensus.hashGenesisBlock == uint256S("0x2b7d795d39274cb5e2d412eb7712d289f6f9f4913eb985f8a7728928ac89291a"));
         // The fresh chain binds credit signatures from genesis.
         consensus.nCreditBindingHeight = 0;
-        // ...and credits only treasury changes from L1 block 9,069 (the L1 tip + 1 when this chain was cut): what the
-        // treasury held at L1 9,068 stays the old chains'. Each later deposit credits what it added (DEPOSITS_664_SPEC).
-        consensus.nDepositStartL1Height = 9069;
+        // ...and credits only treasury changes from L1 block 9,263 (the L1 tip + 1 when this chain was cut): what the
+        // treasury held at L1 9,262 stays the old chains'. Each later deposit credits what it added (DEPOSITS_664_SPEC).
+        consensus.nDepositStartL1Height = 9263;
         consensus.defaultAssumeValid = consensus.hashGenesisBlock;
         // No forks (D-2026-11-05-3): easynet switches the later rules on days after the release that carries them, so
         // they can be seen working before mainnet's date. EASYNET_LATER_RULES_TIME: set at that release.
         consensus.nDollarPoolTime = EASYNET_LATER_RULES_TIME;
         consensus.nNotePoolTime = EASYNET_LATER_RULES_TIME;
-        consensus.nNativeTokenHeight = Consensus::NATIVE_TOKEN_HEIGHT_NEVER;   // gold and USD: inert until the build is complete
+        consensus.nNativeTokenHeight = 1;   // gold and USD from block 1 of this fresh chain, as mainnet will run them (D-2027-01-01-2)
         consensus.nFamilyRuleHeight = 1;   // the family rules from block 1 of this fresh chain (the refactor is complete; main
                                            // stays never until its switch-on release)
 

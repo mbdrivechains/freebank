@@ -351,9 +351,11 @@ BOOST_AUTO_TEST_CASE(binding_height_per_network)
     BOOST_CHECK(easynet->GetConsensus().CreditBindingActive(0));
     // ...and credits treasury changes only from its deposit start (L1 2,058 for the v1.2.2 restart; 1,676 at v1.2.0,
     // 1,100 at v1.1.0); every other network from the start. Building the params also checks easynet's genesis hash.
-    BOOST_CHECK_EQUAL(easynet->GetConsensus().nDepositStartL1Height, 9069);   // v1.2.12 restart, kept by v1.2.13
-    BOOST_CHECK(easynet->GetConsensus().hashGenesisBlock == uint256S("0x3d164131a561ec57da37d24821d6572a5c1d021bbeec1c9bbf02e85193af4ced"));
-    BOOST_CHECK_EQUAL(easynet->MessageStart()[3], 0x13);   // a fresh chain's magic (v1.2.13, D-2026-11-23-1)
+    BOOST_CHECK_EQUAL(easynet->GetConsensus().nDepositStartL1Height, 9263);   // v1.2.14 restart
+    BOOST_CHECK(easynet->GetConsensus().hashGenesisBlock == uint256S("0x2b7d795d39274cb5e2d412eb7712d289f6f9f4913eb985f8a7728928ac89291a"));
+    BOOST_CHECK_EQUAL(easynet->MessageStart()[3], 0x14);   // a fresh chain's magic (v1.2.14, D-2026-11-23-1)
+    BOOST_CHECK_EQUAL(easynet->GetConsensus().nNativeTokenHeight, 1);   // gold and USD from block 1 (D-2027-01-01-2)
+    BOOST_CHECK_EQUAL(easynet->GetConsensus().nFamilyRuleHeight, 1);
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().nDepositStartL1Height, 0);
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::REGTEST)->GetConsensus().nDepositStartL1Height, 0);
 }

@@ -795,6 +795,18 @@ bool NettingPartRecordDecode(const std::string& strRecord, std::string& strTerms
  *  address". */
 std::string NettingPartDiff(const SettleNetRoundPart& recorded, const SettleNetRoundPart& blob, bool fFunding);
 
+/** A gold or USD token coin of this wallet that may count in a house's till: its units and its value in mg as the till
+ *  counts it (gold at its units, USD at floor(cents x 1000 / the house's 30-day highest USD ask); HouseTokenTillValues). */
+struct WalletTokenProofCand { COutPoint outpoint; CKeyID keyid; uint256 tokenID; uint64_t nUnits; uint64_t nValueMg; };
+/** The ATTEST's split of its MAX_ATTEST_PROOFS slots between sECX coins (vSecxSats, largest first) and token coins
+ *  (vTokenCands, most counted mg first; at most MAX_ATTEST_PROOFS / 2, as consensus allows): returns how many token
+ *  coins to prove, the sECX taking the rest. The sECX come first; a token coin takes a slot from an sECX coin only when
+ *  it counts for more mg than that coin (at the house's 30-day highest ask, nAskMax) and the till it shows
+ *  (S + min(K, S), draft 4 F) grows. So coins anyone can send a house's public keys, token dust or sECX dust, never
+ *  push out coins that count for more. */
+size_t AttestTokenSlots(const std::vector<CAmount>& vSecxSats, const std::vector<WalletTokenProofCand>& vTokenCands,
+                        uint64_t nAskMax);
+
 class CWallet final : public CCryptoKeyStore, public CValidationInterface
 {
 private:

@@ -1523,11 +1523,12 @@ BOOST_AUTO_TEST_CASE(check_units_pool_and_template)
     {
         const CMutableTransaction tx = fnTx(nFit, 20000000);
         BOOST_CHECK_EQUAL(Pool(tx), "");
+        const uint64_t nUnitsByView = Units(CTransaction(tx));   // takes cs_main: before mempool.cs, the node's order
         LOCK(mempool.cs);
         const auto it = mempool.mapTx.find(tx.GetHash());
         BOOST_REQUIRE(it != mempool.mapTx.end());
         BOOST_CHECK_EQUAL(it->GetCheckUnits(), nFit * nPerInput);
-        BOOST_CHECK_EQUAL(it->GetCheckUnits(), Units(CTransaction(tx)));
+        BOOST_CHECK_EQUAL(it->GetCheckUnits(), nUnitsByView);
     }
     mempool.clear();
     std::set<uint256> setLarge, setAll;

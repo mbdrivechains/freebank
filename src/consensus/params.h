@@ -198,9 +198,9 @@ struct Params {
      *  - nNotePoolTime: house note pools, tx version TRANSACTION_POOL_VERSION, every op (D-2026-10-31-8 item 9). */
     int64_t nDollarPoolTime;
     int64_t nNotePoolTime;
-    /** Gold and USD on FreeBank (D-2026-12-23-3, key rotation D-2026-12-23-4), built in pieces: until the build is
-     *  complete every one of its rules is inert behind this one switch height, NATIVE_TOKEN_HEIGHT_NEVER on every
-     *  public network, so a release or review copy cut mid-build carries no half-built rule. Read only through
+    /** Gold and USD on FreeBank (D-2026-12-23-3, key rotation D-2026-12-23-4), built in pieces: every one of its rules
+     *  is behind this one switch height. NATIVE_TOKEN_HEIGHT_NEVER on main and beta (main's launch release sets it,
+     *  D-2027-01-01-1); easynet's is 1 from v1.2.14's fresh chain (D-2027-01-01-2). Read only through
      *  NativeTokensOn (one comparison, no arithmetic on it anywhere). Regtest gates set it with -nativetokenheight. The
      *  launch release fixes its switch-on like the other launch rules (D-2026-11-05-3); no later release sets it. */
     int nNativeTokenHeight = NATIVE_TOKEN_HEIGHT_NEVER;

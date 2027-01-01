@@ -7850,4 +7850,40 @@ BOOST_AUTO_TEST_CASE(rulea_s5_wallet_refuses_a_receipt_whose_pre_auth_fails)
     BOOST_CHECK_EQUAL(GuDepositVerdict(tx), "");
 }
 
+// The ATTEST's proof slots: the sECX come first, and a token coin takes an sECX coin's slot only when it
+// counts for more mg and the till grows, so dust anyone can send a house's public keys pushes nothing out.
+BOOST_AUTO_TEST_CASE(attest_token_slots_keep_the_deepest_value)
+{
+    const uint64_t nAsk = 1000;   // sats per gram: 1 sat = 1 mg
+    const uint256 tokA = uint256S("0a"), tokB = uint256S("0b");
+    auto fnSecx = [](size_t n, CAmount v) { return std::vector<CAmount>(n, v); };
+    auto fnTok = [](size_t n, uint64_t nValueMg, const uint256& a, const uint256& b) {
+        std::vector<WalletTokenProofCand> v;
+        for (size_t i = 0; i < n; i++)   // alternating tokens, as two issuers' coins of one value sort
+            v.push_back(WalletTokenProofCand{COutPoint(uint256S("c0"), (uint32_t)i), CKeyID(), i % 2 ? b : a, nValueMg, nValueMg});
+        return v;
+    };
+    // 64 sECX coins of 100 g and 32 token dust coins: no token coin is proved
+    BOOST_CHECK_EQUAL(AttestTokenSlots(fnSecx(64, 100000), fnTok(32, 1, tokA, tokB), nAsk), 0U);
+    // Free slots: 10 sECX coins leave 54, and the tokens take at most half the proof list
+    BOOST_CHECK_EQUAL(AttestTokenSlots(fnSecx(10, 100000), fnTok(40, 5, tokA, tokB), nAsk), MAX_ATTEST_PROOFS / 2);
+    BOOST_CHECK_EQUAL(AttestTokenSlots(fnSecx(0, 0), fnTok(50, 5, tokA, tokB), nAsk), MAX_ATTEST_PROOFS / 2);
+    BOOST_CHECK_EQUAL(AttestTokenSlots(fnSecx(60, 100000), fnTok(10, 5, tokA, tokB), nAsk), 4U);
+    // sECX dust (54 coins of 546 sats beside 10 real ones) is pushed out by tokens worth more: all 32 token slots
+    std::vector<CAmount> vMixed = fnSecx(10, 1000000);
+    vMixed.insert(vMixed.end(), 54, 546);
+    BOOST_CHECK_EQUAL(AttestTokenSlots(vMixed, fnTok(32, 100000, tokA, tokB), nAsk), MAX_ATTEST_PROOFS / 2);
+    // ...but only as far as the dust goes: 60 real coins and 4 dust coins give 4 slots
+    std::vector<CAmount> vFour = fnSecx(60, 1000000);
+    vFour.insert(vFour.end(), 4, 546);
+    BOOST_CHECK_EQUAL(AttestTokenSlots(vFour, fnTok(32, 100000, tokA, tokB), nAsk), 4U);
+    // A token coin worth no more than the sECX coin it would push out stays out
+    BOOST_CHECK_EQUAL(AttestTokenSlots(fnSecx(64, 1000), fnTok(5, 1000, tokA, tokB), nAsk), 0U);
+    // One issuer's coins count half (draft 4 F): 1,000 mg of one token for a 600 mg sECX coin lowers the till, so no swap
+    BOOST_CHECK_EQUAL(AttestTokenSlots(fnSecx(64, 600), fnTok(5, 1000, tokA, tokA), nAsk), 0U);
+    // No ask in effect: only the free slots
+    BOOST_CHECK_EQUAL(AttestTokenSlots(fnSecx(64, 100000), fnTok(5, 1000000, tokA, tokB), 0), 0U);
+    BOOST_CHECK_EQUAL(AttestTokenSlots(fnSecx(62, 100000), fnTok(5, 1000000, tokA, tokB), 0), 2U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
