@@ -715,15 +715,19 @@ BOOST_AUTO_TEST_CASE(testing_ur2_1_lp_shares_cannot_be_burned)
     UpdateLaterRuleTimes(Params().GetConsensus().nNotePoolTime, Consensus::LATER_RULE_NEVER);
 }
 
-// Gold and USD on FreeBank (D-2026-12-23-3, -4) are built in pieces behind one switch: never on any public network
-// until the build is complete, and the helper is the only reader.
-BOOST_AUTO_TEST_CASE(native_token_switch_is_never_on_public_networks)
+// Gold and USD on FreeBank (D-2026-12-23-3, -4) are behind one switch, and the helper is the only reader: never on main
+// and beta until main's launch release sets main's (D-2027-01-01-1), never on regtest unless -nativetokenheight sets it,
+// and from block 1 of easynet's v1.2.14 chain (D-2027-01-01-2).
+BOOST_AUTO_TEST_CASE(native_token_switch_per_network)
 {
-    for (const std::string& net : {CBaseChainParams::MAIN, CBaseChainParams::BETA, CBaseChainParams::EASYNET,
-                                   CBaseChainParams::REGTEST}) {
+    for (const std::string& net : {CBaseChainParams::MAIN, CBaseChainParams::BETA, CBaseChainParams::REGTEST}) {
         BOOST_CHECK_MESSAGE(CreateChainParams(net)->GetConsensus().nNativeTokenHeight == Consensus::NATIVE_TOKEN_HEIGHT_NEVER,
-                            net + ": the gold and USD switch must be never until the build is complete");
+                            net + ": the gold and USD switch must be never");
     }
+    const std::unique_ptr<CChainParams> easynet = CreateChainParams(CBaseChainParams::EASYNET);
+    BOOST_CHECK_EQUAL(easynet->GetConsensus().nNativeTokenHeight, 1);
+    BOOST_CHECK(!easynet->GetConsensus().NativeTokensOn(0));
+    BOOST_CHECK(easynet->GetConsensus().NativeTokensOn(1));
     const int nBefore = Params().GetConsensus().nNativeTokenHeight;
     BOOST_CHECK(nBefore == Consensus::NATIVE_TOKEN_HEIGHT_NEVER);
     // Never: no height reaches it, the highest included.
